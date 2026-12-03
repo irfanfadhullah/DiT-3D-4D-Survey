@@ -12,11 +12,12 @@ GH = "https://github.com/irfanfadhullah/DiT-3D-4D-Survey"
 TITLE = "Diffusion Transformers for 3D and 4D: A Representation-Centric Survey of Spatial Generation and Reconstruction"
 DESC = ("A representation-centric survey of diffusion transformers for 3D and 4D generation and reconstruction, "
         "built on evidence records for 316 papers, with an interactive map of the 203 core papers.")
-BIBTEX = """@misc{fadhullah2026dit3d4d,
-  title={Diffusion Transformers for 3D and 4D: A Representation-Centric Survey of Spatial Generation and Reconstruction},
-  author={Fadhullah, Muhamad Irfan},
-  year={2026},
-  howpublished={\\url{https://github.com/irfanfadhullah/DiT-3D-4D-Survey}}
+BIBTEX = """@misc{2612.diffusion-transformers-3d-4d-survey,
+      title={Diffusion Transformers for 3D and 4D: A Representation-Centric Survey of Spatial Generation and Reconstruction},
+      author={Muhamad Irfan Fadhullah},
+      year={2026},
+      publisher={alphaXiv},
+      url={https://www.alphaxiv.org/abs/2612.diffusion-transformers-3d-4d-survey},
 }"""
 
 ICON = {
@@ -282,6 +283,7 @@ def build_index():
     </div>
     <div class="btn-row">
       <a class="btn primary" href="{PDF}">{ICON['pdf']}Read the paper (PDF)</a>
+      <a class="btn" href="https://www.alphaxiv.org/abs/2612.diffusion-transformers-3d-4d-survey"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>Read on alphaXiv</a>
       <a class="btn teal" href="map/">{ICON['map']}Explore the map</a>
       <a class="btn" href="explainer/index.html">{ICON['doc']}Paper summaries</a>
       <a class="btn" href="{GH}">{ICON['gh']}GitHub</a>
@@ -377,6 +379,7 @@ def build_index():
   <div class="wrap">
     <div class="sec-head"><span class="coord">07</span><h2 id="h-news">News</h2><span class="rule"></span></div>
     <ul class="news">
+      <li><time datetime="2026-12">Dec 2026</time><span>Survey published on <a href="https://www.alphaxiv.org/abs/2612.diffusion-transformers-3d-4d-survey">alphaXiv</a>.</span></li>
       <li><time datetime="2026-12">Dec 2026</time><span>Survey, interactive map and evidence records released.</span></li>
     </ul>
   </div>

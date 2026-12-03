@@ -1,9 +1,7 @@
 # Diffusion Transformers for 3D and 4D
 ### A Representation-Centric Survey of Spatial Generation and Reconstruction
 
-**Muhamad Irfan Fadhullah** — Independent Researcher, Seoul, South Korea — irfanfadhullah@gmail.com
-
-[**Paper (PDF)**](paper/survey.pdf) · [**Project page**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/) · [**Interactive map**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/map/) · [**Paper summaries**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/explainer/) · [**Evidence records**](data/) · [**Citation**](#citation)
+[**alphaXiv**](https://www.alphaxiv.org/abs/2612.diffusion-transformers-3d-4d-survey) · [**Paper (PDF)**](paper/survey.pdf) · [**Project page**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/) · [**Interactive map**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/map/) · [**Paper summaries**](https://irfanfadhullah.github.io/DiT-3D-4D-Survey/explainer/) · [**Evidence records**](data/) · [**Citation**](#citation)
 
 ![Overview of the survey](docs/assets/figures/overview.webp)
 
@@ -401,10 +399,11 @@ The survey text, figures, website and data (`paper/`, `docs/`, `data/`) are lice
 
 ## Citation
 ```bibtex
-@misc{fadhullah2026dit3d4d,
-  title        = {Diffusion Transformers for 3D and 4D: A Representation-Centric Survey of Spatial Generation and Reconstruction},
-  author       = {Fadhullah, Muhamad Irfan},
-  year         = {2026},
-  howpublished = {\url{https://github.com/irfanfadhullah/DiT-3D-4D-Survey}}
+@misc{2612.diffusion-transformers-3d-4d-survey,
+      title={Diffusion Transformers for 3D and 4D: A Representation-Centric Survey of Spatial Generation and Reconstruction},
+      author={Muhamad Irfan Fadhullah},
+      year={2026},
+      publisher={alphaXiv},
+      url={https://www.alphaxiv.org/abs/2612.diffusion-transformers-3d-4d-survey},
 }
 ```
