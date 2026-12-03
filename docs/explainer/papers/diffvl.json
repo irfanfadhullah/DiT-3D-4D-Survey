@@ -1,0 +1,2950 @@
+{
+ "schema_version": 1,
+ "id": "diffvl",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Completion added: symbol kinds (B, T, N_a inputs; X, Y, d_h derived), one configuration, main graph (12 nodes, one per stage), stage shapes/steps/track/links/phases, attention panels for the fusion block and the decoder, parameter expressions for nine rows (match the §6.1 skeleton; the two backbone rows are counted from torchvision and carry no formula), anchors for four SVG figures.",
+   "Built from the paper only (arXiv 2509.14565 v2, all sections and tables). No official code: the tracker has no code link, the paper only promises a release, and a GitHub search for DiffVL finds only unrelated projects of the same name. Written directly from the paper, no Claude Doc.",
+   "Assumed (not in the paper): every width and count except the backbones, the map tile and the 0.5 m resolution (lateral 64, D_b 64, C 32, BEV 64 × 128, N_rot 64, C_f 256, 8 heads, F_cond 32 × 32, T 8, N_anchor 20, 2 decoder layers), the anchor construction (rigid shifts / turns of the GPS track), the diffusion schedule and sampler (linear β over 1000 steps, training t < 50, 2 DDIM steps, DiffusionDrive-style), the fusion query/key roles, α = λ = 1, smoothing 0.1 and the pose read-out (last point of the best trajectory).",
+   "Paper inconsistencies kept as printed (§6.3): P_gps T × 2 (§III-A) vs T × 3 (Eq. 7); t used for GPS time and diffusion step; Eq. 3 depth at full image size; 'compressed' F_map vs full-resolution matching; Table III in fractions vs Tables I–II in percent; 'sub-meter' (abstract) vs 'meter-level' (§III-B).",
+   "Tags: task 'camera pose estimation', family 'diffusion', 'transformer', representation 'BEV map', 'camera trajectory' are existing vocabulary; modality 'image + map + GPS → pose' is new (no existing modality covers map- and GPS-conditioned localization)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2509.14565"
+ },
+ "meta": {
+  "title": "#141 DiffVL — Diffusion-Based Visual Localization on 2D Maps via BEV-Conditioned GPS Denoising",
+  "catalog_no": "141",
+  "short_name": "DiffVL",
+  "byline": "Gao et al., 2025 · Paper: https://arxiv.org/abs/2509.14565 · Code: none released (paper only; \"code and models will be open-sourced\")",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2509.14565",
+   "pdf": "https://arxiv.org/pdf/2509.14565v2"
+  },
+  "year": 2025,
+  "authors": [
+   "Gao et al."
+  ],
+  "summary": "A self-driving car needs to know exactly where it is and which way it points, and high-definition maps that give this precision are expensive to build and keep up to date, so recent work localizes a camera image against free, coarse street maps such as OpenStreetMap instead. Those methods turn the camera view into a top-down feature map and slide it over the street map to find the best match, but in repetitive streets many places match almost equally well, and they ignore the ordinary GPS signal every car already has, which is wrong by metres in cities but still close to the truth. DiffVL treats the noisy GPS track as a rough first guess and trains a diffusion model to clean it up: guided by top-down image features fused with street-map features, the model turns perturbed copies of the GPS track into a corrected track and keeps the most likely one, while a second training loss still makes the image and map features line up. On the KITTI driving benchmark it places the car within one metre sideways in about 66 percent of frames against about 51 percent for OrienterNet, the strongest earlier street-map method, and on nuScenes its within-ten-metres rate rises from about 38 to about 79 percent.",
+  "overview": [
+   {
+    "md": "The task is metric visual localization against a 2D map: given one front-facing camera image, a short history of noisy GPS fixes and the map tile around them, estimate the vehicle's 3-DoF pose, that is the East and North position and the heading angle [Stated, §III-A]. Autonomous driving, augmented reality and robots need this pose to plan and act, and the useful precision is about a metre and a few degrees [Stated, §I].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limitations, as the paper names them [Stated, §I, §II]:"
+   },
+   {
+    "md": "- Localization against HD maps or dense 3D maps (LiDAR point clouds, Structure-from-Motion models), matched with local features such as SIFT and SURF or registered with ICP. They are precise, but the maps need specialised survey vehicles, constant maintenance and a lot of on-board storage, which blocks deployment at scale.\n- Cross-view localization against satellite or aerial images (DSM by Shi et al., VIGOR by Zhu et al., Beyond Cross-view Image Retrieval by Shi and Li). These are the weaker baselines in the paper's KITTI comparison (Table I); their within-one-metre lateral recall stays below 28 percent.\n- BEV matching against SD maps, represented by OrienterNet (Sarlin et al., CVPR 2023) and SegLocNet. A network lifts the camera image into a bird's-eye-view (BEV) feature map, a second network encodes the rasterized OpenStreetMap tile, and the pose is the position and rotation at which the two match best. Two problems remain: the domain gap between drawn map symbols and real images, and perceptual aliasing, where repeated road layouts give several near-equal matches. These methods also leave out the GPS signal, using it at most to choose the map tile, which caps their accuracy in ambiguous places."
+   },
+   {
+    "md": "Diffusion models (DDPM, DDIM, flow matching) have meanwhile become the standard tool for generating multi-modal outputs, and in driving and robotics they generate trajectories: Diffusion Policy, MotionDiffuser and DiffusionDrive, which starts denoising from a set of anchor trajectories instead of pure noise [Stated, §II-B]. Nobody had applied them to visual localization. The gap DiffVL targets is a localizer that uses the noisy GPS track as information instead of discarding it, keeps several hypotheses where the map is ambiguous, and still benefits from geometric image-to-map matching."
+   },
+   {
+    "md": "Core idea: a noisy GPS track is a corrupted observation of the true track, so localization can be posed as denoising. A conditional diffusion model, conditioned on fused BEV image features and SD-map features, learns to map perturbed versions of the GPS track back to the ground-truth track; the trajectory with the highest predicted confidence gives the pose [Stated, §I, §III-A, Eq. 1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Localization as conditional GPS denoising [Stated, §I, contributions 1–2]. Instead of searching every position and heading for the best BEV-map match, DiffVL refines an initial hypothesis that already comes from GPS. This addresses the overlooked-GPS limitation of OrienterNet-style methods, and generating several candidates with scores addresses perceptual aliasing."
+   },
+   {
+    "md": "2. Noisy GPS as a generative prior [Stated, §I, contribution 2]. GPS readings that earlier methods ignore or filter are reinterpreted as a noisy observation of the true pose distribution; normalized GPS trajectories, expanded into a set of anchor trajectories and noised in the forward diffusion process, are the starting point of the denoiser (Eq. 7–9)."
+   },
+   {
+    "md": "3. Dual-objective training [Stated, §I, §III-F, Eq. 10–13]. A trajectory refinement loss (L1 distance of the best anchor's prediction to the ground truth plus a classification loss on the anchor scores) is combined with an auxiliary localization prior loss, the negative log-likelihood of the true pose under an OrienterNet-style BEV-map matching volume. The second loss forces the shared encoders to produce geometrically consistent features, addressing the domain gap between images and map symbols."
+   },
+   {
+    "md": "4. Experiments on KITTI, MGL (Mapillary Geo-Localization, the OrienterNet dataset) and nuScenes, with better recall than OrienterNet on all three, and an ablation that removes the diffusion head [Stated, §IV, Tables I–III]."
+   },
+   {
+    "md": "Step 1, collect the inputs. For each sample the model gets one front-view camera image, a short trajectory of T GPS points written in local East-North coordinates, and the OpenStreetMap data inside a bounding box around that trajectory [Stated, §III-A, §III-D]. In training, the \"noisy GPS\" is made by perturbing the ground-truth pose with a random rotation of up to 30 degrees and a random shift of up to 30 metres in each direction [Stated, §IV-A].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, turn the image into a top-down feature map. A ResNet-101 network extracts features at four resolutions. A depth branch combines them and predicts, for every pixel, a probability for each of D_b depth intervals. Each image column is then a ray: the polar projection spreads the column's features along its depth intervals according to those probabilities, and a Cartesian resampling with the camera's intrinsic parameters turns the fan of rays into a regular grid seen from above, F_bev [Stated, §III-C, Eq. 2–4]. This is the same lifting as OrienterNet and Lift-Splat-Shoot."
+   },
+   {
+    "md": "Step 3, turn the map into a feature map of the same scale. The OpenStreetMap vector data is drawn into a three-channel image, roads in the first channel, building footprints in the second, vegetation, water and terrain in the third, at 0.5 metres per pixel, which matches the BEV resolution; the tile is 128 m by 128 m and centred on the noisy GPS position. A VGG16 network encodes it into F_map [Stated, §III-D, §IV-A, Eq. 5]."
+   },
+   {
+    "md": "Step 4, teach the features to agree (auxiliary loss). Rotating the BEV feature map to many candidate headings and sliding it over the map features gives a score for every position and heading; a softmax turns the scores into a probability volume, and the loss L_loc is the negative log-probability of the true pose, with label smoothing [Stated, §III-F2, Eq. 12–13]. This is how OrienterNet localizes; in DiffVL it is a regulariser that keeps BEV and map features in the same metric frame."
+   },
+   {
+    "md": "Step 5, build the condition for the diffusion model. The guidance generator compresses the BEV and map features, aligns them, and fuses them with an attention operator Γ into one conditioning tensor F_cond [Stated, §III-E, Eq. 6]. Intuitively, F_cond tells the denoiser \"this is what the road layout around the GPS fix looks like, and this is what the camera actually sees\"."
+   },
+   {
+    "md": "Step 6, prepare hypotheses and noise them. The GPS trajectory is normalized to the range −1 to 1 (Eq. 7). Following DiffusionDrive, the decoder works on N_anchor trajectory hypotheses at once; each is corrupted with Gaussian noise by the usual closed-form forward step, the square root of ᾱ_t times the trajectory plus the square root of 1 − ᾱ_t times standard Gaussian noise ε, where ᾱ_t is the fraction of signal left after t noise steps (Eq. 8) [Stated, §III-E]. How the anchors are formed is not described; this page builds them as rigid shifts and turns of the GPS track [Assumed]."
+   },
+   {
+    "md": "Step 7, denoise and score. The diffusion decoding head embeds each noisy trajectory with an MLP, mixes in the diffusion time step through a modulation layer, lets the trajectories read F_cond through attention, and outputs for each hypothesis a confidence score ŝ_k and a denoised trajectory p̂_k (Eq. 9); the block is repeated N times [Stated, Fig. 2, §III-E]."
+   },
+   {
+    "md": "Step 8, train with two losses. The anchor closest to the ground truth is the positive; its predicted trajectory is pulled towards the ground truth with an L1 loss, and all scores are trained with binary cross-entropy to pick that positive (Eq. 11). The total loss adds α times L_loc (Eq. 10). The model is trained end to end with AdamW [Stated, §III-F, §IV-A]."
+   },
+   {
+    "md": "Step 9, localize. At test time the noisy GPS trajectory and the image go through the same pipeline; the decoder denoises the anchors and the trajectory with the highest score gives the pose (x, y, θ) [Stated, Fig. 2 \"Estimate Pose\"]. The number of steps and the exact read-out are not specified; this page runs two DDIM steps and reads the last point of the best trajectory, the time at which the image was taken [Assumed]."
+   },
+   {
+    "md": "Analogy: OrienterNet is a person who looks at a street and then searches the whole city map for the place that looks like it. DiffVL is the same person told by a phone \"you are roughly here, give or take 30 metres\": they look only at a few nearby guesses, compare each with what they see, and nudge the best one into place."
+   },
+   {
+    "md": "Recall values are percentages of frames whose error is below the threshold (higher is better). \"Before\" is OrienterNet, the strongest prior method in every table, unless the row says otherwise [Stated, Tables I–III].",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| KITTI | lateral recall @1m / @3m / @5m | OrienterNet 51.26 / 84.77 / 91.81 | 65.95 / 90.08 / 94.67 | [Stated, Table I] |\n| KITTI | longitudinal recall @1m / @3m / @5m | OrienterNet 22.39 / 46.79 / 57.81 | 23.51 / 51.72 / 63.03 | [Stated, Table I] |\n| KITTI | orientation recall @1° / @3° / @5° | OrienterNet 20.41 / 52.24 / 73.53 | 26.00 / 66.07 / 84.27 | [Stated, Table I] |\n| KITTI, satellite-image baselines | lateral recall @1m | DSM 10.77, VIGOR 17.38, BeyondRetrieval 27.82 | 65.95 | [Stated, Table I] |\n| MGL (10 cities) | position recall @1m / @5m / @10m | OrienterNet 10.78 / 54.72 / 67.25 | 11.07 / 57.23 / 69.30 | [Stated, Table II] |\n| MGL | orientation recall @1° / @5° / @10° | OrienterNet 18.98 / 63.03 / 76.63 | 19.57 / 64.79 / 77.91 | [Stated, Table II] |\n| nuScenes | position recall @1m / @2m / @5m / @10m | OrienterNet 2.89 / 6.01 / 18.57 / 38.49 | 15.70 / 28.83 / 56.74 / 79.20 | [Stated, Table II] |\n| nuScenes | orientation recall @1° / @5° / @10° | OrienterNet 9.30 / 35.40 / 55.81 | 19.32 / 70.41 / 86.91 | [Stated, Table II] |\n| Ablation, KITTI: diffusion head removed (BEV-map matching only) | position recall @1m / @2m / @5m / @10m (fraction) | w/o Trajectory Refinement 0.0978 / 0.2871 / 0.5325 / 0.6591 | 0.1554 / 0.3530 / 0.5935 / 0.7075 | [Stated, Table III] |"
+   },
+   {
+    "md": "What the numbers show. The largest gains are where GPS-guided refinement should help most: fine lateral position on KITTI (+14.69 points at 1 m) and heading (+13.83 points at 3°), and the whole nuScenes table, where OrienterNet places only 38.49 percent of frames within 10 m and DiffVL 79.20 percent [Derived from Tables I–II]. Longitudinal recall, the error along the driving direction that a single image constrains least, improves only slightly at 1 m (22.39 to 23.51). On MGL, collected with many different cameras, the gain is small at every threshold (for example 54.72 to 57.23 percent within 5 m), so most of the benefit there comes from the matching features both methods share. The ablation removes the diffusion head and its loss, leaving a model that localizes by BEV-map matching alone: position recall within 1 m drops from 0.1554 to 0.0978, which the paper reads as evidence that the denoising of the GPS sequence, with its kinematically coherent prior, drives the result [Stated, §IV-D]. Costs and limitations the paper admits or leaves open: the GPS noise is synthetic (a uniform perturbation of the ground truth of up to 30 m and 30°), so real multipath errors are not tested; there is no ablation of the localization prior loss, of the anchor design or of the number of denoising steps; no runtime, memory or parameter count is reported; only a single image is used, so points of the refined trajectory far from the image are less accurate (Fig. 3); and two MGL cities (Amsterdam and Vilnius) could not be used because their data is no longer accessible [Stated, §IV-A–§IV-D]."
+   }
+  ],
+  "focus": "Pose, localization and mapping",
+  "venue": "arXiv 2025",
+  "tags": {
+   "task": [
+    "camera pose estimation"
+   ],
+   "family": [
+    "diffusion",
+    "transformer"
+   ],
+   "modality": [
+    "image + map + GPS → pose"
+   ],
+   "representation": [
+    "BEV map",
+    "camera trajectory"
+   ]
+  },
+  "takeaways": [
+   "**Localization as GPS denoising**: the noisy GPS trajectory, normalized to [−1, 1] and expanded into anchor hypotheses, is denoised by a DiffusionDrive-style decoder that outputs a score and a clean trajectory per anchor; the best one gives (x, y, θ) [Stated, §III-E, Eq. 7–9]; anchor construction and step count [Assumed].",
+   "**Condition from camera + SD map**: ResNet-101 → depth distribution → polar–Cartesian BEV (0.5 m), OSM tile 128 m rasterized into roads / buildings / nature and encoded by VGG16, fused by attention into F_cond [Stated, §III-C–E, Eq. 2–6].",
+   "**Dual objective**: L_total = L_diff (L1 of the closest anchor + λ BCE on scores) + α L_loc (label-smoothed NLL of an OrienterNet-style BEV–map matching volume) [Stated, §III-F, Eq. 10–13].",
+   "**Result**: KITTI lateral recall @1m 65.95 vs 51.26 (OrienterNet), nuScenes position recall @10m 79.20 vs 38.49; removing the diffusion head drops KITTI recall @1m from 0.1554 to 0.0978; 62,811,570 parameters at this page's assumed sizes [Stated, Tables I–III]; [Derived]."
+  ],
+  "bibtex": "@article{gao2025diffvl,\n  title = {DiffVL: Diffusion-Based Visual Localization on 2D Maps via BEV-Conditioned GPS Denoising},\n  author = {Gao, Li and Sun, Hongyang and Liu, Liu and Li, Yunhao and Cai, Yang},\n  journal = {arXiv preprint arXiv:2509.14565},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 640\" role=\"img\" aria-label=\"DiffVL pipeline: image to BEV features through ResNet-101, depth distribution and polar-Cartesian projection; OSM map tile rasterized and encoded by VGG16; BEV-map matching gives the auxiliary localization loss; attention fusion gives the condition; the noisy GPS trajectory is normalized, expanded into anchors and noised; the diffusion decoder predicts scores and denoised trajectories; the best trajectory gives the pose\" font-size=\"12\">\n<defs><marker id=\"f1-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"22\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">DiffVL: BEV-conditioned GPS denoising (cf. paper Fig. 2, §III)</text>\n<g data-claude-anchor=\"gps\">\n<rect x=\"20\" y=\"50\" width=\"170\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"105.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Noisy GPS + GT [3.1]</text>\n<text x=\"105.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">trajectory (T, 3)</text>\n<text x=\"105.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">train: GT ± 30 m, ± 30°</text>\n</g>\n<g data-claude-anchor=\"img\">\n<rect x=\"20\" y=\"160\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"105.0\" y=\"178\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Front-view image</text>\n<text x=\"105.0\" y=\"195\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 3, H, W)</text>\n</g>\n<g data-claude-anchor=\"rn\">\n<rect x=\"215\" y=\"160\" width=\"160\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"295.0\" y=\"178\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ResNet-101 [3.2]</text>\n<text x=\"295.0\" y=\"195\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">4 levels, stride 4–32</text>\n</g>\n<g data-claude-anchor=\"depth\">\n<rect x=\"400\" y=\"160\" width=\"160\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"480.0\" y=\"178\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Depth branch [3.3]</text>\n<text x=\"480.0\" y=\"195\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">⊕ upsampled levels</text>\n<text x=\"480.0\" y=\"209\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">D_b depth bins</text>\n</g>\n<g data-claude-anchor=\"vt\">\n<rect x=\"585\" y=\"160\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"670.0\" y=\"178\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Polar → Cartesian [3.4]</text>\n<text x=\"670.0\" y=\"195\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_bev (B, C, H_b, W_b)</text>\n</g>\n<g data-claude-anchor=\"osm\">\n<rect x=\"20\" y=\"270\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"105.0\" y=\"288\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">OSM bbox + raster [3.5]</text>\n<text x=\"105.0\" y=\"305\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">128 m tile, 0.5 m/px</text>\n<text x=\"105.0\" y=\"319\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">roads / buildings / nature</text>\n</g>\n<g data-claude-anchor=\"vgg\">\n<rect x=\"215\" y=\"270\" width=\"160\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"295.0\" y=\"288\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VGG16 map encoder [3.6]</text>\n<text x=\"295.0\" y=\"305\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_map (B, C, X, Y)</text>\n</g>\n<g data-claude-anchor=\"match\">\n<rect x=\"785\" y=\"270\" width=\"195\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"882.5\" y=\"288\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">BEV–map matching [3.7]</text>\n<text x=\"882.5\" y=\"305\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">score volume (x, y, θ)</text>\n<text x=\"882.5\" y=\"319\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L_loc (train only)</text>\n</g>\n<g data-claude-anchor=\"fuse\">\n<rect x=\"585\" y=\"270\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"670.0\" y=\"288\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Guidance generator [3.8]</text>\n<text x=\"670.0\" y=\"305\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">cross-attention Γ</text>\n<text x=\"670.0\" y=\"319\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_cond (B, C_f, 32, 32)</text>\n</g>\n<g data-claude-anchor=\"noise\">\n<rect x=\"215\" y=\"50\" width=\"345\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"387.5\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Normalize, anchors, noising [3.9]</text>\n<text x=\"387.5\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">[−1, 1]; N_anchor rigid hypotheses of the GPS track</text>\n<text x=\"387.5\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">√ᾱ_t P + √(1−ᾱ_t) ε</text>\n</g>\n<g data-claude-anchor=\"dec\">\n<rect x=\"585\" y=\"380\" width=\"170\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"670.0\" y=\"398\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Diffusion decoding head [3.10]</text>\n<text x=\"670.0\" y=\"415\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">MLP embed + timestep</text>\n<text x=\"670.0\" y=\"429\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">modulation; self- and</text>\n<text x=\"670.0\" y=\"443\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">cross-attention, ×N layers</text>\n<text x=\"670.0\" y=\"457\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ scores ŝ_k, trajectories p̂_k</text>\n</g>\n<g data-claude-anchor=\"loss\">\n<rect x=\"785\" y=\"380\" width=\"195\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"882.5\" y=\"398\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Losses [3.11]</text>\n<text x=\"882.5\" y=\"415\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L_diff = Σ y_k ‖p̂_k − τ‖₁</text>\n<text x=\"882.5\" y=\"429\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ λ BCE(ŝ_k, y_k)</text>\n<text x=\"882.5\" y=\"443\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L_total = L_diff + α L_loc</text>\n</g>\n<g data-claude-anchor=\"infer\">\n<rect x=\"215\" y=\"380\" width=\"345\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"387.5\" y=\"398\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Inference [3.12]</text>\n<text x=\"387.5\" y=\"415\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">start from noised anchors, a few denoising steps</text>\n<text x=\"387.5\" y=\"429\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">keep the trajectory with the highest score</text>\n<text x=\"387.5\" y=\"443\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">pose (x, y, θ) at the image time step</text>\n<text x=\"387.5\" y=\"457\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">de-normalize to ENU</text>\n</g>\n<path d=\"M190 195 L215 195\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M375 195 L400 195\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M560 195 L585 195\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M190 305 L215 305\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M375 305 L585 305\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"450\" y=\"298\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">F_map</text>\n<path d=\"M670 230 L670 270\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"676\" y=\"255\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">F_bev</text>\n<path d=\"M755 195 L880 195 L880 270\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M470 305 L470 355 L880 355 L880 340\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M670 340 L670 380\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"676\" y=\"365\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">F_cond</text>\n<path d=\"M190 90 L215 90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M20 90 L8 90 L8 305 L20 305\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"12\" y=\"258\" font-size=\"10\" fill=\"var(--cds-text-secondary)\" transform=\"rotate(-90 12 258)\">bbox</text>\n<path d=\"M560 110 L775 110 L775 420 L755 420\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"600\" y=\"104\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">noisy anchors</text>\n<path d=\"M755 440 L785 440\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M880 340 L880 380\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M585 460 L560 460\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"562\" y=\"476\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">ŝ, p̂</text>\n<rect x=\"20\" y=\"512\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"52\" y=\"522\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">inputs</text>\n<rect x=\"210\" y=\"512\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"242\" y=\"522\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">CNN encoders</text>\n<rect x=\"400\" y=\"512\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"432\" y=\"522\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">geometric projection</text>\n<rect x=\"590\" y=\"512\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"622\" y=\"522\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">attention</text>\n<rect x=\"780\" y=\"512\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"812\" y=\"522\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">diffusion / loss</text>\n<text x=\"20\" y=\"548\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Two training signals share the encoders: the trajectory loss from the decoder and the auxiliary BEV–map matching loss [3.7].</text>\n<text x=\"20\" y=\"564\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">The matching volume is used only as a training regularizer in the paper's description; the pose at test time comes from the denoised trajectory [3.12].</text>\n<text x=\"20\" y=\"580\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Sizes in brackets on later figures are the page configuration; the paper gives only the backbones, the map resolution and the tile size.</text>\n</svg>",
+   "caption": "Figure 1. End-to-end architecture of DiffVL (cf. paper Fig. 2). The image branch [3.2–3.4] and the map branch [3.5–3.6] feed both the auxiliary matching loss [3.7] and the guidance generator [3.8]; the noisy GPS trajectory [3.1] is normalized, expanded into anchors and noised [3.9], denoised by the decoding head [3.10], trained with the two losses [3.11], and read out as a pose at test time [3.12].",
+   "number": "1",
+   "anchors": {
+    "gps": "s3-1",
+    "img": "s3-2",
+    "rn": "s3-2",
+    "depth": "s3-3",
+    "vt": "s3-4",
+    "osm": "s3-5",
+    "vgg": "s3-6",
+    "match": "s3-7",
+    "fuse": "s3-8",
+    "noise": "s3-9",
+    "dec": "s3-10",
+    "loss": "s3-11",
+    "infer": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 2, §III"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 400\" role=\"img\" aria-label=\"Image encoder: ResNet-101 pyramid of four levels, lateral projections upsampled to stride 4 and concatenated, a depth-distribution head and a feature head; polar projection collapses image rows into depth bins per column; Cartesian resampling uses the intrinsics to give a top-down grid\" font-size=\"12\">\n<defs><marker id=\"fb-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"22\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Image → BEV (cf. paper Fig. 2, §III-C, Eq. 2–4)</text>\n<g data-claude-anchor=\"rn\">\n<rect x=\"20\" y=\"60\" width=\"190\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"115.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ResNet-101 [3.2]</text>\n<text x=\"115.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F¹ (256, H/4, W/4)</text>\n<text x=\"115.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F² (512, H/8, W/8)</text>\n<text x=\"115.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F³ (1024, H/16, W/16)</text>\n<text x=\"115.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F⁴ (2048, H/32, W/32)</text>\n<text x=\"115.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">page: H × W = 320 × 1024</text>\n</g>\n<g data-claude-anchor=\"depth\">\n<rect x=\"240\" y=\"60\" width=\"210\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"345.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Depth branch [3.3]</text>\n<text x=\"345.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1×1 lateral → 64 each</text>\n<text x=\"345.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">upsample to H/4 × W/4</text>\n<text x=\"345.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">⊕ concat → 256</text>\n<text x=\"345.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Ψ_depth: softmax over D_b = 64</text>\n<text x=\"345.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">feature head → C = 32</text>\n</g>\n<g data-claude-anchor=\"pol\">\n<rect x=\"480\" y=\"60\" width=\"230\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"595.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Polar projection [3.4]</text>\n<text x=\"595.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">per image column u:</text>\n<text x=\"595.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_polar[d, u] = Σ_v D[d, v, u] F[v, u]</text>\n<text x=\"595.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, C, D_b, W/4)</text>\n<text x=\"595.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rows of the image become</text>\n<text x=\"595.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">depth bins along the ray</text>\n</g>\n<g data-claude-anchor=\"cart\">\n<rect x=\"740\" y=\"60\" width=\"240\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"860.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cartesian resampling [3.4]</text>\n<text x=\"860.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">BEV cell (x lateral, z ahead)</text>\n<text x=\"860.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">u = f_x x / z + c_x, d = z / 0.5 m</text>\n<text x=\"860.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">bilinear sample, 0 outside FOV</text>\n<text x=\"860.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_bev (B, C, 64, 128)</text>\n<text x=\"860.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">32 m × 64 m at 0.5 m</text>\n</g>\n<path d=\"M210 135 L240 135\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fb-a)\"></path>\n<path d=\"M450 135 L480 135\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fb-a)\"></path>\n<text x=\"455\" y=\"128\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">D, F</text>\n<path d=\"M710 135 L740 135\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fb-a)\"></path>\n<g data-claude-anchor=\"cart\">\n<path d=\"M860 360 L780 250 M860 360 L940 250\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M800 278 A100 100 0 0 1 920 278 M790 264 A120 120 0 0 1 930 264\" stroke=\"var(--cds-chart-categorical-3)\" fill=\"none\"></path>\n<circle cx=\"860\" cy=\"360\" r=\"5\" fill=\"var(--cds-chart-categorical-3)\"></circle>\n<text x=\"870\" y=\"374\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">camera</text>\n<text x=\"944\" y=\"262\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">FOV</text>\n</g>\n<text x=\"20\" y=\"250\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 2: F¹…F⁴ = Φ_img(I). Eq. 3: D = Ψ_depth(⊕ UpSample(Fⁱ)). Eq. 4: F_bev = P_cart(P_polar(F_pv, D), C).</text>\n<text x=\"20\" y=\"266\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Only Eq. 2–4 and the backbone name are stated; lateral widths, bin count, BEV extent and C are the page's [Assumed] values.</text>\n<text x=\"20\" y=\"282\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">The projection has no weights: depth probabilities decide how much each pixel feature lands in each depth bin,</text>\n<text x=\"20\" y=\"298\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">and the intrinsics decide which image column each BEV cell reads. Everything is differentiable, so L_loc and</text>\n<text x=\"20\" y=\"314\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L_diff both train the ResNet.</text>\n<rect x=\"20\" y=\"340\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"52\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">CNN layers</text>\n<rect x=\"230\" y=\"340\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"262\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">projection (no weights)</text>\n<rect x=\"440\" y=\"340\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"472\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">geometry</text>\n</svg>",
+   "caption": "Figure 2. Image to BEV [3.2–3.4] (cf. paper Fig. 2, §III-C, Eq. 2–4): pyramid, depth distribution and the weight-free polar–Cartesian projection. Sizes are the page configuration.",
+   "number": "2",
+   "anchors": {
+    "rn": "s3-2",
+    "depth": "s3-3",
+    "pol": "s3-4",
+    "cart": "s3-4"
+   },
+   "paper_ref": "cf. paper Fig. 2, §III-C"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 420\" role=\"img\" aria-label=\"Map branch: OSM vector data inside a bounding box around the GPS trajectory rasterized into three channels at 0.5 m per pixel, VGG16 features projected and summed to the full map resolution; BEV template rotated over N_rot angles and correlated with the map features to give a log-probability volume over x, y and heading\" font-size=\"12\">\n<defs><marker id=\"fm-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"22\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Map encoding and BEV–map matching (cf. paper §III-D, §III-F2, Eq. 5, 12–13)</text>\n<g data-claude-anchor=\"osm\">\n<rect x=\"20\" y=\"60\" width=\"200\" height=\"140\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"120.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">OSM tile [3.5]</text>\n<text x=\"120.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">bbox from GPS trajectory</text>\n<text x=\"120.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">128 m × 128 m, 0.5 m/px</text>\n<text x=\"120.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">R: roads  G: buildings</text>\n<text x=\"120.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">B: vegetation / water / terrain</text>\n<text x=\"120.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">M_rgb (B, 3, 256, 256)</text>\n</g>\n<g data-claude-anchor=\"vgg\">\n<rect x=\"250\" y=\"60\" width=\"220\" height=\"140\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"360.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VGG16 encoder [3.6]</text>\n<text x=\"360.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">13 conv layers</text>\n<text x=\"360.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">taps at strides 1, 2, 4, 8, 16</text>\n<text x=\"360.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1×1 → C, upsample, sum</text>\n<text x=\"360.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_map (B, 32, 256, 256)</text>\n</g>\n<g data-claude-anchor=\"rot\">\n<rect x=\"500\" y=\"60\" width=\"220\" height=\"140\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"610.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Rotate BEV template [3.7]</text>\n<text x=\"610.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">camera at template centre</text>\n<text x=\"610.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">N_rot = 64 headings</text>\n<text x=\"610.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(N_rot, C, 128, 128)</text>\n</g>\n<g data-claude-anchor=\"vol\">\n<rect x=\"750\" y=\"60\" width=\"230\" height=\"140\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"865.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Correlate + softmax [3.7]</text>\n<text x=\"865.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">S(x, y, θ) = ⟨R_θ F_bev, F_map(x, y)⟩</text>\n<text x=\"865.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">FFT cross-correlation</text>\n<text x=\"865.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">log-softmax over all cells</text>\n<text x=\"865.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, N_rot, 256, 256)</text>\n</g>\n<path d=\"M220 130 L250 130\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M360 60 L360 46 L865 46 L865 60\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<text x=\"560\" y=\"40\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">F_map (B, 32, 256, 256)</text>\n<path d=\"M720 130 L750 130\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<g data-claude-anchor=\"bev\">\n<rect x=\"500\" y=\"230\" width=\"220\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"610.0\" y=\"248\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">F_bev from [3.4]</text>\n<text x=\"610.0\" y=\"265\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 32, 64, 128)</text>\n</g>\n<path d=\"M610 230 L610 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<g data-claude-anchor=\"nll\">\n<rect x=\"750\" y=\"230\" width=\"230\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"865.0\" y=\"248\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">L_loc [3.7]</text>\n<text x=\"865.0\" y=\"265\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">−log P(τ_gt | S), label smoothed</text>\n</g>\n<path d=\"M865 200 L865 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<text x=\"20\" y=\"320\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">The matching volume is the OrienterNet recipe (paper ref. [7]); DiffVL uses it as an auxiliary loss that forces BEV and map features</text>\n<text x=\"20\" y=\"336\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">into the same metric frame. Without it, the encoders are trained only through the decoder's trajectory loss.</text>\n<text x=\"20\" y=\"352\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Channel widths, VGG taps, N_rot and smoothing are [Assumed]; the tile size and 0.5 m/px are [Stated, §IV-A, §III-D].</text>\n<rect x=\"20\" y=\"380\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"52\" y=\"390\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">map input</text>\n<rect x=\"210\" y=\"380\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"242\" y=\"390\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">CNN</text>\n<rect x=\"400\" y=\"380\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"432\" y=\"390\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">BEV features</text>\n<rect x=\"590\" y=\"380\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"622\" y=\"390\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">matching / loss</text>\n</svg>",
+   "caption": "Figure 3. Map branch and auxiliary matching [3.5–3.7] (cf. paper §III-D, §III-F2, Eq. 5, 12–13). F_map feeds the correlation with every rotated BEV template; the volume is supervised by the ground truth.",
+   "number": "3",
+   "anchors": {
+    "osm": "s3-5",
+    "vgg": "s3-6",
+    "rot": "s3-7",
+    "vol": "s3-7",
+    "bev": "s3-4",
+    "nll": "s3-7"
+   },
+   "paper_ref": "cf. paper §III-D, §III-F2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 470\" role=\"img\" aria-label=\"Diffusion decoding head: the normalized GPS trajectory is expanded into N_anchor rigid hypotheses, noised with the truncated schedule, embedded by an MLP; each decoder layer applies self-attention among anchors, cross-attention to the condition tokens, timestep scale-shift modulation and a feed-forward block, and outputs a score and a denoised trajectory per anchor; the closest anchor to the ground truth is the positive\" font-size=\"12\">\n<defs><marker id=\"fd-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"22\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Anchors, noising and the diffusion decoding head (cf. paper Fig. 2, §III-E, Eq. 7–11)</text>\n<g data-claude-anchor=\"norm\">\n<rect x=\"20\" y=\"60\" width=\"180\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"110.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">normodo [3.9]</text>\n<text x=\"110.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">xy − centre, ÷ 64 m</text>\n<text x=\"110.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">θ ÷ π → [−1, 1]</text>\n<text x=\"110.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">P_norm (B, T, 3)</text>\n</g>\n<g data-claude-anchor=\"anch\">\n<rect x=\"20\" y=\"180\" width=\"180\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"110.0\" y=\"198\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Anchors [3.9]</text>\n<text x=\"110.0\" y=\"215\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">N_anchor = 20 rigid</text>\n<text x=\"110.0\" y=\"229\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">shifts / turns of P_norm</text>\n<text x=\"110.0\" y=\"243\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 20, T, 3)</text>\n</g>\n<g data-claude-anchor=\"qs\">\n<rect x=\"20\" y=\"300\" width=\"180\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"110.0\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Forward noise [3.9]</text>\n<text x=\"110.0\" y=\"335\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t < 50 of 1000</text>\n<text x=\"110.0\" y=\"349\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">√ᾱ_t a_k + √(1−ᾱ_t) ε</text>\n</g>\n<g data-claude-anchor=\"emb\">\n<rect x=\"230\" y=\"180\" width=\"160\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"310.0\" y=\"198\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">MLP embed [3.10]</text>\n<text x=\"310.0\" y=\"215\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">flatten T·3 = 24</text>\n<text x=\"310.0\" y=\"229\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ 256 → 256</text>\n<text x=\"310.0\" y=\"243\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 20, 256)</text>\n</g>\n<g data-claude-anchor=\"layer\">\n<rect x=\"420\" y=\"60\" width=\"310\" height=\"340\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"575.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Decoder layer × N = 2 [3.10]</text>\n<text x=\"575.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">self-attention among 20 anchors</text>\n<text x=\"575.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ residual, LayerNorm</text>\n<text x=\"575.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n<text x=\"575.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">cross-attention → F_cond tokens</text>\n<text x=\"575.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(32 × 32 = 1024 keys, 8 heads)</text>\n<text x=\"575.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ residual, LayerNorm</text>\n<text x=\"575.0\" y=\"179\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n<text x=\"575.0\" y=\"193\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">timestep modulation:</text>\n<text x=\"575.0\" y=\"207\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">q · (1 + scale_t) + shift_t</text>\n<text x=\"575.0\" y=\"221\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n<text x=\"575.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">FFN 256 → 1024 → 256, LayerNorm</text>\n<text x=\"575.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n<text x=\"575.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">score MLP → ŝ_k (B, 20)</text>\n<text x=\"575.0\" y=\"277\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">trajectory MLP → p̂_k (B, 20, T, 3)</text>\n</g>\n<g data-claude-anchor=\"cond\">\n<rect x=\"230\" y=\"60\" width=\"160\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"310.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">F_cond [3.8]</text>\n<text x=\"310.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 256, 32, 32)</text>\n<text x=\"310.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ 1024 tokens</text>\n</g>\n<g data-claude-anchor=\"temb\">\n<rect x=\"230\" y=\"300\" width=\"160\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"310.0\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">timestep emb [3.10]</text>\n<text x=\"310.0\" y=\"335\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">sinusoid(t) → MLP</text>\n<text x=\"310.0\" y=\"349\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, 256)</text>\n</g>\n<g data-claude-anchor=\"lossd\">\n<rect x=\"760\" y=\"60\" width=\"220\" height=\"160\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"870.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">L_diff [3.11]</text>\n<text x=\"870.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">positive k* = argmin_k ‖a_k − τ‖₂</text>\n<text x=\"870.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">y_k = 1 only for k*</text>\n<text x=\"870.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">‖p̂_k* − τ‖₁</text>\n<text x=\"870.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ λ BCE(ŝ_k, y_k) over all k</text>\n<text x=\"870.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(every decoder layer)</text>\n</g>\n<g data-claude-anchor=\"pose\">\n<rect x=\"760\" y=\"250\" width=\"220\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"870.0\" y=\"268\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Inference [3.12]</text>\n<text x=\"870.0\" y=\"285\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">2 DDIM steps from t = 49</text>\n<text x=\"870.0\" y=\"299\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">k̂ = argmax ŝ_k</text>\n<text x=\"870.0\" y=\"313\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">pose = p̂_k̂ at last time step</text>\n<text x=\"870.0\" y=\"327\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">× 64 m + centre, θ × π</text>\n</g>\n<path d=\"M110 160 L110 180\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M110 280 L110 300\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M200 350 L215 350 L215 230 L230 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M390 230 L420 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M390 110 L420 110\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M390 350 L420 350\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M730 140 L760 140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<text x=\"732\" y=\"132\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">train</text>\n<path d=\"M730 320 L760 320\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<text x=\"732\" y=\"312\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">test</text>\n<rect x=\"20\" y=\"430\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"52\" y=\"440\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">normalization / embedding</text>\n<rect x=\"240\" y=\"430\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-4)\"></rect>\n<text x=\"272\" y=\"440\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">diffusion / loss</text>\n<rect x=\"460\" y=\"430\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"492\" y=\"440\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">MLP</text>\n<rect x=\"680\" y=\"430\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"712\" y=\"440\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">attention</text>\n</svg>",
+   "caption": "Figure 4. Anchors, noising and the diffusion decoding head [3.9–3.12] (cf. paper Fig. 2, §III-E, Eq. 7–11). Train and test paths share the decoder; sizes are the page configuration.",
+   "number": "4",
+   "anchors": {
+    "norm": "s3-9",
+    "anch": "s3-9",
+    "qs": "s3-9",
+    "emb": "s3-10",
+    "layer": "s3-10",
+    "cond": "s3-8",
+    "temb": "s3-10",
+    "lossd": "s3-11",
+    "pose": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 2, §III-E"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  I[\"image + intrinsics\"] --> E[\"encoders 3.2-3.6\"]\n  M[\"OSM tile 128 m\"] --> E\n  E -->|\"F_bev, F_map\"| G[\"guidance 3.8\"]\n  P[\"noisy GPS (1,8,3)\"] --> A[\"anchors + noise 3.9\"]\n  G -->|\"F_cond (1,256,32,32)\"| D[\"decoder 3.10 x 2 steps\"]\n  A -->|\"(1,20,8,3)\"| D\n  D -->|\"scores (1,20)\"| S[\"argmax\"]\n  D -->|\"traj (1,20,8,3)\"| S\n  S -->|\"(x, y, theta)\"| O[\"pose in ENU\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class D,G attn\n  class E conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "image + intrinsics",
+      "type": "io"
+     },
+     {
+      "id": "E",
+      "label": "encoders 3.2-3.6",
+      "type": "conv"
+     },
+     {
+      "id": "M",
+      "label": "OSM tile 128 m",
+      "type": "io"
+     },
+     {
+      "id": "G",
+      "label": "guidance 3.8",
+      "type": "attention"
+     },
+     {
+      "id": "P",
+      "label": "noisy GPS (1,8,3)",
+      "type": "io"
+     },
+     {
+      "id": "A",
+      "label": "anchors + noise 3.9",
+      "type": "diffusion"
+     },
+     {
+      "id": "D",
+      "label": "decoder 3.10 x 2 steps",
+      "type": "attention"
+     },
+     {
+      "id": "S",
+      "label": "argmax",
+      "type": "pool"
+     },
+     {
+      "id": "O",
+      "label": "pose in ENU",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "G",
+      "kind": "main",
+      "label": "F_bev, F_map"
+     },
+     {
+      "from": "P",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "D",
+      "kind": "main",
+      "label": "F_cond (1,256,32,32)"
+     },
+     {
+      "from": "A",
+      "to": "D",
+      "kind": "main",
+      "label": "(1,20,8,3)"
+     },
+     {
+      "from": "D",
+      "to": "S",
+      "kind": "main",
+      "label": "scores (1,20)"
+     },
+     {
+      "from": "D",
+      "to": "S",
+      "kind": "main",
+      "label": "traj (1,20,8,3)"
+     },
+     {
+      "from": "S",
+      "to": "O",
+      "kind": "main",
+      "label": "(x, y, theta)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Inference [3.12] (cf. paper Fig. 2): one encoder pass, a few decoder passes over the anchors, argmax over scores, de-normalization.",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  IMG[\"image\"] --> BEV[\"F_bev 3.2-3.4\"]\n  OSM[\"OSM tile\"] --> MAP[\"F_map 3.5-3.6\"]\n  BEV --> MT[\"matching 3.7 (train)\"]\n  MAP --> MT\n  BEV --> GD[\"guidance 3.8\"]\n  MAP --> GD\n  GPS[\"noisy GPS\"] --> AN[\"anchors 3.9\"]\n  GD -->|\"F_cond\"| DEC[\"decoder 3.10\"]\n  AN --> DEC\n  DEC --> LS[\"losses 3.11 (train)\"]\n  MT --> LS\n  DEC --> PO[\"pose 3.12 (test)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class GD,DEC attn\n  class BEV,MAP conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "IMG",
+      "label": "image",
+      "type": "io"
+     },
+     {
+      "id": "BEV",
+      "label": "F_bev 3.2-3.4",
+      "type": "conv"
+     },
+     {
+      "id": "OSM",
+      "label": "OSM tile",
+      "type": "io"
+     },
+     {
+      "id": "MAP",
+      "label": "F_map 3.5-3.6",
+      "type": "conv"
+     },
+     {
+      "id": "MT",
+      "label": "matching 3.7 (train)",
+      "type": "loss"
+     },
+     {
+      "id": "GD",
+      "label": "guidance 3.8",
+      "type": "attention"
+     },
+     {
+      "id": "GPS",
+      "label": "noisy GPS",
+      "type": "io"
+     },
+     {
+      "id": "AN",
+      "label": "anchors 3.9",
+      "type": "diffusion"
+     },
+     {
+      "id": "DEC",
+      "label": "decoder 3.10",
+      "type": "attention"
+     },
+     {
+      "id": "LS",
+      "label": "losses 3.11 (train)",
+      "type": "loss"
+     },
+     {
+      "id": "PO",
+      "label": "pose 3.12 (test)",
+      "type": "head"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IMG",
+      "to": "BEV",
+      "kind": "main"
+     },
+     {
+      "from": "OSM",
+      "to": "MAP",
+      "kind": "main"
+     },
+     {
+      "from": "BEV",
+      "to": "MT",
+      "kind": "main"
+     },
+     {
+      "from": "MAP",
+      "to": "MT",
+      "kind": "main"
+     },
+     {
+      "from": "BEV",
+      "to": "GD",
+      "kind": "main"
+     },
+     {
+      "from": "MAP",
+      "to": "GD",
+      "kind": "main"
+     },
+     {
+      "from": "GPS",
+      "to": "AN",
+      "kind": "main"
+     },
+     {
+      "from": "GD",
+      "to": "DEC",
+      "kind": "main",
+      "label": "F_cond"
+     },
+     {
+      "from": "AN",
+      "to": "DEC",
+      "kind": "main"
+     },
+     {
+      "from": "DEC",
+      "to": "LS",
+      "kind": "main"
+     },
+     {
+      "from": "MT",
+      "to": "LS",
+      "kind": "main"
+     },
+     {
+      "from": "DEC",
+      "to": "PO",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 6. Information flow (cf. paper Fig. 2): the encoders feed the training-only matching loss and the condition of the decoder; GPS enters only through the anchors.",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "2",
+   "prov_text": "[Assumed, page example]; Not specified",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "page example"
+   },
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, illustrative KITTI-like crop]; Not specified",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "illustrative KITTI-like crop"
+   }
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, illustrative]; Not specified",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "illustrative"
+   }
+  },
+  {
+   "id": "C_lat",
+   "latex": "C_{\\text{lat}}",
+   "name": "lateral width per pyramid level before concatenation",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 64,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "D_b",
+   "latex": "D_{\\text{b}}",
+   "name": "number of depth bins in the depth distribution D",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Assumed, 0.5 m bins up to 32 m]; Not specified",
+   "value": 64,
+   "prov": {
+    "label": "assumed",
+    "cite": "0.5 m bins up to 32 m"
+   }
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "channels of F_bev and F_map (matching features)",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 32,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "H_b",
+   "latex": "H_{\\text{b}}",
+   "name": "BEV rows (depth direction)",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Assumed, 32 m ahead at 0.5 m]; Not specified",
+   "value": 64,
+   "prov": {
+    "label": "assumed",
+    "cite": "32 m ahead at 0.5 m"
+   }
+  },
+  {
+   "id": "W_b",
+   "latex": "W_{\\text{b}}",
+   "name": "BEV columns (lateral)",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Assumed, ±32 m at 0.5 m]; Not specified",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "±32 m at 0.5 m"
+   }
+  },
+  {
+   "id": "S_tile",
+   "latex": "S_{\\text{tile}}",
+   "name": "map tile side in metres",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "m_pp",
+   "latex": "m_{\\text{pp}}",
+   "name": "metres per pixel of map and BEV",
+   "kind": "const",
+   "display": "0.5",
+   "prov_text": "[Stated, §III-D, §IV-A]",
+   "value": 0.5,
+   "prov": {
+    "label": "stated",
+    "cite": "§III-D, §IV-A"
+   }
+  },
+  {
+   "id": "X",
+   "latex": "X",
+   "name": "map raster rows",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] S_tile / m_pp = 128 / 0.5",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "S_tile/m_pp"
+  },
+  {
+   "id": "Y",
+   "latex": "Y",
+   "name": "map raster columns",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] S_tile / m_pp = 128 / 0.5",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "S_tile/m_pp"
+  },
+  {
+   "id": "N_rot",
+   "latex": "N_{\\text{rot}}",
+   "name": "headings in the matching volume",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 64,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "C_f",
+   "latex": "C_{\\text{f}}",
+   "name": "fusion and decoder width (C_f in Eq. 6)",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 256,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 8,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] C_f / n_h = 256 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_f/n_h"
+  },
+  {
+   "id": "H_c",
+   "latex": "H_{\\text{c}}",
+   "name": "rows of F_cond",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, map stride 8]; Not specified",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "map stride 8"
+   }
+  },
+  {
+   "id": "W_c",
+   "latex": "W_{\\text{c}}",
+   "name": "columns of F_cond",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, map stride 8]; Not specified",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "map stride 8"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "GPS points per trajectory (time horizon)",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Stated as T, §III-A]; value Not specified, page 8",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "as T, §III-A"
+   },
+   "min": 2,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "N_a",
+   "latex": "N_{\\text{a}}",
+   "name": "number of anchors N_anchor",
+   "kind": "input",
+   "display": "20",
+   "prov_text": "[Assumed, DiffusionDrive default]; Not specified",
+   "value": 20,
+   "prov": {
+    "label": "assumed",
+    "cite": "DiffusionDrive default"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "L_dec",
+   "latex": "L_{\\text{dec}}",
+   "name": "decoder repetitions (\"N×\" in Fig. 2)",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, DiffusionDrive cascade]; Not specified",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "DiffusionDrive cascade"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "diffusion schedule length",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Assumed]; Not specified",
+   "value": 1000,
+   "prov": {
+    "label": "assumed"
+   }
+  },
+  {
+   "id": "K_tr",
+   "latex": "K_{\\text{tr}}",
+   "name": "truncation step for training noise",
+   "kind": "const",
+   "display": "50",
+   "prov_text": "[Assumed, DiffusionDrive]; Not specified",
+   "value": 50,
+   "prov": {
+    "label": "assumed",
+    "cite": "DiffusionDrive"
+   }
+  },
+  {
+   "id": "K_inf",
+   "latex": "K_{\\text{inf}}",
+   "name": "denoising steps at inference",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, DiffusionDrive]; Not specified",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "DiffusionDrive"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Page configuration (backbones, tile and resolution stated; other sizes assumed)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "gps",
+    "label": "Noisy GPS prior",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "GT ± 30 m, ± 30°"
+   },
+   {
+    "id": "rn",
+    "label": "ResNet-101",
+    "type": "conv",
+    "stage": "s3-2",
+    "sublabel": "4 levels"
+   },
+   {
+    "id": "depth",
+    "label": "Depth branch",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "D_b bins"
+   },
+   {
+    "id": "vt",
+    "label": "Polar → Cartesian",
+    "type": "other",
+    "stage": "s3-4",
+    "sublabel": "BEV 0.5 m"
+   },
+   {
+    "id": "osm",
+    "label": "OSM raster",
+    "type": "preprocess",
+    "stage": "s3-5",
+    "sublabel": "128 m, 3 channels"
+   },
+   {
+    "id": "vgg",
+    "label": "VGG16 map encoder",
+    "type": "conv",
+    "stage": "s3-6",
+    "sublabel": "F_map"
+   },
+   {
+    "id": "match",
+    "label": "BEV–map matching",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "L_loc (train)"
+   },
+   {
+    "id": "fuse",
+    "label": "Guidance generator",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "F_cond"
+   },
+   {
+    "id": "anch",
+    "label": "Anchors + noising",
+    "type": "diffusion",
+    "stage": "s3-9",
+    "sublabel": "N_anchor, Eq. 8"
+   },
+   {
+    "id": "dec",
+    "label": "Diffusion decoding head",
+    "type": "attention",
+    "stage": "s3-10",
+    "sublabel": "× L_dec"
+   },
+   {
+    "id": "loss",
+    "label": "L_diff + α L_loc",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "train"
+   },
+   {
+    "id": "pose",
+    "label": "Pose read-out",
+    "type": "head",
+    "stage": "s3-12",
+    "sublabel": "argmax score"
+   }
+  ],
+  "edges": [
+   {
+    "from": "rn",
+    "to": "depth",
+    "shape": [
+     "B",
+     "256",
+     "H/4",
+     "W/4"
+    ],
+    "label": "F¹…F⁴"
+   },
+   {
+    "from": "depth",
+    "to": "vt",
+    "shape": [
+     "B",
+     "D_b",
+     "H/4",
+     "W/4"
+    ]
+   },
+   {
+    "from": "vt",
+    "to": "match"
+   },
+   {
+    "from": "vt",
+    "to": "fuse",
+    "shape": [
+     "B",
+     "C",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "gps",
+    "to": "osm",
+    "shape": [
+     "T",
+     "3"
+    ]
+   },
+   {
+    "from": "gps",
+    "to": "anch",
+    "shape": [
+     "B",
+     "T",
+     "3"
+    ]
+   },
+   {
+    "from": "osm",
+    "to": "vgg",
+    "shape": [
+     "B",
+     "3",
+     "X",
+     "Y"
+    ]
+   },
+   {
+    "from": "vgg",
+    "to": "match",
+    "shape": [
+     "B",
+     "C",
+     "X",
+     "Y"
+    ]
+   },
+   {
+    "from": "vgg",
+    "to": "fuse"
+   },
+   {
+    "from": "fuse",
+    "to": "dec",
+    "shape": [
+     "B",
+     "C_f",
+     "H_c",
+     "W_c"
+    ],
+    "label": "F_cond"
+   },
+   {
+    "from": "anch",
+    "to": "dec",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ]
+   },
+   {
+    "from": "match",
+    "to": "loss",
+    "shape": [
+     "1"
+    ]
+   },
+   {
+    "from": "dec",
+    "to": "loss",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ]
+   },
+   {
+    "from": "dec",
+    "to": "pose",
+    "shape": [
+     "B",
+     "N_a"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Inputs and the noisy GPS prior",
+   "purpose": "Data preparation: assembles the image, the camera intrinsics, the noisy GPS trajectory and the ground-truth trajectory for one sample; in training it creates the noisy GPS by perturbing the ground truth [Stated, §III-A, §IV-A].",
+   "input": {
+    "md": "Ground-truth poses of the T most recent frames `(T, 3)` = (x, y, θ) in ENU metres and radians; the image of the current frame `(3, H, W) = (3, 320, 1024)`; intrinsics `(3, 3)`.",
+    "shape": [
+     "B",
+     "T",
+     "3"
+    ]
+   },
+   "operations": "Draw one rotation δθ ~ U(−30°, 30°) and one translation (δx, δy) ~ U(−30 m, 30 m)² and apply them to the ground-truth pose to obtain the noisy GPS; the paper says the perturbation is applied \"to the ground truth pose for each training sample\" and does not say whether every point of the trajectory gets its own perturbation [Stated, §IV-A]; the page applies one rigid perturbation to the whole track [Assumed; alternative: independent per-point noise].",
+   "output": {
+    "md": "Noisy GPS `(B, T, 3) = (2, 8, 3)`, ground-truth trajectory τ_gt `(2, 8, 3)`, image `(2, 3, 320, 1024)`, intrinsics `(2, 3, 3)`.",
+    "shape": [
+     "B",
+     "T",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "τ_gt",
+      "shape": [
+       "B",
+       "T",
+       "3"
+      ]
+     },
+     {
+      "name": "image",
+      "shape": [
+       "B",
+       "3",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "The image goes to the ResNet-101 (3.2); the noisy GPS defines the map bounding box (3.5) and, normalized, the anchors (3.9); τ_gt is the target of both losses (3.7, 3.11).",
+   "plain": "Real GPS in a city can be off by many metres because signals bounce off buildings. Instead of collecting such errors, the authors simulate them: they take the true positions of the car and shift and turn them by a random amount of up to 30 metres and 30 degrees. The model must learn to undo this shift using what the camera sees and what the map shows. Feeding a short history of points rather than a single fix gives the model the shape of the recent path, for example a turn, which is easier to align with the road network than a single dot.",
+   "why": "Earlier SD-map localizers such as OrienterNet use the GPS only to choose which map tile to search and then search the whole tile [Stated, §I, §II-A]; DiffVL uses it as the starting point of the estimate. A uniform perturbation of the ground truth makes training data unlimited and labels exact, and the 30 m / 30° range matches the search range the baselines are given, so the comparison is fair [Stated, §IV-A: \"follows the setup of previous work\"]. The cost is realism: real GPS errors are correlated over time and depend on the surroundings, and the paper gives no experiment with real GPS noise and no ablation of the perturbation range or of the trajectory length T. Fig. 3 shows the synthetic noisy track (blue) next to the ground truth (red).",
+   "example": "Ground-truth track: 8 points 1 m apart heading east, ending at (0, 0) with θ = 0.1 rad. Perturbation δθ = 0.2 rad, **δ** = (12, −7) m: the noisy track is the same 8-point line turned by 0.2 rad and shifted by 12 m east and 7 m south, ending at (12, −7) with heading 0.3 rad (the §6.1 smoke test uses this offset).",
+   "pitfalls": [
+    "Keep the ENU frame consistent between GPS, map raster and ground truth; a flipped North axis (image rows grow downwards) silently mirrors everything.",
+    "Draw the perturbation per sample, not once per sequence, or the model memorizes a fixed offset.",
+    "Store θ wrapped to (−π, π] as stated [Stated, §III-A]; un-wrapped headings break the normalization in 3.9."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{P}^{\\text{gps}}=\\{\\mathbf{p}^{\\text{gps}}_t\\}_{t=1}^{T},\\qquad\n\\mathbf{p}^{\\text{gps}}_t=\\mathbf{R}(\\delta\\theta)\\,\\mathbf{p}^{\\text{gt}}_t+\\boldsymbol{\\delta},\\quad\n\\delta\\theta\\sim\\mathcal{U}(-30^\\circ,30^\\circ),\\ \\boldsymbol{\\delta}\\sim\\mathcal{U}([-30,30]^2)\\,\\text{m},\\qquad\n\\hat{\\mathbf{p}}=\\mathcal{A}_\\theta\\big(\\mathbf{P}^{\\text{gps}}\\mid\\mathbf{z}\\big),\\ \\mathbf{z}=f(\\mathcal{I},M)",
+     "where": "**P**^gps is the noisy GPS trajectory of T points, **p**^gt_t the ground-truth position at time t, **R**(δθ) a rotation by δθ (applied about the current position on this page), **δ** the shift. The last expression is the paper's Eq. 1: the pose estimate p̂ = (x, y, θ) is the output of the diffusion head 𝒜_θ applied to the GPS trajectory, conditioned on a latent **z** computed from the image 𝓘 and the map M."
+    }
+   ],
+   "code": "import math, torch\n\ndef perturb(gt, max_shift=30.0, max_rot=math.radians(30)):\n    \"\"\"gt (B, T, 3) = (x, y, θ) ENU. One rigid perturbation per sample about the last (current) point.\"\"\"\n    B, T, _ = gt.shape\n    dth = (torch.rand(B) * 2 - 1) * max_rot\n    d = (torch.rand(B, 2) * 2 - 1) * max_shift\n    c, s = dth.cos(), dth.sin()\n    R = torch.stack([torch.stack([c, -s], -1), torch.stack([s, c], -1)], 1)          # (B, 2, 2)\n    last = gt[:, -1:, :2]\n    xy = torch.einsum(\"bij,btj->bti\", R, gt[..., :2] - last) + last + d[:, None]\n    th = torch.remainder(gt[..., 2] + dth[:, None] + math.pi, 2 * math.pi) - math.pi\n    out = torch.cat([xy, th[..., None]], -1)\n    assert out.shape == (B, T, 3)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A, §IV-A"
+   },
+   "nodes": [
+    "gps"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-5",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "3",
+    "length_label": "GPS points"
+   },
+   "steps": [
+    {
+     "label": "ground-truth poses (x, y, θ) ENU",
+     "shape": [
+      "B",
+      "T",
+      "3"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "δθ ~ U(±30°), δ ~ U(±30 m)²",
+     "shape": [
+      "B",
+      "3"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "rotate about current point, shift",
+     "shape": [
+      "B",
+      "T",
+      "3"
+     ],
+     "op": "one rigid offset per sample (assumed)",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "ResNet-101 multi-scale image features",
+   "purpose": "Image backbone Φ_img: a ResNet-101 that extracts a four-level perspective-view feature pyramid from the front image [Stated, §III-C, Eq. 2].",
+   "input": {
+    "md": "Image I `(B, 3, H, W) = (2, 3, 320, 1024)`.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Standard ResNet-101: stem (7 × 7 conv stride 2, BatchNorm, ReLU, max-pool) and four stages of 3, 4, 23 and 3 bottleneck blocks; the outputs of the four stages are the pyramid levels at strides 4, 8, 16, 32 with 256, 512, 1024 and 2048 channels [Stated: ResNet-101, Eq. 2; level sizes from the standard ResNet-101 definition, as in torchvision]. Whether ImageNet-pretrained weights are used is Not specified.",
+   "output": {
+    "md": "`(2, 256, 80, 256)`, `(2, 512, 40, 128)`, `(2, 1024, 20, 64)`, `(2, 2048, 10, 32)` [Derived from H, W and the strides].",
+    "shape": [
+     "B",
+     "256",
+     "H/4",
+     "W/4"
+    ],
+    "extra": [
+     {
+      "name": "F²",
+      "shape": [
+       "B",
+       "512",
+       "H/8",
+       "W/8"
+      ]
+     },
+     {
+      "name": "F³",
+      "shape": [
+       "B",
+       "1024",
+       "H/16",
+       "W/16"
+      ]
+     },
+     {
+      "name": "F⁴",
+      "shape": [
+       "B",
+       "2048",
+       "H/32",
+       "W/32"
+      ]
+     }
+    ]
+   },
+   "connections": "From the image (3.1); all four levels go to the depth branch (3.3).",
+   "plain": "Before anything can be placed on a map, the network has to recognise what is in the picture: road surface, kerbs, building fronts, trees. A ResNet-101 is a deep, well-tested image network that produces descriptions of the image at four zoom levels. Fine levels say exactly where an edge is; coarse levels say what kind of object a region belongs to. Both are needed: the position of a kerb fixes the lateral offset of the car, the recognition of a building facade tells which map channel it should match.",
+   "why": "A multi-scale pyramid is the standard input for BEV lifting, and \"multi-resolution information is fused across different layers via skip connections, enhancing the model's ability to perceive complex scenes\" [Stated, §III-C]. OrienterNet uses a ResNet image encoder with a feature pyramid as well, so DiffVL keeps the image side comparable to its main baseline and puts its novelty into the decoder [Stated, §III-C \"like OrienterNet\"]. The paper gives no ablation of the backbone (no ResNet-50 or other variant is tried). The cost is size: the ResNet-101 trunk has 42,500,160 parameters, about two thirds of this page's model (§4.4), and runs at full image resolution in every training step.",
+   "example": "H × W = 320 × 1024: stem → (2, 64, 80, 256); stage 1 → (2, 256, 80, 256); stage 2 → (2, 512, 40, 128); stage 3 → (2, 1024, 20, 64); stage 4 → (2, 2048, 10, 32). Level 1 alone is 2 · 256 · 80 · 256 = 10,485,760 floats, 40 MB in float32 [Derived].",
+   "pitfalls": [
+    "Pick H and W divisible by 32 so all levels align exactly when upsampled in 3.3.",
+    "Drop the classification head (avg-pool and fc) of the torchvision model; it adds 2,049,000 unused parameters.",
+    "With batch size 1 or 2 on one GPU, BatchNorm statistics are noisy; freezing BatchNorm or using GroupNorm is common practice (Not specified in the paper)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{F}^1_{pv},\\mathbf{F}^2_{pv},\\mathbf{F}^3_{pv},\\mathbf{F}^4_{pv}=\\Phi_{\\text{img}}(\\mathcal{I}),\\qquad\n\\mathbf{F}^i_{pv}\\in\\mathbb{R}^{H_i\\times W_i\\times C_i}",
+     "where": "Φ_img is the backbone, **F**^i_pv the feature map of level i (\"pv\" = perspective view, the camera's own view) with height H_i = H / 2^(i+1), width W_i = W / 2^(i+1) and C_i channels. Low levels keep fine detail (lane markings, kerbs), high levels carry semantics over large receptive fields (a building facade, a junction)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torchvision\n\nclass PVBackbone(nn.Module):\n    def __init__(self):\n        super().__init__()\n        r = torchvision.models.resnet101(weights=None)\n        self.stem = nn.Sequential(r.conv1, r.bn1, r.relu, r.maxpool)\n        self.layers = nn.ModuleList([r.layer1, r.layer2, r.layer3, r.layer4])\n\n    def forward(self, img):                       # (B, 3, H, W)\n        B, _, H, W = img.shape\n        x, feats = self.stem(img), []\n        for i, layer in enumerate(self.layers):\n            x = layer(x)\n            assert x.shape == (B, (256, 512, 1024, 2048)[i], H // (4 * 2 ** i), W // (4 * 2 ** i))\n            feats.append(x)\n        return feats",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, Eq. 2"
+   },
+   "nodes": [
+    "rn"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "H/4",
+    "width": "256",
+    "length_label": "rows (stride 4)"
+   },
+   "steps": [
+    {
+     "label": "stem conv 7×7/2 + max-pool",
+     "shape": [
+      "B",
+      "64",
+      "H/4",
+      "W/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "stage 1 (3 bottlenecks)",
+     "shape": [
+      "B",
+      "256",
+      "H/4",
+      "W/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "stage 2 (4)",
+     "shape": [
+      "B",
+      "512",
+      "H/8",
+      "W/8"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "stage 3 (23)",
+     "shape": [
+      "B",
+      "1024",
+      "H/16",
+      "W/16"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "stage 4 (3)",
+     "shape": [
+      "B",
+      "2048",
+      "H/32",
+      "W/32"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Depth probability distribution",
+   "purpose": "Depth branch Ψ_depth: fuses the upsampled pyramid levels and predicts, for every pixel, a probability distribution over D_b discrete depth bins; a parallel head produces the C-channel feature that will be lifted [Stated, §III-C, Eq. 3].",
+   "input": {
+    "md": "The four pyramid levels from 3.2.",
+    "shape": [
+     "B",
+     "256",
+     "H/4",
+     "W/4"
+    ]
+   },
+   "operations": "Each level gets a 1 × 1 lateral convolution to C_lat = 64 channels, is upsampled bilinearly to stride 4 (80 × 256), and the four results are concatenated (the ⊕ in Eq. 3) into 4 · C_lat = 256 channels. The depth head is a 3 × 3 convolution 256 → 256 with ReLU and a 1 × 1 convolution 256 → D_b, followed by a softmax over the bins; the feature head is a 1 × 1 convolution 256 → C [Stated: upsample, concatenate, depth sub-network, D bins; layer sizes [Assumed]; alternatives: concatenating the raw 3840 channels, an FPN with summation]. The paper writes the output at full image size H × W; the page keeps it at stride 4, the resolution of the finest level [Assumed, see §6.3].",
+   "output": {
+    "md": "Depth distribution **D** `(B, D_b, H/4, W/4) = (2, 64, 80, 256)`; PV feature `(2, C, 80, 256) = (2, 32, 80, 256)`.",
+    "shape": [
+     "B",
+     "D_b",
+     "H/4",
+     "W/4"
+    ],
+    "extra": [
+     {
+      "name": "F_pv",
+      "shape": [
+       "B",
+       "C",
+       "H/4",
+       "W/4"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.2; both outputs go to the polar projection (3.4).",
+   "plain": "A camera loses depth: a pixel could be a nearby kerb or a distant wall. To draw the image from above, the network has to guess for every pixel how far away it is. Instead of one guess it gives a spread of probabilities over distance intervals, for example \"70 percent between 10 and 10.5 metres, 20 percent a bit further\". Combining all four zoom levels helps, because coarse levels know what the object is (a building is usually far, the road surface near the bottom of the image is close) and fine levels know where its edges are.",
+   "why": "Explicit depth distributions are the Lift-Splat-Shoot recipe and improve \"geometric modeling accuracy\" compared with lifting features without depth reasoning [Stated, §III-C]. OrienterNet, which DiffVL follows, predicts a distribution over scale bins for the same purpose. Fusing all levels with skip connections gives the depth head both context and detail [Stated, §III-C]. The paper gives no ablation of the depth branch, the number of bins or the fusion; it supervises depth only indirectly, through the two localization losses (no depth labels are mentioned). The trade-off is memory: the distribution has D_b values per pixel, 2 · 64 · 80 · 256 = 2,621,440 floats for this batch [Derived], and coarse bins limit how precisely far objects can be placed.",
+   "example": "Laterals: (2, 256, 80, 256) → (2, 64, 80, 256); (2, 512, 40, 128) → 64 channels → upsample ×2; (2, 1024, 20, 64) → ×4; (2, 2048, 10, 32) → ×8; concatenation (2, 256, 80, 256); depth head → (2, 64, 80, 256), softmax over dim 1; feature head → (2, 32, 80, 256).",
+   "pitfalls": [
+    "Apply the softmax over the bin dimension, not over pixels.",
+    "Align bin centres with the BEV grid of 3.4 (here 0.25 m, 0.75 m, … 31.75 m) or the Cartesian resampling interpolates between mismatched depths.",
+    "Upsample with align_corners=False consistently for all levels."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{D}=\\Psi_{\\text{depth}}\\Big(\\bigoplus_{i=1}^{4}\\mathrm{UpSample}(\\mathbf{F}^i_{pv})\\Big)\\in\\mathbb{R}^{H\\times W\\times D},\\qquad\n\\sum_{d=1}^{D_b}\\mathbf{D}[d,v,u]=1",
+     "where": "UpSample brings every level to a common resolution, ⊕ concatenates along channels, Ψ_depth is the depth sub-network, and **D**[d, v, u] is the predicted probability that the scene point seen at pixel (v, u) lies in depth bin d. Predicting a distribution rather than one depth lets the network stay uncertain (a pixel on a far facade may be 20 or 25 m away) without committing features to a wrong place."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass DepthHead(nn.Module):\n    def __init__(self, c_lvl=(256, 512, 1024, 2048), c_lat=64, d_b=64, c=32):\n        super().__init__()\n        self.lat = nn.ModuleList([nn.Conv2d(ci, c_lat, 1) for ci in c_lvl])\n        self.depth = nn.Sequential(nn.Conv2d(4 * c_lat, 256, 3, padding=1), nn.ReLU(), nn.Conv2d(256, d_b, 1))\n        self.feat = nn.Conv2d(4 * c_lat, c, 1)\n\n    def forward(self, feats):\n        B, _, h, w = feats[0].shape\n        cat = torch.cat([F.interpolate(l(f), size=(h, w), mode=\"bilinear\", align_corners=False)\n                         for l, f in zip(self.lat, feats)], 1)\n        prob, f = self.depth(cat).softmax(1), self.feat(cat)\n        assert prob.shape == (B, 64, h, w) and f.shape == (B, 32, h, w)\n        return f, prob",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, Eq. 3"
+   },
+   "nodes": [
+    "depth"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "H/4",
+    "width": "D_b",
+    "length_label": "rows"
+   },
+   "steps": [
+    {
+     "label": "1×1 lateral per level",
+     "shape": [
+      "B",
+      "C_lat",
+      "H/4",
+      "W/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "upsample + concat ⊕",
+     "shape": [
+      "B",
+      "4*C_lat",
+      "H/4",
+      "W/4"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "Ψ_depth 3×3, 1×1, softmax",
+     "shape": [
+      "B",
+      "D_b",
+      "H/4",
+      "W/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "feature head 1×1",
+     "shape": [
+      "B",
+      "C",
+      "H/4",
+      "W/4"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Polar–Cartesian view transformation to BEV",
+   "purpose": "Differentiable view transformation: lifts the PV features into a top-down (BEV) grid by a polar projection weighted by the depth distribution, then a polar-to-Cartesian resampling using the camera parameters [Stated, §III-C, Eq. 4].",
+   "input": {
+    "md": "PV feature `(2, 32, 80, 256)`, depth distribution `(2, 64, 80, 256)`, intrinsics C `(2, 3, 3)` (scaled to stride 4).",
+    "shape": [
+     "B",
+     "C",
+     "H/4",
+     "W/4"
+    ],
+    "extra": [
+     {
+      "name": "D",
+      "shape": [
+       "B",
+       "D_b",
+       "H/4",
+       "W/4"
+      ]
+     }
+    ]
+   },
+   "operations": "Polar projection: for every image column u and depth bin d, sum the features of all rows v of that column weighted by the probability that the pixel lies in bin d, giving a polar grid with one axis for the ray (column) and one for depth. Cartesian projection: every BEV cell (x lateral, z ahead) maps to a column u = f_x · x / z + c_x and a bin d = z / 0.5 m, and the polar grid is sampled bilinearly there; cells outside the field of view get zero [Stated: P_polar, P_cart, C; the exact formula [Assumed, LSS/OrienterNet-style]]. The page BEV covers 32 m ahead and ±32 m sideways at 0.5 m per cell, 64 × 128 cells [Assumed]. No learned weights.",
+   "output": {
+    "md": "F_bev `(B, C, H_b, W_b) = (2, 32, 64, 128)` [Stated form B × C × H_b × W_b, Eq. 4; sizes [Assumed]].",
+    "shape": [
+     "B",
+     "C",
+     "H_b",
+     "W_b"
+    ]
+   },
+   "connections": "From 3.3; F_bev goes to the matching volume (3.7) and to the guidance generator (3.8).",
+   "plain": "Each column of the image corresponds to a direction in front of the car. Using the depth probabilities, the features of that column are spread along that direction at the distances where the network thinks the objects are. The resulting fan of rays is then resampled into a square grid seen from above, like a small local map drawn by the camera. Because this drawing has the same scale as the street map (half a metre per cell), the two can be compared directly.",
+   "why": "The polar-then-Cartesian lifting is taken from OrienterNet and Lift-Splat-Shoot [Stated, §III-C]; it respects the camera geometry exactly and needs no learned view-transformation weights, unlike transformer-based lifting (BEVFormer), so it generalizes across cameras with different intrinsics, which matters for MGL's mix of phones, car and bike cameras [Stated, §IV-B]. The paper gives no ablation of the view transformation. Trade-offs: a single front camera only sees a wedge of the ground, the far range is coarse because depth bins are wide relative to the pixel footprint, and averaging over rows loses height information (a sign and the road under it fall into the same cell).",
+   "example": "Column u = 128 (the image centre at stride 4, c_x = 128) is the ray straight ahead; BEV cell (x = 0 m, z = 10.25 m) reads bin d = 20 of that column. Cell (x = 5 m, z = 10.25 m) reads column u = 128 + 128 · 5 / 10.25 ≈ 190 with f_x = 128 at stride 4 [Derived, smoke-test intrinsics]. Output (2, 32, 64, 128) = 524,288 floats.",
+   "pitfalls": [
+    "Scale the intrinsics to the stride-4 feature map (divide f_x, c_x by 4) before projecting.",
+    "Mask or zero cells outside the camera wedge; grid_sample's padding_mode=\"zeros\" does this if coordinates outside [−1, 1] are produced.",
+    "Orientation convention: decide whether row 0 of the BEV is the far or the near edge and keep it identical in the rotation of 3.7."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{F}_{bev}=P_{\\text{cart}}\\big(P_{\\text{polar}}(\\mathbf{F}_{pv},\\mathbf{D}),\\,\\mathbf{C}\\big),\\quad\nP_{\\text{polar}}[c,d,u]=\\frac{1}{H_1}\\sum_{v}\\mathbf{D}[d,v,u]\\,\\mathbf{F}_{pv}[c,v,u],\\quad\nP_{\\text{cart}}[c,z,x]=P_{\\text{polar}}\\big[c,\\tfrac{z}{0.5},\\,f_x\\tfrac{x}{z}+c_x\\big]",
+     "where": "P_polar collapses each image column into a ray with D_b depth cells; H_1 = H / 4 is the number of rows averaged; P_cart reads the ray that passes through each top-down cell at the matching depth; f_x and c_x are the focal length and principal point from **C**. The result is a feature map whose cells are 0.5 m squares on the ground, the same scale as the map raster."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef polar_to_bev(f, prob, K, H_b=64, W_b=128, mpp=0.5):\n    B, C, h, w = f.shape\n    D_b = prob.shape[1]\n    polar = torch.einsum(\"bdvu,bcvu->bcdu\", prob, f) / h                     # (B, C, D_b, w)\n    z = (torch.arange(H_b).flip(0) + 0.5) * mpp\n    x = (torch.arange(W_b) - W_b / 2 + 0.5) * mpp\n    zz, xx = torch.meshgrid(z, x, indexing=\"ij\")\n    u = K[:, 0, 0, None, None] * xx / zz + K[:, 0, 2, None, None]\n    grid = torch.stack([2 * u / (w - 1) - 1, (2 * (zz / mpp - 0.5) / (D_b - 1) - 1).expand_as(u)], -1)\n    bev = F.grid_sample(polar, grid, align_corners=True)\n    assert bev.shape == (B, C, H_b, W_b)\n    return bev",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, Eq. 4"
+   },
+   "nodes": [
+    "vt"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "H_b",
+    "width": "W_b",
+    "length_label": "BEV rows"
+   },
+   "steps": [
+    {
+     "label": "polar: Σ_v D[d,v,u] F[c,v,u]",
+     "shape": [
+      "B",
+      "C",
+      "D_b",
+      "W/4"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "BEV cell → (u, d) via intrinsics",
+     "shape": [
+      "H_b",
+      "W_b",
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "bilinear sample, 0 outside FOV",
+     "shape": [
+      "B",
+      "C",
+      "H_b",
+      "W_b"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Map retrieval and semantic rasterization",
+   "purpose": "Map data acquisition and rasterization: fetches the OpenStreetMap vector data around the GPS trajectory and draws it into a three-channel image at the BEV resolution [Stated, §III-D].",
+   "input": {
+    "md": "Noisy GPS trajectory `(T, 3)` (for the bounding box and tile centre); OSM vector data.",
+    "shape": [
+     "T",
+     "3"
+    ]
+   },
+   "operations": "Compute a bounding box from the GPS points, retrieve the OSM ways and areas inside it, and draw a tile of 128 m × 128 m centred on the noisy GPS position at 0.5 m per pixel: channel 1 the road network (highways, arterials, local roads), channel 2 building footprints, channel 3 natural features (vegetation, water, terrain) [Stated, §III-D, §IV-A]. Line widths, the exact OSM tag-to-channel mapping and anti-aliasing are Not specified.",
+   "output": {
+    "md": "**M**_rgb `(B, 3, X, Y) = (2, 3, 256, 256)` [Derived].",
+    "shape": [
+     "B",
+     "3",
+     "X",
+     "Y"
+    ]
+   },
+   "connections": "From the GPS (3.1); goes to the VGG16 map encoder (3.6).",
+   "plain": "OpenStreetMap stores roads as lines and buildings as polygons. The network cannot read vector data, so the map is painted into a small picture around the car, one colour layer per kind of thing: where the roads are, where the buildings stand, where there is greenery or water. The picture uses the same half-metre pixels as the camera's top-down view, so a building corner in the camera view and on the map should land on matching pixels once the pose is right.",
+   "why": "SD maps are free, global and light, unlike HD maps [Stated, §I, §II-A], and rasterizing them into semantic channels is the representation OrienterNet introduced, \"with the objective of improving the system's understanding of static environmental structures\" [Stated, §III-D]. Matching the BEV resolution (0.5 m/px) avoids a resampling step between the two branches. Centring the tile on the noisy GPS position means the true pose lies within the ±30 m perturbation range of the centre, well inside the 64 m half-width. The paper gives no ablation of the channels or the resolution. Limitations: OSM can be incomplete or outdated, and three channels drop details such as lane counts or road widths that are not drawn.",
+   "example": "A 128 m tile at 0.5 m/px is 256 × 256 pixels; with 3 channels and B = 2 the input is 393,216 values. A 30 m GPS offset is 60 pixels from the centre [Derived].",
+   "pitfalls": [
+    "North-up convention: image row 0 is the northern edge, so ENU y must be flipped when converting to pixel rows.",
+    "Rasterize in a local metric projection (ENU around the tile centre), not in degrees; a degree of longitude shrinks with latitude.",
+    "Cache tiles; querying OSM per sample at training time is slow."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{M}_{rgb}\\in\\mathbb{R}^{X\\times Y\\times 3},\\qquad X=Y=\\frac{128\\ \\text{m}}{0.5\\ \\text{m/px}}=256",
+     "where": "**M**_rgb is the rasterized map; each channel is a binary or soft mask of one semantic class. X and Y follow from the stated tile size and resolution."
+    }
+   ],
+   "code": "import torch\n\ndef world_to_pixel(xy, centre, mpp=0.5, size=256):\n    \"\"\"xy (..., 2) ENU metres -> (row, col) pixel coordinates in a north-up tile centred on `centre`.\"\"\"\n    col = (xy[..., 0] - centre[..., 0]) / mpp + size / 2\n    row = size / 2 - (xy[..., 1] - centre[..., 1]) / mpp\n    out = torch.stack([row, col], -1)\n    assert out.shape == xy.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-D"
+   },
+   "nodes": [
+    "osm"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "X",
+    "width": "Y",
+    "length_label": "map rows"
+   },
+   "steps": [
+    {
+     "label": "bbox from GPS, fetch OSM",
+     "shape": [
+      "'ways'"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "rasterize roads / buildings / nature",
+     "shape": [
+      "3",
+      "X",
+      "Y"
+     ],
+     "op": "0.5 m/px, 128 m",
+     "type": "preprocess"
+    },
+    {
+     "label": "stack batch",
+     "shape": [
+      "B",
+      "3",
+      "X",
+      "Y"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "VGG16 map encoder",
+   "purpose": "Map encoder Ψ_MapEnc: a VGG16 network that turns the rasterized map into a feature map F_map with the same channel count and resolution as F_bev, capturing road topology and traversability [Stated, §III-D, Eq. 5].",
+   "input": {
+    "md": "**M**_rgb `(2, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "3",
+     "X",
+     "Y"
+    ]
+   },
+   "operations": "The 13 convolution layers of VGG16 (five blocks with 64, 128, 256, 512, 512 channels, max-pooling between blocks) [Stated: VGG16]. The paper calls F_map \"a compressed feature map\" but also matches it against F_bev at the map resolution; the page takes the outputs of the five blocks (strides 1, 2, 4, 8, 16), projects each with a 1 × 1 convolution to C = 32, upsamples them to 256 × 256 and sums them, a light U-Net-like decoder [Assumed; alternatives: OrienterNet's full U-Net decoder, or matching at a coarser stride].",
+   "output": {
+    "md": "F_map `(B, C, X, Y) = (2, 32, 256, 256)`.",
+    "shape": [
+     "B",
+     "C",
+     "X",
+     "Y"
+    ]
+   },
+   "connections": "From 3.5; goes to the matching volume (3.7) and, compressed, to the guidance generator (3.8).",
+   "plain": "The painted map is turned into features that describe, for each half-metre cell, what kind of place it is and what is around it: \"edge of a road next to a building\", \"middle of a wide junction\". The camera features will be compared with exactly these descriptions, so the network learns map features that look like what a camera would see from that spot.",
+   "why": "A VGG16 encoder for the rasterized map is again OrienterNet's choice [Stated, §III-D \"inspired by previous modeling techniques in [7]\"]; maps are simple, so a plain convolutional network suffices, and its multi-scale blocks capture junction-level structure. Keeping F_map at full resolution is necessary because the matching in 3.7 must resolve positions to half a metre. The paper gives no ablation of the map encoder. Costs: VGG16's convolutions hold 14,714,688 parameters, and running them at 256 × 256 for every sample costs about as much as a small image network.",
+   "example": "Block outputs for one sample: (64, 256, 256), (128, 128, 128), (256, 64, 64), (512, 32, 32), (512, 16, 16); each → 1 × 1 conv → (32, ·, ·) → upsample → (32, 256, 256) → sum. Projection parameters: (64 + 128 + 256 + 512 + 512) · 32 + 5 · 32 = 47,264 [Derived].",
+   "pitfalls": [
+    "Take block outputs after the last ReLU of each block (before pooling) so that resolutions are exact powers of two.",
+    "Normalize the map input to roughly zero mean if pretrained VGG weights are used (Not specified whether they are).",
+    "Keep the same C for F_map and F_bev; the correlation in 3.7 needs matching channels."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{F}_{map}=\\Psi_{\\text{MapEnc}}(\\mathbf{M}_{rgb}),\\qquad\n\\mathbf{F}_{map}=\\sum_{j=1}^{5}\\mathrm{UpSample}\\big(\\mathbf{W}_j * \\mathrm{VGG}_j(\\mathbf{M}_{rgb})\\big)",
+     "where": "The first equation is the paper's Eq. 5; the second is the page's concrete version, where VGG_j is the output of VGG block j and **W**_j a 1 × 1 convolution to C channels. Summing all scales gives every map pixel both local shape (a kerb line) and context (which junction it belongs to)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F, torchvision\n\nclass MapEncoder(nn.Module):\n    taps = (3, 8, 15, 22, 29)\n    def __init__(self, c=32):\n        super().__init__()\n        self.vgg = torchvision.models.vgg16(weights=None).features[:30]\n        self.proj = nn.ModuleList([nn.Conv2d(ci, c, 1) for ci in (64, 128, 256, 512, 512)])\n\n    def forward(self, m):\n        B, _, X, Y = m.shape\n        out, x, j = 0, m, 0\n        for i, layer in enumerate(self.vgg):\n            x = layer(x)\n            if i in self.taps:\n                out = out + F.interpolate(self.proj[j](x), size=(X, Y), mode=\"bilinear\", align_corners=False)\n                j += 1\n        assert out.shape == (B, 32, X, Y)\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-D, Eq. 5"
+   },
+   "nodes": [
+    "vgg"
+   ],
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "X",
+    "width": "C",
+    "length_label": "map rows"
+   },
+   "steps": [
+    {
+     "label": "VGG16 block 1 (stride 1)",
+     "shape": [
+      "B",
+      "64",
+      "X",
+      "Y"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "blocks 2–5 (strides 2–16)",
+     "shape": [
+      "B",
+      "512",
+      "X/16",
+      "Y/16"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "1×1 → C per block, upsample, sum",
+     "shape": [
+      "B",
+      "C",
+      "X",
+      "Y"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "BEV–map matching and the localization prior loss",
+   "purpose": "Auxiliary matching head: correlates F_bev, rotated to N_rot headings, with F_map at every position, turns the scores into a probability volume over (x, y, θ) and penalizes a low probability of the true pose, L_loc [Stated, §III-F2, Eq. 12–13].",
+   "input": {
+    "md": "F_bev `(2, 32, 64, 128)`, F_map `(2, 32, 256, 256)`, ground-truth pose as a cell index.",
+    "shape": [
+     "B",
+     "C",
+     "H_b",
+     "W_b"
+    ],
+    "extra": [
+     {
+      "name": "F_map",
+      "shape": [
+       "B",
+       "C",
+       "X",
+       "Y"
+      ]
+     }
+    ]
+   },
+   "operations": "Place F_bev in a 128 × 128 template with the camera at its centre; rotate it to N_rot = 64 headings by bilinear resampling; cross-correlate each rotated template with F_map over all positions (FFT on the page); apply a log-softmax over all N_rot · X · Y cells; take the negative log-probability of the ground-truth cell with label smoothing [Stated: Match, −log P(τ_gt | S), label-smoothed NLL; exhaustive correlation, N_rot and smoothing amount [Assumed, OrienterNet-style]].",
+   "output": {
+    "md": "Log-probability volume `(B, N_rot, X, Y) = (2, 64, 256, 256)`; scalar L_loc.",
+    "shape": [
+     "B",
+     "N_rot",
+     "X",
+     "Y"
+    ]
+   },
+   "connections": "From 3.4 and 3.6; L_loc enters the total loss (3.11). The paper does not use the volume at inference (§6.3).",
+   "plain": "This is the classic way to localize on a street map: take the camera's top-down sketch, turn it to every possible heading, slide it over the map, and see where it fits best. DiffVL keeps this procedure, but only as a teacher during training. Asking the image and map features to produce a sharp peak at the true pose forces both encoders to describe the world in the same language and the same metric frame, which makes the condition for the diffusion model meaningful.",
+   "why": "Without a geometric signal, the encoders would be trained only through the decoder's trajectory loss, and nothing would force a building corner in F_bev to align with the same corner in F_map. The paper calls L_loc a \"powerful geometric regularizer\" that makes the shared encoders \"learn a spatially-aware representation\" [Stated, §II-B, §III-F2]. The evidence is indirect: Table III shows that matching alone (the model without the diffusion head) is clearly worse than the full model (position recall within 1 m 0.0978 vs 0.1554), but the paper gives no ablation of the opposite case, the diffusion head without L_loc. Cost: the volume is large (2 · 64 · 256 · 256 = 8,388,608 cells for this batch [Derived]) and the exhaustive correlation dominates training time; FFT correlation makes it affordable.",
+   "example": "Template (32, 128, 128) per heading; 64 headings → (64, 32, 128, 128); FFT size 384 × 384 per channel; correlation output cropped to (64, 256, 256); log-softmax over 4,194,304 cells per sample [Derived]. A ground-truth offset of (+12 m, −7 m) from the tile centre is cell (row 128 + 14, column 128 + 24) on the north-up raster.",
+   "pitfalls": [
+    "Rotate about the camera position (template centre), not about the BEV image centre, or the rotation also shifts the pose.",
+    "Mask BEV cells outside the camera wedge in the template; otherwise zeros still correlate.",
+    "Convert the ground-truth heading to the right rotation bin with the same sign convention as R_θ."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{S}=\\mathrm{Match}(\\mathbf{F}_{bev},\\mathbf{F}_{map}),\\quad\n\\mathbf{S}[x,y,\\theta]=\\big\\langle R_\\theta\\mathbf{F}_{bev},\\ \\mathbf{F}_{map}[\\,x+\\cdot,\\ y+\\cdot\\,]\\big\\rangle,\\quad\n\\mathcal{L}_{loc}=-\\log P(\\tau_{gt}\\mid\\mathbf{S}),\\ \\ P=\\mathrm{softmax}_{x,y,\\theta}(\\mathbf{S})",
+     "where": "R_θ rotates the BEV template to heading θ, ⟨·,·⟩ sums the products of all overlapping feature values (a dot product of the template with the map window centred at (x, y)), and P is the probability of each pose. With label smoothing ε_ls the loss becomes (1 − ε_ls) · (−log P(τ_gt)) + ε_ls · mean over cells of (−log P), which keeps the network from becoming over-confident about a single cell when the ground truth itself is uncertain by a cell or two."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import math, torch, torch.nn.functional as F\n\ndef match_logprob(bev, fmap, n_rot=64):\n    B, C, Hb, Wb = bev.shape\n    X, Y = fmap.shape[-2:]\n    tpl = bev.new_zeros(B, C, 2 * Hb, Wb); tpl[:, :, :Hb] = bev                  # camera at centre\n    a = torch.arange(n_rot) * 2 * math.pi / n_rot\n    aff = torch.stack([torch.stack([a.cos(), -a.sin(), 0 * a], -1), torch.stack([a.sin(), a.cos(), 0 * a], -1)], 1)\n    S = tpl.shape[-1]; n = (X + S, Y + S)\n    out = []\n    for b in range(B):\n        rot = F.grid_sample(tpl[b:b + 1].expand(n_rot, -1, -1, -1), F.affine_grid(aff, (n_rot, C, S, S), align_corners=False), align_corners=False)\n        corr = torch.fft.irfft2((torch.fft.rfft2(fmap[b], s=n)[None] * torch.fft.rfft2(rot, s=n).conj()).sum(1), s=n)\n        out.append(corr.roll((S // 2, S // 2), (-2, -1))[:, :X, :Y])\n    logp = torch.stack(out).flatten(1).log_softmax(-1).view(B, n_rot, X, Y)\n    assert logp.shape == (B, n_rot, X, Y)\n    return logp",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-F2, Eq. 12–13"
+   },
+   "nodes": [
+    "match"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-6"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_rot",
+    "width": "C",
+    "length_label": "headings"
+   },
+   "steps": [
+    {
+     "label": "template, camera at centre",
+     "shape": [
+      "B",
+      "C",
+      "2*H_b",
+      "W_b"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "rotate to N_rot headings",
+     "shape": [
+      "N_rot",
+      "C",
+      "2*H_b",
+      "W_b"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "FFT cross-correlation with F_map",
+     "shape": [
+      "B",
+      "N_rot",
+      "X",
+      "Y"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "log-softmax over (θ, x, y)",
+     "shape": [
+      "B",
+      "N_rot",
+      "X",
+      "Y"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "label-smoothed NLL at τ_gt",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Diffusion guidance generator: multimodal fusion",
+   "purpose": "Cross-modal fusion Γ: compresses F_bev and F_map, aligns them, and fuses them with attention into the conditioning tensor F_cond for the diffusion decoder [Stated, §III-B, §III-E, Eq. 6].",
+   "input": {
+    "md": "F_bev `(2, 32, 64, 128)`, F_map `(2, 32, 256, 256)`.",
+    "shape": [
+     "B",
+     "C",
+     "H_b",
+     "W_b"
+    ],
+    "extra": [
+     {
+      "name": "F_map",
+      "shape": [
+       "B",
+       "C",
+       "X",
+       "Y"
+      ]
+     }
+    ]
+   },
+   "operations": "ϕ_bev, \"BEV feature projection and spatial alignment\": a 4 × 4 stride-4 convolution C → C_f giving 16 × 32 = 512 BEV tokens. ψ_map, \"map feature compression and spatial restructuring\": an 8 × 8 stride-8 convolution C → C_f giving 32 × 32 = 1024 map tokens. Learned position embeddings are added. Γ: one cross-attention block in which the map tokens are queries and the BEV tokens keys and values (8 heads), with residual connections, LayerNorm and a feed-forward network C_f → 4C_f → C_f; the result is reshaped to a grid [Stated: ϕ_bev, ψ_map, Γ, attention, F_cond ∈ ℝ^(B × C_f × H × W); all sizes and the query/key roles [Assumed]; alternative: BEV tokens as queries, or concatenation + self-attention].",
+   "output": {
+    "md": "F_cond `(B, C_f, H_c, W_c) = (2, 256, 32, 32)`.",
+    "shape": [
+     "B",
+     "C_f",
+     "H_c",
+     "W_c"
+    ]
+   },
+   "connections": "From 3.4 and 3.6; F_cond is the key/value memory of every decoder layer in 3.10.",
+   "plain": "The diffusion model should not have to look at two separate pictures; it gets one summary that says, for each 4 m × 4 m patch of the map around the GPS position, what the map shows there and how well it agrees with what the camera sees. Attention lets every map patch look at all parts of the camera's top-down view and pick up the matching ones, without having to know the exact pose in advance, which is exactly what is unknown.",
+   "why": "The paper motivates the fusion as building \"global contextual representations that guide subsequent diffusion denoising processes\", integrating \"visual observations with map semantics\" [Stated, §III-B, §III-E]. Attention is used instead of fixed alignment because the BEV and map are not yet registered: a convolution over stacked BEV and map channels would only work if the pose were already known. Compressing both to a coarse grid keeps the decoder's cross-attention cheap. The paper gives no ablation of the fusion operator or of conditioning on BEV only or map only. Trade-off: the compression to 4 m cells loses the half-metre detail that the matching volume has, so the decoder must recover fine position from coarse tokens plus its own trajectory input.",
+   "example": "BEV (2, 32, 64, 128) → conv 4/4 → (2, 256, 16, 32) → 512 tokens; map (2, 32, 256, 256) → conv 8/8 → (2, 256, 32, 32) → 1024 tokens; attention matrix per head (1024 × 512); output (2, 1024, 256) → (2, 256, 32, 32). Parameters: projections 655,872, position embeddings 393,216, attention block 789,760 [Derived, §4.4].",
+   "pitfalls": [
+    "Positional information is essential: without position embeddings the map tokens are interchangeable and the decoder cannot tell where a feature lies.",
+    "Keep the map tokens in the normalized trajectory frame (tile centre = 0) so that trajectory coordinates and F_cond positions refer to the same space.",
+    "Do not apply dropout to the condition at test time."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{F}_{cond}=\\Gamma\\big(\\phi_{bev}(\\mathbf{F}_{bev}),\\ \\psi_{map}(\\mathbf{F}_{map})\\big),\\qquad\n\\Gamma(\\mathbf{b},\\mathbf{m})=\\mathrm{FFN}\\Big(\\mathrm{LN}\\big(\\mathbf{m}+\\mathrm{softmax}\\big(\\tfrac{\\mathbf{m}W_Q(\\mathbf{b}W_K)^\\top}{\\sqrt{d_h}}\\big)\\mathbf{b}W_V\\big)\\Big)",
+     "where": "**b** are the BEV tokens and **m** the map tokens after their projections; W_Q, W_K, W_V are the attention projections, d_h = C_f / n_h = 32 the head width, and the FFN block also has a residual and LayerNorm. Each map location asks \"which parts of the camera view look like me?\", so F_cond is a map-shaped tensor enriched with evidence from the image."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass Guidance(nn.Module):\n    def __init__(self, c=32, c_f=256, heads=8):\n        super().__init__()\n        self.phi_bev, self.psi_map = nn.Conv2d(c, c_f, 4, stride=4), nn.Conv2d(c, c_f, 8, stride=8)\n        self.pos_bev, self.pos_map = nn.Parameter(torch.zeros(1, 512, c_f)), nn.Parameter(torch.zeros(1, 1024, c_f))\n        self.attn = nn.MultiheadAttention(c_f, heads, batch_first=True)\n        self.ffn = nn.Sequential(nn.Linear(c_f, 4 * c_f), nn.GELU(), nn.Linear(4 * c_f, c_f))\n        self.n1, self.n2 = nn.LayerNorm(c_f), nn.LayerNorm(c_f)\n\n    def forward(self, bev, fmap):                       # (B, 32, 64, 128), (B, 32, 256, 256)\n        B = bev.shape[0]\n        kv = self.phi_bev(bev).flatten(2).transpose(1, 2) + self.pos_bev\n        q = self.psi_map(fmap).flatten(2).transpose(1, 2) + self.pos_map\n        x = self.n1(q + self.attn(q, kv, kv, need_weights=False)[0])\n        x = self.n2(x + self.ffn(x))\n        out = x.transpose(1, 2).reshape(B, -1, 32, 32)\n        assert out.shape == (B, 256, 32, 32)\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B, §III-E, Eq. 6"
+   },
+   "nodes": [
+    "fuse"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-6"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H_c*W_c",
+    "width": "C_f",
+    "length_label": "map tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "H_c*W_c",
+    "keys": "H_b*W_b/16",
+    "toy_tokens": 6,
+    "note": "Map tokens (32 × 32, one per 4 m cell) query the BEV tokens (16 × 32); which modality queries which is the page's assumption (paper: 'cross-modal fusion through attention')."
+   },
+   "steps": [
+    {
+     "label": "ϕ_bev: conv 4×4/4",
+     "shape": [
+      "B",
+      "H_b*W_b/16",
+      "C_f"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "ψ_map: conv 8×8/8",
+     "shape": [
+      "B",
+      "H_c*W_c",
+      "C_f"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "+ position embeddings",
+     "shape": [
+      "B",
+      "H_c*W_c",
+      "C_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "cross-attention map ← BEV, LN",
+     "shape": [
+      "B",
+      "H_c*W_c",
+      "C_f"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "FFN 4×, LN, reshape",
+     "shape": [
+      "B",
+      "C_f",
+      "H_c",
+      "W_c"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Trajectory normalization, anchors and forward noising",
+   "purpose": "Diffusion input preparation: normalizes the GPS trajectory to [−1, 1], builds N_anchor trajectory hypotheses from it, and corrupts them with the forward diffusion process [Stated, §III-E, Eq. 7–8; anchor construction [Assumed]].",
+   "input": {
+    "md": "Noisy GPS `(2, 8, 3)`, tile centre `(2, 2)`, ground truth τ_gt `(2, 8, 3)`.",
+    "shape": [
+     "B",
+     "T",
+     "3"
+    ]
+   },
+   "operations": "normodo: subtract the tile centre from x and y and divide by 64 m (half the tile), divide θ by π, clip to [−1, 1] [Stated: normalize to [−1, 1]; the scaling [Assumed]]. Anchors: N_anchor = 20 copies of the normalized track, each turned by dθ_k about its last point and shifted by (dx_k, dy_k), with offsets spread over the training perturbation range [Assumed; alternatives: DiffusionDrive-style K-means anchors of GPS-to-ground-truth residuals, or plain copies of the GPS track with independent noise]. Noising: draw t < K_tr = 50 of a K = 1000-step linear schedule and ε ~ 𝒩(0, I), and form the noisy anchors by Eq. 8 [Stated: Eq. 8; truncation and schedule [Assumed, DiffusionDrive]]. Ground truth is normalized the same way.",
+   "output": {
+    "md": "Noisy anchors `(B, N_a, T, 3) = (2, 20, 8, 3)`, clean anchors `(2, 20, 8, 3)`, normalized τ_gt `(2, 8, 3)`, step t `(2,)`.",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ]
+   },
+   "connections": "From 3.1; noisy anchors and t go to the decoder (3.10); clean anchors and τ_gt decide the positive anchor in 3.11.",
+   "plain": "All positions are first expressed relative to the centre of the map tile and squeezed into the range −1 to 1, so the network sees numbers of similar size whatever city it is in. Then, instead of one guess, the model gets twenty: the GPS track itself and versions of it shifted and turned by different amounts. One of them will be close to the truth. Finally a small amount of random noise is added to all of them, as diffusion training requires, so that the model learns to clean up trajectories rather than to copy them.",
+   "why": "Pure diffusion from random noise would throw away the GPS information that the paper argues is valuable [Stated, §I]. Starting from anchors and adding only truncated noise is DiffusionDrive's answer to two problems: a trajectory distribution is multi-modal (several plausible hypotheses), and full-length diffusion is slow [Stated, §III-E \"Inspired by DiffusionDrive\"]. Combining anchors with classification scores lets the model represent ambiguity (two junctions that look alike) as separate hypotheses instead of averaging them, which is the perceptual-aliasing problem of §1.1. The paper gives no ablation of the number of anchors, the anchor construction or the noise level. Trade-off: anchors spread over ±30 m with only twenty hypotheses leave gaps of several metres between neighbours, which the regression part of the decoder must close.",
+   "example": "Track ending at (12, −7) m with tile centre (12, −7): normalized end point (0, 0); a 30 m shift becomes 0.47 in normalized units; heading 0.3 rad becomes 0.095. With linear β from 10⁻⁴ to 0.02 over 1000 steps, ᾱ_49 = 0.971, so the noisy anchor is 0.985 · a_k + 0.170 · ε: about 11 m of noise in metres (0.170 · 64) on top of the anchor [Derived, skeleton output].",
+   "pitfalls": [
+    "Use the same normalization for anchors, ground truth and predictions, and invert it exactly at test time (3.12).",
+    "Headings near ±π wrap; normalizing θ / π and adding offsets can leave [−1, 1]; clip or wrap consistently.",
+    "Do not choose the positive anchor using the noisy version; use the clean anchors (Eq. 11 uses **p**_k before noise on this page)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{P}_{norm}=\\mathrm{norm}_{odo}(\\mathbf{P}^{\\text{gps}})\\in[-1,1]^{T\\times3},\\qquad\n\\mathbf{a}_k=\\mathcal{T}_k(\\mathbf{P}_{norm}),\\ k=1..N_{anchor},\\qquad\n\\mathbf{p}^k_t=\\sqrt{\\bar\\alpha_t}\\,\\mathbf{a}_k+\\sqrt{1-\\bar\\alpha_t}\\,\\boldsymbol\\epsilon,\\ \\ \\boldsymbol\\epsilon\\sim\\mathcal{N}(0,\\mathbf{I})",
+     "where": "norm_odo is the normalization of Eq. 7, 𝒯_k the k-th rigid transform (page assumption), ᾱ_t the cumulative product of (1 − β) up to diffusion step t, and **p**^k_t the k-th noisy trajectory that enters the decoder (the {**p**_k} of Eq. 9). Note that the paper uses t both for the GPS time index (§III-A) and for the diffusion step (Eq. 8); this page writes t for the diffusion step only in this equation."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import math, torch\n\nbetas = torch.linspace(1e-4, 0.02, 1000)\nabar = torch.cumprod(1 - betas, 0)\n\ndef anchors_and_noise(gps, centre, offsets, k_tr=50, half=64.0):\n    B, T, _ = gps.shape\n    p = torch.cat([(gps[..., :2] - centre[:, None]) / half, gps[..., 2:] / math.pi], -1).clamp(-1, 1)\n    last, th = p[:, -1:, :2], offsets[:, 2] * math.pi\n    R = torch.stack([torch.stack([th.cos(), -th.sin()], -1), torch.stack([th.sin(), th.cos()], -1)], 1)\n    xy = torch.einsum(\"kij,btj->bktj\", R, p[..., :2] - last) + last[:, None] + offsets[None, :, None, :2]\n    a = torch.cat([xy, p[:, None, :, 2:] + offsets[None, :, None, 2:]], -1)\n    t = torch.randint(0, k_tr, (B,))\n    noisy = abar[t].sqrt().view(B, 1, 1, 1) * a + (1 - abar[t]).sqrt().view(B, 1, 1, 1) * torch.randn_like(a)\n    assert a.shape == noisy.shape == (B, offsets.shape[0], T, 3)\n    return a, noisy, t",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-E, Eq. 7–8; anchor construction [Assumed"
+   },
+   "nodes": [
+    "anch"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_a",
+    "width": "T*3",
+    "length_label": "anchors"
+   },
+   "steps": [
+    {
+     "label": "normodo → [−1, 1] (Eq. 7)",
+     "shape": [
+      "B",
+      "T",
+      "3"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "N_anchor rigid hypotheses (assumed)",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "t ~ U{0..K_tr−1}, ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "√ᾱ_t a + √(1−ᾱ_t) ε (Eq. 8)",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Diffusion decoding head",
+   "purpose": "Conditional denoiser f_θ: takes the N_anchor noisy trajectories, the diffusion step and F_cond, and predicts a classification score and a denoised trajectory for each anchor; the block is cascaded N times [Stated, Fig. 2, §III-E, Eq. 9].",
+   "input": {
+    "md": "Noisy anchors `(2, 20, 8, 3)`, step t `(2,)`, F_cond `(2, 256, 32, 32)`.",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "F_cond",
+      "shape": [
+       "B",
+       "C_f",
+       "H_c",
+       "W_c"
+      ]
+     },
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Trajectory embedding: flatten each trajectory (T · 3 = 24 numbers) and apply an MLP 24 → 256 → 256 (\"MLP\" in Fig. 2). Timestep embedding: sinusoidal code of t → MLP 256 → 256. Each of L_dec = 2 decoder layers: self-attention among the 20 anchor queries, cross-attention from the queries to the 1024 F_cond tokens, timestep modulation q · (1 + scale) + shift with (scale, shift) from a linear layer on the timestep embedding (\"Timestep Modulation\" in Fig. 2), a feed-forward block, LayerNorms after each residual; per layer a score MLP 256 → 256 → 1 and a trajectory MLP 256 → 256 → 24 with tanh output (normalized coordinates) [Stated: MLP, timestep modulation, guidance, N× head, scores and trajectories; widths, layer count and the self-attention [Assumed, DiffusionDrive-style]]. The head predicts the clean trajectory directly, because Eq. 11 compares p̂_k with τ_gt [Derived from Eq. 11].",
+   "output": {
+    "md": "Per layer: scores `(B, N_a) = (2, 20)`, trajectories `(B, N_a, T, 3) = (2, 20, 8, 3)`; the last layer's outputs are used at inference.",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "ŝ",
+      "shape": [
+       "B",
+       "N_a"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.8 (F_cond) and 3.9 (noisy anchors, t); outputs go to the losses (3.11) and the read-out (3.12).",
+   "plain": "Each of the twenty hypotheses becomes a query vector. The queries first compare notes with each other (so they do not all claim the same place), then look at the fused map-and-camera summary to find evidence for or against their location, and are told how much noise they still carry. From the updated query the network says two things: how confident it is that this hypothesis is the right one, and where it thinks the trajectory really lies. Two such rounds refine both answers.",
+   "why": "The decoder follows DiffusionDrive, which showed that a truncated diffusion decoder over anchors with scores generates diverse but accurate trajectories in very few steps [Stated, §III-E]. Predicting the clean trajectory and a score per anchor, rather than noise, lets the model be trained with simple L1 and classification losses and read out without a long sampling chain. The evidence for the decoder as a whole is Table III: removing it (and its loss) lowers KITTI position recall within 1 m from 0.1554 to 0.0978 and within 10 m from 0.7075 to 0.6591; the paper attributes this to the denoising of the temporal GPS sequence, which imposes a kinematically coherent prior [Stated, §IV-D]. There is no ablation of individual decoder parts (modulation, number of layers, self-attention). Trade-off: per step the decoder is small (2,849,842 parameters on this page with the embedding MLPs), but each denoising step re-runs it.",
+   "example": "Anchors (2, 20, 8, 3) → flatten (2, 20, 24) → MLP → (2, 20, 256); self-attention 20 × 20 per head; cross-attention 20 × 1024 per head; modulation with (2, 1, 256) scale and shift; FFN (2, 20, 1024) inside; score (2, 20), trajectory (2, 20, 8, 3). One decoder layer has 20 · 256² + 24 · 256 + 1 + 3 · 8 · 256 + 3 · 8 = 1,323,033 parameters [Derived, §4.4].",
+   "pitfalls": [
+    "Apply the modulation after the cross-attention and before the FFN (page choice); its position is Not specified, but it must see every layer.",
+    "Supervise every cascade layer (deep supervision), or the first layer receives weak gradients.",
+    "Bound the trajectory output (tanh) to the normalized range, or the de-normalization can place poses outside the tile."
+   ],
+   "equations": [
+    {
+     "latex": "\\{\\hat s_k,\\hat{\\mathbf{p}}_k\\}_{k=1}^{N_{anchor}}=f_\\theta\\big(\\{\\mathbf{p}_k\\}_{k=1}^{N_{anchor}},\\ \\mathbf{F}_{cond}\\big),\\qquad\n\\mathbf{q}\\leftarrow\\mathbf{q}\\odot\\big(1+\\gamma(t)\\big)+\\beta(t)",
+     "where": "**p**_k are the noisy anchors, ŝ_k a confidence logit, p̂_k the predicted clean trajectory, **q** the anchor query of width C_f, and γ(t), β(t) the scale and shift produced from the step t; the modulation tells every layer how noisy its input is, so it can make large corrections early and small ones late."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass DecoderLayer(nn.Module):\n    def __init__(self, c_f=256, heads=8, n_a=20, T=8):\n        super().__init__()\n        self.n_a, self.T = n_a, T\n        self.self_attn = nn.MultiheadAttention(c_f, heads, batch_first=True)\n        self.cross = nn.MultiheadAttention(c_f, heads, batch_first=True)\n        self.mod = nn.Linear(c_f, 2 * c_f)\n        self.ffn = nn.Sequential(nn.Linear(c_f, 4 * c_f), nn.GELU(), nn.Linear(4 * c_f, c_f))\n        self.n1, self.n2, self.n3 = nn.LayerNorm(c_f), nn.LayerNorm(c_f), nn.LayerNorm(c_f)\n        self.score = nn.Sequential(nn.Linear(c_f, c_f), nn.ReLU(), nn.Linear(c_f, 1))\n        self.traj = nn.Sequential(nn.Linear(c_f, c_f), nn.ReLU(), nn.Linear(c_f, T * 3))\n\n    def forward(self, q, cond, temb):               # q (B, N_a, C_f), cond (B, 1024, C_f), temb (B, C_f)\n        B = q.shape[0]\n        q = self.n1(q + self.self_attn(q, q, q, need_weights=False)[0])\n        q = self.n2(q + self.cross(q, cond, cond, need_weights=False)[0])\n        scale, shift = self.mod(temb)[:, None].chunk(2, -1)\n        q = self.n3(q * (1 + scale) + shift + self.ffn(q * (1 + scale) + shift))\n        s, p = self.score(q).squeeze(-1), self.traj(q).view(B, self.n_a, self.T, 3).tanh()\n        assert s.shape == (B, self.n_a) and p.shape == (B, self.n_a, self.T, 3)\n        return q, s, p",
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 2, §III-E, Eq. 9"
+   },
+   "nodes": [
+    "dec"
+   ],
+   "repeat": "L_dec",
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-9"
+    ],
+    "to": [
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "N_a",
+    "width": "C_f",
+    "length_label": "anchor queries"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N_a",
+    "keys": "H_c*W_c",
+    "toy_tokens": 5,
+    "note": "Self-attention among the N_anchor queries, then cross-attention from each query to the 1024 F_cond tokens (page configuration, DiffusionDrive-style)."
+   },
+   "steps": [
+    {
+     "label": "flatten T·3, MLP → C_f",
+     "shape": [
+      "B",
+      "N_a",
+      "C_f"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "self-attention among anchors",
+     "shape": [
+      "B",
+      "N_a",
+      "C_f"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "cross-attention to F_cond",
+     "shape": [
+      "B",
+      "N_a",
+      "C_f"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "timestep modulation (scale, shift)",
+     "shape": [
+      "B",
+      "N_a",
+      "C_f"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "FFN, LayerNorm",
+     "shape": [
+      "B",
+      "N_a",
+      "C_f"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "score MLP → ŝ_k",
+     "shape": [
+      "B",
+      "N_a"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "trajectory MLP → p̂_k (tanh)",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Training objective: trajectory refinement and localization prior",
+   "purpose": "Loss: the trajectory refinement loss L_diff on the decoder outputs plus α times the localization prior loss L_loc from 3.7 [Stated, §III-F, Eq. 10–11].",
+   "input": {
+    "md": "Scores `(2, 20)` and trajectories `(2, 20, 8, 3)` from every decoder layer, clean anchors `(2, 20, 8, 3)`, normalized τ_gt `(2, 8, 3)`, L_loc.",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "ŝ",
+      "shape": [
+       "B",
+       "N_a"
+      ]
+     },
+     {
+      "name": "τ_gt",
+      "shape": [
+       "B",
+       "T",
+       "3"
+      ]
+     }
+    ]
+   },
+   "operations": "The positive anchor k* is the one closest to the ground truth in L2 distance; y_k = 1 for k*, 0 otherwise. L_diff sums, over anchors, y_k times the L1 distance between p̂_k and τ_gt (so only the positive's trajectory is regressed) plus λ times the binary cross-entropy between ŝ_k and y_k (all anchors). The total adds α L_loc. The page applies L_diff to every decoder layer and sets α = λ = 1 [Stated: Eq. 10–11; α, λ values and deep supervision [Assumed]]. Optimizer AdamW, learning rate 10⁻⁴, weight decay 10⁻² [Stated, §IV-A].",
+   "output": {
+    "md": "Scalar L_total.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "From 3.7 and 3.10; gradients flow back through the decoder, the fusion and both encoders.",
+   "plain": "Training rewards two skills at once. The decoder is graded on the hypothesis that started closest to the truth: its corrected trajectory must land on the true path, and its confidence must be high while all others are low. Meanwhile the camera and map encoders are separately graded on whether the camera sketch, slid over the map, fits best at the true pose. Because both grades flow into the same encoders, the features become useful for both judging and correcting hypotheses.",
+   "why": "A winner-takes-all assignment (only the closest anchor is regressed) avoids averaging between modes, the same reason DiffusionDrive and other multi-hypothesis predictors use it; regressing all anchors to the truth would collapse them [Stated, §III-E–F, \"enforcing mode selection around ground truth anchors\"]. The auxiliary L_loc is motivated as geometric regularization [Stated, §I, §III-F2]. Evidence: Table III compares the full model with a model trained on L_loc alone (no L_diff, no diffusion head): position recall within 2 m 0.2871 vs 0.3530. The paper gives no ablation of L_loc's weight α, of λ, or of training without L_loc. Trade-off: two losses on different scales need a balance (α) that the paper does not report.",
+   "example": "Anchors at normalized distances (L2 over all points) 0.05, 0.31, 0.60, … from τ_gt → k* = 1, y = (1, 0, 0, …). With p̂_1 off by 0.01 per coordinate, the L1 term is 8 · 3 · 0.01 = 0.24; with all logits 0 the BCE term is log 2 ≈ 0.693 per anchor (averaged) [Derived].",
+   "pitfalls": [
+    "Use mean BCE over anchors (or sum consistently); summing over twenty anchors while the L1 term covers one changes the effective λ by 20.",
+    "Choose k* with the clean anchors before noise, so the label does not flicker with the random noise.",
+    "Wrap heading differences in the L1 term, or a trajectory at θ = π and one at θ = −π look maximally different."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{total}=\\mathcal{L}_{diff}+\\alpha\\,\\mathcal{L}_{loc},\\qquad\n\\mathcal{L}_{diff}=\\sum_{k=1}^{N_{anchor}}\\Big(y_k\\,\\lVert\\hat{\\mathbf{p}}_k-\\tau_{gt}\\rVert_1+\\lambda\\,\\mathcal{L}_{BCE}(\\hat s_k,y_k)\\Big),\\qquad\ny_k=\\mathbb{I}\\Big[k=\\arg\\min_j\\lVert\\mathbf{p}_j-\\tau_{gt}\\rVert_2\\Big]",
+     "where": "𝕀 is 1 when its condition holds; ‖·‖₁ sums absolute differences over all T points and the three coordinates; ℒ_BCE is the binary cross-entropy of the score logit against the 0/1 label; α weighs the matching loss and λ the classification term. The L1 term teaches the decoder to move the best hypothesis onto the truth; the BCE term teaches it to recognize which hypothesis is best; L_loc keeps the features geometric."
+    }
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef total_loss(outs, anchors, tau, l_loc, alpha=1.0, lam=1.0):\n    \"\"\"outs: list of (scores (B, N_a), traj (B, N_a, T, 3)) per decoder layer.\"\"\"\n    B, N_a = anchors.shape[:2]\n    pos = (anchors - tau[:, None]).flatten(2).norm(dim=-1).argmin(1)\n    y = F.one_hot(pos, N_a).float()\n    l_diff = 0\n    for s, p in outs:\n        assert s.shape == (B, N_a) and p.shape == anchors.shape\n        l_diff = l_diff + (p[torch.arange(B), pos] - tau).abs().sum((1, 2)).mean() + lam * F.binary_cross_entropy_with_logits(s, y)\n    return l_diff + alpha * l_loc",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-F, Eq. 10–11"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-9",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_a",
+    "width": "T*3",
+    "length_label": "anchors"
+   },
+   "steps": [
+    {
+     "label": "k* = argmin_k ‖a_k − τ_gt‖₂",
+     "shape": [
+      "B"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "L1(p̂_k*, τ_gt)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "λ BCE(ŝ_k, y_k)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "+ α L_loc, AdamW 1e-4",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Inference: iterative denoising and pose read-out",
+   "purpose": "Test-time procedure: denoise the noised anchors with a few steps of the decoder, select the highest-scoring trajectory and read the pose (x, y, θ) from it [Stated: iterative reverse diffusion, scores, \"Estimate Pose\" in Fig. 2; steps, sampler and read-out [Assumed]].",
+   "input": {
+    "md": "Image, intrinsics, map tile, noisy GPS `(1, 8, 3)` for one frame.",
+    "shape": [
+     "B",
+     "N_a",
+     "T",
+     "3"
+    ]
+   },
+   "operations": "Run 3.2–3.6 and 3.8 once (the matching volume of 3.7 is not needed); build the anchors (3.9) and noise them to t = 49; for each of K_inf = 2 steps (t = 49, then t = 0) predict scores and clean trajectories, and between steps apply a deterministic DDIM update from the predicted clean trajectory; take k̂ = argmax ŝ_k; the pose is the last point of p̂_k̂ (the frame of the image), de-normalized: x, y times 64 m plus the tile centre, θ times π [Assumed, DiffusionDrive-style sampler; alternatives: more steps, read-out by averaging the top anchors, or refining with the matching volume].",
+   "output": {
+    "md": "Pose p̂ `(B, 3)` = (x, y, θ) in ENU metres and radians; the full refined trajectory `(B, T, 3)` and the scores `(B, N_a)` are by-products.",
+    "shape": [
+     "B",
+     "3"
+    ]
+   },
+   "connections": "From 3.8–3.10; the pose is the system output.",
+   "plain": "At test time the car has a camera image, a GPS track and the map. The model makes its twenty hypotheses from the GPS track, blurs them slightly, and lets the decoder clean them twice. It then trusts the hypothesis it scores highest and reports where that cleaned trajectory says the car is now and which way it points. The rest of the trajectory is returned too, but only the current point is backed by the image, so it is the most accurate one.",
+   "why": "Iterative refinement is the reason to use diffusion: each step corrects the previous estimate using the condition [Stated, §III-B \"multi-stage optimization guided by multimodal contextual features\"]. Few steps from anchors keep inference cheap compared with sampling from pure noise. The paper reports neither the number of steps nor the runtime, and gives no ablation of either. Evidence for the read-out at the image frame: Fig. 3 shows the refined trajectory aligned with the ground truth in the region where the image was taken and less accurate elsewhere, \"as our inference process only utilizes the single image\" [Stated, §IV-C, Fig. 3]. The KITTI recalls in Table I (lateral 65.95 percent within 1 m) are measured on this output.",
+   "example": "Noisy GPS end point (12, −7) m, tile centre (12, −7): anchors built, noised to t = 49 (ᾱ = 0.971); step 1 predicts p̂₀ and moves to t = 0; step 2 predicts final scores (1, 20) and trajectories (1, 20, 8, 3); best anchor k̂, last point e.g. (−0.19, 0.11, 0.03) → pose (12 − 12.2, −7 + 7.0, 0.09 rad) = (−0.2 m, 0.0 m, 0.09 rad), close to the ground-truth end point (0, 0, 0.1) [Assumed, illustrative].",
+   "pitfalls": [
+    "Use the same anchor offsets at test time as in training; a different hypothesis set is out of distribution for the score head.",
+    "Compute the encoders once per frame and reuse F_cond across denoising steps.",
+    "If the score distribution is flat (ambiguous scene), the argmax can jump between frames; temporal smoothing is not part of the paper."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{\\boldsymbol\\epsilon}=\\frac{\\mathbf{p}_t-\\sqrt{\\bar\\alpha_t}\\,\\hat{\\mathbf{p}}_0}{\\sqrt{1-\\bar\\alpha_t}},\\qquad\n\\mathbf{p}_{t'}=\\sqrt{\\bar\\alpha_{t'}}\\,\\hat{\\mathbf{p}}_0+\\sqrt{1-\\bar\\alpha_{t'}}\\,\\hat{\\boldsymbol\\epsilon},\\qquad\n\\hat k=\\arg\\max_k\\hat s_k,\\quad \\hat{\\mathbf{p}}=\\mathrm{norm}^{-1}_{odo}\\big(\\hat{\\mathbf{p}}_{\\hat k}[T]\\big)",
+     "where": "p̂₀ is the decoder's predicted clean trajectory at step t, ε̂ the noise it implies, t′ the next (smaller) step, and the second equation moves the noisy trajectory to step t′ while keeping the implied noise direction (DDIM with η = 0). The pose p̂ is the de-normalized last point of the best trajectory."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import math, torch\n\n@torch.no_grad()\ndef infer(head, cond, anchors, centre, abar, k_tr=50, k_inf=2, half=64.0):\n    B, N_a, T, _ = anchors.shape\n    ks = torch.linspace(k_tr - 1, 0, k_inf).long()\n    x = abar[ks[0]].sqrt() * anchors + (1 - abar[ks[0]]).sqrt() * torch.randn_like(anchors)\n    for i, k in enumerate(ks):\n        s, x0 = head(x, cond, k.expand(B))[-1]\n        if i + 1 < len(ks):\n            a, an = abar[k], abar[ks[i + 1]]\n            x = an.sqrt() * x0 + (1 - an).sqrt() * (x - a.sqrt() * x0) / (1 - a).sqrt()\n    best = x0[torch.arange(B), s.argmax(1), -1]\n    pose = torch.cat([best[:, :2] * half + centre, best[:, 2:] * math.pi], -1)\n    assert pose.shape == (B, 3)\n    return pose",
+   "prov": {
+    "label": "stated",
+    "cite": "iterative reverse diffusion, scores, \"Estimate Pose\" in Fig. 2; steps, sampler and read-out [Assumed"
+   },
+   "nodes": [
+    "pose"
+   ],
+   "phase": "infer",
+   "repeat": "K_inf",
+   "links": {
+    "from": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_a",
+    "width": "T*3",
+    "length_label": "anchors"
+   },
+   "steps": [
+    {
+     "label": "noise anchors to t = K_tr − 1",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "decoder → ŝ, p̂₀",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "op": "3.10",
+     "type": "diffusion"
+    },
+    {
+     "label": "DDIM step to next t",
+     "shape": [
+      "B",
+      "N_a",
+      "T",
+      "3"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "argmax ŝ, last point",
+     "shape": [
+      "B",
+      "3"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "de-normalize to ENU",
+     "shape": [
+      "B",
+      "3"
+     ],
+     "type": "norm"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "camera",
+   "value": "single front-view image",
+   "group": "Input",
+   "prov_text": "[Stated, §III-A, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A, §IV-A"
+   }
+  },
+  {
+   "name": "map tile",
+   "value": "128 m × 128 m, 0.5 m/px, centred on the noisy GPS position",
+   "group": "Input",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "map channels",
+   "value": "roads; building footprints; vegetation, water, terrain",
+   "group": "Input",
+   "prov_text": "[Stated, §III-D]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-D"
+   }
+  },
+  {
+   "name": "GPS",
+   "value": "T points in ENU (x, y); Eq. 7 writes T × 3",
+   "group": "Input",
+   "prov_text": "[Stated, §III-A, Eq. 7] (see §6.3)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A, Eq. 7"
+   }
+  },
+  {
+   "name": "GPS perturbation",
+   "value": "rotation uniform in [−30°, 30°], translation uniform in [−30 m, 30 m]",
+   "group": "Training",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "AdamW",
+   "value": "learning rate 1 × 10⁻⁴, weight decay 1 × 10⁻²",
+   "group": "Optimizer",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "hardware",
+   "value": "one NVIDIA RTX 2080",
+   "group": "Optimizer",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "batch size, epochs, schedule",
+   "value": "Not specified",
+   "group": "Optimizer",
+   "prov_text": "—"
+  },
+  {
+   "name": "α (weight of L_loc), λ (weight of BCE)",
+   "value": "Not specified; page 1, 1",
+   "group": "Loss",
+   "prov_text": "[Stated as symbols, Eq. 10–11]",
+   "prov": {
+    "label": "stated",
+    "cite": "as symbols, Eq. 10–11"
+   }
+  },
+  {
+   "name": "label smoothing of L_loc",
+   "value": "used; amount Not specified, page 0.1",
+   "group": "Loss",
+   "prov_text": "[Stated, §III-F2]; value [Assumed]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-F2"
+   }
+  },
+  {
+   "name": "schedule, steps, sampler",
+   "value": "Not specified; page linear β 10⁻⁴ … 0.02 over 1000, training t < 50, 2 DDIM steps",
+   "group": "Diffusion",
+   "prov_text": "[Assumed, DiffusionDrive-style]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DiffusionDrive-style"
+   }
+  },
+  {
+   "name": "image / map",
+   "value": "ResNet-101 / VGG16",
+   "group": "Backbones",
+   "prov_text": "[Stated, §III-C, §III-D]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, §III-D"
+   }
+  },
+  {
+   "name": "nuScenes split",
+   "value": "750 training sequences (about 28,000 frames), 150 validation (about 6,000)",
+   "group": "Data",
+   "prov_text": "[Stated, §IV-B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-B"
+   }
+  },
+  {
+   "name": "MGL",
+   "value": "10 of 12 cities (Amsterdam, Vilnius unavailable)",
+   "group": "Data",
+   "prov_text": "[Stated, §IV-B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-B"
+   }
+  }
+ ],
+ "config_note": "No official code exists and the paper gives almost no layer sizes. The backbones (ResNet-101, VGG16), the map tile (128 m at 0.5 m/px), the three map channels, the GPS perturbation range and the optimizer are stated; every other size on this page is the page's own configuration, marked [Assumed] with alternatives. Shapes follow a training batch of B = 2 samples.",
+ "stages_intro": "The walkthrough follows one training batch (B = 2) through the image branch (3.2–3.4), the map branch (3.5–3.6), the auxiliary matching loss (3.7), the fusion (3.8), the diffusion part (3.9–3.11) and the test-time read-out (3.12). Stage 3.1 prepares the GPS input and the ground truth. All learnable parts (ResNet-101, depth branch, VGG16, fusion, decoder) are trained together end to end.",
+ "interactions": {
+  "intro": "DiffVL has two encoders that are shared by two heads. The image branch (ResNet-101, depth distribution, polar–Cartesian lifting) and the map branch (rasterization, VGG16) produce metric-aligned feature maps. The matching head turns them into a pose likelihood and only provides the auxiliary loss; the guidance generator fuses them into the condition of the diffusion decoder, which refines GPS-derived anchor trajectories and scores them. The interaction that defines the method is that the GPS prior enters only through the anchors, the image and map only through the condition, and both losses shape the same encoders.",
+  "roles": [
+   {
+    "component": "Noisy GPS prior (3.1)",
+    "text": "the starting hypothesis; in training a perturbation of the ground truth."
+   },
+   {
+    "component": "ResNet-101 (3.2)",
+    "text": "perspective-view feature pyramid."
+   },
+   {
+    "component": "Depth branch (3.3)",
+    "text": "per-pixel depth distribution and the feature to lift."
+   },
+   {
+    "component": "Polar–Cartesian projection (3.4)",
+    "text": "weight-free lifting to a 0.5 m BEV grid."
+   },
+   {
+    "component": "Map rasterization (3.5)",
+    "text": "OSM vector data → three semantic channels at 0.5 m/px."
+   },
+   {
+    "component": "VGG16 map encoder (3.6)",
+    "text": "map features at full resolution."
+   },
+   {
+    "component": "BEV–map matching (3.7)",
+    "text": "pose likelihood volume; auxiliary loss L_loc."
+   },
+   {
+    "component": "Guidance generator (3.8)",
+    "text": "attention fusion into F_cond."
+   },
+   {
+    "component": "Anchors and noising (3.9)",
+    "text": "GPS-derived hypotheses with truncated diffusion noise."
+   },
+   {
+    "component": "Diffusion decoding head (3.10)",
+    "text": "scores and denoised trajectories."
+   },
+   {
+    "component": "Losses (3.11)",
+    "text": "L_diff + α L_loc."
+   },
+   {
+    "component": "Inference (3.12)",
+    "text": "few-step denoising, argmax, pose read-out."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load an image, its intrinsics and the T ground-truth poses; perturb them (±30 m, ±30°) to obtain the noisy GPS (3.1)."
+     },
+     {
+      "md": "Rasterize the 128 m OSM tile centred on the noisy GPS position (3.5)."
+     },
+     {
+      "md": "Image → pyramid → depth distribution → F_bev (3.2–3.4); map → F_map (3.6)."
+     },
+     {
+      "md": "Matching volume and L_loc (3.7)."
+     },
+     {
+      "md": "F_cond = Γ(ϕ_bev(F_bev), ψ_map(F_map)) (3.8)."
+     },
+     {
+      "md": "Normalize GPS and ground truth, build 20 anchors, draw t < 50, noise the anchors (3.9)."
+     },
+     {
+      "md": "Decoder → scores and trajectories per layer (3.10)."
+     },
+     {
+      "md": "L_total = L_diff + α L_loc; AdamW step (learning rate 10⁻⁴, weight decay 10⁻²) on all weights (3.11).",
+      "equations": [
+       {
+        "latex": "\\min_\\theta\\ \\mathbb{E}\\Big[\\sum_k y_k\\lVert f^{traj}_\\theta(\\mathbf{p}^k_t,t,\\mathbf{F}_{cond})-\\tau_{gt}\\rVert_1+\\lambda\\,\\mathcal{L}_{BCE}\\big(f^{score}_\\theta(\\cdot),y_k\\big)\\Big]+\\alpha\\,\\mathbb{E}\\big[-\\log P(\\tau_{gt}\\mid\\mathrm{Match}(\\mathbf{F}_{bev},\\mathbf{F}_{map}))\\big]"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Take the current image, the recent GPS track and the OSM tile centred on the latest GPS fix."
+     },
+     {
+      "md": "Encode image and map once and compute F_cond (3.2–3.6, 3.8)."
+     },
+     {
+      "md": "Build the 20 anchors from the normalized GPS track, noise them to t = 49 (3.9)."
+     },
+     {
+      "md": "Run the decoder twice with a DDIM update in between (3.10, 3.12)."
+     },
+     {
+      "md": "Take the highest-scoring trajectory, read its last point and de-normalize it to (x, y, θ) (3.12)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-6"
+  ]
+ },
+ "params": [
+  {
+   "name": "ResNet-101 trunk",
+   "value": 42500160,
+   "how": "torchvision resnet101 without avgpool/fc (counted; stated backbone)",
+   "nodes": [
+    "rn"
+   ],
+   "prov": {
+    "label": "stated",
+    "formula": "torchvision resnet101 without avgpool/fc (counted; stated backbone)"
+   }
+  },
+  {
+   "name": "Depth branch: laterals",
+   "value": 246016,
+   "how": "C_lat · (256 + 512 + 1024 + 2048) + 4 · C_lat = 64 · 3840 + 256",
+   "nodes": [
+    "depth"
+   ],
+   "expr": "C_lat*3840+4*C_lat",
+   "prov": {
+    "label": "derived",
+    "formula": "C_lat · (256 + 512 + 1024 + 2048) + 4 · C_lat = 64 · 3840 + 256"
+   }
+  },
+  {
+   "name": "Depth branch: depth head",
+   "value": 606528,
+   "how": "9 · 4C_lat · 256 + 256 + 256 · D_b + D_b",
+   "nodes": [
+    "depth"
+   ],
+   "expr": "9*4*C_lat*256+256+256*D_b+D_b",
+   "prov": {
+    "label": "derived",
+    "formula": "9 · 4C_lat · 256 + 256 + 256 · D_b + D_b"
+   }
+  },
+  {
+   "name": "Depth branch: feature head",
+   "value": 8224,
+   "how": "4C_lat · C + C = 256 · 32 + 32",
+   "nodes": [
+    "depth"
+   ],
+   "expr": "4*C_lat*C+C",
+   "prov": {
+    "label": "derived",
+    "formula": "4C_lat · C + C = 256 · 32 + 32"
+   }
+  },
+  {
+   "name": "VGG16 conv stack",
+   "value": 14714688,
+   "how": "torchvision vgg16 features, 13 conv layers (counted; stated backbone)",
+   "nodes": [
+    "vgg"
+   ],
+   "prov": {
+    "label": "stated",
+    "formula": "torchvision vgg16 features, 13 conv layers (counted; stated backbone)"
+   }
+  },
+  {
+   "name": "Map projections",
+   "value": 47264,
+   "how": "(64 + 128 + 256 + 512 + 512) · C + 5 · C",
+   "nodes": [
+    "vgg"
+   ],
+   "expr": "1472*C+5*C",
+   "prov": {
+    "label": "derived",
+    "formula": "(64 + 128 + 256 + 512 + 512) · C + 5 · C"
+   }
+  },
+  {
+   "name": "Fusion: φ_bev + ψ_map",
+   "value": 655872,
+   "how": "16 · C · C_f + 64 · C · C_f + 2 · C_f",
+   "nodes": [
+    "fuse"
+   ],
+   "expr": "80*C*C_f+2*C_f",
+   "prov": {
+    "label": "derived",
+    "formula": "16 · C · C_f + 64 · C · C_f + 2 · C_f"
+   }
+  },
+  {
+   "name": "Fusion: position embeddings",
+   "value": 393216,
+   "how": "(H_b · W_b / 16 + H_c · W_c) · C_f = (512 + 1024) · 256",
+   "nodes": [
+    "fuse"
+   ],
+   "expr": "(H_b*W_b/16+H_c*W_c)*C_f",
+   "prov": {
+    "label": "derived",
+    "formula": "(H_b · W_b / 16 + H_c · W_c) · C_f = (512 + 1024) · 256"
+   }
+  },
+  {
+   "name": "Fusion: cross-attention block Γ",
+   "value": 789760,
+   "how": "12 · C_f² + 13 · C_f (attention 4C_f² + 4C_f, FFN 8C_f² + 5C_f, 2 LayerNorms 4C_f)",
+   "nodes": [
+    "fuse"
+   ],
+   "expr": "12*C_f^2+13*C_f",
+   "prov": {
+    "label": "derived",
+    "formula": "12 · C_f² + 13 · C_f (attention 4C_f² + 4C_f, FFN 8C_f² + 5C_f, 2 LayerNorms 4C_f)"
+   }
+  },
+  {
+   "name": "Decoder: trajectory + timestep MLPs",
+   "value": 203776,
+   "how": "3T · C_f + C_f + C_f² + C_f (trajectory) + 2C_f² + 2C_f (timestep)",
+   "nodes": [
+    "dec"
+   ],
+   "expr": "3*T*C_f+3*C_f^2+4*C_f",
+   "prov": {
+    "label": "derived",
+    "formula": "3T · C_f + C_f + C_f² + C_f (trajectory) + 2C_f² + 2C_f (timestep)"
+   }
+  },
+  {
+   "name": "Decoder layers (all)",
+   "value": 2646066,
+   "how": "L_dec · (20 · C_f² + 24 · C_f + 1 + 3T · C_f + 3T) = 2 · 1,323,033",
+   "nodes": [
+    "dec"
+   ],
+   "expr": "L_dec*(20*C_f^2+24*C_f+1+3*T*C_f+3*T)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_dec · (20 · C_f² + 24 · C_f + 1 + 3T · C_f + 3T) = 2 · 1,323,033"
+   }
+  }
+ ],
+ "params_note": "Counts come from the §6.1 skeleton, instantiated on CPU and counted with `numel()`. Only the two backbones are stated in the paper; their counts are those of the standard torchvision ResNet-101 (without the classification head) and VGG16 convolution stack. All other rows depend on the page's assumed sizes (§2.1). The paper reports no parameter count.\n\nThe total is backbones 57,214,848 + all other rows 5,596,722. The two backbones hold 57,214,848 parameters, 91.09 % of the total; everything DiffVL adds on top of OrienterNet-style encoders (fusion and decoder) is 4,688,690 parameters, 7.46 % [Derived]. The decoder size depends mostly on C_f: with C_f = 128 the decoder layers would shrink to about a quarter.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Inputs and the noisy GPS prior",
+    "input": "`(2, 8, 3)` GT",
+    "ops": "rigid perturbation ±30 m, ±30°",
+    "output": "`(2, 8, 3)`",
+    "prov": "[Stated, §III-A, §IV-A]; T [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "ResNet-101 multi-scale image features",
+    "input": "`(2, 3, 320, 1024)`",
+    "ops": "4 stages, strides 4–32",
+    "output": "4 levels, finest `(2, 256, 80, 256)`",
+    "prov": "[Stated, §III-C, Eq. 2]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Depth probability distribution",
+    "input": "4 levels",
+    "ops": "lateral 1×1, upsample, concat, softmax over bins",
+    "output": "`(2, 64, 80, 256)` + `(2, 32, 80, 256)`",
+    "prov": "[Stated, Eq. 3]; sizes [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Polar–Cartesian view transformation",
+    "input": "`(2, 32, 80, 256)`",
+    "ops": "depth-weighted polar sum, intrinsics resampling",
+    "output": "`(2, 32, 64, 128)`",
+    "prov": "[Stated, Eq. 4]; grid [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Map retrieval and semantic rasterization",
+    "input": "OSM vectors",
+    "ops": "bbox, 3 channels, 0.5 m/px, 128 m",
+    "output": "`(2, 3, 256, 256)`",
+    "prov": "[Stated, §III-D, §IV-A]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "VGG16 map encoder",
+    "input": "`(2, 3, 256, 256)`",
+    "ops": "13 convs, 5 taps, 1×1, upsample, sum",
+    "output": "`(2, 32, 256, 256)`",
+    "prov": "[Stated, Eq. 5]; decoder [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "BEV–map matching and L_loc",
+    "input": "`(2, 32, 64, 128)`, `(2, 32, 256, 256)`",
+    "ops": "rotate × 64, correlate, log-softmax, smoothed NLL",
+    "output": "`(2, 64, 256, 256)`",
+    "prov": "[Stated, Eq. 12–13]; method [Assumed]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Diffusion guidance generator",
+    "input": "F_bev, F_map",
+    "ops": "strided convs, cross-attention, FFN",
+    "output": "`(2, 256, 32, 32)`",
+    "prov": "[Stated, Eq. 6]; sizes [Assumed]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Normalization, anchors, forward noising",
+    "input": "`(2, 8, 3)`",
+    "ops": "[−1, 1], 20 rigid anchors, Eq. 8 with t < 50",
+    "output": "`(2, 20, 8, 3)`",
+    "prov": "[Stated, Eq. 7–8]; anchors [Assumed]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Diffusion decoding head",
+    "input": "`(2, 20, 8, 3)`, F_cond",
+    "ops": "MLP, self/cross-attn, modulation, FFN, ×2",
+    "output": "`(2, 20)` + `(2, 20, 8, 3)`",
+    "prov": "[Stated, Eq. 9, Fig. 2]; sizes [Assumed]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Training objective",
+    "input": "scores, trajectories, L_loc",
+    "ops": "positive anchor, L1 + λ BCE, + α L_loc",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 10–11]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Inference and pose read-out",
+    "input": "image, map, GPS",
+    "ops": "2 DDIM steps, argmax, last point, de-normalize",
+    "output": "`(1, 3)`",
+    "prov": "[Stated, Fig. 2]; procedure [Assumed]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for a training batch B = 2 with the page configuration."
+ },
+ "impl": {
+  "intro": "No official code has been released: the paper says \"Code and models will be open-sourced\", the tracker lists no repository, and a search of GitHub for DiffVL finds only unrelated projects with the same name (2023 soft-body manipulation work). The skeleton below implements every stated component, fills every unstated size with the page configuration of §2, counts parameters and runs one training step (with 8 instead of 64 headings in the matching volume to keep CPU time small) and one inference on CPU with random inputs.",
+  "full_code": "\"\"\"DiffVL (Gao et al., 2025) in plain PyTorch, written from the paper only (no official code released).\nStated: single front-view image; ResNet-101 PV pyramid (4 levels); depth-distribution branch on concatenated,\nupsampled levels; polar -> Cartesian BEV like OrienterNet/LSS; OSM tile 128 m x 128 m at 0.5 m/px rasterized to\n3 channels (roads, buildings, natural); VGG16 map encoder; attention fusion F_cond; GPS trajectory normalized to\n[-1, 1] and noised with sqrt(a_bar) x0 + sqrt(1 - a_bar) eps; DiffusionDrive-style decoder over N_anchor noisy\ntrajectories predicting scores + denoised trajectories; L = L_diff + alpha L_loc with L_diff = sum y_k |p_k - tau|_1\n+ lambda BCE and L_loc = label-smoothed NLL of the BEV-map matching volume.\nEvery width, depth, count and schedule value below that the paper does not give is [Assumed] (see doc §2, §6.3).\n`python3 skeleton.py` counts parameters per module at the page configuration and runs one training step and one\ninference on CPU with a random batch (matching by FFT cross-correlation).\"\"\"\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\nimport torchvision\n\n# ---------------------------------------------------------------- page configuration\nH, W = 320, 1024            # image size [Assumed, illustrative]\nC_LVL = (256, 512, 1024, 2048)  # ResNet-101 stage outputs (strides 4, 8, 16, 32) [standard ResNet-101]\nC_LAT = 64                  # lateral width per level before concat [Assumed]\nD_B = 64                    # depth bins, 0.5 m each up to 32 m [Assumed]\nC = 32                      # BEV / map feature channels used for matching [Assumed]\nH_B, W_B = 64, 128          # BEV grid: 32 m ahead x 64 m wide at 0.5 m [Assumed]\nX = Y = 256                 # map raster: 128 m / 0.5 m [Derived]\nN_ROT = 64                  # rotation hypotheses in the matching volume [Assumed]\nC_F, N_H = 256, 8           # fusion / decoder width and heads [Assumed]\nH_C = W_C = 32              # F_cond grid (map stride 8) [Assumed]\nT = 8                       # GPS points per trajectory [Assumed]\nN_A = 20                    # anchors / noisy trajectories [Assumed, DiffusionDrive default]\nL_DEC = 2                   # decoder layers (\"N x\") [Assumed]\nK_SCHED, K_TRUNC, K_INF = 1000, 50, 2   # schedule length, truncation step, inference steps [Assumed, DiffusionDrive]\nALPHA, LAMBDA, SMOOTH = 1.0, 1.0, 0.1   # loss weights and label smoothing [Assumed]\nMPP, HALF = 0.5, 64.0       # metres per pixel [Stated]; half tile in metres [Derived]\n\n\n# ---------------------------------------------------------------- 3.2 ResNet-101 pyramid\nclass PVBackbone(nn.Module):\n    def __init__(self):\n        super().__init__()\n        r = torchvision.models.resnet101(weights=None)\n        self.stem = nn.Sequential(r.conv1, r.bn1, r.relu, r.maxpool)\n        self.layers = nn.ModuleList([r.layer1, r.layer2, r.layer3, r.layer4])\n\n    def forward(self, img):\n        B = img.shape[0]\n        assert img.shape == (B, 3, H, W)\n        x, feats = self.stem(img), []\n        for i, l in enumerate(self.layers):\n            x = l(x)\n            s = 4 * 2 ** i\n            assert x.shape == (B, C_LVL[i], H // s, W // s)\n            feats.append(x)\n        return feats\n\n\n# ---------------------------------------------------------------- 3.3 depth distribution (and fused PV feature)\nclass DepthHead(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.lat = nn.ModuleList([nn.Conv2d(c, C_LAT, 1) for c in C_LVL])\n        self.depth = nn.Sequential(nn.Conv2d(4 * C_LAT, 256, 3, padding=1), nn.ReLU(), nn.Conv2d(256, D_B, 1))\n        self.feat = nn.Conv2d(4 * C_LAT, C, 1)\n\n    def forward(self, feats):\n        B = feats[0].shape[0]\n        h, w = feats[0].shape[-2:]\n        cat = torch.cat([F.interpolate(l(f), size=(h, w), mode=\"bilinear\", align_corners=False)\n                         for l, f in zip(self.lat, feats)], 1)          # ⊕ UpSample(F_pv^i)\n        assert cat.shape == (B, 4 * C_LAT, H // 4, W // 4)\n        prob = self.depth(cat).softmax(1)                                 # D: distribution over D_B bins\n        f = self.feat(cat)\n        assert prob.shape == (B, D_B, H // 4, W // 4) and f.shape == (B, C, H // 4, W // 4)\n        return f, prob\n\n\n# ---------------------------------------------------------------- 3.4 polar -> Cartesian BEV (no weights)\ndef polar_to_bev(f, prob, K):\n    \"\"\"f (B, C, h, w) PV features, prob (B, D_B, h, w) depth distribution, K (B, 3, 3) intrinsics at the stride-4 scale.\n    Polar: per column u, F_polar[c, d, u] = sum_v prob[d, v, u] f[c, v, u]. Cartesian: BEV cell (z ahead, x lateral)\n    samples the polar grid at u = f_x x / z + c_x, d = z / 0.5 m.\"\"\"\n    B, _, h, w = f.shape\n    polar = torch.einsum(\"bdvu,bcvu->bcdu\", prob, f) / h                   # (B, C, D_B, w)\n    assert polar.shape == (B, C, D_B, w)\n    z = (torch.arange(H_B, dtype=f.dtype).flip(0) + 0.5) * MPP            # row 0 = farthest\n    x = (torch.arange(W_B, dtype=f.dtype) - W_B / 2 + 0.5) * MPP\n    zz, xx = torch.meshgrid(z, x, indexing=\"ij\")                           # (H_B, W_B)\n    u = K[:, 0, 0, None, None] * xx / zz + K[:, 0, 2, None, None]          # pixel column\n    gx = 2 * u / (w - 1) - 1\n    gy = (2 * (zz / MPP - 0.5) / (D_B - 1) - 1).expand_as(gx)\n    bev = F.grid_sample(polar, torch.stack([gx, gy], -1), align_corners=True)   # outside FOV -> 0\n    assert bev.shape == (B, C, H_B, W_B)\n    return bev\n\n\n# ---------------------------------------------------------------- 3.5 / 3.6 map raster + VGG16 encoder\nclass MapEncoder(nn.Module):\n    taps = (3, 8, 15, 22, 29)               # ReLU after conv1_2, conv2_2, conv3_3, conv4_3, conv5_3\n\n    def __init__(self):\n        super().__init__()\n        self.vgg = torchvision.models.vgg16(weights=None).features[:30]     # 13 conv layers\n        self.proj = nn.ModuleList([nn.Conv2d(c, C, 1) for c in (64, 128, 256, 512, 512)])\n\n    def forward(self, m):\n        B = m.shape[0]\n        assert m.shape == (B, 3, X, Y)\n        out, x, j = 0, m, 0\n        for i, layer in enumerate(self.vgg):\n            x = layer(x)\n            if i in self.taps:\n                out = out + F.interpolate(self.proj[j](x), size=(X, Y), mode=\"bilinear\", align_corners=False)\n                j += 1\n        assert out.shape == (B, C, X, Y)\n        return out\n\n\n# ---------------------------------------------------------------- 3.7 BEV-map matching volume + L_loc\ndef bev_template(bev):\n    \"\"\"Place the BEV (camera at bottom centre) in a square canvas with the camera at its centre.\"\"\"\n    B = bev.shape[0]\n    canvas = bev.new_zeros(B, C, 2 * H_B, W_B)\n    canvas[:, :, :H_B] = bev\n    return canvas                                                          # (B, C, 128, 128)\n\n\ndef xcorr(fm, rot):\n    \"\"\"FFT cross-correlation, equal to F.conv2d(fm[None], rot, padding=P)[0, :, :X, :Y] with P = half template size.\n    fm (C, X, Y), rot (n, C, S, S) -> (n, X, Y).\"\"\"\n    S = rot.shape[-1]\n    P, n = S // 2, (X + S, Y + S)\n    Fm = torch.fft.rfft2(fm, s=n)\n    Ft = torch.fft.rfft2(rot, s=n)\n    corr = torch.fft.irfft2((Fm[None] * Ft.conj()).sum(1), s=n)\n    return corr.roll((P, P), (-2, -1))[:, :X, :Y]\n\n\ndef match(bev, fmap, n_rot):\n    \"\"\"S(x, y, θ) = <rotate(F_bev, θ), F_map shifted to (x, y)>; returns log-probabilities (B, n_rot, X, Y).\"\"\"\n    B = bev.shape[0]\n    tpl = bev_template(bev)\n    ang = torch.arange(n_rot, dtype=bev.dtype) * 2 * math.pi / n_rot\n    cos, sin = ang.cos(), ang.sin()\n    aff = torch.stack([torch.stack([cos, -sin, torch.zeros_like(cos)], -1), torch.stack([sin, cos, torch.zeros_like(cos)], -1)], 1)\n    out = []\n    for b in range(B):\n        g = F.affine_grid(aff, (n_rot, C) + tpl.shape[-2:], align_corners=False)\n        rot = F.grid_sample(tpl[b:b + 1].expand(n_rot, -1, -1, -1), g, align_corners=False)   # (n_rot, C, 128, 128)\n        out.append(xcorr(fmap[b], rot)[None])                                                   # (1, n_rot, X, Y)\n    S = torch.cat(out, 0)\n    logp = S.flatten(1).log_softmax(-1).view_as(S)\n    assert logp.shape == (B, n_rot, X, Y)\n    return logp\n\n\ndef loc_loss(logp, gt_idx):\n    \"\"\"Label-smoothed NLL of the ground-truth cell: gt_idx (B,) flat index into (n_rot, X, Y).\"\"\"\n    flat = logp.flatten(1)\n    nll = -flat.gather(1, gt_idx[:, None]).squeeze(1)\n    return ((1 - SMOOTH) * nll - SMOOTH * flat.mean(1)).mean()\n\n\n# ---------------------------------------------------------------- 3.8 diffusion guidance generator Γ\nclass Guidance(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.phi_bev = nn.Conv2d(C, C_F, 4, stride=4)        # (B, C, 64, 128) -> (B, C_F, 16, 32)\n        self.psi_map = nn.Conv2d(C, C_F, 8, stride=8)        # (B, C, 256, 256) -> (B, C_F, 32, 32)\n        self.pos_bev = nn.Parameter(torch.zeros(1, (H_B // 4) * (W_B // 4), C_F))\n        self.pos_map = nn.Parameter(torch.zeros(1, H_C * W_C, C_F))\n        self.attn = nn.MultiheadAttention(C_F, N_H, batch_first=True)\n        self.ffn = nn.Sequential(nn.Linear(C_F, 4 * C_F), nn.GELU(), nn.Linear(4 * C_F, C_F))\n        self.n1, self.n2 = nn.LayerNorm(C_F), nn.LayerNorm(C_F)\n\n    def forward(self, bev, fmap):\n        B = bev.shape[0]\n        kv = self.phi_bev(bev).flatten(2).transpose(1, 2) + self.pos_bev     # (B, 512, C_F)\n        q = self.psi_map(fmap).flatten(2).transpose(1, 2) + self.pos_map    # (B, 1024, C_F)\n        x = self.n1(q + self.attn(q, kv, kv, need_weights=False)[0])        # map tokens read the BEV\n        x = self.n2(x + self.ffn(x))\n        assert x.shape == (B, H_C * W_C, C_F)\n        return x.transpose(1, 2).reshape(B, C_F, H_C, W_C)                  # F_cond\n\n\n# ---------------------------------------------------------------- 3.9 normalization, anchors, forward noising\nbetas = torch.linspace(1e-4, 0.02, K_SCHED)\nabar = torch.cumprod(1 - betas, 0)\n\n\ndef normalize(traj, centre):\n    \"\"\"traj (B, T, 3) metres/radians in ENU; centre (B, 2) tile centre. -> [-1, 1] (normodo).\"\"\"\n    xy = (traj[..., :2] - centre[:, None]) / HALF\n    return torch.cat([xy, traj[..., 2:] / math.pi], -1).clamp(-1, 1)\n\n\ndef make_anchors(p_norm, offsets):\n    \"\"\"p_norm (B, T, 3) normalized noisy GPS trajectory; offsets (N_A, 3) rigid hypotheses (dx, dy, dθ) in normalized units.\n    Anchor k = GPS trajectory rotated by dθ_k about its last point and shifted by (dx_k, dy_k) [Assumed].\"\"\"\n    B = p_norm.shape[0]\n    last = p_norm[:, -1:, :2]\n    th = offsets[:, 2] * math.pi\n    R = torch.stack([torch.stack([th.cos(), -th.sin()], -1), torch.stack([th.sin(), th.cos()], -1)], 1)   # (N_A, 2, 2)\n    xy = torch.einsum(\"kij,btj->bktj\", R, p_norm[..., :2] - last) + last[:, None] + offsets[None, :, None, :2]\n    a = torch.cat([xy, (p_norm[:, None, :, 2:] + offsets[None, :, None, 2:])], -1)\n    assert a.shape == (B, N_A, T, 3)\n    return a\n\n\ndef q_sample(x0, k):\n    \"\"\"Eq. 8: sqrt(abar_k) x0 + sqrt(1 - abar_k) eps, per sample step k (B,).\"\"\"\n    a = abar[k].view(-1, 1, 1, 1)\n    return a.sqrt() * x0 + (1 - a).sqrt() * torch.randn_like(x0)\n\n\ndef sinusoid(k, dim=C_F):\n    half = dim // 2\n    f = torch.exp(-math.log(10000) * torch.arange(half) / half)\n    a = k.float()[:, None] * f[None]\n    return torch.cat([a.sin(), a.cos()], -1)\n\n\n# ---------------------------------------------------------------- 3.10 diffusion decoding head\nclass DecoderLayer(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.self_attn = nn.MultiheadAttention(C_F, N_H, batch_first=True)\n        self.cross = nn.MultiheadAttention(C_F, N_H, batch_first=True)\n        self.mod = nn.Linear(C_F, 2 * C_F)                   # timestep modulation: scale, shift\n        self.ffn = nn.Sequential(nn.Linear(C_F, 4 * C_F), nn.GELU(), nn.Linear(4 * C_F, C_F))\n        self.n1, self.n2, self.n3 = nn.LayerNorm(C_F), nn.LayerNorm(C_F), nn.LayerNorm(C_F)\n        self.score = nn.Sequential(nn.Linear(C_F, C_F), nn.ReLU(), nn.Linear(C_F, 1))\n        self.traj = nn.Sequential(nn.Linear(C_F, C_F), nn.ReLU(), nn.Linear(C_F, T * 3))\n\n    def forward(self, q, cond, temb):\n        B = q.shape[0]\n        q = self.n1(q + self.self_attn(q, q, q, need_weights=False)[0])          # anchors compare hypotheses\n        q = self.n2(q + self.cross(q, cond, cond, need_weights=False)[0])        # read F_cond\n        scale, shift = self.mod(temb)[:, None].chunk(2, -1)\n        q = q * (1 + scale) + shift\n        q = self.n3(q + self.ffn(q))\n        s, p = self.score(q).squeeze(-1), self.traj(q).view(B, N_A, T, 3).tanh()\n        assert q.shape == (B, N_A, C_F) and s.shape == (B, N_A) and p.shape == (B, N_A, T, 3)\n        return q, s, p\n\n\nclass DiffusionHead(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.embed = nn.Sequential(nn.Linear(T * 3, C_F), nn.ReLU(), nn.Linear(C_F, C_F))\n        self.temb = nn.Sequential(nn.Linear(C_F, C_F), nn.SiLU(), nn.Linear(C_F, C_F))\n        self.layers = nn.ModuleList([DecoderLayer() for _ in range(L_DEC)])\n\n    def forward(self, p_noisy, cond, k):\n        B = p_noisy.shape[0]\n        assert p_noisy.shape == (B, N_A, T, 3) and cond.shape == (B, C_F, H_C, W_C)\n        q = self.embed(p_noisy.flatten(2))\n        cond = cond.flatten(2).transpose(1, 2)\n        temb = self.temb(sinusoid(k))\n        outs = []\n        for layer in self.layers:\n            q, s, p = layer(q, cond, temb)\n            outs.append((s, p))\n        return outs                                       # one (scores, trajectories) per layer (cascade)\n\n\ndef diff_loss(outs, anchors, tau):\n    \"\"\"Eq. 11 on every layer: L1 to tau for the positive anchor + λ BCE on all scores.\"\"\"\n    B = tau.shape[0]\n    pos = (anchors - tau[:, None]).flatten(2).norm(dim=-1).argmin(1)              # y_k = 1 for the closest anchor\n    y = F.one_hot(pos, N_A).float()\n    loss = 0\n    for s, p in outs:\n        l1 = (p[torch.arange(B), pos] - tau).abs().sum((1, 2)).mean()\n        loss = loss + l1 + LAMBDA * F.binary_cross_entropy_with_logits(s, y)\n    return loss\n\n\n# ---------------------------------------------------------------- full model\nclass DiffVL(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.backbone, self.depth, self.map_enc = PVBackbone(), DepthHead(), MapEncoder()\n        self.guide, self.head = Guidance(), DiffusionHead()\n\n    def encode(self, img, K, map_rgb):\n        f, prob = self.depth(self.backbone(img))\n        bev = polar_to_bev(f, prob, K)\n        fmap = self.map_enc(map_rgb)\n        return bev, fmap, self.guide(bev, fmap)\n\n    def training_step(self, img, K, map_rgb, gps, gt_traj, centre, offsets, gt_idx, n_rot=N_ROT):\n        B = img.shape[0]\n        bev, fmap, cond = self.encode(img, K, map_rgb)\n        logp = match(bev, fmap, n_rot)                                          # 3.7\n        tau = normalize(gt_traj, centre)\n        anchors = make_anchors(normalize(gps, centre), offsets)                 # 3.9\n        k = torch.randint(0, K_TRUNC, (B,))\n        outs = self.head(q_sample(anchors, k), cond, k)                         # 3.10\n        return diff_loss(outs, anchors, tau) + ALPHA * loc_loss(logp, gt_idx)   # Eq. 10\n\n    @torch.no_grad()\n    def infer(self, img, K, map_rgb, gps, centre, offsets):\n        B = img.shape[0]\n        _, _, cond = self.encode(img, K, map_rgb)\n        anchors = make_anchors(normalize(gps, centre), offsets)\n        ks = torch.linspace(K_TRUNC - 1, 0, K_INF).long()\n        x = q_sample(anchors, ks[:1].expand(B))                                  # start from truncated noise\n        for i, k in enumerate(ks):\n            s, x0 = self.head(x, cond, k.expand(B))[-1]\n            if i + 1 < len(ks):                                                  # DDIM (η = 0) step to the next k\n                a, an = abar[k], abar[ks[i + 1]]\n                eps = (x - a.sqrt() * x0) / (1 - a).sqrt()\n                x = an.sqrt() * x0 + (1 - an).sqrt() * eps\n        best = s.argmax(1)\n        traj = x0[torch.arange(B), best]                                         # (B, T, 3) normalized\n        pose = traj[:, -1].clone()                                               # image is taken at the last point\n        pose[:, :2] = pose[:, :2] * HALF + centre\n        pose[:, 2] = pose[:, 2] * math.pi\n        assert pose.shape == (B, 3)\n        return pose, traj, s\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    m = DiffVL()\n    g, h = m.guide, m.head\n    rows = [\n        (\"ResNet-101 trunk\", count(m.backbone)),\n        (\"Depth branch: laterals\", count(m.depth.lat)),\n        (\"Depth branch: depth head\", count(m.depth.depth)),\n        (\"Depth branch: feature head\", count(m.depth.feat)),\n        (\"VGG16 conv stack\", count(m.map_enc.vgg)),\n        (\"Map projections\", count(m.map_enc.proj)),\n        (\"Fusion: φ_bev + ψ_map\", count(g.phi_bev) + count(g.psi_map)),\n        (\"Fusion: position embeddings\", g.pos_bev.numel() + g.pos_map.numel()),\n        (\"Fusion: cross-attention block Γ\", count(g.attn) + count(g.ffn) + count(g.n1) + count(g.n2)),\n        (\"Decoder: trajectory + timestep MLPs\", count(h.embed) + count(h.temb)),\n        (\"Decoder layer (one)\", count(h.layers[0])),\n        (\"Decoder layers (all)\", count(h.layers)),\n    ]\n    for n, v in rows:\n        print(f\"{n:40s}{v:>12,}\")\n    print(f\"{'Total':40s}{count(m):>12,}\")\n    # smoke test (B = 2): full spatial sizes, fewer rotations for CPU time\n    B = 2\n    img = torch.randn(B, 3, H, W)\n    K = torch.tensor([[W / 4 / 2, 0, W / 4 / 2], [0, W / 4 / 2, H / 4 / 2], [0, 0, 1.]]).expand(B, 3, 3)\n    map_rgb = torch.rand(B, 3, X, Y)\n    centre = torch.zeros(B, 2)\n    gt = torch.cumsum(torch.tensor([1.0, 0.0, 0.0]).expand(B, T, 3), 1) - torch.tensor([T / 2, 0, 0])\n    gt[..., 2] = 0.1\n    gps = gt + torch.tensor([12.0, -7.0, 0.2])                 # one rigid GPS offset (training perturbation)\n    off = torch.cat([torch.rand(N_A, 2) * 2 - 1, (torch.rand(N_A, 1) * 2 - 1) / 6], 1) * torch.tensor([30 / HALF, 30 / HALF, 1.0])\n    gt_idx = torch.randint(0, N_ROT * X * Y, (B,))\n    loss = m.training_step(img, K, map_rgb, gps, gt, centre, off, gt_idx)\n    loss.backward()\n    assert torch.isfinite(loss)\n    assert m.backbone.stem[0].weight.grad is not None and m.map_enc.vgg[0].weight.grad is not None\n    print(\"train loss\", round(loss.item(), 4))\n    m.eval()\n    pose, traj, s = m.infer(img, K, map_rgb, gps, centre, off)\n    print(\"pose\", tuple(pose.shape), \"traj\", tuple(traj.shape), \"scores\", tuple(s.shape))\n    print(\"abar at truncation step\", round(abar[K_TRUNC - 1].item(), 4))\n    print(\"all asserts passed\")",
+  "notes": [
+   "Initialization: Not specified (including whether ResNet-101 and VGG16 start from ImageNet weights); the page uses PyTorch defaults and zero-initialized position embeddings.",
+   "Normalization: BatchNorm inside ResNet-101 (torchvision); LayerNorm (post-norm) in the fusion block and decoder layers; depth probabilities by softmax over bins; trajectories normalized to [−1, 1] (Eq. 7) and bounded by tanh at the output.",
+   "Positional encoding: learned 2-D position embeddings for the 512 BEV and 1024 map tokens (page); sinusoidal embedding of the diffusion step followed by an MLP and scale-shift modulation; anchor queries carry no positional code beyond their trajectory content.",
+   "Optimizer: AdamW, learning rate 10⁻⁴, weight decay 10⁻², single RTX 2080 [Stated]; batch size, epochs and learning-rate schedule Not specified."
+  ],
+  "ambiguities": [
+   {
+    "title": "Anchor construction",
+    "md": "Anchor construction. Eq. 9 takes \"N_anchor noisy trajectories\" and the positive is \"the noisy trajectory around the closest anchor\", but how anchors are made from one GPS track is not stated. Page: rigid shifts and turns of the normalized GPS track over the perturbation range. Alternatives: DiffusionDrive-style K-means anchors of GPS-to-ground-truth residuals added to the GPS track; N copies of the GPS track with independent Gaussian noise. Test: recall versus number of anchors, and the share of samples whose closest anchor is within 1 m."
+   },
+   {
+    "title": "Diffusion schedule, truncation and steps",
+    "md": "Diffusion schedule, truncation and steps. Eq. 8 is the standard forward step; schedule, number of steps, training noise range and sampler are Not specified. Page: linear β 10⁻⁴ … 0.02 over 1000 steps, t < 50, two DDIM steps (DiffusionDrive). Test: recall at 1, 2, 5 and 10 steps."
+   },
+   {
+    "title": "Trajectory dimension",
+    "md": "Trajectory dimension. §III-A defines GPS points as (x, y) (T × 2), Eq. 7 writes P_gps ∈ ℝ^(T × 3), and the output pose has θ. Page: T × 3 with the heading as third coordinate (from the perturbed ground-truth heading). Alternative: (x, y) only, with θ predicted separately or from the trajectory tangent."
+   },
+   {
+    "title": "Overloaded t",
+    "md": "Overloaded t. t is the GPS time index in §III-A and the diffusion step in Eq. 8; Eq. 1 indexes the set by i but its elements by t. The page uses T for the horizon and t only for the diffusion step in 3.9–3.12."
+   },
+   {
+    "title": "Pose read-out",
+    "md": "Pose read-out. Fig. 2 has \"Scores → Estimate Pose\", but how the 3-DoF pose is extracted is not described. Page: last point of the highest-scoring trajectory (image time). Alternatives: score-weighted average of the top anchors; the point aligned with the image timestamp if the image is not the last frame."
+   },
+   {
+    "title": "Use of the matching volume at inference",
+    "md": "Use of the matching volume at inference. L_loc is described as a training regularizer; whether S is also used at test time (e.g. to refine or rescore) is not stated. Page: not used. Test: compare recall with argmax of S alone (the Table III \"w/o\" model) and with S-based rescoring of the anchors."
+   },
+   {
+    "title": "Depth output resolution",
+    "md": "Depth output resolution. Eq. 3 states **D** ∈ ℝ^(H × W × D) (full image size), but the features it weights are at most stride 4. Page: stride-4 resolution. Alternative: upsample the features to full size (16 times more memory)."
+   },
+   {
+    "title": "F_map resolution",
+    "md": "F_map resolution. §III-D calls F_map \"compressed\", while matching at 0.5 m needs full resolution and Eq. 6 applies a further compression ψ_map. Page: full-resolution F_map for matching, compressed by ψ_map for fusion."
+   },
+   {
+    "title": "Fusion operator Γ",
+    "md": "Fusion operator Γ. Only \"cross-modal fusion through attention\" is stated; which modality queries which, the number of layers and the token grid are Not specified."
+   },
+   {
+    "title": "Noisy GPS synthesis",
+    "md": "Noisy GPS synthesis. \"Random perturbations to the ground truth pose for each training sample\": one rigid offset per sample (page) or independent noise per trajectory point; also whether the same perturbation protocol is used at test time (the figures suggest synthetic noisy tracks at test time too, Fig. 3)."
+   },
+   {
+    "title": "Table III units and metric",
+    "md": "Table III units and metric. Table III reports fractions (0.1554) labelled \"position recall accuracy\" at 1, 2, 5, 10 m, while the KITTI main table (Table I) reports lateral and longitudinal recall at 1, 3, 5 m in percent. Table III's \"Ours\" row therefore cannot be compared directly with Table I; the text also calls it \"Table 3\". The page quotes both as printed."
+   },
+   {
+    "title": "Precision claim",
+    "md": "Precision claim. The abstract says \"sub-meter accuracy\", §III-B says \"meter-level accuracy\"; the tables give recall at thresholds, not mean errors, so neither claim can be checked from the numbers."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 skeleton.py` runs one training step (finite loss, gradients reach ResNet-101 and VGG16) and one inference (pose `(2, 3)`), all asserts passing.",
+   "Parameter counts match §4.4: ResNet-101 trunk 42,500,160, VGG16 convs 14,714,688, decoder layer 1,323,033, total 62,811,570 at the page configuration.",
+   "FFT correlation equals `F.conv2d` with padding = template/2 on a small example (maximum difference below 1e-4).",
+   "Rotation convention: rotating a BEV template by the ground-truth heading and correlating with a synthetic map that contains the same pattern peaks at the ground-truth cell and bin.",
+   "Anchors: for the training perturbation range, the closest anchor is within the decoder's correction range for most samples (§6.3 item 1).",
+   "Main result (with a trained model): KITTI lateral recall within 1 m ≈ 65.95 %, orientation recall within 3° ≈ 66.07 % (Table I); nuScenes position recall within 10 m ≈ 79.20 % (Table II).",
+   "Ablation: removing the diffusion head and L_diff lowers KITTI position recall within 1 m from about 0.155 to about 0.098 (Table III)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

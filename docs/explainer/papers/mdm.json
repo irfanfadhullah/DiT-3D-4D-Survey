@@ -1,0 +1,2478 @@
+{
+ "schema_version": 1,
+ "id": "mdm",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-30",
+  "notes": [
+   "Built from the paper (arXiv 2209.14916 v2, 3 Oct 2022, 12 pages, read in full; v2 has no appendix; the ICLR 2023 camera-ready on OpenReview returned a 403 verification page to automated access and was not read, no workaround attempted) and the official code; doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + code/*.py + skeleton_doc.py by rebuild.sh. Completion added: symbol kinds/expressions (d_h = D/n_h, S = N + 1), one config, main graph (9 nodes), stage shapes/steps/attention/track/links, parameter expressions, figure anchors, Mermaid node types.",
+   "Code: GuyTevet/motion-diffusion-model pinned at ef8edce (repository state of 2025-09-30; the paper-era model is the default trans_enc / CLIP / 1000-step configuration, while the 50-step model (2024-04), CLIP caching (2024-04), DistilBERT and DiP (2025-02), EMA and --mask_frames are later releases and are labelled as such). Code facts are tagged Assumed with file:line. No repository code was imported, installed or run; nothing was downloaded besides the repository and the arXiv PDF.",
+   "Parameter check: the 17,880,327 trained parameters (HumanML3D, 263 channels) come from a clean-room skeleton (work/mdm/skeleton.py) and equal the arithmetic of the formulas; the paper states no parameter count, so there is no reported_params. The frozen CLIP ViT-B/32 text tower (63,428,096) is listed separately with in_total = false and is arithmetic from OpenAI's public configuration, not from the paper or the repository.",
+   "Paper vs code (see doc 6.3): (1) foot-contact mask: paper Eq. 4 uses binary ground-truth contact labels, the code derives a binary mask from ground-truth ankle/foot displacement <= 0.01 and applies the loss only on the rotation-based action datasets; (2) the paper describes 10% condition dropping for every variant (§3, §4.2), while the README trains the action models with --cond_mask_prob 0 (no guidance). Paper silent, code fills in: loss weights (code default 0, README action commands 1/1/1); padding not masked in attention by default (later flagged as a bug, --mask_frames). Checked and consistent (not disagreements): MLP for t and a single Linear for the text, and positional encoding on the z_tk slot, both drawn in paper Fig. 2; class default latent_dim 256 and 600K default steps are repository defaults, the released checkpoints are width 512 at 475K/400K/350K steps.",
+   "Inputs: B (1) and N (120, the number of frames of a 6 s clip at 20 fps; range 40-196, the HumanML3D loader limit). J_f, D, L, n_h, D_ff, d_c, T_d, s, p_null are constants of the default text-to-motion configuration.",
+   "Tags: task 'text-to-motion' and 'action-to-motion', modality 'text → motion' and 'action class → motion', representation 'skeleton pose sequence' are new (nothing in the catalog vocabulary describes motion); 'diffusion', 'transformer' and 'CLIP features' are reused; 'classifier-free guidance' is not in the vocabulary and was not added to keep the new tags minimal."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2209.14916v2"
+ },
+ "meta": {
+  "title": "MDM — Human Motion Diffusion Model",
+  "short_name": "MDM",
+  "byline": "Tevet et al., ICLR 2023 · Paper: https://arxiv.org/abs/2209.14916 · Code: https://github.com/GuyTevet/motion-diffusion-model",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2209.14916",
+   "pdf": "https://arxiv.org/pdf/2209.14916v2",
+   "code": "https://github.com/GuyTevet/motion-diffusion-model/tree/ef8edce6a53c6ab19e53b4d4dcf15bc0bc60a778"
+  },
+  "authors": [
+   "Tevet et al."
+  ],
+  "summary": "Making a computer animate a believable human motion from a short sentence such as \"a person kicks with their left leg\" is hard, because a motion is a long sequence of body poses, many different motions fit the same words, many different sentences describe the same motion, and good motion-capture data is scarce and costly to label. Earlier text-to-motion systems (JL2P, Text2Gesture, TEMOS, T2M and MotionCLIP) squeezed text and motion into one shared code with an auto-encoder or a variational auto-encoder, which assumes either a single motion per sentence or a bell-shaped spread of motions. MDM, the Motion Diffusion Model, starts instead from random noise and removes it step by step with a small transformer that sees every frame of the motion at once and is told the sentence by a frozen CLIP text encoder. Its key twist is that, at every step, the network predicts the final clean motion rather than the noise, which allows ordinary motion losses on joint positions, velocities and foot contact to be used. On the HumanML3D benchmark MDM reaches an FID of 0.544 against 1.067 for the previous best T2M, and in a user study on the KIT dataset people preferred its motions to real recorded motions in 42.3% of the comparisons, after only about three days of training on one mid-range GPU.",
+  "overview": [
+   {
+    "md": "The task is generating human motion: a sequence of poses of a skeleton, one pose per time step, that is natural (obeys human ability and the rules of physics), follows a condition if one is given, and is varied when the same condition is asked for twice. The paper studies three conditions: a text prompt (text-to-motion), an action class such as \"walk\" or \"jump\" (action-to-motion), and nothing at all (unconstrained generation) [Stated, §1, §3]. Motion generation matters for games, film animation and robotics, and it is hard for several reasons the paper lists: the vast span of possible motions, the cost of acquiring high-quality data, and, for text, the labelling problem. The label \"kick\" can mean a soccer kick or a karate kick, and a single kick can be described in many ways, from how it is performed to the emotion it conveys, so the text-to-motion mapping is many-to-many [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches, as the paper describes them: JL2P (Ahuja and Morency, 2019) learns a shared text-and-pose space with an auto-encoder on the KIT dataset, \"limiting one-to-one mapping from text to motion\" [Stated, §2.1]. TEMOS (Petrovich et al., 2022) and T2M (Guo et al., 2022a) use a VAE that maps a prompt to a normal distribution in latent space, so the learned distribution is limited to what a normal latent can express [Stated, §1, §2.1]. MotionCLIP (Tevet et al., 2022) uses the shared text-image space of CLIP to go beyond the limits of the motion data and to edit in latent space, but it is again an auto-encoder design [Stated, §2.1]. Text2Gesture (Bhattacharya et al., 2021) is a transformer baseline in the tables. For action classes, Action2Motion (Guo et al., 2020) and ACTOR (Petrovich et al., 2021, a transformer VAE) are dedicated designs, and for unconstrained synthesis MoDi (Raab et al., 2022) is a dedicated architecture [Stated, §2.1, §4.2, §5.2]. In most cases, the paper observes, authors suggest a separate approach for each conditioning domain [Stated, §2.1]. On HumanML3D the best earlier numbers are those of T2M: FID 1.067, R-Precision (top 3) 0.740 and MultiModality 2.090 [Stated, Table 1]."
+   },
+   {
+    "md": "Diffusion models (Sohl-Dickstein et al., 2015; Ho et al., 2020) had by then shown breakthroughs in image quality and semantics when trained for conditional generation (DALL-E 2 by Ramesh et al., Imagen by Saharia et al., 2022b) and had been applied to video and 3D point clouds. They fit the many-to-many nature of motion because they make no assumption about the target distribution, but \"they are notoriously resource demanding and challenging to control\" [Stated, §1]. The usual image backbone is a U-Net, and the paper argues that a U-Net does not suit data that is temporal and \"non-spatial\", a collection of joints over time [Stated, §1]. Concurrent work, MotionDiffuse (Zhang et al., 2022) and FLAME (Kim et al., 2022), also applied diffusion to motion; the paper says its own work \"requires significantly fewer GPU resources and makes design choices that enable geometric losses, which improve results\" [Stated, §2.2]. Geometric losses (on positions, velocities, foot contact) were standard in the motion-generation literature, but they are not trivial to use in a diffusion model that predicts noise [Stated, §1]."
+   },
+   {
+    "md": "The gap: a single, lightweight, generic diffusion framework for human motion that handles many forms of conditioning (and none), keeps the many-to-many strength of diffusion, can still use the geometric losses of motion research, and can edit motion, all trainable on one ordinary GPU."
+   },
+   {
+    "md": "Core insight: adapt diffusion to motion by (a) using a small transformer encoder over the frames instead of a U-Net and (b) making that network predict the clean motion itself rather than the noise, so that the network's output is a motion on which geometric losses can be computed and which can be overwritten with known motion for editing.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A diffusion model for motion with a many-to-many output distribution, with text, action and no condition handled by the same architecture. It addresses the one-to-one (auto-encoder) and normal-latent (VAE) limits of earlier methods. Evidence: FID 0.544 against 1.067 for T2M on HumanML3D and 0.497 against 2.770 on KIT; 42.3% preference over real motion on KIT [Stated, Tables 1 and 2, Fig. 4(a)]."
+   },
+   {
+    "md": "2. A lightweight transformer-encoder denoiser (an encoder-only transformer with one token per frame plus one token for the diffusion step and condition) in place of a U-Net. It addresses the resource cost of diffusion and the mismatch of U-Nets with temporal, non-spatial data. Evidence: about three days of training on one RTX 2080 Ti; the diffusion framework is \"relatively agnostic\" to the backbone, and the encoder gave FID 0.544 against 4.569 for a GRU backbone [Stated, §1, §4, Table 1]."
+   },
+   {
+    "md": "3. Predicting the clean sample instead of the noise, which makes geometric losses (joint positions, foot contact, velocities) usable inside diffusion training. It addresses the difficulty of applying geometric losses with a noise-predicting network. Evidence: on action-to-motion the paper trains with and without the foot-contact loss and reports that the loss matters for visual quality (shakiness and unnatural gestures without it) although the printed metrics are slightly better without it; no ablation isolates the position or velocity losses [Stated, §4.2, Tables 3 and 4]."
+   },
+   {
+    "md": "4. Classifier-free training, so one model gives conditional and unconditional samples and a guidance scale trades fidelity against diversity. It addresses the weak control of diffusion models. Evidence: a guidance sweep with a sweet spot near a scale of 2.5 [Stated, §3, Fig. 4(b)]."
+   },
+   {
+    "md": "5. Editing without any extra training, by adapting diffusion inpainting: in-betweening in time (given beginning and end, generate the middle) and body-part editing in space (keep some joints, regenerate the rest), with or without a text condition. It addresses the dedicated-approach-per-task problem. Evidence: qualitative only (Fig. 3); the paper reports no numbers for editing [Stated, §3, §5.1]."
+   },
+   {
+    "md": "Step 0, what a motion is. A human motion is a sequence of frames. In each frame the body is a skeleton of joints (22 for the HumanML3D skeleton), and a frame is stored as one vector of numbers describing that pose. HumanML3D stores each frame as a 263-number \"redundant\" vector that holds root motion, joint positions, joint rotations, joint velocities and foot-contact flags, all at once, at 20 frames per second [Stated, §4.1 for the contents; channel layout and frame rate Assumed from the code, see 3.1]. So a clip of N frames is an N by 263 table, and the model has to produce such tables.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, add noise. Diffusion needs a way to turn a clean motion into noise. MDM adds a little Gaussian noise to the clean motion, then a little more, for T = 1000 steps with a cosine schedule, until nothing is left but noise [Stated, §4]. At any step t the noisy motion is a blend of the clean motion and fresh noise, and the schedule decides the blend."
+   },
+   {
+    "md": "Step 2, describe the question to the network. The network receives the noisy motion, the step number t (so it knows how noisy the input is) and the condition c. For text, c is the embedding of the sentence from a frozen CLIP text encoder; for actions it is a learned vector per class; for unconstrained generation there is no c [Stated, §3, §4.2, §5.2]. The step number and the condition are each turned into a vector by small feed-forward layers and added together into one extra \"token\"."
+   },
+   {
+    "md": "Step 3, read the whole motion at once. The noisy frames, each linearly projected, plus the extra token form a sequence that a transformer encoder processes: every token can attend to every other token, so each frame is denoised knowing the whole clip, which is what makes a stride, a kick or a turn coherent over time [Stated, §3]. The output slot of the extra token is dropped; the remaining outputs are projected back to pose vectors."
+   },
+   {
+    "md": "Step 4, predict the clean motion. This is the key departure from the usual image recipe (Ho et al.), where the network predicts the noise that was added. MDM's network outputs its best guess of the clean motion itself, an approach the paper takes over from DALL-E 2 (Ramesh et al.) [Stated, §3]. A guess of the clean motion can be compared with the true motion by ordinary losses, and it can be inspected as a motion."
+   },
+   {
+    "md": "Step 5, train. The basic loss compares the predicted clean motion with the true one by mean squared error. Optionally three geometric losses are added: one on where the joints are (positions), one on how fast the joints move from frame to frame (velocities, which suppresses jitter), and one that forbids the feet from sliding while they touch the ground (foot contact). For the condition, 10% of the training examples have their condition removed, so one network learns both the conditional and the unconditional distribution [Stated, §3]."
+   },
+   {
+    "md": "Step 6, generate. Start from pure noise of the desired length. At every step ask the network for the clean motion (twice with guidance: once with the text and once without), mix the two answers with a guidance scale s so that s above 1 pushes the result further towards the text, and then add noise back to get the slightly less noisy motion for the next step. After 1000 steps the noise has become a motion [Stated, §3]. The analogy: a sculptor who, from a block of random material, repeatedly imagines the finished statue and chips the block one step closer to that imagined statue."
+   },
+   {
+    "md": "Step 7, edit. Because the network's output is a whole clean motion, an edit is simple: wherever some part of the motion is known (the first and last quarter of the clip, or the legs), replace the network's guess in that part with the known motion at every step. The generation then fills in the rest so that it fits [Stated, §3, §5.1]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n|---|---|---|---|---|\n| HumanML3D text-to-motion | FID (lower is better) | T2M 1.067 | MDM 0.544 | Table 1 |\n| HumanML3D text-to-motion | Diversity (closer to real 9.503 is better) | T2M 9.188 | MDM 9.559 | Table 1 |\n| HumanML3D text-to-motion | MultiModality (higher is better) | T2M 2.090 | MDM 2.799 | Table 1 |\n| HumanML3D text-to-motion | R-Precision top 3 (higher is better) | T2M 0.740 | MDM 0.611 (worse) | Table 1 |\n| HumanML3D text-to-motion | Multimodal Dist (lower is better) | T2M 3.340 | MDM 5.566 (worse) | Table 1 |\n| KIT text-to-motion | FID | T2M 2.770 | MDM 0.497 | Table 2 |\n| KIT text-to-motion | R-Precision top 3 | T2M 0.693 | MDM 0.396 (worse) | Table 2 |\n| KIT user study | preference rate for MDM vs JL2P / TEMOS / T2M / real motion | 50% would mean no preference | 90.4% / 59.4% / 54.8% / 42.3% | Fig. 4(a) |\n| Backbone ablation (HumanML3D) | FID, encoder vs alternatives | decoder 0.767, decoder + input token 0.567, GRU 4.569 | transformer encoder 0.544 | Table 1 |\n| HumanAct12 action-to-motion | FID / accuracy | INR 0.088 / 0.973 (ACTOR 0.120 / 0.955) | MDM 0.100 / 0.990 | Table 3 |\n| HumanAct12 foot-contact ablation | FID (accuracy 0.990 in both) | MDM with foot-contact loss 0.100 | MDM without it 0.080 | Table 3 |\n| UESTC action-to-motion | FID on the test split / accuracy | INR 15.00 / 0.941 (ACTOR 23.43 / 0.911) | MDM 12.81 / 0.950 | Table 4 |\n| UESTC foot-contact ablation | FID test / accuracy | MDM with foot-contact loss 12.81 / 0.950 | MDM without it 13.08 / 0.960 | Table 4 |\n| HumanAct12 unconstrained | FID | ACTOR 48.80 | MDM 31.92 (MoDi, a dedicated design: 13.03) | Table 5 |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "On HumanML3D, MDM wins on FID, Diversity and MultiModality, the three measures of realism and variety, but loses clearly on the two text-matching measures: its R-Precision (0.611) and Multimodal Dist (5.566) are worse than T2M's (0.740 and 3.340), and its R-Precision on KIT (0.396) is far below T2M's (0.693) while its KIT Multimodal Dist (9.191) is worse than T2M's 3.401 [Stated, Tables 1 and 2]. The paper's §4.1 text narrows its claim to \"state-of-the-art results in FID, Diversity, and MultiModality\", which Table 1 supports; on KIT, however, T2M's Diversity (10.91) is closer to the real 11.08 than MDM's (10.847), so there MDM leads only on FID and MultiModality (1.907 against 1.482). The abstract and introduction speak more broadly of \"state-of-the-art results\" on HumanML3D and KIT without naming the text-matching metrics on which MDM is behind [Stated, Abstract, §1, §4.1, Table 2]. The backbone ablation shows the diffusion framework is fairly insensitive to the backbone (the encoder, decoder and decoder-plus-input-token variants all have FID between 0.544 and 0.767) but a GRU is much worse (4.569), and the best choice differs by metric [Stated, Table 1, §4.1]. In action-to-motion, the paper says MDM \"leads the board\" on both datasets and, in the Table 3 caption, in \"three out of four\" HumanAct12 metrics; the fourth is FID, where INR (0.088) is ahead of MDM (0.100), and on UESTC INR also has the better train-split FID (9.55 against 9.98); the variant without the foot-contact loss scores slightly better in the printed numbers, yet the paper says its video shows shakiness and unnatural gestures without it [Stated, §4.2, Tables 3 and 4]. In the unconstrained setting it falls clearly short of the specialised MoDi [Stated, Table 5]. Costs and limitations the paper admits: sampling needs about 1000 forward passes for one result, so inference goes from under a second to about a minute, \"an acceptable compromise\"; control of the generation process is limited and is left to future work [Stated, §6]. Training takes about 3 days on one RTX 2080 Ti [Stated, §4]. Editing is shown only qualitatively, and the user study uses 31 users, 10 samples per model and 10 repetitions [Stated, §4.1, Fig. 3]."
+   }
+  ],
+  "catalog_no": "295",
+  "focus": "DiT survey: Beyond media: motion, robotics, world models, science and language",
+  "venue": "ICLR 2023",
+  "year": 2023,
+  "tags": {
+   "task": [
+    "text-to-motion",
+    "action-to-motion"
+   ],
+   "family": [
+    "diffusion",
+    "transformer"
+   ],
+   "modality": [
+    "text → motion",
+    "action class → motion"
+   ],
+   "representation": [
+    "skeleton pose sequence",
+    "CLIP features"
+   ]
+  },
+  "takeaways": [
+   "**Predict the clean motion, not the noise**: MDM's transformer returns x0 at every diffusion step, so position, velocity and foot-contact losses apply directly and editing is a one-line overwrite of that estimate [Stated, §3].",
+   "**Small and cheap**: an 8-layer, width-512 transformer encoder with one token per frame plus one condition token (17,880,327 trained parameters by the page's count, CLIP frozen) trains in about 3 days on one RTX 2080 Ti [Stated, §4.1; Derived, 4.4].",
+   "**Quality vs text matching**: on HumanML3D MDM has FID 0.544 vs 1.067 for T2M and higher MultiModality (2.799 vs 2.090), but worse R-Precision (0.611 vs 0.740) and Multimodal Dist (5.566 vs 3.340); on KIT FID 0.497 vs 2.770 and R-Precision 0.396 vs 0.693 [Stated, Tables 1, 2].",
+   "**One model, several tasks**: classifier-free text conditioning (10% null, scale 2.5), learned action embeddings, unconstrained generation, and training-free in-betweening and upper-body editing by inpainting; the cost is about 1000 forward passes (about a minute) per sample [Stated, §3, §5, §6]."
+  ],
+  "bibtex": "@inproceedings{tevet2023mdm,\n  title = {Human Motion Diffusion Model},\n  author = {Tevet, Guy and Raab, Sigal and Gordon, Brian and Shafir, Yonatan and Cohen-Or, Daniel and Bermano, Amit H.},\n  booktitle = {International Conference on Learning Representations (ICLR)},\n  year = {2023}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">MDM end to end: a transformer encoder that predicts the clean motion at every diffusion step</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">One text-to-motion example, HumanML3D features (263 per frame), up to N = 196 frames, d = 512. Numbers in brackets are walkthrough stages.</text>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"20\" y=\"70\" width=\"210\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"125.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Clean motion x0 [3.1]</text>\n    <text x=\"125.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 263, 1, N)</text>\n    <text x=\"125.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">normalised HumanML3D vectors</text>\n  </g>\n  <g data-claude-anchor=\"noise\">\n    <rect x=\"280\" y=\"70\" width=\"240\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"400.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noising to step t [3.2]</text>\n    <text x=\"400.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t = sqrt(ab_t) x0 + sqrt(1-ab_t) e</text>\n    <text x=\"400.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">T = 1000, cosine schedule</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"580\" y=\"70\" width=\"300\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"730.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition: text c and step t [3.3]</text>\n    <text x=\"730.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frozen CLIP ViT-B/32 -&gt; 512, 10% zeroed</text>\n    <text x=\"730.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">z_tk = MLP(t) + Linear(c)</text>\n  </g>\n  <line x1=\"230\" y1=\"101\" x2=\"280\" y2=\"101\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"400\" y1=\"132\" x2=\"400\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"406\" y=\"170\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,263,1,N)</text>\n  <line x1=\"730\" y1=\"132\" x2=\"730\" y2=\"166\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"736\" y=\"154\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(1,B,512)</text>\n  <g data-claude-anchor=\"tokens\">\n    <rect x=\"280\" y=\"200\" width=\"600\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"580.0\" y=\"220.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Token sequence [3.4]</text>\n    <text x=\"580.0\" y=\"235.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">z_tk + one token per frame (Linear 263 -&gt; 512) + sinusoid positions</text>\n    <text x=\"580.0\" y=\"250.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(N+1, B, 512)</text>\n  </g>\n  <line x1=\"730\" y1=\"166\" x2=\"730\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"encoder\">\n    <rect x=\"280\" y=\"310\" width=\"600\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"580.0\" y=\"330.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Transformer encoder, 8 layers [3.5]</text>\n    <text x=\"580.0\" y=\"345.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">4 heads, FF 1024, GELU, dropout 0.1, no mask on frames</text>\n    <text x=\"580.0\" y=\"360.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">drop slot 0, Linear 512 -&gt; 263 per frame</text>\n  </g>\n  <line x1=\"580\" y1=\"262\" x2=\"580\" y2=\"310\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"586\" y=\"290\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(N+1,B,512)</text>\n  <g data-claude-anchor=\"x0hat\">\n    <rect x=\"280\" y=\"420\" width=\"240\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"400.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Predicted clean motion x0_hat</text>\n    <text x=\"400.0\" y=\"455.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 263, 1, N)</text>\n    <text x=\"400.0\" y=\"470.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">the network predicts x0, not noise</text>\n  </g>\n  <line x1=\"400\" y1=\"372\" x2=\"400\" y2=\"420\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"406\" y=\"402\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,263,1,N)</text>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"600\" y=\"420\" width=\"280\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"740.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training loss [3.6]</text>\n    <text x=\"740.0\" y=\"455.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">L_simple + l_pos L_pos + l_vel L_vel + l_foot L_foot</text>\n    <text x=\"740.0\" y=\"470.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(geometric terms optional)</text>\n  </g>\n  <line x1=\"520\" y1=\"451\" x2=\"600\" y2=\"451\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"530\" y=\"444\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">train</text>\n  <line x1=\"125\" y1=\"132\" x2=\"125\" y2=\"520\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <text x=\"131\" y=\"330\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">target x0</text>\n  <line x1=\"125\" y1=\"520\" x2=\"600\" y2=\"460\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"280\" y=\"540\" width=\"360\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"460.0\" y=\"560.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampling loop, t = T ... 1 [3.7]</text>\n    <text x=\"460.0\" y=\"575.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x0_hat -&gt; posterior -&gt; x_(t-1); guidance s = 2.5</text>\n    <text x=\"460.0\" y=\"590.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">G_s = G(null) + s (G(c) - G(null))</text>\n  </g>\n  <line x1=\"400\" y1=\"482\" x2=\"400\" y2=\"540\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"406\" y=\"520\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">infer</text>\n  <g data-claude-anchor=\"edit\">\n    <rect x=\"700\" y=\"540\" width=\"300\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"850.0\" y=\"560.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Inpainting edit [3.8]</text>\n    <text x=\"850.0\" y=\"575.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">overwrite x0_hat where the motion is given</text>\n    <text x=\"850.0\" y=\"590.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">in-betweening, upper-body edit</text>\n  </g>\n  <line x1=\"700\" y1=\"571\" x2=\"640\" y2=\"571\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"650\" y=\"563\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">known part</text>\n  <rect x=\"20\" y=\"620\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"42\" y=\"630\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">data / prediction</text>\n  <rect x=\"210\" y=\"620\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"232\" y=\"630\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">diffusion process</text>\n  <rect x=\"400\" y=\"620\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"422\" y=\"630\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">conditioning / editing</text>\n  <rect x=\"590\" y=\"620\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"612\" y=\"630\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tokens</text>\n  <rect x=\"780\" y=\"620\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"802\" y=\"630\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention</text>\n</svg>",
+   "caption": "Figure 1. MDM end to end (cf. paper Fig. 2). The clean motion (3.1) is noised to step t (3.2); the step and text become one condition token (3.3), which joins the projected frames into a token sequence (3.4); an 8-layer transformer encoder (3.5) outputs the predicted clean motion, which is compared with the real one in training (3.6) or fed to the sampling loop at inference (3.7), where editing (3.8) overwrites the known part.",
+   "number": "1",
+   "anchors": {
+    "data": "s3-1",
+    "noise": "s3-2",
+    "cond": "s3-3",
+    "tokens": "s3-4",
+    "encoder": "s3-5",
+    "x0hat": "s3-5",
+    "loss": "s3-6",
+    "sampler": "s3-7",
+    "edit": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One frame of HumanML3D: a redundant 263-number vector for 22 joints (3.1)</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Order from the data-processing code; widths are not to scale for the small groups. Every frame also stores positions AND rotations AND velocities.</text>\n  <text x=\"20\" y=\"76\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">channels:  1 + 2 + 1 + 63 + 126 + 66 + 4 = 263</text>\n  <g data-claude-anchor=\"seg-root\">\n    <rect x=\"20\" y=\"90\" width=\"70\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"55.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">root rot. vel.</text>\n    <text x=\"55.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1</text>\n    <text x=\"55.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n  </g>\n  <g data-claude-anchor=\"seg-root2\">\n    <rect x=\"96\" y=\"90\" width=\"80\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"136.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">root lin. vel.</text>\n    <text x=\"136.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">2</text>\n    <text x=\"136.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n  </g>\n  <g data-claude-anchor=\"seg-height\">\n    <rect x=\"182\" y=\"90\" width=\"70\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"217.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">root height</text>\n    <text x=\"217.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1</text>\n    <text x=\"217.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n  </g>\n  <g data-claude-anchor=\"seg-pos\">\n    <rect x=\"258\" y=\"90\" width=\"190\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"353.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">joint positions</text>\n    <text x=\"353.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">63</text>\n    <text x=\"353.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">21 joints x 3 (root-relative)</text>\n  </g>\n  <g data-claude-anchor=\"seg-rot\">\n    <rect x=\"454\" y=\"90\" width=\"250\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"579.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">joint rotations</text>\n    <text x=\"579.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">126</text>\n    <text x=\"579.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">21 joints x 6D</text>\n  </g>\n  <g data-claude-anchor=\"seg-vel\">\n    <rect x=\"710\" y=\"90\" width=\"190\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"805.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">joint velocities</text>\n    <text x=\"805.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">66</text>\n    <text x=\"805.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">22 joints x 3</text>\n  </g>\n  <g data-claude-anchor=\"seg-fc\">\n    <rect x=\"906\" y=\"90\" width=\"80\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"946.0\" y=\"118.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">foot contacts</text>\n    <text x=\"946.0\" y=\"133.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">4</text>\n    <text x=\"946.0\" y=\"148.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n  </g>\n  <text x=\"20\" y=\"205\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">A motion is N such frames stacked in time (20 frames per second, at most 196 frames = 9.8 s):</text>\n  <rect x=\"40\" y=\"225\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"48\" y=\"232\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"56\" y=\"239\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"64\" y=\"246\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"72\" y=\"253\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"80\" y=\"260\" width=\"620\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"700\" y=\"245\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frame 1  ... frame N</text>\n  <text x=\"700\" y=\"262\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tensor (B, 263, 1, N) after the loader</text>\n  <g data-claude-anchor=\"norm\">\n    <rect x=\"40\" y=\"330\" width=\"400\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"240.0\" y=\"354.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Normalisation [3.1]</text>\n    <text x=\"240.0\" y=\"369.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(x - mean) / std per channel, padded with zeros to N, mask = real frames</text>\n  </g>\n  <g data-claude-anchor=\"why\">\n    <rect x=\"480\" y=\"330\" width=\"400\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"680.0\" y=\"354.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Why 263 and not 22 x 3?</text>\n    <text x=\"680.0\" y=\"369.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">redundancy lets the net read positions, velocities, contacts directly</text>\n  </g>\n</svg>",
+   "caption": "Figure 2. One frame of HumanML3D as a 263-channel vector and a clip as N stacked frames (cf. paper Section 4.1, which names the contents; the channel order is from the code).",
+   "number": "2",
+   "anchors": {
+    "seg-root": "s3-1",
+    "seg-root2": "s3-1",
+    "seg-height": "s3-1",
+    "seg-pos": "s3-1",
+    "seg-rot": "s3-1",
+    "seg-vel": "s3-1",
+    "seg-fc": "s3-1",
+    "norm": "s3-1",
+    "why": "s3-1"
+   },
+   "paper_ref": "cf. paper §4.1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Cosine vs linear noise schedule: how much of the clean motion is left at step t</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Curves are computed from the formulas (cosine: s = 0.008, max beta 0.999; linear: 1e-4 to 0.02). MDM uses the cosine schedule with T = 1000 (3.2).</text>\n  <line x1=\"80\" y1=\"380\" x2=\"940\" y2=\"380\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.3\"/>\n  <text x=\"72\" y=\"384\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">0</text>\n  <line x1=\"80\" y1=\"305.0\" x2=\"940\" y2=\"305.0\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.3\"/>\n  <text x=\"72\" y=\"309.0\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">0.25</text>\n  <line x1=\"80\" y1=\"230.0\" x2=\"940\" y2=\"230.0\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.3\"/>\n  <text x=\"72\" y=\"234.0\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">0.5</text>\n  <line x1=\"80\" y1=\"155.0\" x2=\"940\" y2=\"155.0\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.3\"/>\n  <text x=\"72\" y=\"159.0\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">0.75</text>\n  <line x1=\"80\" y1=\"80.0\" x2=\"940\" y2=\"80.0\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.3\"/>\n  <text x=\"72\" y=\"84.0\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">1</text>\n  <text x=\"80.0\" y=\"398\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">0</text>\n  <text x=\"295.0\" y=\"398\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">250</text>\n  <text x=\"510.0\" y=\"398\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">500</text>\n  <text x=\"725.0\" y=\"398\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">750</text>\n  <text x=\"940.0\" y=\"398\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1000</text>\n  <text x=\"510.0\" y=\"418\" font-size=\"11.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">diffusion step t</text>\n  <text x=\"20\" y=\"72\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">alpha-bar_t (fraction of signal variance kept)</text>\n  <g data-claude-anchor=\"cos\"><path d=\"M80.9,80.0 L89.5,80.2 L98.1,80.6 L106.7,81.1 L115.3,81.7 L123.9,82.5 L132.5,83.4 L141.1,84.5 L149.7,85.7 L158.3,87.0 L166.9,88.5 L175.5,90.2 L184.1,91.9 L192.7,93.8 L201.3,95.8 L209.9,98.0 L218.5,100.3 L227.1,102.7 L235.7,105.2 L244.3,107.9 L252.9,110.7 L261.5,113.6 L270.1,116.6 L278.7,119.7 L287.3,122.9 L295.9,126.2 L304.5,129.7 L313.1,133.2 L321.7,136.8 L330.3,140.5 L338.9,144.3 L347.5,148.2 L356.1,152.1 L364.7,156.2 L373.3,160.3 L381.9,164.5 L390.5,168.7 L399.1,173.0 L407.7,177.3 L416.3,181.8 L424.9,186.2 L433.5,190.7 L442.1,195.2 L450.7,199.8 L459.3,204.4 L467.9,209.0 L476.5,213.6 L485.1,218.3 L493.7,223.0 L502.3,227.6 L510.9,232.3 L519.5,237.0 L528.1,241.7 L536.7,246.3 L545.3,250.9 L553.9,255.6 L562.5,260.2 L571.1,264.7 L579.7,269.3 L588.3,273.7 L596.9,278.2 L605.5,282.6 L614.1,287.0 L622.7,291.3 L631.3,295.5 L639.9,299.7 L648.5,303.8 L657.1,307.8 L665.7,311.8 L674.3,315.6 L682.9,319.4 L691.5,323.1 L700.1,326.8 L708.7,330.3 L717.3,333.7 L725.9,337.0 L734.5,340.3 L743.1,343.4 L751.7,346.4 L760.3,349.3 L768.9,352.1 L777.5,354.7 L786.1,357.3 L794.7,359.7 L803.3,362.0 L811.9,364.1 L820.5,366.1 L829.1,368.0 L837.7,369.8 L846.3,371.4 L854.9,372.9 L863.5,374.3 L872.1,375.5 L880.7,376.5 L889.3,377.5 L897.9,378.3 L906.5,378.9 L915.1,379.4 L923.7,379.7 L932.3,379.9\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.5\"/></g>\n  <g data-claude-anchor=\"lin\"><path d=\"M80.9,80.0 L89.5,80.7 L98.1,81.9 L106.7,83.7 L115.3,86.1 L123.9,89.0 L132.5,92.5 L141.1,96.5 L149.7,101.0 L158.3,106.0 L166.9,111.5 L175.5,117.3 L184.1,123.6 L192.7,130.1 L201.3,137.0 L209.9,144.2 L218.5,151.7 L227.1,159.3 L235.7,167.1 L244.3,175.1 L252.9,183.1 L261.5,191.2 L270.1,199.3 L278.7,207.5 L287.3,215.5 L295.9,223.6 L304.5,231.5 L313.1,239.3 L321.7,247.0 L330.3,254.5 L338.9,261.8 L347.5,268.9 L356.1,275.8 L364.7,282.5 L373.3,288.9 L381.9,295.0 L390.5,301.0 L399.1,306.6 L407.7,312.0 L416.3,317.1 L424.9,321.9 L433.5,326.5 L442.1,330.8 L450.7,334.9 L459.3,338.7 L467.9,342.2 L476.5,345.6 L485.1,348.7 L493.7,351.5 L502.3,354.2 L510.9,356.7 L519.5,358.9 L528.1,361.0 L536.7,362.9 L545.3,364.7 L553.9,366.3 L562.5,367.7 L571.1,369.1 L579.7,370.3 L588.3,371.3 L596.9,372.3 L605.5,373.2 L614.1,374.0 L622.7,374.7 L631.3,375.4 L639.9,375.9 L648.5,376.4 L657.1,376.9 L665.7,377.3 L674.3,377.6 L682.9,377.9 L691.5,378.2 L700.1,378.5 L708.7,378.7 L717.3,378.8 L725.9,379.0 L734.5,379.2 L743.1,379.3 L751.7,379.4 L760.3,379.5 L768.9,379.5 L777.5,379.6 L786.1,379.7 L794.7,379.7 L803.3,379.8 L811.9,379.8 L820.5,379.8 L829.1,379.9 L837.7,379.9 L846.3,379.9 L854.9,379.9 L863.5,379.9 L872.1,379.9 L880.7,380.0 L889.3,380.0 L897.9,380.0 L906.5,380.0 L915.1,380.0 L923.7,380.0 L932.3,380.0\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2.5\" stroke-dasharray=\"6 4\"/></g>\n  <text x=\"553.0\" y=\"140\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-chart-categorical-1)\">cosine (MDM): drops slowly at first, then steadily</text>\n  <text x=\"183.2\" y=\"340\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-chart-categorical-2)\">linear (not used by MDM, for contrast): faster loss</text>\n  <text x=\"20\" y=\"450\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">alpha-bar at t = 500: cosine 0.494, linear 0.079; at t = 1000: cosine 2.43e-09, linear 4.04e-05</text>\n</svg>",
+   "caption": "Figure 3. The cosine noise schedule MDM uses, against the linear schedule shown only for contrast (cf. paper Section 4: \"T = 1000 noising steps and a cosine noise schedule\"). Curves are computed from the formulas.",
+   "number": "3",
+   "anchors": {
+    "cos": "s3-2",
+    "lin": "s3-2"
+   },
+   "paper_ref": "cf. paper §4"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T[\"step t (B,)\"] -->|\"sinusoid table\"| PT[\"(B, 512)\"]\n  PT -->|\"Linear, SiLU, Linear\"| ZT[\"(B, 512)\"]\n  TXT[\"prompt\"] -->|\"CLIP ViT-B/32, frozen\"| CL[\"(B, 512)\"]\n  CL -->|\"zeroed w.p. 0.1\"| MK[\"(B, 512)\"]\n  MK -->|\"Linear 512 to 512\"| ZC[\"(B, 512)\"]\n  ZT --> SUM[\"add: z_tk (B, 512)\"]\n  ZC --> SUM\n  ACT[\"action class\"] -.->|\"learned table, replaces CLIP\"| ZC\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class CL attn\n  class ZT,ZC mlp\n  class T,PT,TXT,MK,ACT,SUM norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T",
+      "label": "step t (B,)",
+      "type": "io",
+      "stage": "s3-3"
+     },
+     {
+      "id": "PT",
+      "label": "(B, 512)",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "ZT",
+      "label": "(B, 512)",
+      "type": "mlp",
+      "stage": "s3-3"
+     },
+     {
+      "id": "TXT",
+      "label": "prompt",
+      "type": "io",
+      "stage": "s3-3"
+     },
+     {
+      "id": "CL",
+      "label": "(B, 512)",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "MK",
+      "label": "(B, 512)",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "ZC",
+      "label": "(B, 512)",
+      "type": "mlp",
+      "stage": "s3-3"
+     },
+     {
+      "id": "SUM",
+      "label": "add: z_tk (B, 512)",
+      "type": "add",
+      "stage": "s3-3"
+     },
+     {
+      "id": "ACT",
+      "label": "action class",
+      "type": "embed",
+      "stage": "s3-3"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T",
+      "to": "PT",
+      "kind": "main",
+      "label": "sinusoid table"
+     },
+     {
+      "from": "PT",
+      "to": "ZT",
+      "kind": "main",
+      "label": "Linear, SiLU, Linear"
+     },
+     {
+      "from": "TXT",
+      "to": "CL",
+      "kind": "main",
+      "label": "CLIP ViT-B/32, frozen"
+     },
+     {
+      "from": "CL",
+      "to": "MK",
+      "kind": "main",
+      "label": "zeroed w.p. 0.1"
+     },
+     {
+      "from": "MK",
+      "to": "ZC",
+      "kind": "main",
+      "label": "Linear 512 to 512"
+     },
+     {
+      "from": "ZT",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "ZC",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "ACT",
+      "to": "ZC",
+      "kind": "residual",
+      "label": "learned table, replaces CLIP"
+     }
+    ]
+   },
+   "caption": "Figure 4. The condition token (cf. paper Fig. 2, left: \"CLIPtext, MLP, Random Mask\"). The dashed edge is the action-to-motion variant.",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 2 (left)"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Inside the denoiser: one extra token carries t and the text, one token per frame, all attend to all</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Sequence of N + 1 tokens of width 512 (N = 196 at most). Stages 3.3 (z_tk), 3.4 (assembly) and 3.5 (encoder).</text>\n  <g data-claude-anchor=\"ztk\">\n    <rect x=\"60\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"100.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">z_tk</text>\n    <text x=\"100.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  </g>\n  <g data-claude-anchor=\"frames\">\n    <rect x=\"180\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"220.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">f1</text>\n    <text x=\"220.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  </g>\n  <rect x=\"280\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"320.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">f2</text>\n  <text x=\"320.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <rect x=\"380\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">f3</text>\n  <text x=\"420.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <rect x=\"480\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"520.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">...</text>\n  <text x=\"520.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <rect x=\"600\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"640.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">f(N-1)</text>\n  <text x=\"640.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <rect x=\"700\" y=\"90\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"740.0\" y=\"111.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">fN</text>\n  <text x=\"740.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <text x=\"20\" y=\"78\" font-size=\"11.5\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">input tokens = (projection + position)</text>\n  <g data-claude-anchor=\"encoder\">\n    <rect x=\"60\" y=\"200\" width=\"720\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"420.0\" y=\"231.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Transformer encoder x 8 [3.5]: every token attends to every other token (no causal mask)</text>\n    <text x=\"420.0\" y=\"246.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">self-attention (4 heads) + feed-forward 1024, residual + LayerNorm, dropout 0.1</text>\n  </g>\n  <line x1=\"100\" y1=\"140\" x2=\"100\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"220\" y1=\"140\" x2=\"220\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"320\" y1=\"140\" x2=\"320\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"420\" y1=\"140\" x2=\"420\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"520\" y1=\"140\" x2=\"520\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"640\" y1=\"140\" x2=\"640\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"740\" y1=\"140\" x2=\"740\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"dropped\">\n    <rect x=\"60\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"100.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">out</text>\n    <text x=\"100.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  </g>\n  <line x1=\"100\" y1=\"270\" x2=\"100\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"outframes\">\n    <rect x=\"180\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"220.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x0_hat f1</text>\n    <text x=\"220.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  </g>\n  <line x1=\"220\" y1=\"270\" x2=\"220\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <rect x=\"280\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"320.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x0_hat f2</text>\n  <text x=\"320.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <line x1=\"320\" y1=\"270\" x2=\"320\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <rect x=\"380\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x0_hat f3</text>\n  <text x=\"420.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <line x1=\"420\" y1=\"270\" x2=\"420\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <rect x=\"480\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"520.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">...</text>\n  <text x=\"520.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <line x1=\"520\" y1=\"270\" x2=\"520\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <rect x=\"600\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"640.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x0_hat f(N-1)</text>\n  <text x=\"640.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <line x1=\"640\" y1=\"270\" x2=\"640\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <rect x=\"700\" y=\"330\" width=\"80\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"740.0\" y=\"351.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x0_hat fN</text>\n  <text x=\"740.0\" y=\"366.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">512</text>\n  <line x1=\"740\" y1=\"270\" x2=\"740\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"60\" y=\"410\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">slot 0 (the z_tk position) is discarded</text>\n  <text x=\"180\" y=\"430\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">each remaining output goes through Linear 512 -&gt; 263: x0_hat = (B, 263, 1, N)</text>\n  <g data-claude-anchor=\"ztk-src\">\n    <rect x=\"820\" y=\"90\" width=\"240\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"940.0\" y=\"110.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Where z_tk comes from [3.3]</text>\n    <text x=\"940.0\" y=\"125.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Linear(CLIP text) + MLP(sinusoid(t))</text>\n    <text x=\"940.0\" y=\"140.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">text zeroed 10% of the time</text>\n  </g>\n  <g data-claude-anchor=\"outproj\">\n    <rect x=\"820\" y=\"330\" width=\"240\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"940.0\" y=\"350.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output projection [3.5]</text>\n    <text x=\"940.0\" y=\"365.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">per frame, same Linear for all frames</text>\n    <text x=\"940.0\" y=\"380.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(N, B, 512) -&gt; (B, 263, 1, N)</text>\n  </g>\n  <rect x=\"20\" y=\"450\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"42\" y=\"460\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">condition token</text>\n  <rect x=\"210\" y=\"450\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"232\" y=\"460\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frame tokens</text>\n  <rect x=\"400\" y=\"450\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"422\" y=\"460\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention</text>\n  <rect x=\"590\" y=\"450\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"612\" y=\"460\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">dropped / plain</text>\n</svg>",
+   "caption": "Figure 5. The token sequence and the encoder (cf. paper Fig. 2, left: \"Linear ... PE ... Transformer Encoder\"). Slot 0 is the condition token and is discarded at the output.",
+   "number": "5",
+   "anchors": {
+    "ztk": "s3-3",
+    "frames": "s3-4",
+    "encoder": "s3-5",
+    "dropped": "s3-5",
+    "outframes": "s3-5",
+    "ztk-src": "s3-3",
+    "outproj": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 2 (left)"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  S[\"sequence (N+1, B, 512)\"] --> A[\"self-attention, 4 heads\"]\n  A -->|\"residual, LayerNorm\"| F[\"feed-forward 512 - 1024 - 512, GELU\"]\n  F -->|\"residual, LayerNorm\"| H[\"(N+1, B, 512), x 8 layers\"]\n  H -->|\"drop slot 0\"| D[\"(N, B, 512)\"]\n  D -->|\"Linear 512 to 263\"| O[\"x0_hat (B, 263, 1, N)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class A attn\n  class F mlp\n  class S,H,D,O norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "S",
+      "label": "sequence (N+1, B, 512)",
+      "type": "io",
+      "stage": "s3-5"
+     },
+     {
+      "id": "A",
+      "label": "self-attention, 4 heads",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "F",
+      "label": "feed-forward 512 - 1024 - 512, GELU",
+      "type": "mlp",
+      "stage": "s3-5"
+     },
+     {
+      "id": "H",
+      "label": "(N+1, B, 512), x 8 layers",
+      "type": "norm",
+      "stage": "s3-5"
+     },
+     {
+      "id": "D",
+      "label": "(N, B, 512)",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "O",
+      "label": "x0_hat (B, 263, 1, N)",
+      "type": "head",
+      "stage": "s3-5"
+     }
+    ],
+    "edges": [
+     {
+      "from": "S",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "F",
+      "kind": "main",
+      "label": "residual, LayerNorm"
+     },
+     {
+      "from": "F",
+      "to": "H",
+      "kind": "main",
+      "label": "residual, LayerNorm"
+     },
+     {
+      "from": "H",
+      "to": "D",
+      "kind": "main",
+      "label": "drop slot 0"
+     },
+     {
+      "from": "D",
+      "to": "O",
+      "kind": "main",
+      "label": "Linear 512 to 263"
+     }
+    ]
+   },
+   "caption": "Figure 6. One encoder layer repeated eight times, then the output head (cf. paper Fig. 2, \"Transformer Encoder\").",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X0[\"x0 (B, 263, 1, N)\"] --> L1[\"L_simple: masked MSE\"]\n  XH[\"x0_hat (B, 263, 1, N)\"] --> L1\n  XH -->|\"FK if rotations\"| P[\"positions\"]\n  X0 -->|\"FK if rotations\"| P\n  P --> L2[\"L_pos\"]\n  XH -->|\"frame differences\"| V[\"velocities\"]\n  X0 -->|\"frame differences\"| V\n  V --> L3[\"L_vel\"]\n  P -->|\"feet x contact flag\"| L4[\"L_foot\"]\n  L1 --> LT[\"L = sum with weights\"]\n  L2 --> LT\n  L3 --> LT\n  L4 --> LT\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class L1,L2,L3,L4 mlp\n  class X0,XH,P,V,LT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X0",
+      "label": "x0 (B, 263, 1, N)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "L1",
+      "label": "L_simple: masked MSE",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "XH",
+      "label": "x0_hat (B, 263, 1, N)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "P",
+      "label": "positions",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "L2",
+      "label": "L_pos",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "V",
+      "label": "velocities",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "L3",
+      "label": "L_vel",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "L4",
+      "label": "L_foot",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "LT",
+      "label": "L = sum with weights",
+      "type": "add",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X0",
+      "to": "L1",
+      "kind": "main"
+     },
+     {
+      "from": "XH",
+      "to": "L1",
+      "kind": "main"
+     },
+     {
+      "from": "XH",
+      "to": "P",
+      "kind": "main",
+      "label": "FK if rotations"
+     },
+     {
+      "from": "X0",
+      "to": "P",
+      "kind": "main",
+      "label": "FK if rotations"
+     },
+     {
+      "from": "P",
+      "to": "L2",
+      "kind": "main"
+     },
+     {
+      "from": "XH",
+      "to": "V",
+      "kind": "main",
+      "label": "frame differences"
+     },
+     {
+      "from": "X0",
+      "to": "V",
+      "kind": "main",
+      "label": "frame differences"
+     },
+     {
+      "from": "V",
+      "to": "L3",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "L4",
+      "kind": "main",
+      "label": "feet x contact flag"
+     },
+     {
+      "from": "L1",
+      "to": "LT",
+      "kind": "main"
+     },
+     {
+      "from": "L2",
+      "to": "LT",
+      "kind": "main"
+     },
+     {
+      "from": "L3",
+      "to": "LT",
+      "kind": "main"
+     },
+     {
+      "from": "L4",
+      "to": "LT",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 7. The loss terms of Eq. 2-6 (cf. paper Section 3, \"Geometric losses\"). L_pos, L_vel and L_foot are optional.",
+   "number": "7",
+   "paper_ref": "cf. paper §3 (Geometric losses)"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampling: predict the clean motion, noise it back one step, repeat 1000 times</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">With guidance each step runs the same network twice: with the text and with the zero (null) condition (3.7).</text>\n  <g data-claude-anchor=\"noise\">\n    <rect x=\"20\" y=\"80\" width=\"190\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"107.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Pure noise x_T [3.7]</text>\n    <text x=\"115.0\" y=\"122.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">N(0, I), (B, 263, 1, N)</text>\n  </g>\n  <g data-claude-anchor=\"mdm\">\n    <rect x=\"280\" y=\"50\" width=\"220\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"390.0\" y=\"77.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">MDM(x_t, t, c) [3.5]</text>\n    <text x=\"390.0\" y=\"92.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">text-conditioned x0 estimate</text>\n  </g>\n  <g data-claude-anchor=\"mdm-null\">\n    <rect x=\"280\" y=\"140\" width=\"220\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"390.0\" y=\"167.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">MDM(x_t, t, null)</text>\n    <text x=\"390.0\" y=\"182.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same weights, zero condition</text>\n  </g>\n  <line x1=\"210\" y1=\"111\" x2=\"280\" y2=\"81\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"210\" y1=\"111\" x2=\"280\" y2=\"171\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"cfg\">\n    <rect x=\"570\" y=\"90\" width=\"250\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"695.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Guidance mix [3.7]</text>\n    <text x=\"695.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x0_hat = G(null) + s (G(c) - G(null))</text>\n    <text x=\"695.0\" y=\"149.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">s = 2.5 in the HumanML3D tests</text>\n  </g>\n  <line x1=\"500\" y1=\"81\" x2=\"570\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"500\" y1=\"171\" x2=\"570\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"posterior\">\n    <rect x=\"870\" y=\"90\" width=\"200\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"970.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Posterior step [3.7]</text>\n    <text x=\"970.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t, x0_hat -&gt; x_(t-1)</text>\n    <text x=\"970.0\" y=\"149.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">noise added if t &gt; 1</text>\n  </g>\n  <line x1=\"820\" y1=\"130\" x2=\"870\" y2=\"130\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"826\" y=\"122\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x0_hat</text>\n  <line x1=\"970\" y1=\"170\" x2=\"970\" y2=\"250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <line x1=\"970\" y1=\"250\" x2=\"140\" y2=\"250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#m1)\"/>\n  <text x=\"560\" y=\"242\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_(t-1) becomes the next x_t; repeat for t = T ... 1</text>\n  <line x1=\"140\" y1=\"250\" x2=\"140\" y2=\"144\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"edit-hook\">\n    <rect x=\"280\" y=\"300\" width=\"260\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"410.0\" y=\"327.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Optional edit [3.8]</text>\n    <text x=\"410.0\" y=\"342.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">overwrite x0_hat with the known motion</text>\n  </g>\n  <line x1=\"540\" y1=\"330\" x2=\"640\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <g data-claude-anchor=\"out\">\n    <rect x=\"620\" y=\"300\" width=\"440\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"840.0\" y=\"320.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">After the last step</text>\n    <text x=\"840.0\" y=\"335.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_0 = clean motion, (B, 263, 1, N)</text>\n    <text x=\"840.0\" y=\"350.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">un-normalise, recover joint positions, render</text>\n  </g>\n  <text x=\"20\" y=\"400\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Cost: about 1000 network calls per motion (x2 with guidance); the paper reports roughly one minute per sample.</text>\n  <rect x=\"20\" y=\"440\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"42\" y=\"450\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">network</text>\n  <rect x=\"210\" y=\"440\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"232\" y=\"450\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">guidance</text>\n  <rect x=\"400\" y=\"440\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"422\" y=\"450\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">diffusion / edit</text>\n  <rect x=\"590\" y=\"440\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"612\" y=\"450\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">data</text>\n</svg>",
+   "caption": "Figure 8. The sampling loop with classifier-free guidance (cf. paper Fig. 2, right). The optional edit hook is detailed in 3.8.",
+   "number": "8",
+   "anchors": {
+    "noise": "s3-7",
+    "mdm": "s3-5",
+    "mdm-null": "s3-5",
+    "cfg": "s3-7",
+    "posterior": "s3-7",
+    "edit-hook": "s3-8",
+    "out": "s3-7"
+   },
+   "paper_ref": "cf. paper Fig. 2 (right)"
+  },
+  {
+   "id": "fig-9",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"m6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Editing by inpainting: the known part is pasted back at every step, the rest is generated</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Two masks use the same sampler: a time mask (in-betweening) and a body mask (upper-body editing) (3.8).</text>\n  <text x=\"20\" y=\"78\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">A. Time mask: first 25% and last 25% given, middle 50% generated</text>\n  <g data-claude-anchor=\"temporal\">\n    <rect x=\"40\" y=\"90\" width=\"150\" height=\"54\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"190\" y=\"90\" width=\"300\" height=\"54\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"490\" y=\"90\" width=\"150\" height=\"54\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"115\" y=\"122\" font-size=\"11.5\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">given prefix</text>\n  <text x=\"340\" y=\"122\" font-size=\"11.5\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">generated (optionally under a text)</text>\n  <text x=\"565\" y=\"122\" font-size=\"11.5\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">given suffix</text>\n  </g>\n  <text x=\"40\" y=\"164\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frames 0 .. 0.25 N</text>\n  <text x=\"340\" y=\"164\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">0.25 N .. 0.75 N</text>\n  <text x=\"640\" y=\"164\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">0.75 N .. N</text>\n  <text x=\"20\" y=\"210\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">B. Body mask over the 263 channels: lower body given, upper body generated</text>\n  <g data-claude-anchor=\"spatial\">\n    <rect x=\"40\" y=\"222\" width=\"220\" height=\"54\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"260\" y=\"222\" width=\"380\" height=\"54\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"150\" y=\"254\" font-size=\"11.5\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">root + legs (given)</text>\n  <text x=\"450\" y=\"254\" font-size=\"11.5\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">arms, spine, head (generated, e.g. 'throw a ball')</text>\n  </g>\n  <text x=\"40\" y=\"296\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">mask is per channel and per frame; frames of the lower-body channels stay fixed over the whole clip</text>\n  <g data-claude-anchor=\"overwrite\">\n    <rect x=\"700\" y=\"90\" width=\"360\" height=\"130\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"880.0\" y=\"136.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Overwrite rule [3.8]</text>\n    <text x=\"880.0\" y=\"151.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x0_hat &lt;- mask * x_given + (1 - mask) * x0_hat</text>\n    <text x=\"880.0\" y=\"166.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">applied inside every sampling step, no training</text>\n    <text x=\"880.0\" y=\"181.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">works with text or with the null condition</text>\n  </g>\n  <line x1=\"640\" y1=\"117\" x2=\"700\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <line x1=\"640\" y1=\"249\" x2=\"700\" y2=\"190\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#m1)\"/>\n  <rect x=\"20\" y=\"400\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"42\" y=\"410\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">given (kept)</text>\n  <rect x=\"210\" y=\"400\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"232\" y=\"410\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">generated</text>\n  <rect x=\"400\" y=\"400\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"422\" y=\"410\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">rule</text>\n</svg>",
+   "caption": "Figure 9. Temporal and spatial masks and the overwrite rule (cf. paper Fig. 3).",
+   "number": "9",
+   "anchors": {
+    "temporal": "s3-8",
+    "spatial": "s3-8",
+    "overwrite": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  D[\"motion x0 + text\"] -->|\"normalise, pad\"| X0[\"x0 (B, 263, 1, N)\"]\n  X0 -->|\"noise to step t\"| XT[\"x_t\"]\n  C[\"text -> CLIP, or class, or none\"] -->|\"z_tk token\"| NET[\"transformer encoder G\"]\n  XT --> NET\n  NET -->|\"train\"| LS[\"losses vs x0\"]\n  NET -->|\"infer\"| SM[\"guidance mix, posterior step\"]\n  SM -->|\"x_(t-1)\"| XT\n  ED[\"known part\"] -.->|\"overwrite x0_hat\"| SM\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class NET attn\n  class LS,SM mlp\n  class D,X0,XT,C,ED norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "motion x0 + text",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "X0",
+      "label": "x0 (B, 263, 1, N)",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "XT",
+      "label": "x_t",
+      "type": "diffusion",
+      "stage": "s3-2"
+     },
+     {
+      "id": "C",
+      "label": "text -> CLIP, or class, or none",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "NET",
+      "label": "transformer encoder G",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "LS",
+      "label": "losses vs x0",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "SM",
+      "label": "guidance mix, posterior step",
+      "type": "sample",
+      "stage": "s3-7"
+     },
+     {
+      "id": "ED",
+      "label": "known part",
+      "type": "other",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "X0",
+      "kind": "main",
+      "label": "normalise, pad"
+     },
+     {
+      "from": "X0",
+      "to": "XT",
+      "kind": "main",
+      "label": "noise to step t"
+     },
+     {
+      "from": "C",
+      "to": "NET",
+      "kind": "main",
+      "label": "z_tk token"
+     },
+     {
+      "from": "XT",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "LS",
+      "kind": "main",
+      "label": "train"
+     },
+     {
+      "from": "NET",
+      "to": "SM",
+      "kind": "main",
+      "label": "infer"
+     },
+     {
+      "from": "SM",
+      "to": "XT",
+      "kind": "main",
+      "label": "x_(t-1)"
+     },
+     {
+      "from": "ED",
+      "to": "SM",
+      "kind": "residual",
+      "label": "overwrite x0_hat"
+     }
+    ]
+   },
+   "caption": "Figure 10. Information flow in training (solid edges to the losses) and inference (loop through the sampler) (cf. paper Fig. 2).",
+   "number": "10",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "64 in training",
+   "prov_text": "[Stated, §4.1]",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "number of frames of a clip (at most 196 for HumanML3D and KIT, 60 for the action datasets)",
+   "kind": "input",
+   "display": "example 120 (6 s at 20 fps)",
+   "prov_text": "[Assumed, `data_loaders/humanml/utils/get_opt.py:L63`, `utils/parser_util.py:L171`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`data_loaders/humanml/utils/get_opt.py:L63`, `utils/parser_util.py:L171`"
+   },
+   "value": 120,
+   "min": 40,
+   "max": 196,
+   "step": 4
+  },
+  {
+   "id": "J_f",
+   "latex": "J_{\\text{f}}",
+   "name": "features per frame (HumanML3D vector length)",
+   "kind": "const",
+   "display": "263 (KIT: 251)",
+   "prov_text": "[Assumed, `utils/model_util.py:L43-44`]",
+   "value": 263,
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/model_util.py:L43-44`"
+   }
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "transformer width (latent dimension)",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, §4.1]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "transformer encoder layers",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, §4.1]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `utils/model_util.py:L63`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/model_util.py:L63`"
+   }
+  },
+  {
+   "id": "D_ff",
+   "latex": "D_{\\text{ff}}",
+   "name": "feed-forward width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, `utils/model_util.py:L63`]",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/model_util.py:L63`"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width = D / n_h",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 512 / 4 = 128",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "d_c",
+   "latex": "d_{\\text{c}}",
+   "name": "CLIP ViT-B/32 text embedding width",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `model/mdm.py:L13`, `clip_dim=512`; CLIP ViT-B/32 config, not in the paper]",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`model/mdm.py:L13`, `clip_dim=512`; CLIP ViT-B/32 config, not in the paper"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "token sequence length = N + 1",
+   "kind": "derived",
+   "display": "121 for N = 120",
+   "prov_text": "[Derived]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "N + 1"
+  },
+  {
+   "id": "T_d",
+   "latex": "T_{\\text{d}}",
+   "name": "diffusion steps",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §4]",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "guidance scale",
+   "kind": "const",
+   "display": "2.5",
+   "prov_text": "[Stated, §4.1]",
+   "value": 2.5,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "p_null",
+   "latex": "p_{\\text{null}}",
+   "name": "probability that c is replaced by ∅ in training",
+   "kind": "const",
+   "display": "0.1",
+   "prov_text": "[Stated, §3]",
+   "value": 0.1,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "MDM text-to-motion, HumanML3D (transformer encoder, 8 layers, width 512)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "x0",
+    "label": "Clean motion x0",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "263 numbers per frame"
+   },
+   {
+    "id": "noise",
+    "label": "Noising to step t",
+    "type": "diffusion",
+    "stage": "s3-2",
+    "sublabel": "cosine, T = 1000"
+   },
+   {
+    "id": "cond",
+    "label": "Condition token z_tk",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "CLIP text + step MLP"
+   },
+   {
+    "id": "tok",
+    "label": "Token sequence",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "Linear + z_tk + positions"
+   },
+   {
+    "id": "enc",
+    "label": "Transformer encoder",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "8 layers, 4 heads"
+   },
+   {
+    "id": "out",
+    "label": "Output Linear",
+    "type": "head",
+    "stage": "s3-5",
+    "sublabel": "drop slot 0, 512 → 263"
+   },
+   {
+    "id": "loss",
+    "label": "Losses vs x0",
+    "type": "loss",
+    "stage": "s3-6",
+    "sublabel": "MSE to x0 + geometric",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "Guided sampling step",
+    "type": "sample",
+    "stage": "s3-7",
+    "sublabel": "G(null) + s (G(c) − G(null))",
+    "phase": "infer"
+   },
+   {
+    "id": "edit",
+    "label": "Inpainting overwrite",
+    "type": "other",
+    "stage": "s3-8",
+    "sublabel": "known part of x0_hat",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "x0",
+    "to": "noise",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   {
+    "from": "noise",
+    "to": "tok",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "tok",
+    "kind": "cross"
+   },
+   {
+    "from": "tok",
+    "to": "enc",
+    "shape": [
+     "S",
+     "B",
+     "D"
+    ]
+   },
+   {
+    "from": "enc",
+    "to": "out",
+    "shape": [
+     "S",
+     "B",
+     "D"
+    ]
+   },
+   {
+    "from": "out",
+    "to": "loss",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "out",
+    "to": "samp",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "edit",
+    "to": "samp",
+    "kind": "cross",
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "encg",
+    "label": "Encoder layers",
+    "nodes": [
+     "enc"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Motion data: HumanML3D feature vectors",
+   "purpose": "The data pipeline turns motion-capture clips into fixed-width numeric tensors, one 263-number vector per frame, so a motion becomes a table of N frames that a network can read and write [Stated, §4.1 (the vector contains root velocity, joint positions, joint velocities, joint rotations and binary foot-contact labels)].",
+   "input": {
+    "md": "Raw clips from the HumanML3D collection (14,616 motions with 44,970 text descriptions, re-annotated from AMASS and HumanAct12) [Stated, §4.1]; KIT has 3,911 motions [Stated, §4.1]. After loading and batching: `(B, J_f, 1, N) = (64, 263, 1, 196)` at most, with a padding mask `(B, 1, 1, N)` [Assumed, `data_loaders/tensors.py:L33`, `data_loaders/humanml/utils/get_opt.py:L63`].",
+    "shape": [
+     "N",
+     "J_f"
+    ]
+   },
+   "operations": "Each clip is stored at 20 frames per second [Assumed, `sample/edit.py:L30` (KIT uses 12.5)] and is at most 196 frames, i.e. 9.8 s [Assumed, `README.md:L356`]. The 263 channels are, in order: root rotation velocity (1), root linear velocity in the ground plane (2), root height (1), the positions of 21 joints relative to the root (63), the 6D rotations of 21 joints (126), the velocities of all 22 joints (66) and four foot-contact flags (4) [Assumed, `data_loaders/humanml/scripts/motion_process.py:L139-168`; the same offsets are used in `diffusion/gaussian_diffusion.py:L1433-1439`]. Every channel is z-scored with dataset mean and standard deviation, clips are zero-padded to the longest clip in the batch, and a boolean mask marks the real frames [Assumed, `data_loaders/humanml/data/dataset.py:L201`, `data_loaders/tensors.py:L9-33`]. The action-to-motion datasets (HumanAct12, UESTC) use the sequences of Petrovich et al. as 25 joints with a 6D rotation each (150 numbers per frame) and 60 frames [Stated, §4.2; Assumed, `utils/model_util.py:L36-38`, `utils/parser_util.py:L171`].",
+   "plain": "A motion is just a sequence of poses, and a pose is just a list of numbers. HumanML3D chooses a deliberately redundant list: for each frame it stores where the joints are, how they are rotated, how fast they are moving and whether each foot touches the ground, even though some of these could be computed from others. The loader normalises every number to a similar range, pads short clips with zeros so a whole batch is a rectangle, and remembers which frames are real. Everything that follows treats the clip as an N by 263 table in which time runs along the rows.",
+   "why": "The paper reuses the representation of the HumanML3D benchmark (and of KIT, \"brought by the same publishers\") rather than inventing one [Stated, §4.1]. Its redundancy is the reason the paper does not need geometric losses on this benchmark: \"Since foot contact and joint locations are explicitly represented in HumanML3D, we don't apply geometric losses in this section\" [Stated, §4.1]. The action datasets store rotations only, so there the paper does need forward kinematics inside its position loss (3.6). The paper gives no ablation of the data representation itself. The trade-off is width: 263 numbers per frame, of which a good part is redundant, and a motion that is not exactly consistent across the channels (a position that does not match the rotations) is possible, because the network regresses all channels independently (a reasoning of this page, not discussed in the paper).",
+   "example": "A 6 s clip at 20 fps has 120 frames and is a `(120, 263)` table, i.e. 31,560 numbers; as a batch element it is `(263, 1, 120)`. A batch of 64 padded to the maximum 196 frames holds 64 · 263 · 196 = 3,299,072 numbers, about 13.2 MB in float32, and the mask `(64, 1, 1, 196)` marks which of the 196 columns are real for each clip.",
+   "pitfalls": [
+    "Forgetting to normalise (or normalising with the wrong statistics) changes the scale of the noise relative to the signal; at generation time the output must be un-normalised with the same mean and standard deviation before positions are recovered.",
+    "The root channels are velocities and a height, not a global position: world positions are obtained by integrating the root velocities frame by frame, so errors accumulate along the clip.",
+    "Padding frames are zeros after normalisation; unless the loss uses the mask they are trained on as if they were motion (the loss does mask them, see 3.6; the attention does not by default, see 3.4).",
+    "KIT differs (251 channels, 12.5 fps in the sampling scripts) and the action datasets differ (25 joints with 6D rotations, 60 frames); the same network code is used with a different `n_feats`."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde{x}^{i}_{c} = \\frac{x^{i}_{c} - \\mu_c}{\\sigma_c}, \\qquad i = 1..N,\\ c = 1..263, \\qquad x^{1:N} \\in \\mathbb{R}^{N \\times 263}",
+     "where": "Here x^i_c is channel c of frame i, μ_c and σ_c are the mean and standard deviation of that channel over the training set, and N is the clip length. The equation puts all channels, which have very different units (angles, metres, flags), on a common scale so that the squared error of the loss treats them comparably. The paper writes a pose as x_i in R^(J×D) with J joints and D numbers per joint and says MDM accepts rotations, positions or both [Stated, §3].\n4. Output. The normalised tensor `(B, 263, 1, N)`; the last axis is time and the singleton axis exists because the image-diffusion code the repository builds on expects (batch, channels, height, width).\n5. Connections. Feeds the noising step 3.2 (as x_0) and the loss 3.6 (as the target); the padding mask enters the loss and, optionally, the attention (3.4, 3.6)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef prepare_batch(motions, mean, std, n_max=196):\n    \"\"\"motions: list of raw HumanML3D clips, each (n_i, 263). Returns x (B, 263, 1, N), mask (B, 1, 1, N).\"\"\"\n    B, F = len(motions), mean.shape[0]\n    N = min(max(m.shape[0] for m in motions), n_max)\n    x = torch.zeros(B, F, 1, N); mask = torch.zeros(B, 1, 1, N, dtype=torch.bool)\n    for i, m in enumerate(motions):\n        n = min(m.shape[0], N)\n        assert m.shape[1] == F\n        x[i, :, 0, :n] = ((m[:n] - mean) / std).T          # per-channel z-score, frames on the last axis\n        mask[i, 0, 0, :n] = True                            # True = real frame, False = padding\n    assert x.shape == (B, F, 1, N) and mask.shape == (B, 1, 1, N)\n    return x, mask\n\n# dummy batch: a 6 s clip (120 frames at 20 fps) and a 4 s clip (80 frames)\nmean, std = torch.zeros(263), torch.ones(263)\nx, mask = prepare_batch([torch.randn(120, 263), torch.randn(80, 263)], mean, std)\nassert x.shape == (2, 263, 1, 120) and mask.sum().item() == 120 + 80",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1 (the vector contains root velocity, joint positions, joint velocities, joint rotations and binary foot-contact labels)"
+   },
+   "nodes": [
+    "x0"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "extra": [
+     {
+      "name": "padding mask",
+      "shape": [
+       "B",
+       "1",
+       "1",
+       "N"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "J_f",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "raw clip, 20 fps",
+     "shape": [
+      "N",
+      "J_f"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "z-score per channel",
+     "shape": [
+      "N",
+      "J_f"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "pad to batch maximum, mask",
+     "shape": [
+      "B",
+      "N",
+      "J_f"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "transpose, add singleton axis",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Forward diffusion: cosine noise schedule and the clean-sample target",
+   "purpose": "The forward (noising) process gradually destroys a clean motion x_0 with Gaussian noise over T = 1000 steps; training shows the network a motion noised to a random step and asks it to recover x_0 [Stated, §3, §4].",
+   "input": {
+    "md": "The clean normalised motion `(B, 263, 1, N)` from 3.1 and a random step per example `t` of shape `(B,)`.",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "extra": [
+     {
+      "name": "step t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Diffusion is a Markov noising process: each step shrinks the previous motion a little and adds Gaussian noise (Eq. 1). Composing the steps gives a closed form that jumps from x_0 straight to any step t, which is what training uses [Derived]; the code builds the cumulative products from a cosine schedule with offset 0.008 and caps each noise variance at 0.999 [Assumed, `diffusion/gaussian_diffusion.py:L40-46`, `L49-66`]. The step is drawn uniformly at random for each training example [Stated, Eq. 2; Assumed, `train/training_loop.py:L104-105`, `L321`].",
+   "plain": "Think of slowly adding static to a recording until nothing is audible. At step 1 the motion is almost untouched, at step 1000 it is pure noise. The network's job in training is to look at a motion in some random intermediate state of corruption and say what the clean motion was. Because the noisy motion at any step can be computed directly from the clean one, training does not have to run the noising chain; it just picks a random step, mixes in the right amount of noise and asks for the answer.",
+   "why": "Predicting the clean sample (instead of the noise, as in Ho et al.) is the paper's central choice, and the forward process is where it matters: since the target is x_0, the network output is a motion in the same space as the data, so velocity, position and foot-contact losses on it are meaningful [Stated, §3]. The schedule is the cosine schedule used by improved diffusion models; the paper only states \"T = 1000 noising steps and a cosine noise schedule\" [Stated, §4] and gives no ablation of the schedule, of the number of steps, or of predicting x_0 against predicting noise. A later repository release trains a 50-step model that \"runs 20X faster with comparable results\" [Assumed, `README.md:L17`, 2024 release, not in the paper]. The cost of 1000 steps is paid at sampling time (3.7).",
+   "example": "With the code's schedule (computed from the formula) ᾱ is 0.847 at t = 250, 0.494 at t = 500 and about 2.4 · 10⁻⁹ at t = 1000. At t = 500 a motion is therefore 0.494 of signal variance and 0.506 of noise variance: x_500 = 0.703 · x_0 + 0.711 · ε, with 0.703 = √0.494 and 0.711 = √0.506. For comparison the linear schedule of Ho et al. (not used by MDM) leaves only 0.079 at t = 500.",
+   "pitfalls": [
+    "The step index runs from 0 to 999 in the code (`t` is \"the number of diffusion steps minus 1\", `q_sample` docstring, `L226-235`) while the paper counts 1 to T; an off-by-one here shifts the schedule by one step.",
+    "Compute the cumulative products in float64: ᾱ near t = T is of order 10⁻⁹ and float32 rounding changes the very last steps.",
+    "The same noise tensor must be shared between the closed-form noising and the loss target only for noise-predicting models; here the target is x_0, so the noise is used once and then discarded.",
+    "Padded frames are noised too; they are excluded only through the loss mask (3.6)."
+   ],
+   "equations": [
+    {
+     "latex": "q(x_t \\mid x_{t-1}) = \\mathcal{N}\\!\\left(\\sqrt{\\alpha_t}\\, x_{t-1},\\; (1-\\alpha_t) I\\right)"
+    },
+    {
+     "latex": "x_t = \\sqrt{\\bar\\alpha_t}\\, x_0 + \\sqrt{1-\\bar\\alpha_t}\\, \\epsilon, \\quad \\bar\\alpha_t = \\prod_{s=1}^{t}\\alpha_s, \\quad \\epsilon \\sim \\mathcal{N}(0, I), \\quad \\bar\\alpha_t \\approx \\frac{f(t/T)}{f(0)},\\ f(u) = \\cos^2\\!\\Big(\\tfrac{u + 0.008}{1.008}\\cdot\\tfrac{\\pi}{2}\\Big)",
+     "where": "In Eq. 1 α_t is a constant between 0 and 1 (the paper's α_t equals 1 − β_t in the DDPM notation of Ho et al.), x_{t-1} is the motion one step earlier and I is the identity covariance, so each step keeps √α_t of the signal and adds noise of variance 1 − α_t. The second line is the closed form (Derived from Eq. 1, as in DDPM; the code evaluates it in `q_sample`, `L226-244`): ᾱ_t is the product of all α up to step t, ε is a fresh noise tensor of the same shape as the motion, and the last expression is the cosine schedule for the cumulative product, with the code's offset 0.008 (approximate only because each per-step noise variance is capped at 0.999). When α_t is small enough, x_T is approximately N(0, I) [Stated, §3], so generation can start from pure noise.\n4. Output. The noisy motion x_t `(B, 263, 1, N)`, same shape as x_0; it is the model's main input (3.4) while x_0 remains the training target (3.6).\n5. Connections. Fed by 3.1; feeds 3.4. At sampling time the reverse of this process is run in 3.7, starting from noise."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import math, torch\n\ndef cosine_betas(T=1000, s=0.008, max_beta=0.999):\n    ab = lambda t: math.cos((t + s) / (1 + s) * math.pi / 2) ** 2\n    return torch.tensor([min(1 - ab((i + 1) / T) / ab(i / T), max_beta) for i in range(T)], dtype=torch.float64)\n\nclass Noiser:\n    def __init__(self, T=1000):\n        self.T = T\n        self.betas = cosine_betas(T)\n        self.alphas = 1 - self.betas                          # the paper's alpha_t\n        self.abar = torch.cumprod(self.alphas, 0)             # alpha-bar_t\n    def q_sample(self, x0, t, noise=None):                    # x0: (B, 263, 1, N), t: (B,) in [0, T-1]\n        noise = torch.randn_like(x0) if noise is None else noise\n        a = self.abar[t].float().view(-1, 1, 1, 1)\n        xt = a.sqrt() * x0 + (1 - a).sqrt() * noise\n        assert xt.shape == x0.shape\n        return xt\n\nnz = Noiser()\nx0 = torch.randn(4, 263, 1, 120); t = torch.randint(0, nz.T, (4,))\nxt = nz.q_sample(x0, t)\nassert xt.shape == (4, 263, 1, 120) and nz.abar[-1] < 1e-6 and nz.abar[0] > 0.99",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4"
+   },
+   "nodes": [
+    "noise"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "J_f",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "t ~ uniform over 1000 steps",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "abar_t from cosine schedule",
+     "shape": [
+      "B"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "x_t = sqrt(abar) x0 + sqrt(1 − abar) ε",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Condition encoding: step, text (CLIP), action class, and the null condition",
+   "purpose": "This stage turns \"which step are we at\" and \"what should the motion be\" into one vector z_tk that is later fed to the transformer as an extra token; it also implements the random removal of the condition that makes classifier-free guidance possible [Stated, §3].",
+   "input": {
+    "md": "The step index `t` `(B,)` and, for text-to-motion, the CLIP text embedding of the prompt `(B, 512)`; for action-to-motion an integer class `(B,)`; for unconstrained generation no condition [Stated, §3, §4.2, §5.2].",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "CLIP text embedding",
+      "shape": [
+       "B",
+       "d_c"
+      ]
+     }
+    ]
+   },
+   "operations": "The prompt is tokenised for CLIP (truncated to 20 BPE tokens plus start and end tokens for HumanML3D and KIT) and encoded by the frozen CLIP ViT-B/32 text encoder (kept in eval mode, gradients off) into a 512-vector [Stated, §4.1 for the encoder; Assumed, `model/mdm.py:L140-150`, `L163-179` for freezing and truncation]. During training the condition is replaced by zeros for a random 10% of the examples; the zero vector then passes through the same projection as a real condition [Stated, §3; Assumed, `model/mdm.py:L153-161`]. A single Linear layer maps the (randomly masked) 512-vector to the transformer width D, and the step t is looked up in a fixed sinusoidal table and passed through an MLP (Linear, SiLU, Linear) [Stated, Fig. 2 (\"Random Mask → Linear\" on the text branch, \"MLP\" on the t branch); Assumed, `model/mdm.py:L126`, `L153-161`, `L316-331` for the exact layers]. The two vectors are added [Stated, §3; Assumed, `model/mdm.py:L218-221`]. For actions a learned table with one D-vector per class replaces the CLIP projection [Stated, §4.2; Assumed, `model/mdm.py:L389-396`]; with no condition z_tk is only the step embedding [Stated, §5.2].",
+   "plain": "The transformer needs to know two things the noisy motion alone does not say: how noisy the motion is (an almost clean motion needs a light touch, pure noise needs a big guess) and what the user asked for. The step number is expressed with sine and cosine waves of many frequencies, the usual way to feed a number to a transformer, and a small network reshapes it. The sentence is read by CLIP, which was trained on image-caption pairs and gives one 512-number summary of the sentence. The two summaries are added into a single vector. In 10% of the training examples the sentence summary is wiped out, so the model also learns what motions look like with no instruction.",
+   "why": "The paper uses a frozen CLIP text encoder and explicitly follows image practice here (\"similarly to text-to-image\", Ramesh et al.; Saharia et al.) [Stated, §2.2]. Wiping the condition in 10% of examples is the classifier-free recipe of Ho and Salimans: the same network then models both p(x_0 | c) and p(x_0) and the two can be interpolated or extrapolated with a scale s at sampling time [Stated, §3]. The paper's backbone ablation changes only how this vector is injected (as an input token, through cross-attention of a decoder, both, or concatenated to each frame for the GRU), with FID 0.544, 0.767, 0.567 and 4.569 respectively [Stated, Table 1]; it gives no ablation of the text encoder, of the 10% rate or of how the step and condition are fused. The cost is that one sentence becomes one 512-vector: the motion is conditioned on a single global summary, not on word-level features. The later repository (2025 release, not the paper) adds a DistilBERT variant that passes word-level features through cross-attention [Assumed, `README.md:L70`, `model/mdm.py:L113-122`].",
+   "example": "Prompt \"a person kicks with their left leg\", batch 8: CLIP gives `(8, 512)`; Linear 512 → 512 gives `(8, 512)`; the step table gives `(8, 512)` which the MLP keeps at `(8, 512)`; their sum is z_tk `(8, 512)`. In a training batch of 64 about 6 or 7 examples (0.1 · 64 = 6.4 on average) arrive with a zero text vector, for which the text projection outputs just its bias.",
+   "pitfalls": [
+    "Null is a zero vector in CLIP space before the projection, not a separate learned token: the null condition's contribution is the Linear layer's bias; sampling must use exactly the same convention (force the zero vector) or guidance gets a different \"unconditional\" model.",
+    "The random drop is applied only in training mode and per example, not per batch; at evaluation the model is in eval mode and no drop occurs.",
+    "CLIP must stay frozen and in eval mode (the code also stores its weights in half precision and casts the embedding to float); do not include it in the optimizer.",
+    "The guidance wrapper of the repository refuses a model trained without any null conditioning (`model/cfg_sampler.py:L14`), so a model trained with p_null = 0 can only be sampled unguided."
+   ],
+   "equations": [
+    {
+     "latex": "z_{tk} = \\mathrm{FFN}_t(t) + \\mathrm{FFN}_c\\big(m \\cdot \\mathrm{CLIP}(\\text{text})\\big), \\qquad m \\sim \\mathrm{Bernoulli}(0.9)\\ \\text{per example in training}, \\ m = 0 \\Rightarrow c = \\emptyset",
+     "where": "FFN_t and FFN_c are the two feed-forward networks that project the step and the condition to width D (the paper: \"projected to the transformer dimension by separate feed-forward networks, then summed\"; Fig. 2 draws FFN_t as an MLP and FFN_c as a single Linear layer, which is what the code does), CLIP(text) is the frozen text embedding, and m is the random keep-or-drop switch: with probability 0.1 it is 0, which is how c = ∅ (\"null condition\") is represented. The equation says the condition token is simply the sum of a \"where in the noising process\" vector and a \"what to make\" vector.\n4. Output. z_tk `(B, 512)` (the code carries it as `(1, B, 512)`).\n5. Connections. Fed by the dataset's text and the sampled step; feeds the sequence assembly 3.4. At sampling time the null branch is produced by forcing m = 0 (3.7)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass CondEncoder(nn.Module):\n    \"\"\"z_tk = MLP(sinusoid(t)) + Linear(mask(clip_text)). CLIP itself is frozen and outside this module.\"\"\"\n    def __init__(self, d=512, clip_dim=512, p_null=0.1, max_len=1000):\n        super().__init__()\n        pos = torch.arange(max_len).float().unsqueeze(1)\n        div = torch.exp(torch.arange(0, d, 2).float() * (-math.log(10000.0) / d))\n        pe = torch.zeros(max_len, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div)\n        self.register_buffer(\"pe\", pe)\n        self.time_mlp = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))\n        self.text_proj = nn.Linear(clip_dim, d)\n        self.p_null = p_null\n    def forward(self, t, clip_emb, force_null=False):         # t: (B,), clip_emb: (B, 512)\n        B = t.shape[0]\n        assert clip_emb.shape == (B, 512)\n        if force_null:\n            clip_emb = torch.zeros_like(clip_emb)             # null condition = zero vector\n        elif self.training:\n            keep = 1.0 - torch.bernoulli(torch.full((B, 1), self.p_null))\n            clip_emb = clip_emb * keep                        # ~10% of the batch loses its text\n        z = self.time_mlp(self.pe[t]) + self.text_proj(clip_emb)\n        assert z.shape == (B, 512)\n        return z\n\nenc = CondEncoder(); z = enc(torch.randint(0, 1000, (8,)), torch.randn(8, 512))\nassert z.shape == (8, 512)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "cond"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "D",
+    "length_label": "vectors"
+   },
+   "steps": [
+    {
+     "label": "sinusoid lookup of t",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear, SiLU, Linear",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "CLIP ViT-B/32 (frozen)",
+     "shape": [
+      "B",
+      "d_c"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "zero w.p. 0.1 (null)",
+     "shape": [
+      "B",
+      "d_c"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Linear 512 → D",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "add → z_tk",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Token sequence: frame projection, condition token and positions",
+   "purpose": "Builds the transformer's input: one token per noisy frame, plus the condition token z_tk in front, with position information added so the order of frames is known [Stated, §3].",
+   "input": {
+    "md": "Noisy motion x_t `(B, 263, 1, N)` and z_tk `(B, 512)`.",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "extra": [
+     {
+      "name": "z_tk",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Every frame (a 263-vector) is projected by one shared Linear layer to width 512; z_tk is prepended as token 0; a fixed sinusoidal position table is added to the whole sequence, the z_tk slot included, and dropout 0.1 is applied [Stated, §3 (\"linearly projected ... summed with a standard positional embedding\") and Fig. 2 (the PE line also feeds the z_tk slot); Assumed, `model/mdm.py:L333-358` (input projection), `L251-252` (concatenation then positional encoding), `L299-313` (table, dropout)]. By default no padding mask is used inside the attention [Assumed, `model/mdm.py:L48`, `utils/parser_util.py:L111`].",
+   "output": {
+    "md": "The sequence `(N+1, B, 512)`, sequence axis first as PyTorch's default transformer expects.",
+    "shape": [
+     "S",
+     "B",
+     "D"
+    ]
+   },
+   "connections": "Fed by 3.2 (frames) and 3.3 (z_tk); feeds the encoder 3.5.",
+   "plain": "A transformer treats its input as a bag of tokens, so frames must be turned into tokens and told their place in time. Each frame becomes a vector of the transformer's width. The position code makes frame 5 distinguishable from frame 50. The extra first token carries the noise level and the sentence, and since every token can look at every other token, every frame can read the instruction.",
+   "why": "The paper picks a transformer because it is \"temporally aware, enabling learning arbitrary length motions, and is well-proven for the motion domain\" (Petrovich et al.; Duan et al.; Aksan et al.), and it argues that this \"fits the temporal and non-spatial nature of motion data (represented as a collection of joints)\" better than a U-Net [Stated, §1, §3]. Putting the condition in as an extra input token is its main design; the ablation in Table 1 compares injecting it as a token (FID 0.544), through decoder cross-attention (0.767), through both (0.567), or concatenated to each GRU input (4.569), concluding that the framework is \"relatively agnostic\" to the backbone [Stated, §4.1, Table 1]. No ablation covers the position encoding. A cost: self-attention is quadratic in the number of tokens, which is small here (at most 197 tokens). A note on what the paper leaves out: it does not mention how clips of different lengths in a batch are padded, and the code's default does not hide the padding from the attention; the repository's `--mask_frames` flag, added later, does, and the README recommends it for new models [Assumed, `README.md:L73`, `L479`].",
+   "example": "N = 120, B = 2: frames `(2, 263, 1, 120)` become `(120, 2, 512)` after projection and the permutation; with z_tk `(1, 2, 512)` in front the sequence is `(121, 2, 512)`; the position table slice `(121, 1, 512)` is broadcast over the batch.",
+   "pitfalls": [
+    "The position code is added to the whole sequence including the z_tk slot (paper Fig. 2 and the code agree), so z_tk sits at position 0 and frame 1 at position 1; a reimplementation that adds positions to the frames only shifts every frame by one slot and cannot load the official checkpoints.",
+    "The singleton axis of the `(B, 263, 1, N)` layout must be removed before the Linear layer; permute so that time is the first axis.",
+    "The table is a fixed buffer (5000 × 512), not a parameter, and has to be sliced to N + 1.",
+    "If padded frames are not masked, the attention of real frames also reads padding; for evaluation with real lengths the batch should contain clips of similar length or the mask flag must be on."
+   ],
+   "equations": [
+    {
+     "latex": "H^{(0)} = \\mathrm{PE}\\big( [\\, z_{tk} ;\\; W x_t^{1} + b ;\\; \\dots ;\\; W x_t^{N} + b \\,] \\big) \\in \\mathbb{R}^{(N+1) \\times D}",
+     "where": "x_t^i is frame i of the noisy motion, W and b are the weights and bias of the frame-projection Linear layer (shared across frames), z_tk is the condition token of 3.3, the brackets stack the N + 1 vectors into a sequence, and PE adds the sinusoidal position code of each slot. The equation states that, for the transformer, a noisy motion is nothing but a sequence of frame embeddings with one special leading token."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass TokenAssembly(nn.Module):\n    def __init__(self, n_feats=263, d=512, dropout=0.1, max_len=5000):\n        super().__init__()\n        self.proj = nn.Linear(n_feats, d)                     # same Linear for every frame\n        pos = torch.arange(max_len).float().unsqueeze(1)\n        div = torch.exp(torch.arange(0, d, 2).float() * (-math.log(10000.0) / d))\n        pe = torch.zeros(max_len, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div)\n        self.register_buffer(\"pe\", pe.unsqueeze(1))           # (max_len, 1, d), fixed\n        self.drop = nn.Dropout(dropout)\n    def forward(self, xt, z_tk):                              # xt: (B, 263, 1, N), z_tk: (B, 512)\n        B, F, one, N = xt.shape\n        assert one == 1 and z_tk.shape == (B, 512)\n        frames = self.proj(xt.squeeze(2).permute(2, 0, 1))    # (N, B, 512)\n        seq = torch.cat([z_tk.unsqueeze(0), frames], dim=0)   # (N+1, B, 512): slot 0 = z_tk\n        seq = self.drop(seq + self.pe[: N + 1])\n        assert seq.shape == (N + 1, B, 512)\n        return seq\n\nseq = TokenAssembly()(torch.randn(2, 263, 1, 120), torch.randn(2, 512))\nassert seq.shape == (121, 2, 512)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "tok"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "drop singleton axis, time first",
+     "shape": [
+      "N",
+      "B",
+      "J_f"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Linear 263 → D per frame",
+     "shape": [
+      "N",
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "prepend z_tk",
+     "shape": [
+      "S",
+      "B",
+      "D"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "+ sinusoid positions, dropout",
+     "shape": [
+      "S",
+      "B",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Transformer-encoder denoiser: eight layers, output slot dropped, clean-motion estimate",
+   "purpose": "The network G that, given the token sequence, returns its estimate x̂_0 of the clean motion; it is an encoder-only transformer, the same block the original \"Attention is all you need\" encoder uses [Stated, §3].",
+   "input": {
+    "md": "The sequence `(N+1, B, 512)` from 3.4 (and, optionally, a padding mask).",
+    "shape": [
+     "S",
+     "B",
+     "D"
+    ]
+   },
+   "operations": "Eight identical encoder layers with width 512, 4 heads, feed-forward width 1024, GELU and dropout 0.1; PyTorch's `nn.TransformerEncoderLayer` is used with its default post-layer-norm arrangement [Stated, §4.1 (8 layers, latent dimension 512); Assumed, `utils/model_util.py:L63-64`, `model/mdm.py:L77-83`; post-norm is PyTorch's default, the code does not change it]. Each layer applies multi-head self-attention, a residual connection and LayerNorm, then the two-layer feed-forward network, a residual connection and LayerNorm. After the last layer the output of slot 0 (the position of z_tk) is dropped; each of the N remaining 512-vectors goes through one Linear layer to 263 numbers, giving x̂_0 [Stated, §3 (\"Excluding the first output token ... the encoder result is projected back to the original motion dimensions\"); Assumed, `model/mdm.py:L253`, `L360-386`].",
+   "plain": "The network looks at all frames at once, with the condition token among them, and rewrites each frame. After eight rounds of \"look at everything, then refine each frame\", it outputs for each time step a clean pose. The first slot, which only existed to carry the noise level and the sentence, is thrown away. Nothing about the layout is specific to motion: the network is a plain, small transformer.",
+   "why": "A U-Net, the standard image-diffusion backbone, assumes a spatial grid; a motion is a time series of joint vectors, so the paper uses a transformer, which it finds lightweight enough to train in about three days on one RTX 2080 Ti [Stated, §1, §4]. The backbone comparison on HumanML3D (Table 1): encoder (MDM) FID 0.544, R-Precision 0.611, Multimodal Dist 5.566, Diversity 9.559, MultiModality 2.799; decoder 0.767, 0.608, 5.507, 9.176, 2.927; decoder plus input token 0.567, 0.621, 5.424, 9.425, 2.834; GRU (2 layers, the best depth for it) 4.569, 0.645, 5.325, 7.688, 1.2646 (printed with four decimals in the paper). The paper's conclusion is that the framework is \"relatively agnostic\" to the choice and that the encoder is the simplest; the GRU is clearly worse on FID, Diversity and MultiModality but best on R-Precision and Multimodal Dist [Stated, §4.1, §6, Table 1]. Predicting x_0 rather than the noise is what makes the output usable for the losses of 3.6 and the overwrite of 3.8. The cost the paper names for the whole diffusion approach is the thousand forward passes (3.7); it gives no ablation that compares x_0 targets with noise targets.",
+   "example": "Default model, N = 120, B = 2: the input `(121, 2, 512)` passes through 8 layers, each keeping `(121, 2, 512)`; per head, attention scores are `(2, 4, 121, 121)`; slot 0 is dropped to give `(120, 2, 512)`; the output Linear gives `(120, 2, 263)`, which is permuted to `(2, 263, 1, 120)`. Parameters: one layer holds 2,102,784 numbers (attention 1,050,624, feed-forward 1,050,112, LayerNorm 2,048); eight layers hold 16,822,272 (4.4).",
+   "pitfalls": [
+    "The PyTorch layer must be built with the sequence axis first (`batch_first=False`, the default) to match the `(N+1, B, 512)` layout; with `batch_first=True` the layout must change everywhere.",
+    "Drop slot 0 before the output projection; otherwise the output is N + 1 frames long.",
+    "The paper does not state heads, feed-forward width, activation or norm placement; the page follows PyTorch's defaults and the code's choices (4 heads, 1024, GELU, post-norm).",
+    "The class default `latent_dim` in the code is 256, but the command-line default, the released `*_trans_enc_512` checkpoints and the paper all use 512 (`model/mdm.py:L13`, `utils/parser_util.py:L106`, `README.md:L497`); building the class without arguments gives a smaller model than the paper's.",
+    "Sequences are at most 197 tokens, but the position table allows 5000; do not confuse the two limits."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{x}_0 = G(x_t, t, c), \\qquad \\mathrm{Attn}(Q,K,V) = \\mathrm{softmax}\\!\\Big(\\frac{Q K^{\\top}}{\\sqrt{d_h}}\\Big) V, \\quad d_h = D / n_h = 128",
+     "where": "G is the network of Fig. 2, x_t the noisy motion, t the step, c the condition; Q, K, V are the per-head linear projections of the token sequence (queries, keys, values), softmax is taken over all N + 1 tokens, and d_h is the width of one head (512 / 4 = 128). The equation says every token's new value is a weighted average of all tokens' values, with weights set by query-key similarity; because no mask is applied, every frame can use information from every other frame, past and future, which is what lets one pass produce a consistent whole motion.\n4. Output. x̂_0 `(B, 263, 1, N)`, the same shape and normalisation as x_0.\n5. Connections. Fed by 3.4; its output goes to the loss 3.6 (training) or the sampler 3.7 (inference)."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass Denoiser(nn.Module):\n    \"\"\"Encoder-only transformer G(x_t, t, c) -> x0_hat. Takes the (N+1, B, 512) sequence of stage 3.4.\"\"\"\n    def __init__(self, n_feats=263, d=512, ff=1024, layers=8, heads=4, dropout=0.1):\n        super().__init__()\n        layer = nn.TransformerEncoderLayer(d_model=d, nhead=heads, dim_feedforward=ff, dropout=dropout, activation=\"gelu\")\n        self.encoder = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)\n        self.out = nn.Linear(d, n_feats)\n    def forward(self, seq, pad_mask=None):                    # seq: (N+1, B, 512); pad_mask: (B, N+1) True = ignore\n        S, B, d = seq.shape\n        assert d == 512\n        h = self.encoder(seq, src_key_padding_mask=pad_mask)  # (N+1, B, 512), every token sees every token\n        h = h[1:]                                             # drop the z_tk slot\n        x0_hat = self.out(h).permute(1, 2, 0).unsqueeze(2)    # (B, 263, 1, N)\n        assert x0_hat.shape == (B, 263, 1, S - 1)\n        return x0_hat\n\ng = Denoiser().eval()\ny = g(torch.randn(121, 2, 512))\nassert y.shape == (2, 263, 1, 120) and sum(p.numel() for p in g.parameters()) == 8 * 2102784 + 512 * 263 + 263",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "enc",
+    "out"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "S",
+    "keys": "S",
+    "toy_tokens": 8,
+    "note": "Global self-attention over the condition token and all N frame tokens (no causal mask, padding not masked by default). Illustrative."
+   },
+   "steps": [
+    {
+     "label": "self-attention, 4 heads",
+     "shape": [
+      "S",
+      "B",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "residual, LayerNorm",
+     "shape": [
+      "S",
+      "B",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "FFN D → 1024 → D (GELU)",
+     "shape": [
+      "S",
+      "B",
+      "D_ff"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "residual, LayerNorm",
+     "shape": [
+      "S",
+      "B",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "× 8 layers; drop slot 0",
+     "shape": [
+      "N",
+      "B",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Linear D → 263",
+     "shape": [
+      "N",
+      "B",
+      "J_f"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "to (B, 263, 1, N)",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Training objective: simple loss plus optional geometric losses",
+   "purpose": "The loss compares the predicted clean motion with the real one, and can add three motion-specific penalties (joint positions, foot sliding, velocity jitter) that are only possible because the network output is a motion [Stated, §3].",
+   "input": {
+    "md": "x̂_0 and x_0, both `(B, 263, 1, N)` (or `(B, 25, 6, N)` for action datasets), the padding mask `(B, 1, 1, N)`, and for the foot loss the ground-truth contact information.",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "extra": [
+     {
+      "name": "x0 target",
+      "shape": [
+       "B",
+       "J_f",
+       "1",
+       "N"
+      ]
+     }
+    ]
+   },
+   "operations": "The basic loss is the squared error between x̂_0 and x_0 (Eq. 2, averaged over the valid frames and channels in the code). The three geometric losses are Eq. 3 (positions after forward kinematics when rotations are predicted, the identity when positions are predicted), Eq. 4 (the displacement of each foot joint from one frame to the next, multiplied by the binary contact flag of that frame, so it is zero cost when the foot is lifted and a penalty when a grounded foot moves) and Eq. 5 (the frame-to-frame differences of the predicted motion should match those of the real motion). The total loss is Eq. 6 [Stated, §3]. The code computes the basic loss with a mask over valid frames [Assumed, `utils/loss_util.py:L13-30`, `diffusion/gaussian_diffusion.py:L1300`]; the position loss through an SMPL forward-kinematics module [Assumed, `L1304-1307`]; the velocity loss as differences of the raw network output channels (the root-location joint excluded) [Assumed, `L1334-1339`]; and the foot-contact loss with contacts derived from the ground-truth foot joints moving less than 0.01 between frames, on four foot joints, rather than from stored binary labels [Assumed, `L1317-1333`]. In the code the weights default to 0 [Assumed, `utils/parser_util.py:L112-114`], and the README's action-to-motion and unconstrained commands set all three to 1 with the condition drop probability set to 0 [Assumed, `README.md:L464`, `L472`].",
+   "plain": "The network is graded on how close its guess of the clean motion is to the truth. Because its guess is a real motion (and not noise), additional graders become available: one checks the joints are in the right places, one checks that the feet stay planted when they should, and one checks that the speed of every channel matches, so the motion does not shake. Different datasets need different graders: HumanML3D already contains positions, speeds and contact flags as explicit channels, so the basic loss alone already supervises them.",
+   "why": "The paper's reasoning is that motion research regularly uses geometric losses (Petrovich et al.; Shi et al.; Harvey et al.; Kocabas et al.) to enforce physical properties and prevent artifacts, and that doing so is \"non-trivial to the diffusion setting\" when the network predicts noise, because the noise is not a motion; predicting the sample removes the obstacle [Stated, §1, §3]. The evidence is thin. In text-to-motion on HumanML3D and KIT, no geometric loss is used [Stated, §4.1]. In action-to-motion the paper compares with and without the foot-contact loss: HumanAct12 FID 0.100 with and 0.080 without (accuracy 0.990 for both, Diversity 6.860 and 6.810, MultiModality 2.520 and 2.580); UESTC FID on the test split 12.81 with and 13.08 without, accuracy 0.950 and 0.960 [Stated, Tables 3 and 4]. So the printed metrics do not favour the foot-contact loss; the paper's argument is qualitative: \"as shown in our supplementary video, the contribution of foot contact loss to the quality of results is important, and without it we witness artifacts such as shakiness and unnatural gestures\" [Stated, §4.2] (the supplementary video was not available to this page). There is no ablation for the position and velocity losses, and the paper does not state the weights λ. The cost: the position loss needs forward kinematics of a body model inside the training loop (the code runs an SMPL body-model module inside the training step), and the weights are one more thing to tune.",
+   "example": "A batch of 64 clips, N = 196, HumanML3D features: x̂_0 and x_0 are `(64, 263, 1, 196)`; L_simple averages the squared error over the 64 · 263 · (number of valid frames) entries; with all λ = 0, L = L_simple. For action clips `(B, 25, 6, 60)` and λ = 1, FK turns the 25 × 6D rotations into joint positions `(B, 25, 3, 60)`, L_vel compares 59 frame differences and L_foot checks four foot joints over 59 frame pairs.",
+   "pitfalls": [
+    "Mask the padded frames in every term (the code does); otherwise the zeros of padding dominate the loss for short clips.",
+    "L_foot multiplies a displacement by the contact flag; the flag must come from the ground-truth clip (the paper's f_i), not from the prediction.",
+    "In the code the velocity loss acts on the raw output channels (rotation features for the action datasets), not on forward-kinematics positions; the paper's Eq. 5 is written on x, which this matches, but a reader assuming \"velocity of joint positions\" will implement something different.",
+    "λ values are not stated in the paper; the README's 1/1/1 is for the action and unconstrained models, and the HumanML3D/KIT text models use none.",
+    "The condition-drop probability is 0.1 by default but the README sets it to 0 when training the action models, which turns guidance off for them (the sampler then forces the guidance scale to 1)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{simple} = \\mathbb{E}_{x_0, t}\\,\\big\\| x_0 - G(x_t, t, c) \\big\\|_2^2 \\qquad (2)"
+    },
+    {
+     "latex": "\\mathcal{L}_{pos} = \\frac{1}{N}\\sum_{i=1}^{N} \\big\\| FK(x_0^i) - FK(\\hat{x}_0^i) \\big\\|_2^2 \\quad (3), \\qquad \\mathcal{L}_{foot} = \\frac{1}{N-1}\\sum_{i=1}^{N-1} \\big\\| \\big(FK(\\hat{x}_0^{i+1}) - FK(\\hat{x}_0^{i})\\big) \\cdot f_i \\big\\|_2^2 \\quad (4)"
+    },
+    {
+     "latex": "\\mathcal{L}_{vel} = \\frac{1}{N-1}\\sum_{i=1}^{N-1} \\big\\| (x_0^{i+1} - x_0^{i}) - (\\hat{x}_0^{i+1} - \\hat{x}_0^{i}) \\big\\|_2^2 \\quad (5), \\qquad \\mathcal{L} = \\mathcal{L}_{simple} + \\lambda_{pos}\\mathcal{L}_{pos} + \\lambda_{vel}\\mathcal{L}_{vel} + \\lambda_{foot}\\mathcal{L}_{foot} \\quad (6)",
+     "where": "x_0 is the real clean motion, x̂_0 the prediction, t the random step, c the condition, FK(·) forward kinematics that turns joint rotations into joint positions (the identity when the representation already holds positions), the superscript i the frame index, N the clip length, and f_i ∈ {0,1}^J the binary foot-contact mask of frame i (1 where the foot touches the ground; it only matters for the feet). Eq. 2 says: be close to the real motion. Eq. 3 says: be close to the real motion in joint-position space, which is what a viewer sees, not only in rotation space. Eq. 4 says: when a foot is on the ground it must not slide, i.e. its frame-to-frame displacement must vanish. Eq. 5 says: the speed of every channel should match, which removes jitter. Eq. 6 adds them with weights λ.\n4. Output. A scalar loss per batch; the gradient flows to all network layers except the frozen CLIP.\n5. Connections. Fed by 3.5 and 3.1; the optimiser step (AdamW, lr 1e-4 in the code) closes the training loop of 4.2."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch\n\ndef masked_mse(a, b, mask):                                   # a, b: (B, C, 1, N); mask: (B, 1, 1, N) bool\n    se = ((a - b) ** 2) * mask.float()\n    return se.sum() / (mask.float().sum() * a.shape[1] * a.shape[2])\n\ndef mdm_loss(x0, x0_hat, mask, fk=None, foot_idx=None, contact=None, w_pos=0.0, w_vel=0.0, w_foot=0.0):\n    \"\"\"x0, x0_hat: (B, C, 1, N). fk: optional callable (B, C, 1, N) -> joint positions (B, J, 3, N);\n    contact: (B, len(foot_idx), N-1) float 0/1 foot-contact mask. Weights default to 0 (paper: text-to-motion uses none).\"\"\"\n    loss = masked_mse(x0, x0_hat, mask)                                        # L_simple (Eq. 2)\n    if w_pos > 0:                                                              # L_pos (Eq. 3)\n        loss = loss + w_pos * masked_mse(fk(x0), fk(x0_hat), mask)\n    if w_vel > 0:                                                              # L_vel (Eq. 5): frame-to-frame differences\n        loss = loss + w_vel * masked_mse(x0[..., 1:] - x0[..., :-1], x0_hat[..., 1:] - x0_hat[..., :-1], mask[..., 1:])\n    if w_foot > 0:                                                             # L_foot (Eq. 4): feet must not move while in contact\n        p = fk(x0_hat)[:, foot_idx]                                            # (B, F, 3, N)\n        v = (p[..., 1:] - p[..., :-1]) * contact.unsqueeze(2)                  # velocity kept only where contact = 1\n        loss = loss + w_foot * masked_mse(v, torch.zeros_like(v), mask[..., 1:])\n    assert loss.dim() == 0\n    return loss\n\nB, C, N = 2, 263, 60\nx0, x0h = torch.randn(B, C, 1, N), torch.randn(B, C, 1, N)\nmask = torch.ones(B, 1, 1, N, dtype=torch.bool); mask[1, ..., 40:] = False\nfk = lambda x: x[:, :66].reshape(B, 22, 3, N)                 # stand-in \"forward kinematics\" for the demo only\ncontact = (torch.rand(B, 4, N - 1) > 0.5).float()\nl = mdm_loss(x0, x0h, mask, fk, [6, 7, 9, 10], contact, w_pos=1.0, w_vel=1.0, w_foot=1.0)\nassert l.item() > 0",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-1"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "J_f",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "masked MSE to x0 (Eq. 2)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "forward kinematics → positions (Eq. 3)",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "foot displacement × contact (Eq. 4)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "frame-difference velocity (Eq. 5)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "weighted sum (Eq. 6)",
+     "shape": [
+      "1"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Sampling: predict x0, noise back one step, classifier-free guidance",
+   "purpose": "The generation loop: starting from pure noise, repeatedly predict the clean motion and move one step less noisy, with classifier-free guidance to trade diversity for faithfulness to the condition [Stated, §3, Fig. 2 right].",
+   "input": {
+    "md": "Noise x_T `(B, 263, 1, N)` for the desired length N, the condition c (or ∅), the guidance scale s.",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   "operations": "For t = T ... 1: (a) run G with the condition and again with the null condition; (b) mix them as G_s = G(∅) + s · (G(c) − G(∅)) (Eq. 7); (c) treat G_s as x̂_0 and compute the next, less noisy motion as a random draw from the Gaussian that the noising process implies between x_t and x̂_0, which the paper describes as \"noise it back to x_{t-1}\" [Stated, §3]; the code uses the standard DDPM posterior with the \"fixed small\" variance and adds no noise at the last step [Assumed, `diffusion/gaussian_diffusion.py:L489-540`, `utils/model_util.py:L102-105`]. The guidance mix is applied to the network outputs in a wrapper that calls the model twice per step [Assumed, `model/cfg_sampler.py:L25-31`]; the default scale is 2.5 [Stated, §4.1; Assumed, `utils/parser_util.py:L207`]. The paper's samples are generated with the full 1000 steps [Stated, §4].",
+   "plain": "Generation runs the noising movie backwards. At every step the network is asked \"what do you think the finished motion is?\"; the answer is used to take one careful step from the current noisy motion towards it, not to jump to it, because early guesses are blurry. With guidance, each step also asks \"what would you have guessed without the sentence?\" and exaggerates the difference between the two answers by the factor s, which pushes the motion to match the sentence more strongly, at the price of variety.",
+   "why": "Classifier-free guidance (Ho and Salimans) gives control over the diversity-fidelity trade-off from one network, with no separate classifier; the paper uses s = 2.5, which it calls \"a diversity-fidelity sweet spot\" and shows in a sweep of the scale (Fig. 4(b)): as s grows FID worsens and R-Precision improves, with the sweet spot near 2.5 (the figure plots curves, the paper prints no table of the sweep) [Stated, §3, §4.1, Fig. 4(b)]. Predicting x_0 each step is what the loop reuses for editing (3.8). The cost is the number of network evaluations: about 1000 forward passes per sample (twice that with guidance in the repository's implementation), which the paper reports as a shift \"from less than a second to only about a minute\" and calls \"an acceptable compromise\" [Stated, §6]. A later release in the repository, not part of the paper, trains with 50 diffusion steps for a 20-times-faster sampler with comparable results [Assumed, `README.md:L17`, `L80`; 2024 release]. The paper gives no ablation of the guidance recipe against, say, no guidance, other than the sweep.",
+   "example": "Text-to-motion, N = 120, B = 1, s = 2.5: x_T `(1, 263, 1, 120)` is noise; each of the 1000 iterations makes two network calls (so 2000 calls), mixes `G_s = G(∅) + 2.5 · (G(c) − G(∅))`, and updates x_{t-1}. At the middle of the chain (code index 499, i.e. step 500) the posterior mean is 0.0044 · x̂_0 + 0.9954 · x_t and the added noise has standard deviation 0.056 (computed from the formulas): in the middle of the chain the step stays close to the current motion and moves only slightly towards the prediction, which is why many steps are needed; no noise is added at the final step.",
+   "pitfalls": [
+    "Use the same null convention as in training (zero condition); if the conditional and unconditional passes disagree in what \"no condition\" means, the guidance direction is wrong.",
+    "Guidance acts on the clean-motion prediction here (the model output), because that is what the network returns; Eq. 7 is written on G, the network output.",
+    "The last step must add no noise; otherwise the final motion carries a small random jitter.",
+    "Clipping the predicted clean motion to [-1, 1] is switched off in the code (`clip_denoised=False`), because the features are z-scored and not bounded by 1.",
+    "The paper-era sampler is the slow 1000-step ancestral sampler; the DDIM-style respacing in the repository is unused by the paper (the code comment says \"we don't use it\")."
+   ],
+   "equations": [
+    {
+     "latex": "G_s(x_t, t, c) = G(x_t, t, \\emptyset) + s\\,\\big(G(x_t, t, c) - G(x_t, t, \\emptyset)\\big) \\qquad (7)"
+    },
+    {
+     "latex": "x_{t-1} = \\tilde\\mu_t(x_t, \\hat x_0) + \\tilde\\sigma_t\\, z, \\quad \\tilde\\mu_t = \\frac{\\sqrt{\\bar\\alpha_{t-1}}\\,\\beta_t}{1-\\bar\\alpha_t}\\,\\hat x_0 + \\frac{\\sqrt{\\alpha_t}(1-\\bar\\alpha_{t-1})}{1-\\bar\\alpha_t}\\, x_t, \\quad \\tilde\\sigma_t^2 = \\frac{1-\\bar\\alpha_{t-1}}{1-\\bar\\alpha_t}\\beta_t, \\quad z \\sim \\mathcal{N}(0,I)\\ (z = 0 \\text{ at the last step})",
+     "where": "G(x_t, t, c) is the conditional prediction, G(x_t, t, ∅) the unconditional one (the same weights with the null condition), s the guidance scale; s = 1 is the plain conditional model, s = 0 the unconditional one, s > 1 extrapolates beyond the conditional prediction. In the second line β_t = 1 − α_t, ᾱ are the running products of 3.2, x̂_0 = G_s, and z is fresh Gaussian noise. The second line is the standard DDPM posterior (Derived, from Ho et al.; the code's `posterior_mean_coef1`/`coef2` at `L187-200`) and says: the next motion is a blend of the predicted clean motion and the current noisy motion, plus a small amount of fresh noise.\n4. Output. After the last step the clean motion `(B, 263, 1, N)`; it is un-normalised and the joint positions are recovered from the root velocities and relative positions for display [Assumed, `sample/edit.py:L120-126`].\n5. Connections. Calls the whole network (3.2 supplies the schedule, 3.3-3.5 the network); the optional editing overwrite of 3.8 sits inside each step."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import math, torch\n\ndef cosine_betas(T=1000, s=0.008, max_beta=0.999):\n    ab = lambda t: math.cos((t + s) / (1 + s) * math.pi / 2) ** 2\n    return torch.tensor([min(1 - ab((i + 1) / T) / ab(i / T), max_beta) for i in range(T)], dtype=torch.float64)\n\nclass Sampler:\n    def __init__(self, T=1000):\n        self.T = T; b = cosine_betas(T); a = 1 - b\n        self.abar = torch.cumprod(a, 0); self.abar_prev = torch.cat([torch.ones(1, dtype=torch.float64), self.abar[:-1]])\n        self.c0 = b * self.abar_prev.sqrt() / (1 - self.abar)                    # weight of x0_hat in the posterior mean\n        self.ct = (1 - self.abar_prev) * a.sqrt() / (1 - self.abar)              # weight of x_t in the posterior mean\n        self.var = b * (1 - self.abar_prev) / (1 - self.abar)                    # posterior variance\n        self.logvar = torch.log(torch.cat([self.var[1:2], self.var[1:]]))        # \"fixed small\", clipped at t = 0\n    @torch.no_grad()\n    def sample(self, G, shape, clip_emb, s=2.5, edit=None):\n        x = torch.randn(shape)                                                    # x_T ~ N(0, I)\n        for t in reversed(range(self.T)):\n            tt = torch.full((shape[0],), t, dtype=torch.long)\n            x0_c, x0_u = G(x, tt, clip_emb, False), G(x, tt, clip_emb, True)     # with text / with null condition\n            x0_hat = x0_u + s * (x0_c - x0_u)                                     # Eq. 7\n            if edit is not None:                                                  # stage 3.8\n                m, given = edit\n                x0_hat = m * given + (~m) * x0_hat\n            mean = self.c0[t].float() * x0_hat + self.ct[t].float() * x\n            noise = torch.randn_like(x) if t > 0 else torch.zeros_like(x)\n            x = mean + torch.exp(0.5 * self.logvar[t]).float() * noise\n        assert x.shape == shape\n        return x\n\n# toy network standing in for MDM: returns a fixed fraction of its input (enough to exercise the loop)\nG = lambda x, t, c, null: 0.5 * x\nout = Sampler(T=20).sample(G, (2, 263, 1, 30), torch.randn(2, 512))\nassert out.shape == (2, 263, 1, 30)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Fig. 2 right"
+   },
+   "nodes": [
+    "samp"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-5"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "J_f",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "x_T ~ N(0, I)",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "G(x_t, t, c) and G(x_t, t, null)",
+     "shape": [
+      "2*B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "mix: G(null) + s (G(c) − G(null))",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "posterior step to x_{t-1}",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "repeat 1000 steps; x_0",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Editing: in-betweening and body-part inpainting",
+   "purpose": "Edits an existing motion without any extra training: wherever part of the motion is given, the sampler overwrites the network's clean-motion estimate with the given values at every step, so the generation completes the rest in a consistent way [Stated, §3 (Editing), §5.1].",
+   "input": {
+    "md": "A given motion x_given `(B, 263, 1, N)`, a boolean mask m of the same shape (true = given, kept), and optionally a text condition (otherwise the null condition).",
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ],
+    "extra": [
+     {
+      "name": "given motion + mask",
+      "shape": [
+       "B",
+       "J_f",
+       "1",
+       "N"
+      ]
+     }
+    ]
+   },
+   "operations": "Temporal in-betweening: the first 25% and last 25% of the frames are given and the model generates the middle 50%. Spatial editing: the lower-body joints are fixed to the input and the model re-synthesises the upper body, possibly according to a text such as \"throw a ball\" [Stated, §5.1, Fig. 3]. In the code the mask for time is built from `prefix_end = 0.25` and `suffix_start = 0.75`, and the body mask marks the root, leg and foot-contact channels as given; the overwrite is applied inside the model-output step of the sampler and is asserted to work only with x_0 prediction [Assumed, `sample/edit.py:L78-90`, `utils/parser_util.py:L246-249`, `data_loaders/humanml_utils.py:L55-60`, `diffusion/gaussian_diffusion.py:L300-304`]. Without a text the repository forces unconditional sampling (guidance scale 0) [Assumed, `sample/edit.py:L71-72`].",
+   "plain": "Imagine the known frames (or the known legs) as pinned to the page while the rest of the sketch is drawn in. At every denoising step the network proposes a complete motion; the pins force the known part back to the true values, and the next step of noise removal is therefore computed from a proposal that already respects the pins. By the last step the free part has been shaped to fit the pinned part and, if a text is given, to match the text.",
+   "why": "The approach is the diffusion inpainting of image editing (Song et al., 2020b; Saharia et al., 2022a, Palette) transferred to motion; it needs no training and one network serves generation, in-betweening and editing alike [Stated, §2.2, §3]. Because the network outputs a complete clean motion, overwriting it is a one-line operation, which the paper contrasts with dedicated approaches for in-betweening (Harvey et al.) [Stated, §3]. The evidence is qualitative: the paper shows examples (Fig. 3) and says that in both cases the method \"generates smooth motions that adhere both to the fixed part of the motion and the condition (if one was given)\" [Stated, §5.1]; it reports no numbers or user study for editing. What the method implies (not discussed in the paper): the mask is specified by hand (the paper experiments with the 25%/75% split and the upper body only), editing costs a full sampling run (3.7), and the given part is never changed by the generation.",
+   "example": "N = 120 frames: the given prefix is frames 0-29 (0.25 · 120 = 30 frames), the given suffix frames 90-119, the generated middle frames 30-89 (60 frames); every one of the 1000 steps overwrites frames 0-29 and 90-119 of x̂_0 with the given motion before the posterior step. For the upper-body edit the mask is constant over time and true on the root, leg and foot-contact channels.",
+   "pitfalls": [
+    "Apply the overwrite to the clean-motion estimate x̂_0 (after guidance) before the posterior step; overwriting x_t instead is a different algorithm.",
+    "Mask in the normalised feature space; given motions must be normalised with the same mean and standard deviation as the training data.",
+    "The mask for spatial editing is over feature channels, and HumanML3D channels of one joint are scattered over the position, rotation and velocity groups (3.1), so build it per group, not per contiguous block.",
+    "Each sampled motion has its own length; compute the prefix and suffix from that length, not from the padded maximum."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{x}_0 \\leftarrow m \\odot x_{given} + (1 - m) \\odot \\hat{x}_0 \\quad \\text{at every sampling step } t = T, \\dots, 1",
+     "where": "x̂_0 is the clean-motion estimate of step t (after guidance), x_given the motion that must be kept, m the 0/1 mask (1 where the motion is given), and ⊙ element-wise multiplication. The equation says: take the network's answer, but in the given positions put the known values instead; the following posterior step (3.7) then pulls the noisy motion towards a clean motion that agrees with the known part, and the unknown part adapts to it.\n4. Output. A full motion of the same shape whose given part equals the input and whose remaining part is generated.\n5. Connections. Hooks into 3.7 between the network output and the posterior computation; uses the same trained network as every other task."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch\n\ndef in_between_mask(lengths, n_max, prefix=0.25, suffix=0.75, C=263):\n    \"\"\"True = frame is GIVEN (kept), False = generated. Shape (B, C, 1, N).\"\"\"\n    B = len(lengths)\n    m = torch.ones(B, C, 1, n_max, dtype=torch.bool)\n    for i, n in enumerate(lengths):\n        m[i, :, :, int(prefix * n): int(suffix * n)] = False\n    assert m.shape == (B, C, 1, n_max)\n    return m\n\ndef upper_body_mask(lower_channels, B, n_max, C=263):\n    \"\"\"True on the channels of the root and the legs (kept), False on arms/spine/head (generated).\"\"\"\n    m = torch.zeros(C, dtype=torch.bool); m[lower_channels] = True\n    out = m.view(1, C, 1, 1).expand(B, C, 1, n_max)\n    assert out.shape == (B, C, 1, n_max)\n    return out\n\ndef overwrite(x0_hat, given, mask):                           # one line of the sampler, applied at every step\n    out = mask * given + (~mask) * x0_hat\n    assert out.shape == x0_hat.shape\n    return out\n\nm = in_between_mask([120, 100], 120)\ngiven, x0h = torch.randn(2, 263, 1, 120), torch.randn(2, 263, 1, 120)\ny = overwrite(x0h, given, m)\nassert torch.equal(y[0, :, :, :30], given[0, :, :, :30]) and torch.equal(y[0, :, :, 60:90], x0h[0, :, :, 60:90])\nu = upper_body_mask(list(range(0, 4)), 2, 120); assert overwrite(x0h, given, u).shape == (2, 263, 1, 120)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3 (Editing), §5.1"
+   },
+   "nodes": [
+    "edit"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "J_f",
+     "1",
+     "N"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "J_f",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "mask: first/last 25% or legs given",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "x0_hat from network + guidance",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "overwrite known part",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "posterior step with edited x0_hat",
+     "shape": [
+      "B",
+      "J_f",
+      "1",
+      "N"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "steps, schedule",
+   "value": "T_d = 1000, cosine",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "network output",
+   "value": "the clean sample x̂_0",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "sampling variance",
+   "value": "posterior variance, \"fixed small\"",
+   "group": "Diffusion",
+   "prov_text": "[Assumed, `utils/model_util.py:L102-105`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/model_util.py:L102-105`"
+   }
+  },
+  {
+   "name": "backbone",
+   "value": "transformer encoder, 8 layers, width 512",
+   "group": "Model",
+   "prov_text": "[Stated, §3, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.1"
+   }
+  },
+  {
+   "name": "heads, FF width, dropout, activation",
+   "value": "4, 1024, 0.1, GELU",
+   "group": "Model",
+   "prov_text": "[Assumed, `utils/model_util.py:L63-64`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/model_util.py:L63-64`"
+   }
+  },
+  {
+   "name": "text encoder",
+   "value": "frozen CLIP ViT-B/32",
+   "group": "Model",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "batch size",
+   "value": "64",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "geometric-loss weights λ_pos, λ_vel, λ_foot",
+   "value": "Not specified in the paper (code default 0; README action-to-motion command uses 1)",
+   "group": "Loss",
+   "prov_text": "[Assumed, `utils/parser_util.py:L112-114`, `README.md:L464`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/parser_util.py:L112-114`, `README.md:L464`"
+   }
+  },
+  {
+   "name": "steps (HumanML3D)",
+   "value": "500K, checkpoint with the best FID is reported",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "steps (HumanAct12 / UESTC)",
+   "value": "750K / 2M",
+   "group": "Training",
+   "prov_text": "[Stated, §4.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   }
+  },
+  {
+   "name": "hardware",
+   "value": "one RTX 2080 Ti, about 3 days",
+   "group": "Training",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "optimizer, learning rate",
+   "value": "AdamW, 1e-4, weight decay 0 (not in the paper)",
+   "group": "Training",
+   "prov_text": "[Assumed, `train/training_loop.py:L82-93`, `utils/parser_util.py:L151-152`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train/training_loop.py:L82-93`, `utils/parser_util.py:L151-152`"
+   }
+  },
+  {
+   "name": "step sampling",
+   "value": "t uniform",
+   "group": "Training",
+   "prov_text": "[Stated, Eq. 2; Assumed, `train/training_loop.py:L104`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 2; Assumed, `train/training_loop.py:L104`"
+   }
+  },
+  {
+   "name": "null probability",
+   "value": "10%",
+   "group": "Conditioning",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "guidance scale",
+   "value": "2.5",
+   "group": "Sampling",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "in-betweening split",
+   "value": "first 25% and last 25% given",
+   "group": "Editing",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "repeats",
+   "value": "20 runs (MultiModality 5), 95% confidence interval",
+   "group": "Evaluation",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "name": "user study",
+   "value": "31 users, 10 samples per model, 10 repetitions",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  }
+ ],
+ "stages_intro": "The pipeline is described in execution order for text-to-motion on HumanML3D, the paper's main setting: the motion data (3.1), the forward noising (3.2), the condition token (3.3), the token sequence (3.4), the transformer encoder that outputs a clean-motion estimate (3.5), the training losses (3.6), the sampling loop with classifier-free guidance (3.7) and inpainting-style editing (3.8). Action-to-motion and unconstrained generation use the same network and differ only in 3.3 (a learned class embedding, or no condition). The arXiv version v2 of the paper was read, including all of its 12 pages; it has no appendix. OpenReview (the ICLR 2023 camera-ready) returned an HTTP 403 verification page to automated access, so that version was not read. Code facts are cited at the pinned commit ef8edce (repository state of 2025-09-30): the paper-era model is the default `trans_enc` / CLIP / 1000-step configuration; the 50-step model, DistilBERT variant and DiP (2024-2025 releases) are labelled where they appear.",
+ "interactions": {
+  "intro": "Training and sampling use one network. Training noises a real motion, asks the network for the clean motion and scores the answer; sampling starts from noise and uses the same network repeatedly. Conditioning (text, action, none) changes only the condition token; editing changes only the sampler.",
+  "roles": [
+   {
+    "component": "Motion features (3.1)",
+    "text": "the 263-channel per-frame vectors, normalised and padded; the data every other part reads and writes."
+   },
+   {
+    "component": "Noising process (3.2)",
+    "text": "turns a clean motion into the noisy input of a random step, with the cosine schedule and 1000 steps."
+   },
+   {
+    "component": "Condition encoder (3.3)",
+    "text": "CLIP text (frozen), a learned action table, or nothing, plus the step embedding, summed into one token; randomly nulled for classifier-free training."
+   },
+   {
+    "component": "Token assembly (3.4)",
+    "text": "frame projection, condition token, position code."
+   },
+   {
+    "component": "Transformer encoder (3.5)",
+    "text": "8 layers, global attention across all frames; outputs the clean-motion estimate."
+   },
+   {
+    "component": "Losses (3.6)",
+    "text": "masked squared error on the clean motion, plus optional position, velocity and foot-contact terms."
+   },
+   {
+    "component": "Sampler with guidance (3.7)",
+    "text": "predicts, mixes the conditional and null predictions, steps back through the noise."
+   },
+   {
+    "component": "Editing (3.8)",
+    "text": "overwrite rule inside the sampler for in-betweening and body-part edits."
+   },
+   {
+    "component": "Evaluation (outside the model)",
+    "text": "the metrics follow Guo et al.: R-Precision and Multimodal Dist (text relevance), FID (distribution gap), Diversity and MultiModality (variety per prompt) computed with pretrained motion and text evaluators [Stated, §4.1]; for action-to-motion, FID, recognition accuracy, Diversity and MultiModality [Stated, §4.2]; for unconstrained generation FID, KID, precision/recall and MultiModality [Stated, §5.2]."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Draw a clip x_0 and its text (or action class) from the dataset; normalise and pad (3.1)."
+     },
+     {
+      "md": "Draw a step t uniformly and a noise ε; form x_t = √ᾱ_t x_0 + √(1 − ᾱ_t) ε (3.2)."
+     },
+     {
+      "md": "Encode the condition; with probability 0.1 replace it by the null condition (3.3)."
+     },
+     {
+      "md": "Run the transformer encoder to get x̂_0 = G(x_t, t, c) (3.4, 3.5)."
+     },
+     {
+      "md": "Compute L = L_simple + λ_pos L_pos + λ_vel L_vel + λ_foot L_foot (Eq. 6, 3.6); for text-to-motion on HumanML3D and KIT the λ terms are not used [Stated, §4.1]."
+     },
+     {
+      "md": "Update all weights except CLIP with AdamW (1e-4 in the code); keep the checkpoint with the best FID over about 500K steps for HumanML3D [Stated, §4.1]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose the length N and the condition; draw x_T ~ N(0, I) of shape `(1, 263, 1, N)`."
+     },
+     {
+      "md": "For t = T ... 1: predict with and without the condition, mix with s (Eq. 7), optionally overwrite the known part (3.8), and step to x_{t-1} with the posterior (3.7)."
+     },
+     {
+      "md": "Un-normalise the final x_0, recover joint positions from the root velocities and the relative positions, and render the skeleton."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-10"
+  ]
+ },
+ "params": [
+  {
+   "name": "Frame projection (Linear 263 → 512)",
+   "value": 135168,
+   "how": "J_f·D + D = 263·512 + 512",
+   "expr": "J_f*D + D",
+   "nodes": [
+    "tok"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "J_f·D + D = 263·512 + 512"
+   }
+  },
+  {
+   "name": "Step embedding MLP (Linear, SiLU, Linear)",
+   "value": 525312,
+   "how": "2·(D² + D) = 2·(512² + 512)",
+   "expr": "2*(D^2 + D)",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·(D² + D) = 2·(512² + 512)"
+   }
+  },
+  {
+   "name": "Text projection (Linear 512 → 512)",
+   "value": 262656,
+   "how": "d_c·D + D = 512·512 + 512",
+   "expr": "d_c*D + D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "d_c·D + D = 512·512 + 512"
+   }
+  },
+  {
+   "name": "Encoder attention (8 layers)",
+   "value": 8404992,
+   "how": "L·(4D² + 4D): in-projection 3D² + 3D, out-projection D² + D",
+   "expr": "L*(4*D^2 + 4*D)",
+   "nodes": [
+    "enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(4D² + 4D): in-projection 3D² + 3D, out-projection D² + D"
+   }
+  },
+  {
+   "name": "Encoder feed-forward (8 layers)",
+   "value": 8400896,
+   "how": "L·(2·D·D_ff + D_ff + D)",
+   "expr": "L*(2*D*D_ff + D_ff + D)",
+   "nodes": [
+    "enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(2·D·D_ff + D_ff + D)"
+   }
+  },
+  {
+   "name": "Encoder LayerNorms (8 layers)",
+   "value": 16384,
+   "how": "L·4·D: two LayerNorms of 2D each",
+   "expr": "L*4*D",
+   "nodes": [
+    "enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·4·D: two LayerNorms of 2D each"
+   }
+  },
+  {
+   "name": "Output projection (Linear 512 → 263)",
+   "value": 134919,
+   "how": "D·J_f + J_f = 512·263 + 263",
+   "expr": "D*J_f + J_f",
+   "nodes": [
+    "out"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "D·J_f + J_f = 512·263 + 263"
+   }
+  },
+  {
+   "name": "CLIP ViT-B/32 text tower (frozen, not trained)",
+   "value": 63428096,
+   "how": "arithmetic from OpenAI's published CLIP ViT-B/32 text configuration (width 512, 12 layers, vocabulary 49,408, context 77), not in the paper or the repository: 25,296,896 + 39,424 + 12·3,152,384 + 1,024 + 262,144",
+   "in_total": false,
+   "prov": {
+    "label": "assumed",
+    "formula": "arithmetic from OpenAI's CLIP ViT-B/32 text configuration; not in the paper or the repository"
+   }
+  }
+ ],
+ "params_note": "The paper does not state a parameter count. The counts below are for the default text-to-motion HumanML3D model (J_f = 263, D = 512, 8 layers, 4 heads, FF 1024), taken from the clean-room skeleton of 6.1, run on the CPU; they equal the arithmetic in the last column (the official class was not instantiated; no repository code was run).\n\nThe trained model has 17,880,327 parameters; the frozen CLIP text tower (63.4M by the arithmetic above) is kept outside the total. The fixed position table (5000 × 512) is a buffer, not a parameter. With KIT's 251 channels the model has 17,868,027 parameters; the action models replace the text projection by a table of num_classes × 512 and use 25 · 6 = 150 channels [Assumed, `utils/model_util.py:L36-38`].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Motion features",
+    "input": "raw clip (n, 263)",
+    "ops": "z-score, pad, mask",
+    "output": "(B, 263, 1, N)",
+    "prov": "[Stated, §4.1; Assumed, `dataset.py:L201`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Forward diffusion",
+    "input": "(B, 263, 1, N), t (B)",
+    "ops": "closed-form noising, cosine schedule",
+    "output": "(B, 263, 1, N)",
+    "prov": "[Stated, Eq. 1, §4]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Condition token",
+    "input": "t (B), CLIP (B, 512)",
+    "ops": "sinusoid + MLP, Linear, null with p = 0.1, add",
+    "output": "(B, 512)",
+    "prov": "[Stated, §3]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Token sequence",
+    "input": "(B, 263, 1, N), (B, 512)",
+    "ops": "Linear per frame, prepend z_tk, sinusoid positions",
+    "output": "(N+1, B, 512)",
+    "prov": "[Stated, §3]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Transformer encoder",
+    "input": "(N+1, B, 512)",
+    "ops": "8 layers self-attention, drop slot 0, Linear 512 → 263",
+    "output": "(B, 263, 1, N)",
+    "prov": "[Stated, §3, §4.1]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Training loss",
+    "input": "x̂_0, x_0",
+    "ops": "masked MSE + optional L_pos, L_vel, L_foot",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 2-6]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Sampler with guidance",
+    "input": "x_T (B, 263, 1, N)",
+    "ops": "two passes, mix with s, posterior step, T → 1",
+    "output": "(B, 263, 1, N)",
+    "prov": "[Stated, §3, Eq. 7]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Editing",
+    "input": "x̂_0, mask, given motion",
+    "ops": "overwrite known part at each step",
+    "output": "(B, 263, 1, N)",
+    "prov": "[Stated, §3, §5.1]",
+    "stage": "s3-8"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "import math\nimport torch, torch.nn as nn\n\n# ---------------- MDM (text-to-motion, transformer-encoder, x0-prediction) -- clean-room skeleton\n# Paper: Tevet et al., ICLR 2023 (arXiv 2209.14916v2). Code read for defaults: GuyTevet/motion-diffusion-model @ ef8edce\n# (model/mdm.py, utils/model_util.py, utils/parser_util.py). Nothing here imports the repo.\n# The frozen CLIP text tower is NOT part of this module: it is represented by its output, a (B, 512) text embedding.\n\n\ndef cosine_betas(T=1000, s=0.008, max_beta=0.999):\n    ab = lambda t: math.cos((t + s) / (1 + s) * math.pi / 2) ** 2\n    return torch.tensor([min(1 - ab((i + 1) / T) / ab(i / T), max_beta) for i in range(T)], dtype=torch.float64)\n\n\nclass PositionalEncoding(nn.Module):                      # fixed sinusoid table, no parameters\n    def __init__(self, d, dropout=0.1, max_len=5000):\n        super().__init__()\n        self.drop = nn.Dropout(dropout)\n        pos = torch.arange(max_len).float().unsqueeze(1)\n        div = torch.exp(torch.arange(0, d, 2).float() * (-math.log(10000.0) / d))\n        pe = torch.zeros(max_len, d); pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div)\n        self.register_buffer(\"pe\", pe.unsqueeze(1))        # (max_len, 1, d)\n\n    def forward(self, x):                                  # x: (S, B, d)\n        return self.drop(x + self.pe[: x.shape[0]])\n\n\nclass TimestepEmbedder(nn.Module):                         # sinusoid lookup of t -> Linear, SiLU, Linear\n    def __init__(self, d, pos_enc):\n        super().__init__()\n        self.pos_enc = pos_enc\n        self.mlp = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))\n\n    def forward(self, t):                                  # t: (B,) int -> (1, B, d)\n        return self.mlp(self.pos_enc.pe[t]).permute(1, 0, 2)\n\n\nclass MDM(nn.Module):\n    def __init__(self, n_feats=263, d=512, ff=1024, layers=8, heads=4, dropout=0.1, clip_dim=512, cond_mask_prob=0.1):\n        super().__init__()\n        self.n_feats, self.d, self.cond_mask_prob = n_feats, d, cond_mask_prob\n        self.pos_enc = PositionalEncoding(d, dropout)\n        self.embed_timestep = TimestepEmbedder(d, self.pos_enc)\n        self.embed_text = nn.Linear(clip_dim, d)           # condition projection (CLIP itself is frozen, outside)\n        self.input_process = nn.Linear(n_feats, d)         # per-frame projection\n        layer = nn.TransformerEncoderLayer(d_model=d, nhead=heads, dim_feedforward=ff, dropout=dropout, activation=\"gelu\")\n        self.encoder = nn.TransformerEncoder(layer, num_layers=layers)\n        self.output_process = nn.Linear(d, n_feats)\n\n    def mask_cond(self, c, force_uncond=False):            # c: (B, 512); zero vector = null condition\n        if force_uncond:\n            return torch.zeros_like(c)\n        if self.training and self.cond_mask_prob > 0:\n            keep = 1.0 - torch.bernoulli(torch.full((c.shape[0], 1), self.cond_mask_prob, device=c.device))\n            return c * keep\n        return c\n\n    def forward(self, x, t, clip_emb, force_uncond=False, frame_pad_mask=None):\n        B, F, one, N = x.shape                             # x: (B, 263, 1, N) noisy motion\n        assert F == self.n_feats and one == 1 and t.shape == (B,) and clip_emb.shape == (B, 512)\n        z_tk = self.embed_timestep(t) + self.embed_text(self.mask_cond(clip_emb, force_uncond)).unsqueeze(0)  # (1, B, d)\n        frames = self.input_process(x.squeeze(2).permute(2, 0, 1))                                        # (N, B, d)\n        seq = self.pos_enc(torch.cat([z_tk, frames], dim=0))                                              # (N+1, B, d)\n        out = self.encoder(seq, src_key_padding_mask=frame_pad_mask)[1:]                                  # drop the z_tk slot\n        y = self.output_process(out).permute(1, 2, 0).unsqueeze(2)                                        # (B, 263, 1, N)\n        assert y.shape == x.shape\n        return y                                           # predicted clean motion x0_hat",
+  "notes": [
+   "Initialization: the paper does not describe it; the code relies on PyTorch's default initialisation for all Linear and transformer layers (no custom init found in `model/mdm.py`), and the action table is initialised with `torch.randn` [Assumed, `model/mdm.py:L389-392`].",
+   "Normalisation: LayerNorm inside every encoder layer (post-norm, PyTorch default) and a per-channel z-score of the data (3.1); no normalisation on the condition token.",
+   "Positional encoding: fixed sinusoids added to the whole token sequence; the step is also embedded by looking up the same sinusoid table at index t [Assumed, `model/mdm.py:L299-331`].",
+   "Dropout 0.1 in the encoder layers and after the position code; the conditional dropout of the text (10%) is a separate mechanism.",
+   "Frozen CLIP: eval mode, no gradients, weights kept in half precision in the code, embedding cast to float [Assumed, `model/mdm.py:L140-150`, `L179`].",
+   "Weight averaging (EMA, 0.9999) and the padding mask are later repository options, off by default [Assumed, `utils/parser_util.py:L121`, `L185`, `README.md:L74`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Version read",
+    "md": "Version read. This page uses arXiv v2 (3 Oct 2022); the ICLR 2023 camera-ready on OpenReview returned a 403 verification page (twice, to the builder and to the reviewer) and was not read, so any camera-ready changes are unchecked. The paper has no appendix in v2. Test: compare the camera-ready's Tables 1-5 with those printed here."
+   },
+   {
+    "title": "Paper vs code",
+    "md": "Paper vs code: foot-contact mask. Paper Eq. 4: f_i is the binary foot-contact mask \"set according to binary ground truth data (Shi et al., 2020)\". Code: the mask is computed on the fly from the ground-truth motion, as ankle and foot joints (4 joints) whose frame-to-frame displacement is at most 0.01, and the loss runs only for the rotation-based action datasets (`diffusion/gaussian_diffusion.py:L1317-1333`). Both are binary and come from ground truth; they differ in whether the labels are stored or derived by a velocity threshold. HumanML3D stores contact labels as channels but trains with no geometric loss (§4.1). The page uses the paper's equation and describes the code's threshold in 3.6. Test: compare foot sliding with stored labels against the 0.01 threshold."
+   },
+   {
+    "title": "Paper vs code",
+    "md": "Paper vs code: guidance for the action models. Paper §3 trains G \"using classifier-free guidance\" with c = ∅ for 10% of samples, and §4.2 says \"the implementation presented in Figure 2 holds for all the variations of our work\" (Fig. 2 includes the Random Mask). The README's action-to-motion training command uses `--cond_mask_prob 0` (`README.md:L464`), which disables guidance: the code then sets the scale to 1 (`utils/parser_util.py:L22-23`) and the guidance wrapper refuses such a model (`model/cfg_sampler.py:L14`). Whether the paper's HumanAct12/UESTC numbers used guidance is not stated. (The unconstrained model has no condition, so the flag is irrelevant there.) The page describes guidance for text-to-motion. Test: train with 0.1 and compare FID/accuracy on HumanAct12."
+   },
+   {
+    "title": "Paper silent",
+    "md": "Paper silent: loss weights. Eq. 6 has λ_pos, λ_vel, λ_foot but the paper gives no values. Code defaults are 0 (`utils/parser_util.py:L112-114`); the README's action and unconstrained commands use 1/1/1 (`README.md:L464`, `L472`). The page assumes 1/1/1 for the action models only and none for HumanML3D/KIT (stated in §4.1). Test: sweep the weights."
+   },
+   {
+    "title": "Paper silent",
+    "md": "Paper silent: padding in attention. The paper does not say how clips of different length share a batch. The paper-era code zero-pads and masks padding in the loss but not in the attention (`mask_frames` defaults to False, `model/mdm.py:L48`); the authors later called this a bug (\"fix Rotem's bug\", `utils/parser_util.py:L111`) and the README says masking \"improves performance\" (`README.md:L73`, `L479`). The page describes the default. Test: train with `--mask_frames` and compare."
+   },
+   {
+    "title": "Checked, consistent",
+    "md": "Checked, consistent: condition token. Paper §3 says t and c are \"projected ... by separate feed-forward networks, then summed\", and Fig. 2 draws \"MLP\" on the t branch and \"Random Mask → Linear\" on the text branch, with the PE line feeding the z_tk slot as well as the frames. The code does exactly this (`model/mdm.py:L126`, `L218-221`, `L251-252`, `L316-331`). Not a disagreement."
+   },
+   {
+    "title": "Checked, consistent",
+    "md": "Checked, consistent: repository defaults. The `MDM` class defaults to `latent_dim=256` (`model/mdm.py:L13`) and the training script to 600,000 steps (`utils/parser_util.py:L169`), while the paper uses width 512 and reports the best-FID checkpoint of 500K (HumanML3D), 750K (HumanAct12) and 2M (UESTC) steps. The command-line width default is 512 (`utils/parser_util.py:L106`) and the released evaluation checkpoints are `humanml_trans_enc_512/model000475000.pt`, `kit_trans_enc_512/model000400000.pt` and `humanact12/model000350000.pt` (`README.md:L497`, `L502`, `L326`), all within the paper's runs. These are repository defaults, not disagreements."
+   },
+   {
+    "title": "Paper-internal",
+    "md": "Paper-internal: text-to-motion claims. The abstract and §1 say MDM \"achieves state-of-the-art results\" on HumanML3D and KIT; §4.1 narrows this to \"FID, Diversity, and MultiModality\". Table 1 supports the narrow claim, but MDM's R-Precision (0.611) and Multimodal Dist (5.566) are worse than T2M's (0.740, 3.340). On KIT (Table 2) MDM is also behind on R-Precision (0.396 against 0.693) and Multimodal Dist (9.191 against 3.401), and on Diversity T2M (10.91) is closer to the real 11.08 than MDM (10.847). The page quotes all numbers as printed."
+   },
+   {
+    "title": "Paper-internal",
+    "md": "Paper-internal: action-to-motion claims. The Table 3 caption says MDM \"leads the board in three out of four metrics\" on HumanAct12; the one it does not lead is FID (INR 0.088, MDM 0.100), and the Diversity and MultiModality comparisons use each method's own real-data row, as the caption explains. This is consistent. §4.2's \"leads the board for both datasets\" also holds on UESTC except the train-split FID (INR 9.55, MDM 9.98). The variant without the foot-contact loss scores better on HumanAct12 FID (0.080), which the paper accepts for a qualitative reason (3.6)."
+   },
+   {
+    "title": "Paper-internal",
+    "md": "Paper-internal: Table 1 formatting. The GRU row prints MultiModality as 1.2646±.024, the only four-decimal entry in the table; the page quotes it as printed."
+   },
+   {
+    "title": "Release eras",
+    "md": "Release eras. The page follows the paper-era configuration (1000 steps, transformer encoder, CLIP). The repository later added the 50-step model (2024-04-15), CLIP caching (2024-04-12), a DistilBERT text encoder and the DiP model (2025-02-12), EMA and `--mask_frames` (`README.md:L17`, `L68-86`); these are not in the paper and the page labels them where mentioned."
+   },
+   {
+    "title": "Evaluation fixes",
+    "md": "Evaluation fixes. The README records evaluation-code fixes after publication (2022-11-23, 2024-01-25: \"Please use the fixed results when citing MDM\") and a generation fix (2023-06-01) (`README.md:L84-88`); the numbers printed in the paper predate them and are quoted as printed."
+   },
+   {
+    "title": "MotionCLIP and TEMOS",
+    "md": "MotionCLIP and TEMOS. MotionCLIP is discussed in related work but is not in the paper's tables; TEMOS appears only in the KIT user study (Fig. 4(a)), not in Table 1 or 2 (\"which was not included in the HumanML3D benchmark\", §4.1)."
+   }
+  ],
+  "extra": [
+   {
+    "heading": "6.3 Ambiguities and open questions",
+    "md": "Each item is labelled: \"Paper vs code\" (both sides state something and they differ), \"Paper silent\" (the code fills a gap the paper leaves open), \"Checked, consistent\" (looked like a disagreement but is not), or \"Paper-internal\" (the paper's own text and tables)."
+   }
+  ],
+  "checklist": [
+   "Run the §6.1 skeleton on a dummy batch `(2, 263, 1, 196)`: the output has the same shape as the input.",
+   "Count parameters: 17,880,327 for the default model (4.4); 17,868,027 with 251 channels.",
+   "Confirm the encoder layer count (8), width (512), heads (4) and feed-forward width (1024) against the code defaults.",
+   "Check that ᾱ at t = 1000 is below 1e-8 and that ᾱ at t = 500 is 0.494 for the cosine schedule.",
+   "Verify that with `force_uncond=True` the text input is the zero vector and that training zeroes about 10% of the conditions.",
+   "Verify that the sampler adds no noise at the last step and that the overwrite of 3.8 acts on x̂_0.",
+   "Reproduce a published number only after checking the evaluation-code fixes of 6.3 item 12 (compare Table 1 FID 0.544, R-Precision 0.611)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

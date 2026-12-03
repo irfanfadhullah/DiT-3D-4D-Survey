@@ -1,0 +1,3402 @@
+{
+ "schema_version": 1,
+ "id": "cdm",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper only (arXiv v3, 17 Dec 2021; JMLR 2022): no official code was released and the project page (cascaded-diffusion.github.io) links only the paper. Completion added symbol kinds/expressions, two configurations (256² pipeline main, 128² pipeline; they differ in the last model's upscale factor F), the main graph, stage shapes/steps/attention/track/links, parameter expressions and anchors for Figures 1, 2, 3, 6 and 8.",
+   "Parameter counts are [Derived] from App. B.1 sizes with an [Assumed] Improved-DDPM-style U-Net block design (GroupNorm 32, scale-shift conditioning, embedding width 4C, strided-conv down / nearest+conv up, R + 1 decoder blocks, 1000 × 4C class table, separate s-embedding MLP). The paper reports no parameter counts, so there is no reported_params; each row's formula is the per-module quadratic in C fitted at three widths and checked exactly at a fourth against the §6.1 skeleton (skeleton_run.out).",
+   "The 64 → 128 row is marked in_total = false; parameter totals always sum the 256² pipeline (base + 32→64 + 64→256 = 2,099,721,103), also when the 128² configuration is selected, because the params table has no per-configuration rows.",
+   "s (Gaussian augmentation step) = 501 is [Derived]: Table 1a's 64 × 64 numbers equal the truncated s = 501 row of Table 3a. s, T and K_h are inputs that change only the sampler stage's step counts, not tensor shapes.",
+   "N_0 is a what-if input (16–64); the 16 × 16 attention level of the high-resolution model is drawn at a fixed 16 × 16 (L_h const), as stated in App. B.1.",
+   "Graph: the training-only edges from the pyramid to the Gaussian and blur augmentations are drawn as skip edges. To keep the layout readable, the loss node (3.10) is drawn only from the base model (the 32→64 and 64→256 losses are in its sublabel and stage links, not drawn as edges, because long edges from the bottom models crossed every node), the forward noising of the 64² target into the concat (3.5) is kept in the stage links but not drawn, and in the two fan-ins (into the base U-Net and into the 64→256 U-Net) only one edge carries a shape. The sampler's hand-over edge (sampler → Gaussian aug.) is the inference path for z₀ / z_s.",
+   "Tags: reuse the catalog vocabulary; one new task tag, 'super-resolution' (no existing tag covers the cascade's super-resolution stages)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2106.15282"
+ },
+ "meta": {
+  "title": "#312 CDM — Cascaded Diffusion Models for High Fidelity Image Generation",
+  "catalog_no": "312",
+  "short_name": "CDM",
+  "byline": "Ho et al., JMLR 2022 · Paper: https://arxiv.org/abs/2106.15282 · Project: https://cascaded-diffusion.github.io/ · Code: none released (the paper and project page link no repository)",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2106.15282",
+   "pdf": "https://arxiv.org/pdf/2106.15282",
+   "project": "https://cascaded-diffusion.github.io/"
+  },
+  "authors": [
+   "Ho et al."
+  ],
+  "summary": "Generating sharp, varied 256 × 256 pictures of any of the 1,000 ImageNet classes is hard for a single diffusion model, because one network must handle both the overall layout and the fine texture at full resolution. Earlier diffusion models were either weaker than GANs such as BigGAN-deep on this benchmark, or closed the gap only with an extra image classifier that steers sampling, which also risks gaming the classifier-based quality scores. This paper splits the job into a chain of diffusion models: a first model draws a small 32 × 32 image of the requested class, and each following model enlarges the previous image (to 64 × 64, then 128 × 128 or 256 × 256) while adding detail. The key ingredient is \"conditioning augmentation\": while training each enlarging model, its small input picture is deliberately corrupted with noise or blur, so that at generation time it is not thrown off by the imperfect pictures the previous model produces. Without any classifier, the chain reaches an FID of 4.88 at 256 × 256 against 6.9 for BigGAN-deep and 7.49 for the best classifier-free diffusion system of the time, and a classification accuracy score of 63.0% against 54.8% for VQ-VAE-2.",
+  "overview": [
+   {
+    "md": "The task is class-conditional image generation on ImageNet at 64 × 64, 128 × 128 and 256 × 256: given a class label (for example \"Irish Setter\"), produce an image that looks real and that, across many samples, covers the variety of that class [Stated, §1, §4]. Quality is measured with FID (Fréchet Inception Distance, lower is better) and Inception Score (higher is better), both computed on 50,000 samples, and with Classification Accuracy Score (CAS): a ResNet classifier is trained only on generated images and tested on real ImageNet validation images, which rewards samples that are both correct and diverse [Stated, §4]. The paper also reports FID against the validation set, because selecting models by FID against training-set statistics can overfit the metric [Stated, §4].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits:"
+   },
+   {
+    "md": "- GANs, in particular BigGAN-deep (Brock et al., 2019), give the best FID and Inception scores of their time (FID 6.9 at 256 × 256), but they tend to drop parts of the distribution, and classifiers trained on their samples score poorly (CAS top-1 42.65% at 256 × 256, versus 73.09% for real data) [Stated, Table 1]. Ravuri and Vinyals (2019) found that FID and IS can even be anti-correlated with downstream usefulness [Stated, §4].\n- VQ-VAE-2 (Razavi et al., 2019) is a likelihood-based cascade of autoregressive priors over discrete codes; it covers the classes better (CAS 54.83%) but has a poor FID of 31.11 at 256 × 256, and its best results also use classifier-based rejection sampling [Stated, §1, Table 1].\n- DDPM (Ho et al., 2020) and Improved DDPM (Nichol and Dhariwal, 2021) made diffusion models produce high-quality images on modest datasets; on class-conditional ImageNet a single Improved DDPM reaches FID 2.92 at 64 × 64 but only 12.26 at 256 × 256 [Stated, §1, Table 1]. Most diffusion work had focused on small datasets or strongly conditioned tasks [Stated, §1].\n- SR3 (Saharia et al., 2021) showed that a diffusion model conditioned on an upsampled low-resolution image is a strong super-resolver and used a simple cascade for ImageNet (FID 11.30 at 256 × 256) [Stated, §2.3, Table 1].\n- ADM (Dhariwal and Nichol, 2021, concurrent) improved the U-Net and introduced classifier guidance, in which a separately trained noisy-image classifier pushes samples toward the class. Without guidance ADM reaches 10.94 at 256 × 256 (7.49 with an upsampling stage) [Stated, Table 1]; with guidance it beats this paper on FID and IS, but the paper argues that guiding with an ImageNet classifier \"runs the risk of cheating\" metrics that are themselves computed from an ImageNet classifier [Stated, §5]."
+   },
+   {
+    "md": "The gap. Cascades had already been tried for diffusion models (SR3, Improved DDPM, ADM), but the paper finds that a naive cascade can be worse than a single model: in a 16 × 16 → 64 × 64 test, chaining two models raised FID from 2.35 to 6.02 [Stated, §4.3, Table 2b]. The reason is a train–test mismatch: each super-resolution model is trained on clean, downsampled real images, but at sampling time it receives the previous model's samples, whose small errors it faithfully enlarges, so errors compound along the chain (called exposure bias in sequence modelling) [Stated, §1, §4.3]. The paper sets out to make cascading work well enough to beat GANs on FID and CAS with pure generative models and no classifier [Stated, §1]."
+   },
+   {
+    "md": "Core insight: a super-resolution model in a cascade should be trained on low-resolution inputs that look like what it will actually receive, imperfect samples, rather than on perfect downsampled photographs. Corrupting the low-resolution input during training (adding Gaussian noise at low resolutions, Gaussian blur at high resolutions) teaches the model to ignore small artefacts in its input and to treat the input as a rough guide; the right amount of corruption is a tunable knob that can even be chosen after training [Stated, §1, §3, §4.3].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Cascaded Diffusion Models (CDM) on class-conditional ImageNet: a 32 × 32 class-conditional base model followed by class-conditional super-resolution models 32 → 64 and 64 → 128 or 64 → 256, each a separately trained diffusion model with a U-Net and channel-wise concatenation of the upsampled low-resolution image [Stated, §3, §4.1, Fig. 4]. Most capacity goes to the low resolutions, where sample quality is decided and training is cheapest, and each stage's architecture can be tuned for its resolution [Stated, §3]. This addresses the poor high-resolution quality of single diffusion models (12.26 → 4.88 FID at 256 × 256) [Stated, Table 1]."
+   },
+   {
+    "md": "2. Conditioning augmentation, the paper's main technical contribution: data augmentation of the low-resolution conditioning input of each super-resolution model [Stated, §1, §3]. It addresses the compounding-error problem of naive cascades (6.02 → 2.13 FID in the 16 → 64 test) [Stated, Table 2b]."
+   },
+   {
+    "md": "3. Gaussian (noise) conditioning augmentation, in two flavours that share training and differ only at sampling: truncated (stop the base model's reverse process early, at step s) and non-truncated (run it to the end, then re-noise its output to step s); the paper derives the truncated form from the ELBO of the cascade viewed as a VAE with diffusion prior and decoder (Eqs. 2–3) [Stated, §3.2, §3.3]. Both work about equally well; non-truncated is recommended because a single set of base samples can be reused for every s [Stated, §4.3, Table 3a]. This addresses the mismatch at low resolution (32 → 64)."
+   },
+   {
+    "md": "4. Amortized augmentation strength: one super-resolution model is trained on uniformly random s, with s fed as an extra time embedding, so the best s can be chosen by a post-training search instead of retraining [Stated, §3.2, §4.3]. This addresses the cost of tuning the corruption level."
+   },
+   {
+    "md": "5. Gaussian blur conditioning augmentation for the 64 → 128 and 64 → 256 models (3 × 3 kernel, σ ~ U(0.4, 0.6), half of the training examples, no blur at sampling), because Gaussian noise gave negative results at these resolutions [Stated, §3.1, §4.4, Table 4a]."
+   },
+   {
+    "md": "6. Evidence and analysis: state-of-the-art classifier-free FID at 64, 128 and 256 pixels, CAS well above BigGAN-deep and VQ-VAE-2, a demonstration that the gain is specific to conditioning on generated samples (augmentation only hurts when conditioning on ground truth, Table 3b), and a check on LSUN Bedroom and Church that the effect is not ImageNet-specific [Stated, §4]."
+   },
+   {
+    "md": "No new network block is introduced: each stage is a standard diffusion U-Net (DDPM / Improved DDPM style at 32 and 64 pixels, SR3 style at 128 and 256 pixels) [Stated, §2.3, §4.1, App. B]."
+   },
+   {
+    "md": "The building block: a conditional diffusion model. A diffusion model learns to turn random noise into an image by reversing a fixed noising process. During training, a clean image `x_0` is mixed with Gaussian noise `ε` to a random degree indexed by a timestep `t` between 1 and `T`: `x_t = √ᾱ_t · x_0 + √(1 − ᾱ_t) · ε`, where `ᾱ_t` (\"alpha-bar\") is the share of the original signal left at step `t`, falling from 1 (clean) to almost 0 (pure noise) [Stated, §2.1, Alg. 1]. A U-Net (a convolutional network that shrinks the image to capture layout, then grows it back with skip connections to restore detail) is trained to predict the noise `ε` from `x_t`, the step `t` and any conditioning `c` [Stated, §2.1–2.3]. To generate, start from pure noise and apply the network `T` times, each time removing a little noise [Stated, §2.1]. Conditioning is simple: a class label is turned into a learned vector and added to the step embedding inside every block; a low-resolution image is upsampled to the target size and stacked with `x_t` as extra input channels [Stated, §2.3].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "The cascade. Instead of one model at 256 × 256, CDM trains a chain of separate models [Stated, §3, Fig. 4]:"
+   },
+   {
+    "md": "1. A base model generates a 32 × 32 image `z_0` of class `y` from noise, using 4,000 denoising steps [Stated, §4.1, App. B]."
+   },
+   {
+    "md": "2. A super-resolution model generates a 64 × 64 image `x_0`, conditioned on the class and on the 32 × 32 image (upsampled to 64 × 64 and concatenated as three extra channels), again with 4,000 steps [Stated, §2.3, §4.1, App. B]."
+   },
+   {
+    "md": "3. A second super-resolution model generates the 256 × 256 (or 128 × 128) image from the 64 × 64 one, using only 100 denoising steps [Stated, §4.1, §4.4]."
+   },
+   {
+    "md": "Mathematically the chain is a latent-variable model: the probability of a high-resolution image is the average over low-resolution images of \"probability of the low-resolution image\" times \"probability of the high-resolution image given it\" [Stated, §3]. Each model is trained on its own, in parallel, on real image pairs obtained by downsampling the same ImageNet photo [Stated, §3, Alg. 1]."
+   },
+   {
+    "md": "Why a naive cascade fails. Every super-resolution model sees perfect downsampled photographs during training, but at sampling time it sees the previous model's outputs, which have slightly wrong colours, edges and textures. A model trained only on perfect inputs takes these flaws literally and enlarges them; the next stage enlarges them again. This is the train–test mismatch [Stated, §4.3]."
+   },
+   {
+    "md": "Conditioning augmentation. The fix is to make the training inputs of each super-resolution model imperfect on purpose [Stated, §3]:"
+   },
+   {
+    "md": "- Gaussian noise (used for 32 → 64). The low-resolution training image `z_0` is pushed through the base model's own noising process to a step `s`: `z_s = √ᾱ_s · z_0 + √(1 − ᾱ_s) · ε_z` [Stated, Alg. 1 line 12]. At `s = 501` (of 4,000), about 96% of the signal variance remains and the added noise has a standard deviation of about 0.21 on images scaled to −1 … 1 [Derived from the cosine schedule]. The super-resolution model now learns \"given a noisy hint of the layout and colours, invent a plausible sharp image\", so small errors in a generated hint fall within what it was trained to ignore. Too little noise leaves the mismatch; too much makes the model ignore its input and behave like an unconditional model [Stated, §4.3].\n- Truncated vs non-truncated. At sampling time the super-resolution model must again receive a step-`s` noisy hint. Truncated: stop the base model's denoising loop at step `s` and pass its still-noisy state `z_s` directly. Non-truncated: run the base model to the end to get a clean `z_0`, then add fresh noise to step `s` [Stated, §3.2, §3.3, Alg. 2]. If the base model is good, both hints have nearly the same distribution, and the results agree [Stated, §3.3, Table 3a].\n- Amortization. Instead of training one super-resolution model per noise level, one model is trained with a random `s` for every example and receives `s` through a second step embedding, so it knows how much to trust its hint; the best `s` is then picked by evaluating FID for several values after training [Stated, §3.2].\n- Gaussian blur (used for 64 → 128 and 64 → 256). At these resolutions, noise augmentation did not help; instead, half of the training inputs are blurred with a 3 × 3 Gaussian filter of random width σ between 0.4 and 0.6, and no blur is applied at sampling time [Stated, §3.1, §4.4]. Generated 64 × 64 images tend to be slightly less sharp than real ones, and blur imitates exactly that."
+   },
+   {
+    "md": "Training and sampling cost. All models are standard U-Nets with learned variances and the Improved-DDPM hybrid loss at 32 and 64 pixels, and fixed variances with the simple noise-prediction loss at 128 and 256 pixels [Stated, App. B]. The high-resolution models are trained with continuous noise-level conditioning (the network is told the noise level `ᾱ` rather than an integer step), which lets the paper retune the sampling schedule after training down to 100 steps [Stated, §4.4, App. B]. A 256 × 256 sample therefore costs 4,000 + 4,000 + 100 network evaluations [Derived from App. B]."
+   },
+   {
+    "md": "An analogy: a painter's assistant who has only ever finished perfect sketches will copy every stray line in a rough sketch; one who practised on smudged sketches learns to keep the composition and redraw the details."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Class-conditional ImageNet 64 × 64, classifier-free | FID vs train (lower is better) | BigGAN-deep 4.06; Improved DDPM 2.92; ADM 2.07 | CDM 1.48 (IS 67.95) | [Stated, Table 1a] |\n| Class-conditional ImageNet 128 × 128 | FID / IS | BigGAN-deep 5.7 / 124.5; LOGAN 3.36 / 148.2; ADM 5.91 | CDM 3.52 / 128.80 | [Stated, Table 1a] |\n| Class-conditional ImageNet 256 × 256 | FID / IS | BigGAN-deep 6.9 / 171.4; VQ-VAE-2 31.11; Improved DDPM 12.26; SR3 11.30; ADM 10.94; ADM + upsampling 7.49 | CDM 4.88 / 158.71 (FID vs validation 4.63) | [Stated, Table 1a] |\n| 128 × 128, classifier trained on samples | CAS top-1 / top-5 | BigGAN-deep 40.64% / 64.44%; HAM 54.05% / 77.33% (real data 68.82% / 88.79%) | CDM 59.84% / 81.79% | [Stated, Table 1b] |\n| 256 × 256, classifier trained on samples | CAS top-1 / top-5 | BigGAN-deep 42.65% / 65.92%; VQ-VAE-2 54.83% / 77.59% (real data 73.09% / 91.47%) | CDM 63.02% / 84.06% | [Stated, Table 1b] |\n| 256 × 256, classes where samples beat real data | number of classes (of 1,000) | BigGAN-deep 6; VQ-VAE-2 31 | CDM 96 | [Stated, §4.1, Fig. 7] |\n| 64 × 64 non-cascaded baseline (reimplemented Improved DDPM) | FID / IS | Improved DDPM 2.92 | reimplementation with dropout and longer training 2.44 / 49.81; + re-noise to step 2000 and resample 2.35 / 52.72 | [Stated, Table 2a] |\n| 16 → 64 cascade, no augmentation vs Gaussian augmentation (non-truncated, fixed s) | FID / IS | no cascade 2.35 / 52.72; cascade s = 0: 6.02 / 35.59 | s = 101: 3.41 / 44.72; s = 1001: 2.13 / 54.47 | [Stated, Table 2b] |\n| 32 → 64 cascade, amortized model, truncated augmentation | FID / IS | s = 0: 1.71 / 61.34 | s = 501: 1.48 / 67.95; s = 751: 1.48 / 68.48; s = 1501: 1.54 | [Stated, Table 3a] |\n| 32 → 64 cascade, non-truncated augmentation | FID / IS | s = 0: 1.71 / 61.34 | s = 751: 1.48 / 67.48; s = 1251: 1.48 / 66.28 | [Stated, Table 3a] |\n| 32 → 64, conditioning on ground-truth training images instead of samples | FID | s = 0: 0.76 | s = 501: 0.92; s = 1501: 1.11 (augmentation only hurts) | [Stated, Table 3b] |\n| 32 × 32 base model, random left-right flips | FID | no flips: 1.25 at 300K steps | flips: 1.11 at 700K steps | [Stated, §4.3] |\n| 64 → 256 SR, Gaussian blur augmentation | FID / IS | σ = 0 (no blur): 7.26 / 134.53 | σ ~ U(0.4, 0.6): 6.18 / 142.71; U(0.4, 0.8): 6.90; U(0.4, 1.0): 6.35 | [Stated, Table 4a] |\n| 64 → 256 SR, further changes (cumulative) | FID / IS | blur baseline 6.18 / 142.71 | + class conditioning 5.75 / 152.17; + batch 256 → 1024: 5.00 / 157.84; + flips 4.88 / 158.71 | [Stated, Table 4b] |\n| 64 → 256 SR, sampling steps (continuous noise conditioning) | FID | 1,000 steps: no concrete improvement over 100 | 100 steps used; FID degrades only marginally at 4 steps | [Stated, §4.4, Fig. 10] |\n| LSUN 64 → 128 cascade (unconditional), non-truncated augmentation | FID vs train | Bedroom s = 0: 2.30; Church s = 0: 3.29 | Bedroom s = 251: 2.06; Church s = 1251: 2.83 | [Stated, Table 5] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. Cascading by itself is not enough: without augmentation the 16 → 64 cascade is much worse than a single 64 × 64 model (6.02 vs 2.35 FID), and with enough Gaussian augmentation it becomes better (2.13) [Stated, Table 2b]. In the larger 32 → 64 pipeline the gain is 1.71 → 1.48 FID and 61.3 → 68.0 IS, and FID is non-monotonic in s: moderate corruption helps, too much starts to hurt [Stated, Table 3a]. The control experiment with ground-truth inputs, where any augmentation makes results worse, isolates the cause: the augmentation compensates for the imperfection of generated inputs, not for some general regularization effect [Stated, §4.3, Table 3b]. At high resolution, blur plays the same role (7.26 → 6.18 FID at 256 × 256), and class conditioning, larger batches and flips bring the final 4.88 [Stated, Table 4]. The largest margin over GANs is in CAS (63.0% vs 42.7% top-1 at 256 × 256), indicating better class coverage [Stated, Table 1b]."
+   },
+   {
+    "md": "Costs and limitations the paper admits. The low-resolution models need thousands of diffusion steps (4,000 for the 32 × 32 and 64 × 64 models), where ADM with classifier guidance uses hundreds; avoiding classifier guidance is paid for in sampling time [Stated, §5, App. B]. ADM with classifier guidance still beats CDM on FID and IS; the paper expects guidance to be complementary [Stated, §5]. GANs keep higher Inception scores when their truncation is tuned for IS (BigGAN-deep max-IS 317 vs CDM 158.71 at 256 × 256) [Stated, Table 1a]. Training is large: the two low-resolution models each use 256 TPU-v3 cores with batch 2,048 for 700K and 400K steps [Stated, App. B]. Gaussian noise augmentation gave negative results above 64 × 64, so a different, hand-chosen augmentation (blur) is needed there, and its strength σ had to be searched with retraining [Stated, §4.4]. The optimal s and σ are found by FID search on generated samples, which costs many sampling runs [Stated, §3, §4.3]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation and every hyperparameter of App. B. Section 3 walks through 11 stages: the data pyramid and noise schedules (3.1), forward noising and embeddings (3.2), the base U-Net (3.3), Gaussian conditioning augmentation (3.4), upsampling and concatenation of the low-resolution input (3.5), the augmentation-level embedding (3.6), the 32 → 64 super-resolution U-Net (3.7), blur augmentation (3.8), the 64 → 128 / 256 super-resolution U-Nets (3.9), the training objectives (3.10) and cascaded sampling (3.11). No official code exists, so the inside of each U-Net block follows the Improved-DDPM design the paper says it builds on, and every count that depends on it is marked accordingly."
+   }
+  ],
+  "venue": "JMLR 2022",
+  "year": 2022,
+  "focus": "Latent diffusion timeline",
+  "tags": {
+   "task": [
+    "class-conditional image generation",
+    "unconditional image generation",
+    "super-resolution"
+   ],
+   "family": [
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "class label → image",
+    "noise → image"
+   ],
+   "representation": [
+    "pixels"
+   ]
+  },
+  "takeaways": [
+   "**Cascade without classifier guidance**: a 32² base model plus 32→64 and 64→256 super-resolution diffusion models reaches FID 4.88 at 256 × 256 vs 6.9 for BigGAN-deep and 7.49 for ADM + upsampling, and CAS top-1 63.02% vs 54.83% for VQ-VAE-2 [Stated, Table 1].",
+   "**Conditioning augmentation is what makes the cascade work**: without it a 16→64 cascade is worse than a single 64² model (FID 6.02 vs 2.35); with Gaussian augmentation at s = 1001 it is better (2.13) [Stated, Table 2b].",
+   "**Moderate noise helps, too much hurts, and only for generated inputs**: 32→64 FID 1.71 → 1.48 at s = 501–751, while conditioning on ground truth gets monotonically worse with s [Stated, Tables 3a, 3b].",
+   "**Blur at high resolution**: 3 × 3 Gaussian blur with σ ~ U(0.4, 0.6) on half the training inputs improves 64→256 FID from 7.26 to 6.18; class conditioning, batch 1024 and flips bring it to 4.88 [Stated, Table 4]."
+  ],
+  "bibtex": "@article{ho2022cascaded,\n  title={Cascaded Diffusion Models for High Fidelity Image Generation},\n  author={Ho, Jonathan and Saharia, Chitwan and Chan, William and Fleet, David J. and Norouzi, Mohammad and Salimans, Tim},\n  journal={Journal of Machine Learning Research},\n  volume={23},\n  number={47},\n  pages={1--33},\n  year={2022}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"cdmA\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">CDM: class label → 32 × 32 base model → conditioning augmentation → 64 × 64 SR → blur-trained 256 × 256 SR</text>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"20\" y=\"50\" width=\"200\" height=\"74\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"120\" y=\"73\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Image pyramid [3.1]</text>\n    <text x=\"120\" y=\"91\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ImageNet 256² → 64² → 32²</text>\n    <text x=\"120\" y=\"108\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ class y, schedules</text>\n  </g>\n  <g data-claude-anchor=\"embed\">\n    <rect x=\"250\" y=\"50\" width=\"200\" height=\"74\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"350\" y=\"73\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Noising + embeddings [3.2]</text>\n    <text x=\"350\" y=\"91\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_t = √ᾱ_t x₀ + √(1−ᾱ_t) ε</text>\n    <text x=\"350\" y=\"108\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">emb = MLP(t) + E[y]</text>\n  </g>\n  <g data-claude-anchor=\"base\">\n    <rect x=\"20\" y=\"170\" width=\"250\" height=\"92\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"145\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Model 1: base U-Net 32² [3.3]</text>\n    <text x=\"145\" y=\"212\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">C = 256, mult 1,2,3,4, 6 res blocks</text>\n    <text x=\"145\" y=\"229\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">T = 4000, learned Σ, hybrid loss</text>\n    <text x=\"145\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">out (B, 6, 32, 32) = [ε̂; v]</text>\n  </g>\n  <g data-claude-anchor=\"gaussaug\">\n    <rect x=\"320\" y=\"170\" width=\"250\" height=\"92\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"445\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Gaussian cond. aug. [3.4]</text>\n    <text x=\"445\" y=\"212\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z_s = √ᾱ_s z₀ + √(1−ᾱ_s) ε_z</text>\n    <text x=\"445\" y=\"229\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">train: s ~ U{1..T}</text>\n    <text x=\"445\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">sample: truncate or re-noise, s = 501</text>\n  </g>\n  <g data-claude-anchor=\"upcat\">\n    <rect x=\"620\" y=\"170\" width=\"210\" height=\"92\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"725\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Upsample + concat [3.5]</text>\n    <text x=\"725\" y=\"212\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z_s 32² → 64² (bicubic)</text>\n    <text x=\"725\" y=\"229\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">[x_t ; up(z_s)]</text>\n    <text x=\"725\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 6, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"semb\">\n    <rect x=\"870\" y=\"170\" width=\"210\" height=\"92\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"975\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Aug-level embedding [3.6]</text>\n    <text x=\"975\" y=\"212\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">emb = MLP(t) + MLP(s) + E[y]</text>\n    <text x=\"975\" y=\"229\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">one model for all s</text>\n    <text x=\"975\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 4C)</text>\n  </g>\n  <g data-claude-anchor=\"sr64\">\n    <rect x=\"620\" y=\"310\" width=\"460\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"850\" y=\"334\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Model 2: SR U-Net 32² → 64² [3.7]</text>\n    <text x=\"850\" y=\"352\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">C = 256, mult 1,2,3,4, 5 res blocks, attention at 16, 8, 4 heads</text>\n    <text x=\"850\" y=\"370\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">T = 4000, learned Σ, hybrid loss → (B, 6, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"blur\">\n    <rect x=\"320\" y=\"310\" width=\"250\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"445\" y=\"334\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Blur cond. aug. [3.8]</text>\n    <text x=\"445\" y=\"352\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">3×3 Gaussian, σ ~ U(0.4, 0.6)</text>\n    <text x=\"445\" y=\"370\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">50% of train examples, none at test</text>\n  </g>\n  <g data-claude-anchor=\"sr256\">\n    <rect x=\"20\" y=\"430\" width=\"500\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"270\" y=\"454\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Model 3: SR U-Net 64² → 256² (or 128²) [3.9]</text>\n    <text x=\"270\" y=\"472\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">C = 128, mult 1,2,4,4,8,8, 3 res blocks, 1-head attention at 16</text>\n    <text x=\"270\" y=\"490\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">continuous noise level, simple loss, 100 sampling steps</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"570\" y=\"430\" width=\"230\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\" stroke=\"var(--cds-text-secondary)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"685\" y=\"454\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Objectives [3.10]</text>\n    <text x=\"685\" y=\"472\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">‖ε − ε̂‖² (+ λ L_vb), Eq. 3</text>\n    <text x=\"685\" y=\"490\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">each model trained alone</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"830\" y=\"430\" width=\"250\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"955\" y=\"454\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Cascaded sampling [3.11]</text>\n    <text x=\"955\" y=\"472\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Alg. 2: 4000 + 4000 + 100</text>\n    <text x=\"955\" y=\"490\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">U-Net evaluations per image</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" fill=\"none\" marker-end=\"url(#cdmA)\">\n    <path d=\"M220,87 L248,87\"/>\n    <path d=\"M120,124 L120,168\"/>\n    <path d=\"M350,124 L180,168\"/>\n    <path d=\"M270,216 L318,216\"/>\n    <path d=\"M570,216 L618,216\"/>\n    <path d=\"M975,262 L975,308\"/>\n    <path d=\"M725,262 L725,308\"/>\n    <path d=\"M620,350 L572,350\"/>\n    <path d=\"M445,390 L445,428\"/>\n    <path d=\"M800,390 L700,428\"/>\n    <path d=\"M520,470 L568,470\"/>\n    <path d=\"M270,510 L270,560 L955,560 L955,512\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"126\" y=\"150\">(B, 3, 32, 32)</text>\n    <text x=\"272\" y=\"208\">z₀</text>\n    <text x=\"576\" y=\"208\">(B, 3, 32, 32)</text>\n    <text x=\"730\" y=\"290\">(B, 6, 64, 64)</text>\n    <text x=\"580\" y=\"343\">x₀ 64²</text>\n    <text x=\"452\" y=\"412\">(B, 3, 64, 64)</text>\n    <text x=\"560\" y=\"576\">samples (B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"595\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"606\" fill=\"var(--cds-text-secondary)\">diffusion U-Net (trained)</text>\n    <rect x=\"210\" y=\"595\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"230\" y=\"606\" fill=\"var(--cds-text-secondary)\">conditioning augmentation (no weights)</text>\n    <rect x=\"470\" y=\"595\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"490\" y=\"606\" fill=\"var(--cds-text-secondary)\">embeddings</text>\n    <rect x=\"590\" y=\"595\" width=\"14\" height=\"14\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"610\" y=\"606\" fill=\"var(--cds-text-secondary)\">data / resampling / sampler</text>\n    <text x=\"20\" y=\"630\" fill=\"var(--cds-text-secondary)\">Edges carry tensor shapes (B = batch). Each U-Net is trained separately on downsampled real images; only sampling chains them.</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end CDM pipeline for class-conditional 256 × 256 ImageNet: a 32 × 32 base model, a 32 → 64 super-resolution model trained with Gaussian conditioning augmentation and an extra embedding of the augmentation level s, and a 64 → 256 super-resolution model trained with Gaussian-blur augmentation (cf. paper Figs. 1, 3 and 4; sizes from App. B).",
+   "number": "1",
+   "anchors": {
+    "data": "s3-1",
+    "embed": "s3-2",
+    "base": "s3-3",
+    "gaussaug": "s3-4",
+    "upcat": "s3-5",
+    "semb": "s3-6",
+    "sr64": "s3-7",
+    "blur": "s3-8",
+    "sr256": "s3-9",
+    "loss": "s3-10",
+    "sampler": "s3-11"
+   },
+   "paper_ref": "cf. paper Figs. 1, 3, 4"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 960 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"cdmU\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Base U-Net, 32 × 32 (C = 256, multipliers 1, 2, 3, 4, 6 residual blocks per level)</text>\n  <g data-claude-anchor=\"stem\">\n    <rect x=\"20\" y=\"60\" width=\"130\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"85\" y=\"81\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Stem [3.3]</text>\n    <text x=\"85\" y=\"98\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">conv 3 → 256</text>\n  </g>\n  <g data-claude-anchor=\"enc0\">\n    <rect x=\"180\" y=\"60\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"265\" y=\"81\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 0 [3.3]: 32², 256</text>\n    <text x=\"265\" y=\"98\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">6 ResBlocks</text>\n  </g>\n  <g data-claude-anchor=\"enc1\">\n    <rect x=\"230\" y=\"150\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"315\" y=\"171\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 1 [3.3]: 16², 512</text>\n    <text x=\"315\" y=\"188\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">6 × (Res + 4-head attn)</text>\n  </g>\n  <g data-claude-anchor=\"enc2\">\n    <rect x=\"280\" y=\"240\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"365\" y=\"261\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 2 [3.3]: 8², 768</text>\n    <text x=\"365\" y=\"278\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">6 × (Res + 4-head attn)</text>\n  </g>\n  <g data-claude-anchor=\"enc3\">\n    <rect x=\"330\" y=\"330\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"415\" y=\"351\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 3 [3.3]: 4², 1024</text>\n    <text x=\"415\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">6 ResBlocks</text>\n  </g>\n  <g data-claude-anchor=\"mid\">\n    <rect x=\"395\" y=\"405\" width=\"170\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"480\" y=\"432\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Middle [3.3]: Res, Attn, Res</text>\n  </g>\n  <g data-claude-anchor=\"dec\">\n    <rect x=\"560\" y=\"330\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"645\" y=\"351\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 3 [3.3]: 4², 1024</text>\n    <text x=\"645\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">7 × Res on concat, up</text>\n    <rect x=\"610\" y=\"240\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"695\" y=\"261\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 2: 8², 768</text>\n    <text x=\"695\" y=\"278\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">7 × (Res + attn), up</text>\n    <rect x=\"660\" y=\"150\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"745\" y=\"171\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 1: 16², 512</text>\n    <text x=\"745\" y=\"188\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">7 × (Res + attn), up</text>\n    <rect x=\"710\" y=\"60\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"795\" y=\"81\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Level 0: 32², 256</text>\n    <text x=\"795\" y=\"98\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">7 × Res on concat</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#cdmU)\">\n    <path d=\"M150,85 L178,85\"/>\n    <path d=\"M265,110 L300,148\"/>\n    <path d=\"M315,200 L350,238\"/>\n    <path d=\"M365,290 L400,328\"/>\n    <path d=\"M440,380 L460,403\"/>\n    <path d=\"M520,405 L580,382\"/>\n    <path d=\"M660,330 L685,292\"/>\n    <path d=\"M710,240 L735,202\"/>\n    <path d=\"M760,150 L785,112\"/>\n    <path d=\"M880,85 L930,85\"/>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.2\" stroke-dasharray=\"5 4\" fill=\"none\" marker-end=\"url(#cdmU)\">\n    <path d=\"M350,78 L708,78\"/>\n    <path d=\"M400,168 L658,168\"/>\n    <path d=\"M450,258 L608,258\"/>\n    <path d=\"M500,348 L558,348\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"20\" y=\"52\">(B, 3, 32, 32) → (B, 256, 32, 32)</text>\n    <text x=\"470\" y=\"72\">skips (concat)</text>\n    <text x=\"890\" y=\"72\">(B, 6, 32, 32)</text>\n    <text x=\"250\" y=\"132\">(B, 256, 16, 16)</text>\n    <text x=\"300\" y=\"222\">(B, 512, 8, 8)</text>\n    <text x=\"350\" y=\"312\">(B, 768, 4, 4)</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"420\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"431\" fill=\"var(--cds-text-secondary)\">conv residual blocks</text>\n    <rect x=\"20\" y=\"442\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"453\" fill=\"var(--cds-text-secondary)\">with self-attention</text>\n    <line x1=\"200\" y1=\"438\" x2=\"235\" y2=\"438\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"240\" y=\"442\" fill=\"var(--cds-text-secondary)\">skip connection</text>\n  </g>\n</svg>",
+   "caption": "Figure 2. The U-Net of every CDM model, drawn for the 32 × 32 base model: K = 4 levels with channel multipliers M_k, residual blocks per level, attention at 16 × 16 and 8 × 8 and concatenation skips from encoder to decoder (cf. paper Fig. 3; sizes from App. B.1). The super-resolution models differ only in input channels, sizes and the extra embedding.",
+   "number": "2",
+   "anchors": {
+    "stem": "s3-3",
+    "enc0": "s3-3",
+    "enc1": "s3-3",
+    "enc2": "s3-3",
+    "enc3": "s3-3",
+    "mid": "s3-3",
+    "dec": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 640 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">64 × 64 FID (vs train) against augmentation step s, 32 → 64 cascade</text>\n  <g data-claude-anchor=\"axes\" stroke=\"var(--cds-chart-axis)\" fill=\"none\">\n    <path d=\"M70,40 L70,290 L590,290\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"62\" y=\"294\" text-anchor=\"end\">0.6</text>\n    <text x=\"62\" y=\"232\" text-anchor=\"end\">0.9</text>\n    <text x=\"62\" y=\"169\" text-anchor=\"end\">1.2</text>\n    <text x=\"62\" y=\"107\" text-anchor=\"end\">1.5</text>\n    <text x=\"62\" y=\"44\" text-anchor=\"end\">1.8</text>\n    <text x=\"80\" y=\"306\" text-anchor=\"middle\">0</text>\n    <text x=\"160\" y=\"306\" text-anchor=\"middle\">251</text>\n    <text x=\"240\" y=\"306\" text-anchor=\"middle\">501</text>\n    <text x=\"320\" y=\"306\" text-anchor=\"middle\">751</text>\n    <text x=\"400\" y=\"306\" text-anchor=\"middle\">1001</text>\n    <text x=\"480\" y=\"306\" text-anchor=\"middle\">1251</text>\n    <text x=\"560\" y=\"306\" text-anchor=\"middle\">1501</text>\n    <text x=\"320\" y=\"322\" text-anchor=\"middle\">truncation step s (of T = 4000)</text>\n    <text x=\"22\" y=\"165\" transform=\"rotate(-90 22 165)\" text-anchor=\"middle\">FID</text>\n  </g>\n  <g data-claude-anchor=\"truncated\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\" points=\"80,58.8 160,102.5 240,106.7 320,106.7 400,104.6 480,100.4 560,94.2\"/>\n    <text x=\"330\" y=\"84\" fill=\"var(--cds-text-primary)\">truncated [3.4]: best 1.48</text>\n  </g>\n  <g data-claude-anchor=\"nontruncated\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\" points=\"80,58.8 160,85.8 240,96.2 320,106.7 400,104.6 480,106.7 560,102.5\"/>\n    <text x=\"420\" y=\"124\" fill=\"var(--cds-text-primary)\">non-truncated [3.4]</text>\n  </g>\n  <g data-claude-anchor=\"groundtruth\">\n    <polyline fill=\"none\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"2\" stroke-dasharray=\"2 3\" points=\"80,256.7 160,233.8 240,223.3 320,217.1 400,210.8 480,200.4 560,183.7\"/>\n    <text x=\"300\" y=\"250\" fill=\"var(--cds-text-primary)\">ground-truth 32² inputs: only gets worse</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <line x1=\"70\" y1=\"345\" x2=\"100\" y2=\"345\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\"/>\n    <text x=\"106\" y=\"349\" fill=\"var(--cds-text-secondary)\">truncated (Table 3a)</text>\n    <line x1=\"240\" y1=\"345\" x2=\"270\" y2=\"345\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\"/>\n    <text x=\"276\" y=\"349\" fill=\"var(--cds-text-secondary)\">non-truncated (Table 3a)</text>\n    <line x1=\"430\" y1=\"345\" x2=\"460\" y2=\"345\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"2\" stroke-dasharray=\"2 3\"/>\n    <text x=\"466\" y=\"349\" fill=\"var(--cds-text-secondary)\">ground truth (Table 3b)</text>\n    <text x=\"20\" y=\"372\" fill=\"var(--cds-text-secondary)\" font-size=\"10.5\">s = 0 is the cascade without augmentation (FID 1.71 on samples, 0.76 on ground truth).</text>\n  </g>\n</svg>",
+   "caption": "Figure 3. FID of the 32 → 64 cascade against the Gaussian augmentation step s: with generated 32 × 32 inputs, moderate augmentation lowers FID from 1.71 to 1.48 and too much slowly raises it again; with ground-truth inputs any augmentation hurts (data from paper Tables 3a and 3b; cf. paper Fig. 9 for the 16 → 64 samples).",
+   "number": "3",
+   "anchors": {
+    "truncated": "s3-4",
+    "nontruncated": "s3-4",
+    "groundtruth": "s3-4"
+   },
+   "paper_ref": "cf. paper Tables 3a, 3b, Fig. 9"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  ZS[\"z_s (B, 3, 32, 32)\"] -->|\"bicubic x2\"| UP[\"up(z_s) (B, 3, 64, 64)\"]\n  XT[\"x_t (B, 3, 64, 64)\"] --> CAT[\"concat channels\"]\n  UP --> CAT\n  CAT -->|\"(B, 6, 64, 64)\"| STEM[\"SR U-Net stem 6 to C_s\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class STEM conv\n  class UP,CAT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "ZS",
+      "label": "z_s (B, 3, 32, 32)",
+      "type": "other"
+     },
+     {
+      "id": "UP",
+      "label": "up(z_s) (B, 3, 64, 64)",
+      "type": "norm"
+     },
+     {
+      "id": "XT",
+      "label": "x_t (B, 3, 64, 64)",
+      "type": "other"
+     },
+     {
+      "id": "CAT",
+      "label": "concat channels",
+      "type": "norm"
+     },
+     {
+      "id": "STEM",
+      "label": "SR U-Net stem 6 to C_s",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "ZS",
+      "to": "UP",
+      "kind": "main",
+      "label": "bicubic x2"
+     },
+     {
+      "from": "XT",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "UP",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "CAT",
+      "to": "STEM",
+      "kind": "main",
+      "label": "(B, 6, 64, 64)"
+     }
+    ]
+   },
+   "caption": "Figure 4. Low-resolution conditioning by upsampling and channel-wise concatenation at the input of the super-resolution U-Net (cf. paper Fig. 3, \"(x_t, z)\" input, and §2.3).",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 3, §2.3"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"[x_t ; up(z_s)] (B, 6, 64, 64)\"] --> L0[\"level 0: 5 ResBlocks, 256 ch, 64x64\"]\n  L0 -->|\"(B, 256, 32, 32)\"| L1[\"level 1: 5 ResBlocks, 512 ch, 32x32\"]\n  L1 -->|\"(B, 512, 16, 16)\"| L2[\"level 2: 5 x (Res + attn), 768 ch, 16x16\"]\n  L2 -->|\"(B, 768, 8, 8)\"| L3[\"level 3: 5 x (Res + attn), 1024 ch, 8x8\"]\n  L3 --> MID[\"middle: Res, attn, Res\"]\n  MID -->|\"(B, 1024, 8, 8)\"| DEC[\"decoder: 4 x 6 ResBlocks on concat skips\"]\n  DEC -->|\"(B, 256, 64, 64)\"| OUT[\"out conv: (B, 6, 64, 64)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class L0,L1,DEC,OUT conv\n  class L2,L3,MID attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "[x_t ; up(z_s)] (B, 6, 64, 64)",
+      "type": "other"
+     },
+     {
+      "id": "L0",
+      "label": "level 0: 5 ResBlocks, 256 ch, 64x64",
+      "type": "conv"
+     },
+     {
+      "id": "L1",
+      "label": "level 1: 5 ResBlocks, 512 ch, 32x32",
+      "type": "conv"
+     },
+     {
+      "id": "L2",
+      "label": "level 2: 5 x (Res + attn), 768 ch, 16x16",
+      "type": "attention"
+     },
+     {
+      "id": "L3",
+      "label": "level 3: 5 x (Res + attn), 1024 ch, 8x8",
+      "type": "attention"
+     },
+     {
+      "id": "MID",
+      "label": "middle: Res, attn, Res",
+      "type": "attention"
+     },
+     {
+      "id": "DEC",
+      "label": "decoder: 4 x 6 ResBlocks on concat skips",
+      "type": "conv"
+     },
+     {
+      "id": "OUT",
+      "label": "out conv: (B, 6, 64, 64)",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "L0",
+      "kind": "main"
+     },
+     {
+      "from": "L0",
+      "to": "L1",
+      "kind": "main",
+      "label": "(B, 256, 32, 32)"
+     },
+     {
+      "from": "L1",
+      "to": "L2",
+      "kind": "main",
+      "label": "(B, 512, 16, 16)"
+     },
+     {
+      "from": "L2",
+      "to": "L3",
+      "kind": "main",
+      "label": "(B, 768, 8, 8)"
+     },
+     {
+      "from": "L3",
+      "to": "MID",
+      "kind": "main"
+     },
+     {
+      "from": "MID",
+      "to": "DEC",
+      "kind": "main",
+      "label": "(B, 1024, 8, 8)"
+     },
+     {
+      "from": "DEC",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B, 256, 64, 64)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Shape flow of the 32 → 64 super-resolution U-Net (C_s = 256, R_s = 5, attention at 16 × 16 and 8 × 8) (cf. paper Fig. 3; sizes from App. B.1).",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 3, App. B.1"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 640 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">64 → 256 super-resolution: FID (vs train) by change, lower is better</text>\n  <g data-claude-anchor=\"axes\" stroke=\"var(--cds-chart-axis)\" fill=\"none\">\n    <path d=\"M220,40 L220,280\"/>\n  </g>\n  <g data-claude-anchor=\"blurbars\">\n    <rect x=\"220\" y=\"46\" width=\"363\" height=\"20\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.45\"/>\n    <text x=\"212\" y=\"61\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">no blur [3.8]</text>\n    <text x=\"589\" y=\"61\" fill=\"var(--cds-text-primary)\">7.26</text>\n    <rect x=\"220\" y=\"74\" width=\"309\" height=\"20\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"212\" y=\"89\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">σ ~ U(0.4, 0.6) [3.8]</text>\n    <text x=\"535\" y=\"89\" fill=\"var(--cds-text-primary)\">6.18</text>\n    <rect x=\"220\" y=\"102\" width=\"345\" height=\"20\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.55\"/>\n    <text x=\"212\" y=\"117\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">σ ~ U(0.4, 0.8)</text>\n    <text x=\"571\" y=\"117\" fill=\"var(--cds-text-primary)\">6.90</text>\n    <rect x=\"220\" y=\"130\" width=\"318\" height=\"20\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.55\"/>\n    <text x=\"212\" y=\"145\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">σ ~ U(0.4, 1.0)</text>\n    <text x=\"544\" y=\"145\" fill=\"var(--cds-text-primary)\">6.35</text>\n  </g>\n  <g data-claude-anchor=\"improvements\">\n    <rect x=\"220\" y=\"170\" width=\"288\" height=\"20\" fill=\"var(--cds-chart-status-good)\"/>\n    <text x=\"212\" y=\"185\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">+ class conditioning [3.9]</text>\n    <text x=\"514\" y=\"185\" fill=\"var(--cds-text-primary)\">5.75</text>\n    <rect x=\"220\" y=\"198\" width=\"250\" height=\"20\" fill=\"var(--cds-chart-status-good)\"/>\n    <text x=\"212\" y=\"213\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">+ batch 256 → 1024</text>\n    <text x=\"476\" y=\"213\" fill=\"var(--cds-text-primary)\">5.00</text>\n    <rect x=\"220\" y=\"226\" width=\"244\" height=\"20\" fill=\"var(--cds-chart-status-good)\"/>\n    <text x=\"212\" y=\"241\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">+ random flips</text>\n    <text x=\"470\" y=\"241\" fill=\"var(--cds-text-primary)\">4.88</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"290\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"301\" fill=\"var(--cds-text-secondary)\">blur range (Table 4a)</text>\n    <rect x=\"200\" y=\"290\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\"/>\n    <text x=\"220\" y=\"301\" fill=\"var(--cds-text-secondary)\">cumulative changes on top of U(0.4, 0.6) (Table 4b)</text>\n    <text x=\"20\" y=\"322\" fill=\"var(--cds-text-secondary)\" font-size=\"10.5\">Bar length is proportional to FID (50 px per FID unit).</text>\n  </g>\n</svg>",
+   "caption": "Figure 6. Effect of Gaussian-blur conditioning augmentation and of the further changes on the 64 → 256 super-resolution model (data from paper Table 4).",
+   "number": "6",
+   "anchors": {
+    "blurbars": "s3-8",
+    "improvements": "s3-9"
+   },
+   "paper_ref": "cf. paper Table 4"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"[x_t ; up(z_b)] (B_h, 6, 256, 256)\"] --> L0[\"256x256: 3 ResBlocks, 128 ch\"]\n  L0 --> L1[\"128x128: 3 ResBlocks, 256 ch\"]\n  L1 --> L2[\"64x64: 3 ResBlocks, 512 ch\"]\n  L2 --> L3[\"32x32: 3 ResBlocks, 512 ch\"]\n  L3 -->|\"(B_h, 512, 16, 16)\"| L4[\"16x16: 3 x (Res + 1-head attn), 1024 ch\"]\n  L4 -->|\"(B_h, 1024, 8, 8)\"| L5[\"8x8: 3 ResBlocks + middle, 1024 ch\"]\n  L5 --> DEC[\"decoder: 6 x 4 ResBlocks on concat skips\"]\n  DEC -->|\"(B_h, 3, 256, 256)\"| OUT[\"eps_hat\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class L0,L1,L2,L3,L5,DEC,OUT conv\n  class L4 attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "[x_t ; up(z_b)] (B_h, 6, 256, 256)",
+      "type": "other"
+     },
+     {
+      "id": "L0",
+      "label": "256x256: 3 ResBlocks, 128 ch",
+      "type": "conv"
+     },
+     {
+      "id": "L1",
+      "label": "128x128: 3 ResBlocks, 256 ch",
+      "type": "conv"
+     },
+     {
+      "id": "L2",
+      "label": "64x64: 3 ResBlocks, 512 ch",
+      "type": "conv"
+     },
+     {
+      "id": "L3",
+      "label": "32x32: 3 ResBlocks, 512 ch",
+      "type": "conv"
+     },
+     {
+      "id": "L4",
+      "label": "16x16: 3 x (Res + 1-head attn), 1024 ch",
+      "type": "attention"
+     },
+     {
+      "id": "L5",
+      "label": "8x8: 3 ResBlocks + middle, 1024 ch",
+      "type": "conv"
+     },
+     {
+      "id": "DEC",
+      "label": "decoder: 6 x 4 ResBlocks on concat skips",
+      "type": "conv"
+     },
+     {
+      "id": "OUT",
+      "label": "eps_hat",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "L0",
+      "kind": "main"
+     },
+     {
+      "from": "L0",
+      "to": "L1",
+      "kind": "main"
+     },
+     {
+      "from": "L1",
+      "to": "L2",
+      "kind": "main"
+     },
+     {
+      "from": "L2",
+      "to": "L3",
+      "kind": "main"
+     },
+     {
+      "from": "L3",
+      "to": "L4",
+      "kind": "main",
+      "label": "(B_h, 512, 16, 16)"
+     },
+     {
+      "from": "L4",
+      "to": "L5",
+      "kind": "main",
+      "label": "(B_h, 1024, 8, 8)"
+     },
+     {
+      "from": "L5",
+      "to": "DEC",
+      "kind": "main"
+     },
+     {
+      "from": "DEC",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B_h, 3, 256, 256)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Shape flow of the 64 → 256 super-resolution U-Net (C_h = 128, multipliers 1, 2, 4, 4, 8, 8, R_h = 3, attention at 16 × 16) (cf. paper Fig. 3; sizes from App. B.1).",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 3, App. B.1"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"cdmS\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Alg. 2: hand-over from the base model to the 32 → 64 model, then 64 → 256</text>\n  <g data-claude-anchor=\"truncated\">\n    <text x=\"20\" y=\"62\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">truncated [3.4]</text>\n    <rect x=\"150\" y=\"46\" width=\"300\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"300\" y=\"64\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">base: t = T … s+1 (3,499 steps)</text>\n    <text x=\"470\" y=\"64\" fill=\"var(--cds-text-secondary)\">→ z_s directly</text>\n  </g>\n  <g data-claude-anchor=\"nontruncated\">\n    <text x=\"20\" y=\"112\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">non-truncated [3.4]</text>\n    <rect x=\"150\" y=\"96\" width=\"340\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"320\" y=\"114\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">base: t = T … 1 (4,000 steps) → z₀</text>\n    <rect x=\"500\" y=\"96\" width=\"120\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"560\" y=\"114\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">z′_s ~ q(z_s | z₀)</text>\n  </g>\n  <g data-claude-anchor=\"sr64step\">\n    <rect x=\"150\" y=\"160\" width=\"400\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"350\" y=\"180\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">32 → 64 model [3.7]: t = T … 1 with (z_s, s, c), 4,000 steps</text>\n  </g>\n  <g data-claude-anchor=\"sr256step\">\n    <rect x=\"580\" y=\"160\" width=\"300\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"730\" y=\"180\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">64 → 256 model [3.9]: 100 steps</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" fill=\"none\" marker-end=\"url(#cdmS)\">\n    <path d=\"M540,72 L400,158\"/>\n    <path d=\"M620,122 L450,158\"/>\n    <path d=\"M550,175 L578,175\"/>\n    <path d=\"M880,190 L880,225\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"300\" y=\"146\">(B, 3, 32, 32) + s</text>\n    <text x=\"552\" y=\"208\">x₀ (B, 3, 64, 64)</text>\n    <text x=\"700\" y=\"240\">samples (B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"262\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"273\" fill=\"var(--cds-text-secondary)\">reverse diffusion loop (U-Net calls)</text>\n    <rect x=\"300\" y=\"262\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"320\" y=\"273\" fill=\"var(--cds-text-secondary)\">forward-process re-noising (no network)</text>\n    <text x=\"20\" y=\"292\" fill=\"var(--cds-text-secondary)\" font-size=\"10.5\">Both hand-overs give z_s with nearly the same distribution if the base model is good (paper §3.3).</text>\n  </g>\n</svg>",
+   "caption": "Figure 8. Cascaded sampling with truncated or non-truncated conditioning augmentation, followed by the 100-step 64 → 256 stage (cf. paper Alg. 2 and Fig. 4).",
+   "number": "8",
+   "anchors": {
+    "truncated": "s3-4",
+    "nontruncated": "s3-4",
+    "sr64step": "s3-7",
+    "sr256step": "s3-9"
+   },
+   "paper_ref": "cf. paper Alg. 2, Fig. 4"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  D[\"ImageNet image + class y\"] --> P[\"pyramid 3.1\"]\n  P -->|\"z0 (B, 3, 32, 32)\"| BN[\"noising + emb 3.2\"]\n  BN --> BU[\"base U-Net 3.3\"]\n  P -->|\"z0 32x32\"| GA[\"Gaussian aug 3.4\"]\n  P -->|\"x0 (B, 3, 64, 64)\"| UC[\"upsample + concat 3.5\"]\n  GA -->|\"z_s\"| UC\n  GA -->|\"s\"| SE[\"s embedding 3.6\"]\n  UC -->|\"(B, 6, 64, 64)\"| SR[\"SR 32 to 64 U-Net 3.7\"]\n  SE --> SR\n  P -->|\"x0 64x64\"| BL[\"blur aug 3.8\"]\n  BL -->|\"(B_h, 6, 256, 256)\"| HR[\"SR 64 to 256 U-Net 3.9\"]\n  BU --> LO[\"losses 3.10\"]\n  SR --> LO\n  HR --> LO\n  BU -->|\"infer: z0 sample\"| SA[\"cascaded sampler 3.11\"]\n  SA -->|\"z_s, s\"| SR\n  SR -->|\"infer: x0 64x64\"| HR\n  HR --> OUT[\"samples (B, 3, 256, 256)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class BU,SR,HR conv\n  class LO loss\n  class GA,BL,UC,SA norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "ImageNet image + class y",
+      "type": "add"
+     },
+     {
+      "id": "P",
+      "label": "pyramid 3.1",
+      "type": "other"
+     },
+     {
+      "id": "BN",
+      "label": "noising + emb 3.2",
+      "type": "add"
+     },
+     {
+      "id": "BU",
+      "label": "base U-Net 3.3",
+      "type": "conv"
+     },
+     {
+      "id": "GA",
+      "label": "Gaussian aug 3.4",
+      "type": "norm"
+     },
+     {
+      "id": "UC",
+      "label": "upsample + concat 3.5",
+      "type": "norm"
+     },
+     {
+      "id": "SE",
+      "label": "s embedding 3.6",
+      "type": "embed"
+     },
+     {
+      "id": "SR",
+      "label": "SR 32 to 64 U-Net 3.7",
+      "type": "conv"
+     },
+     {
+      "id": "BL",
+      "label": "blur aug 3.8",
+      "type": "norm"
+     },
+     {
+      "id": "HR",
+      "label": "SR 64 to 256 U-Net 3.9",
+      "type": "conv"
+     },
+     {
+      "id": "LO",
+      "label": "losses 3.10",
+      "type": "loss"
+     },
+     {
+      "id": "SA",
+      "label": "cascaded sampler 3.11",
+      "type": "norm"
+     },
+     {
+      "id": "OUT",
+      "label": "samples (B, 3, 256, 256)",
+      "type": "sample"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "P",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "BN",
+      "kind": "main",
+      "label": "z0 (B, 3, 32, 32)"
+     },
+     {
+      "from": "BN",
+      "to": "BU",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "GA",
+      "kind": "main",
+      "label": "z0 32x32"
+     },
+     {
+      "from": "P",
+      "to": "UC",
+      "kind": "main",
+      "label": "x0 (B, 3, 64, 64)"
+     },
+     {
+      "from": "GA",
+      "to": "UC",
+      "kind": "main",
+      "label": "z_s"
+     },
+     {
+      "from": "GA",
+      "to": "SE",
+      "kind": "main",
+      "label": "s"
+     },
+     {
+      "from": "UC",
+      "to": "SR",
+      "kind": "main",
+      "label": "(B, 6, 64, 64)"
+     },
+     {
+      "from": "SE",
+      "to": "SR",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "BL",
+      "kind": "main",
+      "label": "x0 64x64"
+     },
+     {
+      "from": "BL",
+      "to": "HR",
+      "kind": "main",
+      "label": "(B_h, 6, 256, 256)"
+     },
+     {
+      "from": "BU",
+      "to": "LO",
+      "kind": "main"
+     },
+     {
+      "from": "SR",
+      "to": "LO",
+      "kind": "main"
+     },
+     {
+      "from": "HR",
+      "to": "LO",
+      "kind": "main"
+     },
+     {
+      "from": "BU",
+      "to": "SA",
+      "kind": "main",
+      "label": "infer: z0 sample"
+     },
+     {
+      "from": "SA",
+      "to": "SR",
+      "kind": "main",
+      "label": "z_s, s"
+     },
+     {
+      "from": "SR",
+      "to": "HR",
+      "kind": "main",
+      "label": "infer: x0 64x64"
+     },
+     {
+      "from": "HR",
+      "to": "OUT",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow: in training each U-Net learns from real images with its own loss and augmented hints; at inference the sampler chains the models (cf. paper Alg. 1, Alg. 2, Fig. 4).",
+   "number": "9",
+   "paper_ref": "cf. paper Alg. 1, Alg. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "images per batch, 32² and 64² models",
+   "kind": "input",
+   "display": "2048",
+   "prov_text": "[Stated, App. B.1] batch size 2048",
+   "value": 2048,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   },
+   "min": 1,
+   "max": 4096,
+   "step": 1
+  },
+  {
+   "id": "B_h",
+   "latex": "B_{\\text{h}}",
+   "name": "images per batch, 64² → 128² / 256² models",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Stated, App. B.1, §4.4] batch 1024 (increased from 256)",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1, §4.4"
+   },
+   "min": 1,
+   "max": 4096,
+   "step": 1
+  },
+  {
+   "id": "C_img",
+   "latex": "C_{\\text{img}}",
+   "name": "image channels (RGB)",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, §2.3] RGB images",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3"
+   }
+  },
+  {
+   "id": "N_0",
+   "latex": "N_{\\text{0}}",
+   "name": "base resolution",
+   "kind": "input",
+   "display": "32",
+   "prov_text": "[Stated, §4.1] 32 × 32 base model",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 16,
+   "max": 64,
+   "step": 16
+  },
+  {
+   "id": "N_1",
+   "latex": "N_{\\text{1}}",
+   "name": "first super-resolution output (2·N_0)",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Stated, §4.1] 32 × 32 → 64 × 64",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "expr": "2*N_0"
+  },
+  {
+   "id": "F",
+   "latex": "F",
+   "name": "upscale factor of the last model",
+   "kind": "config",
+   "display": "4",
+   "prov_text": "[Stated, §4.1] 64 → 256 (F = 2 for 64 → 128)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "N_2",
+   "latex": "N_{\\text{2}}",
+   "name": "final resolution (F·N_1)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 4 · 64",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "F*N_1"
+  },
+  {
+   "id": "C_cat",
+   "latex": "C_{\\text{cat}}",
+   "name": "super-resolution U-Net input channels (x_t and upsampled z)",
+   "kind": "derived",
+   "display": "6",
+   "prov_text": "[Derived] 3 + 3, channel-wise concatenation [Stated, §2.3]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*C_img"
+  },
+  {
+   "id": "C_b",
+   "latex": "C_{\\text{b}}",
+   "name": "base channels, 32² base model",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "C_s",
+   "latex": "C_{\\text{s}}",
+   "name": "base channels, 32² → 64² model",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "C_h",
+   "latex": "C_{\\text{h}}",
+   "name": "base channels, 64² → 128² and 64² → 256² models",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "R_b",
+   "latex": "R_{\\text{b}}",
+   "name": "residual blocks per resolution, base model",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 6,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "R_s",
+   "latex": "R_{\\text{s}}",
+   "name": "residual blocks per resolution, 32² → 64² model",
+   "kind": "const",
+   "display": "5",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 5,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "R_h",
+   "latex": "R_{\\text{h}}",
+   "name": "residual blocks per resolution, 64² → 256² model",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "E_b",
+   "latex": "E_{\\text{b}}",
+   "name": "embedding width of the base and 64² models (4·C_b)",
+   "kind": "derived",
+   "display": "1024",
+   "prov_text": "[Assumed, Improved-DDPM U-Net uses 4 × base channels; alternatives: not stated]",
+   "prov": {
+    "label": "assumed",
+    "cite": "Improved-DDPM U-Net uses 4 × base channels; alternatives: not stated"
+   },
+   "expr": "4*C_b"
+  },
+  {
+   "id": "E_h",
+   "latex": "E_{\\text{h}}",
+   "name": "embedding width of the high-resolution models (4·C_h)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Assumed, as E_b]",
+   "prov": {
+    "label": "assumed",
+    "cite": "as E_b"
+   },
+   "expr": "4*C_h"
+  },
+  {
+   "id": "C_out",
+   "latex": "C_{\\text{out}}",
+   "name": "output channels with learned variances (ε̂ and v)",
+   "kind": "derived",
+   "display": "6",
+   "prov_text": "[Derived] 2 · 3; learned variances \"yes\" [Stated, App. B.1]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*C_img"
+  },
+  {
+   "id": "n_cls",
+   "latex": "n_{\\text{cls}}",
+   "name": "ImageNet classes",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §4] class-conditional ImageNet",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads, 32² and 64² models",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "C_b1",
+   "latex": "C_{\\text{b1}}",
+   "name": "base-model channels at 16 × 16 (2·C_b)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Derived] multiplier 2 [Stated, App. B.1]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*C_b"
+  },
+  {
+   "id": "d_b",
+   "latex": "d_{\\text{b}}",
+   "name": "head width at 16 × 16 in the base model (C_b1 / n_h)",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 512 / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_b1/n_h"
+  },
+  {
+   "id": "L_b",
+   "latex": "L_{\\text{b}}",
+   "name": "attention tokens at 16 × 16 (N_0/2)²",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16 × 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(N_0/2)^2"
+  },
+  {
+   "id": "C_hb",
+   "latex": "C_{\\text{hb}}",
+   "name": "high-resolution model channels at 16 × 16 (8·C_h)",
+   "kind": "derived",
+   "display": "1024",
+   "prov_text": "[Derived] multiplier 8 at the 16 × 16 level [Stated, App. B.1]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "8*C_h"
+  },
+  {
+   "id": "L_h",
+   "latex": "L_{\\text{h}}",
+   "name": "attention tokens at 16 × 16 in the 64² → 256² model",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Derived] 16 × 16",
+   "value": 256,
+   "prov": {
+    "label": "derived"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "diffusion steps, 32² and 64² models",
+   "kind": "input",
+   "display": "4000",
+   "prov_text": "[Stated, §4.1, App. B.1]",
+   "value": 4000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, App. B.1"
+   },
+   "min": 1000,
+   "max": 8000,
+   "step": 500
+  },
+  {
+   "id": "T_h",
+   "latex": "T_{\\text{h}}",
+   "name": "training timesteps, 64² → 128² / 256² models",
+   "kind": "const",
+   "display": "2000",
+   "prov_text": "[Stated, App. B.1]",
+   "value": 2000,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "id": "K_h",
+   "latex": "K_{\\text{h}}",
+   "name": "sampling steps, 64² → 128² / 256² models",
+   "kind": "input",
+   "display": "100",
+   "prov_text": "[Stated, §4.1, §4.4]",
+   "value": 100,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.4"
+   },
+   "min": 4,
+   "max": 1000,
+   "step": 4
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "conditioning-augmentation truncation step (Gaussian)",
+   "kind": "input",
+   "display": "501",
+   "prov_text": "[Derived] the Table 1a 64 × 64 result (1.48 / 2.48 / 67.95 ± 1.97) equals the truncated s = 501 row of Table 3a",
+   "value": 501,
+   "prov": {
+    "label": "derived"
+   },
+   "min": 0,
+   "max": 4000,
+   "step": 50
+  }
+ ],
+ "configs": [
+  {
+   "id": "p256",
+   "name": "ImageNet 256 × 256 pipeline (32² → 64² → 256², main)",
+   "values": {
+    "F": {
+     "value": 4,
+     "prov": {
+      "label": "stated",
+      "cite": "§4.1, App. B.1 (64→256 and 64→128 super-resolution models)"
+     }
+    }
+   }
+  },
+  {
+   "id": "p128",
+   "name": "ImageNet 128 × 128 pipeline (32² → 64² → 128²)",
+   "values": {
+    "F": {
+     "value": 2,
+     "prov": {
+      "label": "stated",
+      "cite": "§4.1, App. B.1 (64→256 and 64→128 super-resolution models)"
+     }
+    }
+   }
+  }
+ ],
+ "default_config": "p256",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "data",
+    "label": "ImageNet image + class y",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "256², BigGAN crop"
+   },
+   {
+    "id": "pyr",
+    "label": "Image pyramid",
+    "type": "preprocess",
+    "stage": "s3-1",
+    "sublabel": "256² → 64² → 32², flips"
+   },
+   {
+    "id": "noise",
+    "label": "Forward noising",
+    "type": "diffusion",
+    "stage": "s3-2",
+    "sublabel": "x_t = √ᾱ_t x₀ + √(1−ᾱ_t) ε",
+    "phase": "train"
+   },
+   {
+    "id": "emb",
+    "label": "Step + class embedding",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "MLP(PE(t)) + E[y]"
+   },
+   {
+    "id": "base",
+    "label": "Base U-Net 32²",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "C 256, 6 blocks/level, T 4000"
+   },
+   {
+    "id": "sampler",
+    "label": "Cascaded sampler",
+    "type": "sample",
+    "stage": "s3-11",
+    "sublabel": "Alg. 2: 4000 + 4000 + 100",
+    "phase": "infer"
+   },
+   {
+    "id": "gaug",
+    "label": "Gaussian cond. aug.",
+    "type": "diffusion",
+    "stage": "s3-4",
+    "sublabel": "z_s = √ᾱ_s z₀ + √(1−ᾱ_s) ε_z"
+   },
+   {
+    "id": "semb",
+    "label": "Aug-level embedding",
+    "type": "embed",
+    "stage": "s3-6",
+    "sublabel": "+ MLP(PE(s))"
+   },
+   {
+    "id": "upcat",
+    "label": "Upsample + concat",
+    "type": "concat",
+    "stage": "s3-5",
+    "sublabel": "[x_t ; up(z_s)]"
+   },
+   {
+    "id": "sr64",
+    "label": "SR U-Net 32² → 64²",
+    "type": "conv",
+    "stage": "s3-7",
+    "sublabel": "C 256, 5 blocks/level, T 4000"
+   },
+   {
+    "id": "blur",
+    "label": "Blur cond. aug.",
+    "type": "preprocess",
+    "stage": "s3-8",
+    "sublabel": "3×3, σ ~ U(0.4, 0.6), p 0.5",
+    "phase": "train"
+   },
+   {
+    "id": "sr256",
+    "label": "SR U-Net 64² → 256²",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "C 128, 6 levels, 100 steps"
+   },
+   {
+    "id": "loss",
+    "label": "Losses (each model alone)",
+    "type": "loss",
+    "stage": "s3-10",
+    "sublabel": "base, 32→64, 64→256: hybrid / simple",
+    "phase": "train"
+   },
+   {
+    "id": "out",
+    "label": "Sample 256²",
+    "type": "io",
+    "stage": "s3-11",
+    "sublabel": "class c",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "data",
+    "to": "pyr",
+    "shape": [
+     "B_h",
+     "C_img",
+     "N_2",
+     "N_2"
+    ]
+   },
+   {
+    "from": "pyr",
+    "to": "noise",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "label": "z₀",
+    "phase": "train"
+   },
+   {
+    "from": "noise",
+    "to": "base"
+   },
+   {
+    "from": "emb",
+    "to": "base",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "E_b"
+    ],
+    "label": "emb"
+   },
+   {
+    "from": "base",
+    "to": "sampler",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "label": "z₀ sample",
+    "phase": "infer"
+   },
+   {
+    "from": "pyr",
+    "to": "gaug",
+    "kind": "skip",
+    "label": "real z₀",
+    "phase": "train"
+   },
+   {
+    "from": "sampler",
+    "to": "gaug",
+    "label": "z₀ or z_s",
+    "phase": "infer"
+   },
+   {
+    "from": "gaug",
+    "to": "upcat",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "label": "z_s"
+   },
+   {
+    "from": "gaug",
+    "to": "semb",
+    "shape": [
+     "B"
+    ],
+    "label": "s"
+   },
+   {
+    "from": "upcat",
+    "to": "sr64",
+    "shape": [
+     "B",
+     "C_cat",
+     "N_1",
+     "N_1"
+    ]
+   },
+   {
+    "from": "semb",
+    "to": "sr64",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "E_b"
+    ]
+   },
+   {
+    "from": "pyr",
+    "to": "blur",
+    "kind": "skip",
+    "label": "x₀ 64²",
+    "phase": "train"
+   },
+   {
+    "from": "sr64",
+    "to": "sr256",
+    "phase": "infer"
+   },
+   {
+    "from": "blur",
+    "to": "sr256",
+    "shape": [
+     "B_h",
+     "C_cat",
+     "N_2",
+     "N_2"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "base",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C_out",
+     "N_0",
+     "N_0"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "sr256",
+    "to": "out",
+    "shape": [
+     "B",
+     "C_img",
+     "N_2",
+     "N_2"
+    ],
+    "phase": "infer"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Image pyramid and noise schedules",
+   "purpose": "Data preparation and fixed diffusion constants: every training example is a class label plus the same ImageNet image at 256 × 256, 64 × 64 and 32 × 32, and every model gets the per-step constants of its noising process [Stated, §3, §4, Alg. 1, App. B.1]. The pairs let each model in the cascade be trained alone, on real data, in parallel [Stated, §3].",
+   "input": {
+    "md": "An ImageNet image cropped and resized as in BigGAN to `(C_img, N_2, N_2) = (3, 256, 256)` and its label `y ∈ {0, …, 999}` [Stated, §4].",
+    "shape": [
+     "B_h",
+     "C_img",
+     "N_2",
+     "N_2"
+    ],
+    "extra": [
+     {
+      "name": "labels y",
+      "shape": [
+       "B_h"
+      ]
+     }
+    ]
+   },
+   "operations": "Downsample the image to `N_1 = 64` and `N_0 = 32` (the method is Not specified; area averaging is used here [Assumed, standard anti-aliased downsampling; alternatives: bicubic]); scale pixels to [−1, 1] [Assumed, DDPM convention]; apply a random left-right flip to the whole pyramid for the base and 256² models [Stated, §4.3, Table 4b]. Precompute the noise schedules: cosine with T = 4000 for the 32² and 64² models, linear with T_h = 2000 for the 128² and 256² models [Stated, App. B.1].",
+   "output": {
+    "md": "Three aligned images per example: `x_256: (B_h, 3, 256, 256)`, `x_64: (B, 3, 64, 64)`, `z_32: (B, 3, 32, 32)`, the labels `(B,)`, and schedule arrays of length 4000 (cosine) and 2000 (linear).",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "x₀ at 64²",
+      "shape": [
+       "B",
+       "C_img",
+       "N_1",
+       "N_1"
+      ]
+     },
+     {
+      "name": "cosine ᾱ",
+      "shape": [
+       "T"
+      ]
+     },
+     {
+      "name": "linear ᾱ",
+      "shape": [
+       "T_h"
+      ]
+     }
+    ]
+   },
+   "connections": "`z_32` trains the base model (3.2–3.3); `(z_32, x_64)` train the 32 → 64 model (3.4–3.7); `(x_64, x_256)` train the 64 → 256 model (3.8–3.9). The cosine schedule is reused by the Gaussian conditioning augmentation (3.4) and the samplers (3.11).",
+   "plain": "A cascade is a team of specialists, each responsible for one jump in resolution. To train them independently, each needs examples of its own job: the base model needs small images of each class, and each enlarging model needs pairs of \"small version\" and \"big version\" of the same photo. Making these pairs is as simple as shrinking every training photo. The second job of this stage is to fix, once, the timetable of noise each model will learn to remove. The low-resolution models use a gentle cosine timetable over 4,000 steps, which keeps some signal for most of the process; the high-resolution models use a shorter linear one, because they will later be run with only 100 steps anyway.",
+   "why": "A single 256 × 256 diffusion model must spend most of its capacity on the global layout, which is easier to learn at low resolution; Improved DDPM alone reaches only FID 12.26 at 256 × 256 [Stated, Table 1a]. A cascade puts \"most of the modeling capacity\" at low resolutions, \"which empirically are the most important for sample quality\", and the training and sampling there are cheapest [Stated, §3]. Independent training also allows the architecture of each stage to be tuned separately [Stated, §3]. The paper's evidence that a cascade helps is the 16 → 64 experiment, where a cascade with augmentation beats the best single 64 × 64 model (2.13 vs 2.35 FID) [Stated, Table 2b]; the schedule choices follow Improved DDPM and SR3 and are not ablated in this paper. Flips: training the base model with random flips improves its 32 × 32 FID from 1.25 to 1.11 but needs 700K instead of 300K steps [Stated, §4.3]; on the 256² model flips give a marginal gain (5.00 → 4.88) [Stated, Table 4b]. Cost: three copies of every image, a few MB per batch.",
+   "example": "One batch for the 32² and 64² models: `z_32` is 2048 × 3 × 32 × 32 = 6.3 M values (25 MB fp32) and `x_64` is 25.2 M values (101 MB); one batch for the 256² model is 1024 × 3 × 256 × 256 = 201 M values (805 MB) [Derived]. Cosine schedule with T = 4000: `ᾱ` at t = 501, 1001, 2001 is 0.958, 0.847, 0.494 [Derived from the schedule].",
+   "pitfalls": [
+    "Downsample from the same crop and apply the same flip to every level of the pyramid; otherwise the super-resolution models learn to fix misalignments that never occur at sampling time.",
+    "Keep the schedules in float64; `1 − ᾱ_t` near t = 1 is about 10⁻⁵ and loses precision in float32.",
+    "The high-resolution models are trained on continuous noise levels (3.9), so their schedule is only a range to draw `ᾱ` from, not a lookup table of 2000 entries."
+   ],
+   "equations": [
+    {
+     "latex": "\\bar\\alpha_t=\\frac{f(t)}{f(0)},\\quad f(t)=\\cos^2\\!\\Big(\\frac{t/T+0.008}{1+0.008}\\cdot\\frac{\\pi}{2}\\Big)\\ \\text{(cosine)};\\qquad \\beta_t=\\beta_1+\\tfrac{t-1}{T_h-1}(\\beta_{T_h}-\\beta_1),\\ \\ \\bar\\alpha_t=\\prod_{s\\le t}(1-\\beta_s)\\ \\text{(linear)}",
+     "where": "`ᾱ_t` is the fraction of the clean image's variance that survives at step `t` (1 = clean, 0 = pure noise); `β_t` is the noise variance added in step `t` and `α_t = 1 − β_t` [Stated, §2.1]. The cosine form and its offset 0.008 come from Improved DDPM, which the paper cites for its \"cosine noise schedule\" [Stated, App. B.1; Assumed, offset value from Improved DDPM]; the linear endpoints `β_1`, `β_{T_h}` are Not specified (DDPM's 10⁻⁴ and 0.02 are used in the skeleton [Assumed])."
+    }
+   ],
+   "code": "import math, numpy as np, torch, torch.nn.functional as F\n\ndef cosine_abar(T=4000, s=0.008, max_beta=0.999):\n    f = lambda u: math.cos((u + s) / (1 + s) * math.pi / 2) ** 2\n    betas = np.array([min(1 - f((i + 1) / T) / f(i / T), max_beta) for i in range(T)])\n    abar = np.cumprod(1 - betas)                     # abar[t-1] for t = 1..T\n    assert abar.shape == (T,)\n    return abar\n\ndef linear_abar(T_h=2000, b0=1e-4, b1=0.02):        # endpoints Not specified in the paper\n    return np.cumprod(1 - np.linspace(b0, b1, T_h))\n\ndef pyramid(x256, flip):                             # x256: (B, 3, 256, 256) in [-1, 1]\n    B = x256.shape[0]\n    assert x256.shape == (B, 3, 256, 256)\n    x256 = torch.where(flip.view(-1, 1, 1, 1), x256.flip(-1), x256)\n    x64 = F.interpolate(x256, size=(64, 64), mode=\"area\")\n    z32 = F.interpolate(x256, size=(32, 32), mode=\"area\")\n    assert x64.shape == (B, 3, 64, 64) and z32.shape == (B, 3, 32, 32)\n    return x256, x64, z32",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4, Alg. 1, App. B.1"
+   },
+   "nodes": [
+    "data",
+    "pyr"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-4",
+     "s3-8",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_2^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "crop + resize (BigGAN)",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "random left-right flip",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "op": "base and 256² models",
+     "type": "preprocess"
+    },
+    {
+     "label": "downsample to 64²",
+     "shape": [
+      "B",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "op": "method Not specified",
+     "type": "preprocess"
+    },
+    {
+     "label": "downsample to 32²",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "cosine schedule, T = 4000",
+     "shape": [
+      "T"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "linear schedule, T_h = 2000",
+     "shape": [
+      "T_h"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Forward noising and the step and class embedding",
+   "purpose": "Turn a clean image into the network's training input at a random noise level, and turn the step number and the class label into one conditioning vector [Stated, §2.1–2.3, Alg. 1 lines 2–5]. This is the standard diffusion training input, identical for every model of the cascade.",
+   "input": {
+    "md": "Clean image `z_0: (B, C_img, N_0, N_0) = (2048, 3, 32, 32)` for the base model (or `x_0` for a super-resolution model), labels `y: (B,)`, and a step `t ~ U{1, …, T}` per image.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "t, y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Draw `ε ~ N(0, I)` of the image's shape and mix it with the image using the schedule value at `t` (Alg. 1 line 5). Embed `t` with sinusoidal features of width C, then Linear C → 4C, SiLU, Linear 4C → 4C; add a learned class vector `E[y]` of width 4C [Stated, §2.3: \"provided by adding embeddings into intermediate layers\"; widths Assumed, Improved-DDPM U-Net].",
+   "output": {
+    "md": "`z_t: (2048, 3, 32, 32)`, the noise target `ε` of the same shape, and `e: (B, E_b) = (2048, 1024)`.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E_b"
+      ]
+     },
+     {
+      "name": "noise ε (target)",
+      "shape": [
+       "B",
+       "C_img",
+       "N_0",
+       "N_0"
+      ]
+     }
+    ]
+   },
+   "connections": "`z_t` and `e` enter the base U-Net (3.3); `ε` is the regression target in 3.10. The same operation, with `x_0` at 64² and an extra embedding of `s`, feeds the super-resolution models (3.6–3.7), and with a continuous noise level feeds the high-resolution models (3.9).",
+   "plain": "To learn to remove noise, the network needs examples of noisy images together with the exact noise that was added. Because the noising process adds Gaussian noise step by step, the result at any step can be produced in one shot by blending the clean image and fresh noise in the proportions dictated by the schedule. Each image in the batch gets its own random step, so the network practises all noise levels at once. Alongside, the step number and the class are turned into a single vector, a compact \"instruction\" telling every layer how much noise to expect and what kind of object to draw.",
+   "why": "This is DDPM's forward process and Improved DDPM's conditioning, kept unchanged [Stated, §2.1–2.3]; the paper deliberately stays close to the original diffusion formalism so that the effect of cascading can be isolated [Stated, §1, §5]. Class information is injected into every model of the cascade, including the super-resolution ones; the paper reports that adding class conditioning to the 64 → 256 model improves FID from 6.18 to 5.75 even though the 64 × 64 input already shows the object [Stated, Table 4b, §4.4]. There is no ablation of the embedding itself. Cost: one table of 1000 × 4C = 1,024,000 parameters for the base model (C = 256) and a 1.3 M-parameter MLP [Derived].",
+   "example": "`t = 1001`: `z_t = 0.920·z_0 + 0.392·ε` [Derived, ᾱ = 0.847]; `t = 3001`: `0.380·z_0 + 0.925·ε`. Embedding for C = 256: `PE(t)` `(2048, 256)` → Linear 256 → 1024 (263,168 parameters) → SiLU → Linear 1024 → 1024 (1,049,600) → `(2048, 1024)`, plus `E[y]` `(2048, 1024)` from a 1,024,000-parameter table [Derived].",
+   "pitfalls": [
+    "Draw `t` from 1 … T and index the schedule array at `t − 1`; an off-by-one shifts every noise level.",
+    "Use the same `ε` for building `z_t` and as the regression target.",
+    "Class labels must be present for every model of the cascade at both training and sampling; the paper conditions all models on the class [Stated, §4.1]."
+   ],
+   "equations": [
+    {
+     "latex": "z_t=\\sqrt{\\bar\\alpha_t}\\,z_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon,\\quad \\epsilon\\sim\\mathcal N(0,I);\\qquad \\mathbf e=\\mathrm{MLP}\\big(\\mathrm{PE}(t)\\big)+E[y]",
+     "where": "`z_t` is the noisy image at step `t`; `√ᾱ_t` scales the clean image down and `√(1 − ᾱ_t)` scales the noise up so the total variance stays about 1. `PE(t)` is the sinusoidal position encoding of the integer `t`, `MLP` the two-layer network and `E[y]` row `y` of a learned 1000 × 4C table. The vector `e` is what every residual block reads to know \"how noisy\" and \"which class\"."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\ndef timestep_embedding(t, dim, max_period=10000):\n    half = dim // 2\n    freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32) / half)\n    args = t[:, None].float() * freqs[None]\n    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)\n\nclass StepClassEmbedding(nn.Module):\n    def __init__(self, C=256, n_cls=1000):\n        super().__init__()\n        self.C = C\n        self.mlp = nn.Sequential(nn.Linear(C, 4 * C), nn.SiLU(), nn.Linear(4 * C, 4 * C))\n        self.label = nn.Embedding(n_cls, 4 * C)\n\n    def forward(self, t, y):\n        B = t.shape[0]\n        e = self.mlp(timestep_embedding(t, self.C)) + self.label(y)\n        assert e.shape == (B, 4 * self.C)\n        return e\n\ndef q_sample(z0, t, abar, eps):                      # Alg. 1 line 5\n    a = torch.as_tensor(abar, dtype=z0.dtype)[t - 1].view(-1, 1, 1, 1)\n    zt = a.sqrt() * z0 + (1 - a).sqrt() * eps\n    assert zt.shape == z0.shape\n    return zt",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1–2.3, Alg. 1 lines 2–5"
+   },
+   "nodes": [
+    "noise",
+    "emb"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-5",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_0^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "t ~ U{1..T}, ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "z_t = √ᾱ_t z₀ + √(1−ᾱ_t) ε",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "Alg. 1 line 5",
+     "type": "diffusion"
+    },
+    {
+     "label": "PE(t)",
+     "shape": [
+      "B",
+      "C_b"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear C → 4C, SiLU, Linear",
+     "shape": [
+      "B",
+      "E_b"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "+ class vector E[y]",
+     "shape": [
+      "B",
+      "E_b"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Base model: class-conditional 32 × 32 U-Net",
+   "purpose": "Model 1 of the cascade: a class-conditional diffusion U-Net at 32 × 32 that predicts the added noise and a variance weight, `p_θ(z_0 | c)` [Stated, §3, Fig. 3, App. B.1]. It decides the content and layout of the final image.",
+   "input": {
+    "md": "`z_t: (B, C_img, N_0, N_0) = (2048, 3, 32, 32)` and `e: (2048, 1024)`.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E_b"
+      ]
+     }
+    ]
+   },
+   "operations": "Stem 3 × 3 conv 3 → C_b; an encoder of K = 4 levels with widths M_k·C_b = 256, 512, 768, 1024 at 32, 16, 8, 4 pixels, R_b = 6 residual blocks per level, a stride-2 conv between levels, and 4-head self-attention after each block at 16 × 16 and 8 × 8 [Stated, Fig. 3, App. B.1; resampling layers Assumed, Improved DDPM]; a middle block (residual, attention, residual) at 4 × 4; a mirrored decoder with 7 blocks per level that each concatenate one stored encoder feature (\"concatenation skip connections\", Fig. 3), with nearest-neighbour ×2 upsampling plus conv between levels; GroupNorm, SiLU and a zero-initialized 3 × 3 conv to 6 output channels [Stated, Fig. 3; block internals Assumed, Improved DDPM: GroupNorm(32), scale-shift conditioning, dropout 0.1 [Stated, App. B.1]].",
+   "output": {
+    "md": "`(B, C_out, N_0, N_0) = (2048, 6, 32, 32)`.",
+    "shape": [
+     "B",
+     "C_out",
+     "N_0",
+     "N_0"
+    ]
+   },
+   "connections": "From 3.2; the output goes to the loss (3.10) in training and to the reverse step of the sampler (3.11) at inference. Its samples become the low-resolution input of the 32 → 64 model through 3.4–3.5.",
+   "plain": "This network looks at a 32 × 32 noisy image and guesses which part of it is noise. It does so at four scales: the encoder repeatedly halves the resolution so that deep layers see the whole image at once (at 4 × 4 every position summarizes an 8 × 8 patch), and the decoder rebuilds the full 32 × 32 answer, re-attaching the detailed features from the same scale through skip connections. Attention at 16 × 16 and 8 × 8 lets distant parts of the image coordinate, for example the head and tail of an animal. Every block reads the step-and-class vector and uses it to stretch and shift its features, so one set of weights can behave differently for \"almost clean dog\" and \"almost pure noise, should become a cheeseburger\". It also outputs how uncertain each denoising step should be (the learned variance), which the Improved-DDPM hybrid loss trains.",
+   "why": "The architecture is the Improved-DDPM / DDPM U-Net, scaled up [Stated, §4.1]; the paper changes the size, not the design, because its goal is to show what cascading alone achieves [Stated, §1]. Moving the base resolution from 16 × 16 to 32 × 32 and enlarging the models was what made the cascade beat the single model by a clear margin at 64 × 64: the 16 → 64 pipeline reached 2.13 FID, the 32 → 64 pipeline 1.48 [Stated, §4.3, Tables 2b, 3a]. The base model alone reaches FID 1.11 at 32 × 32 [Stated, Table 1a]. Dropout slowed convergence but improved the best FID of the 64 × 64 baseline (Improved DDPM 2.92 → reimplementation 2.44) [Stated, §4.2, Table 2a]. Learned variances with the hybrid loss follow Improved DDPM; the paper treats the choice as a hyperparameter and does not ablate it [Stated, §2.1]. Trade-off: with 256 base channels and 6 blocks per level the model is large (792 M parameters under the assumed block design [Derived]), it needs 4000 sampling steps, and it was trained for 700K steps on 256 TPU-v3 cores [Stated, App. B.1].",
+   "example": "Shapes for B = 2048: stem `(2048, 256, 32, 32)` (537 M values, 2.1 GB fp32 for the whole batch, about 8.4 MB per TPU core at 8 images per core [Derived]); level 1 `(2048, 512, 16, 16)`; level 2 `(2048, 768, 8, 8)`; level 3 and middle `(2048, 1024, 4, 4)`; output `(2048, 6, 32, 32)`. Attention at 16 × 16: 256 tokens, 4 heads of width 128, score tensor `(8192, 256, 256)`; at 8 × 8: 64 tokens, heads of width 192 [Derived]. Parameters under the assumed block design: embeddings 2,336,768; stem 7,168; encoder 248,178,944; 27 attention blocks 48,602,624; middle 41,959,424; decoder 451,152,640; head 14,342; total 792,251,910 [Derived, skeleton count].",
+   "pitfalls": [
+    "\"Attention resolutions 8, 16\" refer to feature-map sizes; in a 32 × 32 model these are levels 2 and 1 (not the 4 × 4 level), plus the middle block.",
+    "The decoder has one more block per level than the encoder because each downsampler output is also stored as a skip; with R_b = 6 there are 28 skips (stem, 24 blocks, 3 downsamplers).",
+    "GroupNorm(32) needs every width to be a multiple of 32; 768 = 3 × 256 is fine.",
+    "Zero-initialize the last conv of each residual block, the attention projection and the output conv, so the network starts as an identity and predicts `ε̂ = 0`."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{ResBlock}(h,\\mathbf e)=\\mathrm{skip}(h)+\\mathrm{Conv}\\big(\\mathrm{SiLU}(\\mathrm{GN}(h_1)\\,(1+w)+b)\\big),\\ \\ h_1=\\mathrm{Conv}(\\mathrm{SiLU}(\\mathrm{GN}(h))),\\ (w,b)=\\mathrm{Lin}(\\mathrm{SiLU}(\\mathbf e));\\qquad [\\hat\\epsilon;\\,v]=\\mathrm{UNet}_\\theta(z_t,t,y)",
+     "where": "`h` is a feature map, `GN` group normalization, `w` and `b` a per-channel scale and shift computed from the embedding `e`, and `skip` the identity or a 1 × 1 conv when the width changes. The network's 6 output channels are split into `ε̂` (the predicted noise, 3 channels) and `v` (3 channels that set the reverse-step variance between `β̃_t` and `β_t`, §2.1: `Σ = exp(v log β_t + (1 − v) log β̃_t)`) [Stated, §2.1, App. B.1 \"learned variances: yes\"]."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn as nn\n# ResBlock, AttnBlock, Down, Up, Seq and UNet as in §6.1\nbase = UNet(N=32, C=256, mult=(1, 2, 3, 4), R=6, attn_res=(8, 16), heads=4, in_ch=3, out_ch=6, dropout=0.1)\nB = 4\nz_t = torch.randn(B, 3, 32, 32); t = torch.randint(1, 4001, (B,)); y = torch.randint(0, 1000, (B,))\nout = base(z_t, t, y)\nassert out.shape == (B, 6, 32, 32)\neps_hat, v = out[:, :3], out[:, 3:]\nassert eps_hat.shape == v.shape == (B, 3, 32, 32)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Fig. 3, App. B.1"
+   },
+   "nodes": [
+    "base"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11",
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N_0^2",
+    "width": "C_out",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "stem conv 3 → 256",
+     "shape": [
+      "B",
+      "C_b",
+      "N_0",
+      "N_0"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "level 0: 6 ResBlocks",
+     "shape": [
+      "B",
+      "C_b",
+      "N_0",
+      "N_0"
+     ],
+     "op": "GN(h)(1 + w) + b",
+     "type": "conv"
+    },
+    {
+     "label": "level 1: 6 × (Res + 4-head attn)",
+     "shape": [
+      "B",
+      "C_b1",
+      "N_0/2",
+      "N_0/2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "level 2: 6 × (Res + attn)",
+     "shape": [
+      "B",
+      "3*C_b",
+      "N_0/4",
+      "N_0/4"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "level 3 + middle",
+     "shape": [
+      "B",
+      "4*C_b",
+      "N_0/8",
+      "N_0/8"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "decoder, 7 blocks/level on concat skips",
+     "shape": [
+      "B",
+      "C_b",
+      "N_0",
+      "N_0"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "GN, SiLU, conv → [ε̂; v]",
+     "shape": [
+      "B",
+      "C_out",
+      "N_0",
+      "N_0"
+     ],
+     "type": "head"
+    }
+   ],
+   "attention": {
+    "heads": "n_h",
+    "queries": "L_b",
+    "keys": "L_b",
+    "toy_tokens": 8,
+    "note": "Self-attention over the 16 × 16 = 256 positions of the base model's level-1 feature map, 4 heads of width 128 (illustrative pattern); at 8 × 8: 64 tokens, heads of width 192."
+   }
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Gaussian conditioning augmentation (truncated and non-truncated)",
+   "purpose": "The paper's key technique for the 32 → 64 model: corrupt the low-resolution conditioning image with the base model's own forward-process noise up to a random step `s`, so that the super-resolution model learns to rely on it only as much as a sample can be trusted [Stated, §3, §3.2, §3.3, Alg. 1 lines 10–12].",
+   "input": {
+    "md": "Clean low-resolution image `z_0: (B, C_img, N_0, N_0) = (2048, 3, 32, 32)` and `s ~ U{1, …, T}` per image (training); at sampling, a base-model sample and a fixed `s` (for example 501).",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "s",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Training: draw `ε_z ~ N(0, I)` and form `z_s` with the cosine schedule of the base model (Alg. 1 line 12). Sampling, truncated: run the base sampler only from `T` down to `s + 1` and hand over its state `z_s`. Sampling, non-truncated: run the base sampler to the end and re-noise `z_0` to `z′_s ~ q(z_s | z_0)` (Alg. 2) [Stated, §3.2, §3.3, Alg. 2].",
+   "output": {
+    "md": "`z_s: (2048, 3, 32, 32)` and the integer `s: (2048,)`.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "s",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "`z_s` goes to upsampling and concatenation (3.5); `s` goes to the augmentation-level embedding (3.6). At sampling the input comes from the base model (3.3) via the sampler (3.11).",
+   "plain": "The super-resolution model is told during training: \"here is a blurry-noisy hint of the small image; produce the large one\". The hint is the real small image with some Gaussian noise added, the same kind of noise the base model removes. At generation time the hint is the base model's sample with the same amount of noise added (or the base model's half-finished output, which already contains exactly that much noise). Adding noise hides the small, unrealistic details that generated images have, so the super-resolution model no longer sees a difference between training and generation inputs: both are \"a real-looking image plus noise\". The cost is that the hint is less precise, so the right amount of noise is a balance. Truncated and non-truncated versions are two ways of producing the same kind of hint at sampling time; the non-truncated one is more convenient because one batch of finished small images can be re-noised to any `s` cheaply.",
+   "why": "Earlier cascades (SR3, Improved DDPM, ADM) conditioned the super-resolution model on clean downsampled images [Stated, §2.3, §5]. The paper shows this fails when chaining generated samples: the 16 → 64 cascade with `s = 0` gets FID 6.02, far worse than the 2.35 of a single 64 × 64 model; `s = 101` gives 3.41, `s = 1001` gives 2.13, better than the single model [Stated, Table 2b]. In the 32 → 64 pipeline FID goes from 1.71 (`s = 0`) to 1.48 (truncated `s = 501` or `751`; non-truncated `s = 751` or `1251`), then degrades slowly for larger `s` (1.54 at truncated `s = 1501`) [Stated, Table 3a]: too much noise turns the super-resolution model into an almost unconditional model \"unable to benefit from cascading\" [Stated, §4.3]. The control experiment conditions on ground-truth images instead of samples; there FID rises monotonically with `s` (0.76 → 1.11 on training data) [Stated, Table 3b], which shows the benefit comes from fixing the train–test mismatch, like scheduled sampling in sequence models [Stated, §4.3, §5]. Noise from the forward process is chosen (rather than any noise) because it makes the truncated cascade an exact latent-variable model with the ELBO of Eq. 3 [Stated, §3.2]. Trade-off: no extra parameters, but a search over `s` after training, and Gaussian noise did not help at 128 × 128 and 256 × 256 [Stated, §4.4].",
+   "example": "With the cosine schedule (T = 4000): `s = 101` → `z_s = 0.999·z_0 + 0.050·ε_z` (signal-to-noise ratio 395); `s = 501` → `0.979·z_0 + 0.206·ε_z` (SNR 22.6); `s = 1001` → `0.920·z_0 + 0.392·ε_z` (SNR 5.5); `s = 1501` → `0.827·z_0 + 0.562·ε_z` (SNR 2.2) [Derived]. So the best range, `s` ≈ 500–1250, corresponds to noise standard deviations of roughly 0.2–0.5 on a [−1, 1] image. Truncated sampling at `s = 501` runs 3,499 base steps instead of 4,000 [Derived].",
+   "pitfalls": [
+    "Use the base model's schedule (cosine, T = 4000) for `ᾱ_s`, not the super-resolution model's schedule; the truncated variant only matches training if the two are the same.",
+    "Draw `s` independently of the super-resolution step `t` (Alg. 1 line 10) and use fresh noise `ε_z`, different from the noise `ε_x` of the high-resolution target.",
+    "At `s = 0` (no augmentation) there is no `ᾱ_0` in the array; treat it as `z_s = z_0`.",
+    "In the truncated sampler, hand over the state after the step that produces `z_s` (loop `t = T … s + 1`), not after one more step."
+   ],
+   "equations": [
+    {
+     "latex": "z_s=\\sqrt{\\bar\\alpha_s}\\,z_0+\\sqrt{1-\\bar\\alpha_s}\\,\\epsilon_z;\\qquad p^s_\\theta(x_0)=\\int p_\\theta(x_0\\mid z_s)\\,p_\\theta(z_s)\\,dz_s\\ \\ (2);\\qquad -\\log p^s_\\theta(x_0)\\le \\mathbb E_q\\Big[L_T(z_0)+\\sum_{t>s}D_{KL}\\big(q(z_{t-1}\\mid z_t,z_0)\\,\\|\\,p_\\theta(z_{t-1}\\mid z_t)\\big)+L_\\theta(x_0\\mid z_s)\\Big]\\ \\ (3)",
+     "where": "The first equation is the augmentation: the same blend as forward noising, but applied to the conditioning image and at step `s`. Eq. 2 says what the cascade becomes when the base model is stopped at step `s`: a latent-variable model whose latent is the noisy low-resolution image `z_s`. Eq. 3 is its evidence lower bound, where `L_T(z_0)` is the prior-matching term, the sum over `t > s` is the base model's usual diffusion loss truncated at `s`, and `L_θ(x_0 | z_s)` is the full diffusion loss of the super-resolution model conditioned on `z_s`. Because the two parts share no parameters, optimizing Eq. 3 trains the two models separately, and the super-resolution model's part is exactly \"train on inputs corrupted to step `s`\" [Stated, §3.2]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\n\ndef gaussian_cond_aug(z0, s, abar):                  # Alg. 1 line 12; s in 1..T, s = 0 means no augmentation\n    B = z0.shape[0]\n    assert z0.shape == (B, 3, 32, 32) and s.shape == (B,)\n    a = torch.as_tensor(abar, dtype=z0.dtype)[(s - 1).clamp(min=0)].view(-1, 1, 1, 1)\n    a = torch.where(s.view(-1, 1, 1, 1) == 0, torch.ones_like(a), a)\n    zs = a.sqrt() * z0 + (1 - a).sqrt() * torch.randn_like(z0)\n    assert zs.shape == z0.shape\n    return zs\n\n# sampling (Alg. 2): truncated -> stop base loop at s; non-truncated -> z_s = gaussian_cond_aug(z0_sample, s, abar)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §3.2, §3.3, Alg. 1 lines 10–12"
+   },
+   "nodes": [
+    "gaug"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3",
+     "s3-11"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N_0^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "train: s ~ U{1..T}",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "ε_z ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "z_s = √ᾱ_s z₀ + √(1−ᾱ_s) ε_z",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "Alg. 1 line 12",
+     "type": "diffusion"
+    },
+    {
+     "label": "sample, truncated: stop base loop at s",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "Alg. 2 lines 3–5",
+     "type": "diffusion"
+    },
+    {
+     "label": "sample, non-truncated: re-noise z₀ to s",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "Alg. 2 line 10",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Upsampling and channel concatenation of the low-resolution image",
+   "purpose": "Feed the (augmented) low-resolution image to the super-resolution U-Net by resizing it to the target resolution and stacking it with the noisy high-resolution image as extra input channels [Stated, §2.3, §4.3].",
+   "input": {
+    "md": "`x_t: (B, C_img, N_1, N_1) = (2048, 3, 64, 64)` (the noisy 64² target, built as in 3.2) and `z_s: (2048, 3, 32, 32)`.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "x_t",
+      "shape": [
+       "B",
+       "C_img",
+       "N_1",
+       "N_1"
+      ]
+     }
+    ]
+   },
+   "operations": "Upsample `z_s` by 2 with bicubic interpolation (the paper says \"bilinear or bicubic\"; which one CDM uses is Not specified [Assumed, bicubic as in SR3; alternatives: bilinear]), then concatenate along channels.",
+   "output": {
+    "md": "`(B, C_cat, N_1, N_1) = (2048, 6, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_cat",
+     "N_1",
+     "N_1"
+    ]
+   },
+   "connections": "From 3.4 (`z_s`) and from forward noising of `x_0` (3.2); into the stem of the 32 → 64 U-Net (3.7). The same operation with `z` = blurred 64² image and target 256² feeds 3.9.",
+   "plain": "The super-resolution network needs to know, at every pixel, what the small image says should be there. The simplest way is to enlarge the small image with a standard smooth interpolation, so that it lines up pixel for pixel with the big image, and give it to the network as three extra colour channels next to the noisy big image. The network's first convolution then sees, for each neighbourhood, both \"what the noisy target looks like\" and \"what the rough guide says\", and can learn to combine them.",
+   "why": "This is the SR3 and Improved-DDPM conditioning mechanism [Stated, §2.3]; the paper's super-resolution architecture is \"identical to the best 64×64 non-cascaded baseline model … except for the trivial modification of adding in the low resolution image conditioning information by channelwise concatenation at the input\" [Stated, §4.3]. Concatenation at the input is cheap (it only widens the stem from 3 to 6 input channels, 6,912 extra weights at C = 256 [Derived]) and lets every later layer use the hint through the network's own features. The paper gives no ablation against other injection methods (cross-attention, adding at several levels). Trade-off: the upsampled hint occupies full-resolution memory, but it is only three channels.",
+   "example": "`z_s (2048, 3, 32, 32)` → bicubic → `(2048, 3, 64, 64)`; concat with `x_t (2048, 3, 64, 64)` → `(2048, 6, 64, 64)` = 50.3 M values (201 MB fp32) [Derived]. For the 64 → 256 model: `(1024, 3, 64, 64)` → `(1024, 3, 256, 256)`; concat → `(1024, 6, 256, 256)` = 403 M values (1.6 GB) [Derived].",
+   "pitfalls": [
+    "Upsample after augmentation, not before: the Gaussian noise of 3.4 is defined at 32 × 32 and should look like the base model's noise, not like upsampled smooth noise added at 64 × 64.",
+    "Bicubic interpolation can overshoot [−1, 1]; do not clip, because the network never saw clipped inputs during training (either way, be consistent between training and sampling).",
+    "Concatenate in a fixed order (`x_t` first); the stem weights depend on it."
+   ],
+   "equations": [
+    {
+     "latex": "u=\\mathrm{Up}_{N_1}(z_s)\\in\\mathbb R^{3\\times N_1\\times N_1},\\qquad h_{\\text{in}}=[\\,x_t\\,;\\,u\\,]\\in\\mathbb R^{6\\times N_1\\times N_1}",
+     "where": "`Up` is the fixed (not learned) interpolation to `N_1 × N_1`; `[· ; ·]` is concatenation along the channel axis, so every pixel of the U-Net input carries both the noisy target value and the corresponding hint value."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef upsample_concat(x_t, z, N):\n    B = x_t.shape[0]\n    assert x_t.shape == (B, 3, N, N) and z.shape[:2] == (B, 3)\n    u = F.interpolate(z, size=(N, N), mode=\"bicubic\", align_corners=False)\n    h = torch.cat([x_t, u], dim=1)\n    assert h.shape == (B, 6, N, N)\n    return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3, §4.3"
+   },
+   "nodes": [
+    "upcat"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-2"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N_1^2",
+    "width": "C_cat",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "z_s",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "bicubic ×2",
+     "shape": [
+      "B",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "concat with x_t",
+     "shape": [
+      "B",
+      "C_cat",
+      "N_1",
+      "N_1"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Augmentation-level embedding (amortized s)",
+   "purpose": "Give the super-resolution model the augmentation step `s` as a second time embedding, so one network can be trained over all corruption levels and the best `s` chosen after training [Stated, §3.2, §4.3].",
+   "input": {
+    "md": "Diffusion step `t: (B,)`, augmentation step `s: (B,)` and class `y: (B,)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "t, y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Two sinusoidal embeddings of width C_s, each through its own two-layer MLP C_s → 4C_s → 4C_s, summed with the class vector [Stated, §3.2: \"a single network with an extra time embedding input for s\"; separate MLP and summation Assumed; alternatives: a shared MLP on concatenated features].",
+   "output": {
+    "md": "`e: (B, E_b) = (2048, 1024)`.",
+    "shape": [
+     "B",
+     "E_b"
+    ]
+   },
+   "connections": "Into every residual block of the 32 → 64 U-Net (3.7). Not used by the base model (whose own step is `t`) or by the blur-trained high-resolution models (3.9), which receive no augmentation level [Assumed, the paper mentions no σ input].",
+   "plain": "Each value of `s` is a slightly different task: with small `s` the hint is almost exact and should be followed closely; with large `s` it is very noisy and should only guide the overall layout. Telling the network which `s` was used lets it adjust how much it trusts the hint. Because the network has seen every `s` during training, the same trained model can be tested with `s = 251, 501, …, 1501`, and the best one kept, without training a new model for each.",
+   "why": "Without amortization, every candidate `s` needs its own super-resolution model; in the small 16 → 64 study the paper did exactly that (two models, `s = 101` and `s = 1001`) to avoid confounding capacity effects [Stated, §4.3]. For the main 32 → 64 model, amortization gave the fine-grained sweep of Table 3a from one model [Stated, §4.3]. The base model needs no change because standard diffusion training already covers every truncation point `s` [Stated, §3.2]. The paper gives no ablation of amortized against per-`s` models. Cost: one more embedding MLP, 20·C_s² + 8·C_s = 1,312,768 parameters at C_s = 256 [Derived].",
+   "example": "`t = 2000`, `s = 501`: `PE(t)` and `PE(s)` are `(2048, 256)` each; after the MLPs `(2048, 1024)` each; plus `E[y]` → `e (2048, 1024)`. The embedding parameters of the 32 → 64 model total 3,649,536 (two MLPs and the class table) [Derived].",
+   "pitfalls": [
+    "At sampling, pass the same `s` that was used to build `z_s`; a mismatch means the network expects a different noise level in its hint.",
+    "With truncated sampling, `s` is the step where the base loop stopped; with non-truncated, the re-noising step.",
+    "If `s = 0` (no augmentation) is to be supported, include it in the training distribution; Alg. 1 samples `s` from 1 … T."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf e=\\mathrm{MLP}_t\\big(\\mathrm{PE}(t)\\big)+\\mathrm{MLP}_s\\big(\\mathrm{PE}(s)\\big)+E[y],\\qquad \\mu_\\theta=\\mu_\\theta(x_t,t,z_s,s,y),\\ \\ \\Sigma_\\theta=\\Sigma_\\theta(x_t,t,z_s,s,y)",
+     "where": "`PE` is the sinusoidal encoding, `MLP_t` and `MLP_s` the two embedding networks, and `E[y]` the class vector. The second line is the paper's statement that the reverse-process mean and variance now depend on `s` as well [Stated, §3.2]."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\nfrom math import log\n\nclass SRAugEmbedding(nn.Module):\n    def __init__(self, C=256, n_cls=1000):\n        super().__init__()\n        self.C = C\n        self.mlp_t = nn.Sequential(nn.Linear(C, 4 * C), nn.SiLU(), nn.Linear(4 * C, 4 * C))\n        self.mlp_s = nn.Sequential(nn.Linear(C, 4 * C), nn.SiLU(), nn.Linear(4 * C, 4 * C))\n        self.label = nn.Embedding(n_cls, 4 * C)\n\n    def pe(self, t):\n        half = self.C // 2\n        f = torch.exp(-log(10000) * torch.arange(half) / half)\n        a = t[:, None].float() * f[None]\n        return torch.cat([a.cos(), a.sin()], -1)\n\n    def forward(self, t, s, y):\n        B = t.shape[0]\n        e = self.mlp_t(self.pe(t)) + self.mlp_s(self.pe(s)) + self.label(y)\n        assert e.shape == (B, 4 * self.C)\n        return e",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.3"
+   },
+   "nodes": [
+    "semb"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "E_b",
+    "length_label": "vector"
+   },
+   "steps": [
+    {
+     "label": "PE(t), PE(s)",
+     "shape": [
+      "B",
+      "C_s"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "MLP_t, MLP_s",
+     "shape": [
+      "B",
+      "E_b"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "sum + E[y]",
+     "shape": [
+      "B",
+      "E_b"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Super-resolution model 32 × 32 → 64 × 64",
+   "purpose": "Model 2 of the cascade: a class-conditional super-resolution diffusion U-Net `p_θ(x_0 | z_s, s, y)` that generates a 64 × 64 image from noise, guided by the augmented 32 × 32 image [Stated, §3, §4.3, App. B.1]. It adds the detail that 32 × 32 pixels cannot hold.",
+   "input": {
+    "md": "`[x_t ; up(z_s)]: (B, C_cat, N_1, N_1) = (2048, 6, 64, 64)` from 3.5 and `e: (2048, 1024)` from 3.6.",
+    "shape": [
+     "B",
+     "C_cat",
+     "N_1",
+     "N_1"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E_b"
+      ]
+     }
+    ]
+   },
+   "operations": "The U-Net of 3.3 with a 6-channel stem, C_s = 256 base channels, multipliers 1, 2, 3, 4 (levels at 64, 32, 16, 8 pixels with 256, 512, 768, 1024 channels), R_s = 5 residual blocks per level, 4-head attention at 16 × 16 and 8 × 8 and in the middle block, dropout 0.1, 6 output channels (`ε̂` and the variance weight `v`) [Stated, App. B.1; block internals Assumed, as 3.3].",
+   "output": {
+    "md": "`(B, C_out, N_1, N_1) = (2048, 6, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_out",
+     "N_1",
+     "N_1"
+    ]
+   },
+   "connections": "From 3.5 and 3.6; to the loss (3.10) in training and to the sampler (3.11) at inference. Its 64 × 64 samples are the low-resolution input of the 64 → 256 model (3.8–3.9).",
+   "plain": "This network does the same denoising job as the base model, but at 64 × 64 and with a guide: alongside the noisy 64 × 64 image it sees the enlarged, noise-augmented 32 × 32 hint and the number `s` telling it how noisy that hint is. Because the hint already fixes the overall layout and colours, the network can concentrate on sharpening edges, textures and small parts, which is a much easier job than inventing the whole image. It is as big as the base model because 64 × 64 is still a low resolution where most of the visible quality is decided.",
+   "why": "The paper makes this model \"identical to the best 64×64 non-cascaded baseline … except for\" the concatenated input [Stated, §4.3], then enlarges it for the final pipeline [Stated, §4.3, App. B.1]. Keeping it a full-size, many-step model (4000 steps, learned variances) follows from the finding that low resolutions matter most for quality [Stated, §3]. Evidence: the full 32 → 64 cascade with this model reaches 1.48 FID at 64 × 64, against 2.07 for ADM without guidance and 1.71 for the same cascade without augmentation [Stated, Tables 1a, 3a]; given ground-truth 32 × 32 inputs it reaches 0.76, the upper bound of what a perfect base model would allow [Stated, Table 3b]. The paper gives no ablation of its size. Trade-off: 718 M parameters under the assumed block design [Derived], 4000 sampling steps at 64 × 64, and 400K training steps on 256 TPU-v3 cores [Stated, App. B.1].",
+   "example": "B = 2048: stem `(2048, 256, 64, 64)` (2.15 G values, 8.6 GB fp32 for the whole batch, 34 MB per core at 8 images per core); level 1 `(2048, 512, 32, 32)`; level 2 `(2048, 768, 16, 16)` with attention over 256 tokens, 4 heads of width 192; level 3 and middle `(2048, 1024, 8, 8)` with attention over 64 tokens, heads of width 256; output `(2048, 6, 64, 64)` [Derived]. Parameters: embeddings 3,649,536 (two step MLPs and the class table); stem 14,080; encoder 207,526,144; 23 attention blocks 76,408,320; middle 41,959,424; decoder 388,865,280; head 14,342; total 718,437,126 [Derived, skeleton count].",
+   "pitfalls": [
+    "The super-resolution model has its own forward process for `x` with its own noise `ε_x` and step `t`; do not reuse `s` or `ε_z`.",
+    "At 64 × 64, \"attention at 8, 16\" means levels 3 and 2; level 0 (64 × 64) and level 1 (32 × 32) have no attention.",
+    "Use the class label here too; all models in the cascade are class-conditional [Stated, §4.1]."
+   ],
+   "equations": [
+    {
+     "latex": "[\\hat\\epsilon_x;\\,v]=\\mathrm{UNet}_\\theta\\big([x_t;\\mathrm{Up}(z_s)],\\,t,\\,s,\\,y\\big),\\qquad p_\\theta(x_{t-1}\\mid x_t,z_s)=\\mathcal N\\big(x_{t-1};\\mu_\\theta(x_t,t,z_s,s),\\Sigma_\\theta(x_t,t,z_s,s)\\big)",
+     "where": "`ε̂_x` is the predicted noise of the 64 × 64 target, `v` the variance weight; the second expression is the paper's reverse step of the super-resolution model, whose mean and variance depend on the hint `z_s` and on `s` [Stated, §3.2]."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n# UNet as in §6.1\nsr64 = UNet(N=64, C=256, mult=(1, 2, 3, 4), R=5, attn_res=(8, 16), heads=4, in_ch=6, out_ch=6, aug_embed=True, dropout=0.1)\nB = 2\nh = torch.randn(B, 6, 64, 64); t = torch.randint(1, 4001, (B,)); s = torch.randint(1, 4001, (B,)); y = torch.randint(0, 1000, (B,))\nout = sr64(h, t, y, s)\nassert out.shape == (B, 6, 64, 64)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.3, App. B.1"
+   },
+   "nodes": [
+    "sr64"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_1^2",
+    "width": "C_out",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "stem conv 6 → 256",
+     "shape": [
+      "B",
+      "C_s",
+      "N_1",
+      "N_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "level 0–1: 5 ResBlocks each",
+     "shape": [
+      "B",
+      "2*C_s",
+      "N_1/2",
+      "N_1/2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "level 2: 5 × (Res + attn)",
+     "shape": [
+      "B",
+      "3*C_s",
+      "N_1/4",
+      "N_1/4"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "level 3 + middle",
+     "shape": [
+      "B",
+      "4*C_s",
+      "N_1/8",
+      "N_1/8"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "decoder, 6 blocks/level",
+     "shape": [
+      "B",
+      "C_s",
+      "N_1",
+      "N_1"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "out conv → [ε̂_x; v]",
+     "shape": [
+      "B",
+      "C_out",
+      "N_1",
+      "N_1"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Gaussian blur conditioning augmentation (64 → 128 and 64 → 256)",
+   "purpose": "Conditioning augmentation for the high-resolution super-resolution models: blur the 64 × 64 conditioning image during training, because Gaussian noise augmentation gave negative results at these resolutions [Stated, §3.1, §4.4].",
+   "input": {
+    "md": "The 64 × 64 conditioning image `z: (B_h, C_img, N_1, N_1) = (1024, 3, 64, 64)` (the real downsampled image during training).",
+    "shape": [
+     "B_h",
+     "C_img",
+     "N_1",
+     "N_1"
+    ]
+   },
+   "operations": "For a random half of the examples, convolve `z` with a 3 × 3 Gaussian kernel whose σ is drawn from U(0.4, 0.6); leave the other half unchanged. At sampling, never blur [Stated, §3.1, §4.4, Table 4a]. Whether σ varies per example and how borders are padded are Not specified (per-example σ and reflect padding here [Assumed]).",
+   "output": {
+    "md": "`z_b: (1024, 3, 64, 64)`.",
+    "shape": [
+     "B_h",
+     "C_img",
+     "N_1",
+     "N_1"
+    ]
+   },
+   "connections": "From the data pyramid (3.1) in training, or from the 64 × 64 sample of 3.7 at inference (unblurred); into upsampling and concatenation (3.5) and then the 64 → 256 U-Net (3.9).",
+   "plain": "Generated 64 × 64 images are not noisy, but they are typically a little softer than real photos, and they contain small, slightly wrong details. Blurring some of the training hints makes the high-resolution model used to hints that are softer than reality, so it learns to add sharpness instead of copying whatever fine detail the hint contains. Using blur on only half of the examples keeps the model good at using sharp hints as well. At generation time the hint is the previous model's sample, unaltered.",
+   "why": "The paper first tried noise augmentation like 3.4 at these resolutions and found it did not help [Stated, §4.4]. Table 4a shows that any amount of blur improves the 64 → 256 model over no blur (FID 7.26), with σ ~ U(0.4, 0.6) best at 6.18; U(0.4, 0.8) gives 6.90 and U(0.4, 1.0) 6.35 [Stated, Table 4a]. Blurring all training examples, or blurring at inference too, was explored and found worse in initial experiments [Stated, §3.1, §4.4]. Trade-off: unlike the Gaussian case there is no amortization over σ, so each σ range needs a retrained model, and there is no likelihood argument for blur; it is a purely empirical choice.",
+   "example": "The centre weight of the 3 × 3 kernel is 0.845 at σ = 0.4, 0.619 at σ = 0.5 and 0.445 at σ = 0.6 [Derived], so the strongest blur used keeps under half of each pixel's own value. One training batch: 1024 images, about 512 blurred, each a 3 × 64 × 64 convolution, negligible compute.",
+   "pitfalls": [
+    "Apply the blur at 64 × 64, before the bicubic upsampling of 3.5; the paper blurs the low-resolution image `z` [Stated, §3.1].",
+    "Turn the blur off at sampling time; the reported results use no blur at inference [Stated, §3.1].",
+    "The σ range was tuned for the 64 → 256 model; the range used for 64 → 128 is Not specified."
+   ],
+   "equations": [
+    {
+     "latex": "z_b=\\begin{cases}G_\\sigma * z, & \\text{with prob. } 0.5,\\ \\ \\sigma\\sim U(0.4,0.6)\\\\ z, & \\text{otherwise}\\end{cases},\\qquad G_\\sigma(i,j)=\\frac{\\exp\\big(-(i^2+j^2)/(2\\sigma^2)\\big)}{\\sum_{i,j\\in\\{-1,0,1\\}}\\exp\\big(-(i^2+j^2)/(2\\sigma^2)\\big)}",
+     "where": "`G_σ` is the normalized 3 × 3 Gaussian filter with standard deviation `σ` (in pixels), `*` is 2-D convolution applied to each colour channel, and `z_b` the augmented conditioning image."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef blur_aug(z, lo=0.4, hi=0.6, p=0.5, k=3):        # training only\n    B, C, h, w = z.shape\n    assert C == 3\n    sigma = torch.empty(B).uniform_(lo, hi)\n    r = torch.arange(k, dtype=torch.float32) - (k - 1) / 2\n    g = torch.exp(-r[None] ** 2 / (2 * sigma[:, None] ** 2)); g = g / g.sum(1, keepdim=True)\n    ker = (g[:, :, None] * g[:, None, :]).repeat_interleave(C, 0)[:, None]     # (B*3, 1, 3, 3)\n    zb = F.conv2d(F.pad(z.reshape(1, B * C, h, w), (k // 2,) * 4, mode=\"reflect\"), ker, groups=B * C).reshape(B, C, h, w)\n    out = torch.where((torch.rand(B) < p).view(B, 1, 1, 1), zb, z)\n    assert out.shape == z.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §4.4"
+   },
+   "nodes": [
+    "blur"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-5",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_1^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "σ ~ U(0.4, 0.6)",
+     "shape": [
+      "B_h"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "3 × 3 Gaussian kernel",
+     "shape": [
+      "B_h",
+      "3",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "depthwise conv",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "keep blurred with p = 0.5",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "High-resolution super-resolution models 64 → 128 and 64 → 256",
+   "purpose": "Model 3 of the cascade: an SR3-style class-conditional super-resolution U-Net that turns the 64 × 64 image into 256 × 256 (or 128 × 128), trained with continuous noise-level conditioning so that its sampler can be shortened to 100 steps after training [Stated, §4.1, §4.4, App. B.1].",
+   "input": {
+    "md": "`[x_t ; up(z_b)]: (B_h, C_cat, N_2, N_2) = (1024, 6, 256, 256)`, the class `y` and a continuous noise level (`ᾱ`) per image.",
+    "shape": [
+     "B_h",
+     "C_cat",
+     "N_2",
+     "N_2"
+    ],
+    "extra": [
+     {
+      "name": "emb (γ, y)",
+      "shape": [
+       "B_h",
+       "E_h"
+      ]
+     }
+    ]
+   },
+   "operations": "U-Net with C_h = 128 base channels; for 256 × 256, multipliers 1, 2, 4, 4, 8, 8 (levels at 256, 128, 64, 32, 16, 8 pixels with 128, 256, 512, 512, 1024, 1024 channels); for 128 × 128, multipliers 1, 2, 4, 8, 8; R_h = 3 residual blocks per level; single-head attention only at 16 × 16 (and in the middle block); no dropout; 3 output channels (fixed variances) [Stated, App. B.1; block internals Assumed, Improved-DDPM style; SR3 uses BigGAN-style residual blocks, see §6.3]. The step embedding encodes the noise level `ᾱ` instead of an integer step (\"continuous noise conditioning\") [Stated, §4.4, App. B.1]; training draws the level between two neighbouring values of a 2000-step linear schedule [Assumed, the WaveGrad / SR3 recipe the paper cites].",
+   "output": {
+    "md": "`ε̂: (B_h, C_img, N_2, N_2) = (1024, 3, 256, 256)`.",
+    "shape": [
+     "B_h",
+     "C_img",
+     "N_2",
+     "N_2"
+    ]
+   },
+   "connections": "From 3.8 and 3.5 (training) or from the 64 × 64 sample of 3.7 (inference); to the simple loss (3.10) and to the final sampler stage (3.11).",
+   "plain": "The last model enlarges 64 × 64 to 256 × 256, sixteen times as many pixels. At this size the layout and object identity are already fixed by the 64 × 64 image, so the job is mostly texture and sharpness. The model is therefore narrower (128 base channels) and has fewer blocks per level, but more levels (six), so that its deepest features are still only 8 × 8 and can see the whole image; attention is used only at 16 × 16, where it is affordable. Running 4,000 steps at 256 × 256 would be very expensive, so the model is trained to accept any noise level, not just 2,000 fixed ones; after training, a short schedule of 100 noise levels is chosen, and quality barely changes.",
+   "why": "The paper follows SR3 for the high-resolution models [Stated, §4.1]. Sampling cost grows quadratically with resolution, which motivates fewer denoising steps; continuous noise conditioning lets the inference schedule be tuned without retraining [Stated, §4.4]. Evidence: FID at 256 × 256 deteriorates only marginally with 4 inference steps, and 1000 steps bring no concrete improvement over 100 [Stated, §4.4, Fig. 10]. Class conditioning, though the 64 × 64 input already shows the object, improves FID from 6.18 to 5.75; a batch of 1024 instead of 256 gives 5.00; flips give 4.88 [Stated, Table 4b]. Fixed variances and the simple loss are used here, unlike the low-resolution models [Stated, App. B.1]; the paper gives no ablation of that choice. Trade-off: a 589 M-parameter model (536 M at 128 × 128) under the assumed block design [Derived], with large full-resolution activations, trained for 500K steps on 128 TPU-v3 cores [Stated, App. B.1].",
+   "example": "B_h = 1024 at 256 × 256: stem `(1024, 128, 256, 256)` = 8.6 G values (34 GB fp32 for the batch, 268 MB per core at 8 images per core); levels `(1024, 256, 128, 128)`, `(1024, 512, 64, 64)`, `(1024, 512, 32, 32)`, `(1024, 1024, 16, 16)` with one attention head of width 1024 over 256 tokens, `(1024, 1024, 8, 8)` with the middle block; output `(1024, 3, 256, 256)` [Derived]. Parameters (256 model): embeddings 840,704; stem 7,040; encoder 166,071,680; 8 attention blocks 33,603,584; middle 39,862,272; decoder 348,643,072; head 3,715; total 589,032,067; the 128 model has 536,043,139 [Derived, skeleton counts].",
+   "pitfalls": [
+    "The input to the embedding is a real number (`γ`, or a scaled version), not an integer; scale it to a range where the sinusoidal frequencies vary (×1000 in the skeleton [Assumed]).",
+    "No Gaussian noise augmentation on the conditioning input here; only blur in training and nothing at sampling [Stated, §4.4].",
+    "Each 256 × 256 batch element needs about 34 MB of activations for the stem output alone in fp32; plan for activation checkpointing or small per-device batches.",
+    "With 1 head at 16 × 16, the attention head width is the full 1024 channels."
+   ],
+   "equations": [
+    {
+     "latex": "x_t=\\sqrt{\\gamma}\\,x_0+\\sqrt{1-\\gamma}\\,\\epsilon,\\ \\ \\gamma\\sim U(\\bar\\alpha_{t},\\bar\\alpha_{t-1}),\\ t\\sim U\\{1,\\dots,T_h\\};\\qquad \\hat\\epsilon=\\mathrm{UNet}_\\theta\\big([x_t;\\mathrm{Up}(z_b)],\\,\\gamma,\\,y\\big)",
+     "where": "`γ` is the continuous noise level (the share of signal variance kept, playing the role of `ᾱ`), drawn from the interval between two consecutive schedule values; the network is told `γ` itself, not `t`. At sampling, any decreasing sequence of `γ` values can be used, which is what makes the post-training choice of a 100-step schedule possible [Stated, §4.4]."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch\n# UNet as in §6.1; continuous noise level gamma is embedded as 1000 * gamma (Assumed)\nsr256 = UNet(N=256, C=128, mult=(1, 2, 4, 4, 8, 8), R=3, attn_res=(16,), heads=1, in_ch=6, out_ch=3)\nB = 1\nh = torch.randn(B, 6, 256, 256); gamma = torch.rand(B); y = torch.randint(0, 1000, (B,))\neps_hat = sr256(h, 1000 * gamma, y)\nassert eps_hat.shape == (B, 3, 256, 256)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.4, App. B.1"
+   },
+   "nodes": [
+    "sr256"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-5",
+     "s3-7"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_2^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "γ ~ U(ᾱ_t, ᾱ_{t−1}), x_t",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "op": "continuous noise level",
+     "type": "diffusion"
+    },
+    {
+     "label": "stem conv 6 → 128",
+     "shape": [
+      "B_h",
+      "C_h",
+      "N_2",
+      "N_2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "levels at N, N/2, N/4, N/8",
+     "shape": [
+      "B_h",
+      "4*C_h",
+      "N_2/8",
+      "N_2/8"
+     ],
+     "op": "3 ResBlocks each",
+     "type": "conv"
+    },
+    {
+     "label": "16 × 16: 3 × (Res + 1-head attn)",
+     "shape": [
+      "B_h",
+      "C_hb",
+      "16",
+      "16"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "8 × 8 level + middle",
+     "shape": [
+      "B_h",
+      "C_hb",
+      "8",
+      "8"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "decoder, 4 blocks/level",
+     "shape": [
+      "B_h",
+      "C_h",
+      "N_2",
+      "N_2"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "out conv → ε̂",
+     "shape": [
+      "B_h",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "type": "head"
+    }
+   ],
+   "attention": {
+    "heads": "1",
+    "queries": "L_h",
+    "keys": "L_h",
+    "toy_tokens": 8,
+    "note": "Single-head self-attention over the 16 × 16 = 256 positions of the 1024-channel feature map of the 64 → 256 model (illustrative pattern)."
+   }
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Training objectives and independent training (Alg. 1, Eqs. 1 and 3)",
+   "purpose": "The losses that train each model of the cascade: the Improved-DDPM hybrid loss for the 32² and 64² models (learned variances), and the simple noise-prediction loss for the 128² and 256² models [Stated, §2.1, §3.2, App. B.1]. Each model is trained alone, in parallel [Stated, Alg. 1, §3.2].",
+   "input": {
+    "md": "True noise `ε` and predicted `ε̂` `(B, 3, N, N)`; for learned-variance models also `v`, `x_t`, `x_0` and the schedule.",
+    "shape": [
+     "B",
+     "C_out",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "ε",
+      "shape": [
+       "B",
+       "C_img",
+       "N_0",
+       "N_0"
+      ]
+     }
+    ]
+   },
+   "operations": "Simple loss: mean squared error between `ε` and `ε̂`. Hybrid loss: simple loss plus `λ` times the variational term `L_vb` (the KL divergence between the true posterior step and the model's Gaussian step, or the decoder negative log-likelihood at `t = 1`), with a stop-gradient on `ε̂` inside `L_vb` so it trains only the variance [Stated, §2.1]. For the super-resolution model the network also receives `z_s` and `s` (Alg. 1 line 14).",
+   "output": {
+    "md": "One scalar loss per model and step; the models' weights are updated independently, and an exponential moving average of the weights (0.9999) is kept for sampling [Stated, App. B.1].",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Receives `ε` from 3.2 and predictions from 3.3, 3.7 and 3.9. No gradient flows between models: the base model never sees the super-resolution loss, and the super-resolution models are trained on real downsampled images, not on base samples [Stated, §3.2, Alg. 1].",
+   "plain": "Every model in the chain learns the same skill, \"predict the noise that was added\", from its own data. The 32 × 32 and 64 × 64 models also learn how much randomness each denoising step should inject (the variance), which needs an extra term derived from the likelihood; this term is kept small and is not allowed to disturb the noise prediction. The high-resolution models use the plain squared error with fixed variances. Because the cascade's overall likelihood bound (Eq. 3) splits into a part that involves only the base model and a part that involves only the super-resolution model, training them separately is not an approximation: it optimizes the bound of the whole cascade.",
+   "why": "The paper derives the separation from the ELBO of the cascade viewed as a VAE whose prior is the base diffusion model and whose decoder is the super-resolution diffusion model [Stated, §3.2, Eq. 3]. It then uses the simple or hybrid loss instead of the raw ELBO because its goal is sample quality, not likelihood, and treats the loss choice as a hyperparameter [Stated, §2.1, §3.2]. Independent training means the models can be trained \"in parallel\" and tuned separately [Stated, §3, Alg. 1]. The paper gives no ablation of hybrid versus simple loss; the 64 × 64 baseline improvements it reports come from dropout and longer training (2.92 → 2.44) and re-noising samples to step 2000 and re-sampling (2.44 → 2.35) [Stated, §4.2, Table 2a]. Trade-off: no end-to-end fine-tuning, so the models never see each other's errors except through conditioning augmentation, which is exactly the gap 3.4 and 3.8 close.",
+   "example": "Base model, B = 2048: `ε`, `ε̂` `(2048, 3, 32, 32)`; `L_simple` is the mean over 6.3 M squared differences; `v` `(2048, 3, 32, 32)` gives `Σ_θ` per pixel; at `t = 2` the ratio `β̃_t/β_t` is about 0.5 and after the first tenth of the process above 0.99 [Derived, cosine schedule], so the learned variance matters mostly near the end of sampling. 64 → 256 model, B_h = 1024: `L_simple` over 201 M squared differences per batch.",
+   "pitfalls": [
+    "Detach `ε̂` inside `L_vb`; otherwise the likelihood term also pulls on the noise prediction and hurts sample quality.",
+    "The super-resolution loss target is `ε_x`, the noise of the high-resolution image, never `ε_z`.",
+    "Early-stop on FID: the paper selects models with 10K-sample FID during training [Stated, §4]."
+   ],
+   "equations": [
+    {
+     "latex": "L_{\\text{simple}}=\\mathbb E\\big\\|\\epsilon-\\epsilon_\\theta(\\sqrt{\\bar\\alpha_t}x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon,\\,t)\\big\\|^2;\\quad L_{\\text{hybrid}}=L_{\\text{simple}}+\\lambda L_{vb};\\quad \\mu_\\theta=\\tfrac{1}{\\sqrt{\\alpha_t}}\\Big(x_t-\\tfrac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\epsilon_\\theta\\Big),\\ \\Sigma_\\theta^{ii}=\\exp\\big(\\log\\tilde\\beta_t+(\\log\\beta_t-\\log\\tilde\\beta_t)v^i_\\theta\\big);\\quad \\theta\\leftarrow\\theta-\\eta\\nabla_\\theta\\big\\|\\epsilon_\\theta(x_t,t,z_s,s,c)-\\epsilon_x\\big\\|^2",
+     "where": "`L_simple` is the squared error of the noise prediction averaged over images, steps and noise. `L_vb` is the per-step term of the ELBO of Eq. 1; `λ` its small weight (0.001 in Improved DDPM [Assumed]). `μ_θ` is the reverse-step mean computed from the predicted noise, and `Σ_θ` the per-pixel variance interpolated in the log domain between the posterior variance `β̃_t = (1 − ᾱ_{t−1})/(1 − ᾱ_t)·β_t` and `β_t` by the network output `v` [Stated, §2.1]. The last expression is Alg. 1 line 14, the super-resolution update with learning rate `η`."
+    }
+   ],
+   "code": "import torch\n\ndef simple_loss(eps, eps_hat):\n    assert eps.shape == eps_hat.shape\n    return ((eps - eps_hat) ** 2).mean(dim=(1, 2, 3))           # (B,)\n\ndef learned_logvar(v, t, betas, post_var):                       # Sigma_theta, §2.1 (v in [0, 1] here)\n    lb = torch.log(torch.as_tensor(betas, dtype=v.dtype))[t - 1].view(-1, 1, 1, 1)\n    lp = torch.log(torch.as_tensor(post_var, dtype=v.dtype).clamp(min=1e-20))[t - 1].view(-1, 1, 1, 1)\n    out = lp + (lb - lp) * v\n    assert out.shape == v.shape\n    return out\n\ndef hybrid_loss(eps, eps_hat, vb_term, lam=1e-3):               # vb_term computed with eps_hat.detach()\n    l = simple_loss(eps, eps_hat) + lam * vb_term\n    assert l.shape == (eps.shape[0],)\n    return l",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, §3.2, App. B.1"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3",
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "B",
+    "width": "1",
+    "length_label": "images"
+   },
+   "steps": [
+    {
+     "label": "L_simple = ‖ε − ε̂‖²",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "Σ_θ from v (log-interpolation)",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "§2.1",
+     "type": "diffusion"
+    },
+    {
+     "label": "L_vb with ε̂ detached",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "L_simple + λ L_vb (32², 64²)",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "Adam, EMA 0.9999, per model",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Cascaded sampling (Alg. 2)",
+   "purpose": "Generate a 256 × 256 image of class `c` by running the three models in sequence, with the conditioning-augmentation hand-over between base and 32 → 64 model [Stated, §3, Alg. 2, Fig. 4].",
+   "input": {
+    "md": "Class label `c: (B,)`, the augmentation step `s` (501 in the reported 64 × 64 result), and pure noise for each model.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_0",
+     "N_0"
+    ],
+    "extra": [
+     {
+      "name": "class c",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "(i) Base: `z_T ~ N(0, I)` at 32 × 32; truncated: ancestral steps `t = T … s + 1`; non-truncated: `t = T … 1`, then `z_s ~ q(z_s | z_0)`. (ii) 32 → 64: `x_T ~ N(0, I)` at 64 × 64, steps `t = T … 1` with `p_θ(x_{t−1} | x_t, z_s, c)`. (iii) 64 → 256: noise at 256 × 256, 100 steps of a retuned linear noise schedule, conditioned on the unblurred 64 × 64 sample and `c` [Stated, Alg. 2, §3.1, §4.4].",
+   "output": {
+    "md": "Samples `(B, C_img, N_2, N_2) = (B, 3, 256, 256)`, plus the intermediate 32² and 64² images.",
+    "shape": [
+     "B",
+     "C_img",
+     "N_2",
+     "N_2"
+    ]
+   },
+   "connections": "Uses the base U-Net (3.3), the Gaussian augmentation (3.4) or truncation, upsampling (3.5), the `s` embedding (3.6), the 32 → 64 U-Net (3.7) and the 64 → 256 U-Net (3.9).",
+   "plain": "Generation is a relay. The base model turns noise into a 32 × 32 image of the requested class over 4,000 small steps. Its result is turned into exactly the kind of hint the next model was trained on: either the base model is stopped a little before the end, while its image still carries step-`s` noise (truncated), or it is run to the end and fresh noise of the same strength is added (non-truncated). The 32 → 64 model then runs its own 4,000 steps, guided by this hint. Finally the 64 → 256 model takes the clean 64 × 64 image as its hint and runs 100 steps to produce the final picture. Because the non-truncated variant only needs the finished 32 × 32 samples, a single set of base samples can be re-noised to many values of `s` to find the best one.",
+   "why": "The truncated and non-truncated hand-overs come straight from the two ways of matching the training distribution of `z_s` [Stated, §3.2, §3.3]; they give the same best FID (1.48) at different `s` (501–751 truncated, 751 or 1251 non-truncated), and the paper recommends non-truncated for its practicality [Stated, Table 3a, §4.3]. The low-resolution models use all 4,000 steps; the paper notes that avoiding classifier guidance costs \"thousands of diffusion timesteps in our low resolution models, where ADM uses hundreds\" [Stated, §5]. The last model uses only 100 steps, because its continuous noise conditioning allows a short schedule with almost no loss (Fig. 10) [Stated, §4.4]. Trade-off: 8,100 U-Net evaluations per 256 × 256 image (7,599 with truncation at `s = 501`) [Derived], and three large models to keep in memory or load in turn.",
+   "example": "One 256 × 256 image, non-truncated: 4,000 base passes at 32 × 32 → `z_0 (1, 3, 32, 32)` → re-noise to `s = 501` (`0.979·z_0 + 0.206·ε`) → 4,000 passes of the 32 → 64 model at 64 × 64 → `x_0 (1, 3, 64, 64)` → 100 passes of the 64 → 256 model → `(1, 3, 256, 256)`. Truncated at `s = 501`: 3,499 base passes instead of 4,000 [Derived]. The non-truncated sweep of Table 3a (six values of `s`) reuses the same base samples and repeats only the 32 → 64 stage.",
+   "pitfalls": [
+    "Use the EMA weights of each model for sampling [Stated, App. B.1, EMA 0.9999].",
+    "Do not add noise at the final step of each reverse chain, and clip predicted clean images to [−1, 1] if the sampler forms `x̂_0` [Assumed, Improved-DDPM sampler].",
+    "The 64 × 64 output of model 2 is passed to model 3 without Gaussian noise or blur; only model 2's input is augmented at sampling time.",
+    "Pass the same class label to all three models."
+   ],
+   "equations": [
+    {
+     "latex": "p_\\theta(x_0)=\\int p_\\theta(x_0\\mid z_0)\\,p_\\theta(z_0)\\,dz_0=\\int p_\\theta(x_0\\mid z_0)\\,p_\\theta(z_{0:T})\\,dz_{0:T};\\qquad z_{t-1}\\sim p_\\theta(z_{t-1}\\mid z_t,c),\\ \\ x_{t-1}\\sim p_\\theta(x_{t-1}\\mid x_t,z_s,c)",
+     "where": "The first equation says that sampling from the cascade is ancestral sampling of a latent-variable model: first draw the low-resolution image (itself the end of a diffusion chain), then the high-resolution image given it [Stated, §3, §3.2]. Each `~` is one reverse diffusion step: a Gaussian draw whose mean and variance come from the corresponding U-Net."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef sample_cdm(base, sr64, sr256, p_step_base, p_step_sr64, p_step_sr256, abar, c, s=501, T=4000, K_h=100, truncated=False):\n    B = c.shape[0]\n    z = torch.randn(B, 3, 32, 32)\n    for t in range(T, s if truncated else 0, -1):                     # Alg. 2 lines 1-9\n        z = p_step_base(base, z, t, c)\n    if not truncated:                                                 # line 10: overwrite z_s\n        a = float(abar[s - 1]); z = a ** 0.5 * z + (1 - a) ** 0.5 * torch.randn_like(z)\n    sv = torch.full((B,), s)\n    x = torch.randn(B, 3, 64, 64)\n    for t in range(T, 0, -1):                                         # lines 12-15\n        x = p_step_sr64(sr64, x, t, z, sv, c)\n    assert x.shape == (B, 3, 64, 64)\n    h = torch.randn(B, 3, 256, 256)\n    for k in range(K_h, 0, -1):                                       # 64 -> 256, retuned 100-step schedule\n        h = p_step_sr256(sr256, h, k, x, c)\n    assert h.shape == (B, 3, 256, 256)\n    return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Alg. 2, Fig. 4"
+   },
+   "nodes": [
+    "sampler",
+    "out"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-7",
+     "s3-9"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N_2^2",
+    "width": "C_img",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "z_T ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "base: T … s+1 (or … 1, then re-noise)",
+     "shape": [
+      "B",
+      "C_img",
+      "N_0",
+      "N_0"
+     ],
+     "op": "T − s or T U-Net calls",
+     "type": "diffusion"
+    },
+    {
+     "label": "x_T ~ N(0, I) at 64²",
+     "shape": [
+      "B",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "32 → 64: T reverse steps",
+     "shape": [
+      "B",
+      "C_img",
+      "N_1",
+      "N_1"
+     ],
+     "op": "T U-Net calls",
+     "type": "diffusion"
+    },
+    {
+     "label": "64 → 256: K_h steps",
+     "shape": [
+      "B",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "op": "K_h U-Net calls",
+     "type": "diffusion"
+    },
+    {
+     "label": "output image",
+     "shape": [
+      "B",
+      "C_img",
+      "N_2",
+      "N_2"
+     ],
+     "type": "io"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "ImageNet preprocessing",
+   "value": "cropped and resized as in BigGAN",
+   "group": "Data",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "low-resolution inputs",
+   "value": "downsampled versions of the same image (method Not specified)",
+   "group": "Data",
+   "prov_text": "[Stated, §3, Alg. 1]; method Not specified",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Alg. 1"
+   }
+  },
+  {
+   "name": "random left-right flips",
+   "value": "base 32² model and 64² → 256² model",
+   "group": "Data",
+   "prov_text": "[Stated, §4.3, Table 4b]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, Table 4b"
+   }
+  },
+  {
+   "name": "architecture",
+   "value": "256 base channels, multipliers 1, 2, 3, 4, 6 residual blocks per resolution, attention at 8 and 16, 4 heads",
+   "group": "Base 32²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "diffusion",
+   "value": "4000 steps, cosine schedule, learned variances, hybrid loss",
+   "group": "Base 32²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "training",
+   "value": "Adam, batch 2048, lr 1e-4, 700,000 steps, dropout 0.1, EMA 0.9999, 256 TPU-v3 cores",
+   "group": "Base 32²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "architecture",
+   "value": "256 base channels, multipliers 1, 2, 3, 4, 5 residual blocks, attention at 8 and 16, 4 heads",
+   "group": "SR 32² → 64²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "diffusion",
+   "value": "4000 steps, cosine schedule, learned variances, hybrid loss",
+   "group": "SR 32² → 64²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "training",
+   "value": "Adam, batch 2048, lr 1e-4, 400,000 steps, dropout 0.1, EMA 0.9999, 256 TPU-v3 cores",
+   "group": "SR 32² → 64²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "conditioning augmentation",
+   "value": "Gaussian, amortized over s ~ U{1, …, T}; truncated s = 501 for the reported 64² result",
+   "group": "SR 32² → 64²",
+   "prov_text": "[Stated, §3.2, §4.3, Alg. 1]; s [Derived, Table 1a = Table 3a row]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.3, Alg. 1"
+   }
+  },
+  {
+   "name": "architecture",
+   "value": "128 base channels, multipliers 1, 2, 4, 8, 8, 3 residual blocks, attention at 16, 1 head",
+   "group": "SR 64² → 128²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "architecture",
+   "value": "128 base channels, multipliers 1, 2, 4, 4, 8, 8, 3 residual blocks, attention at 16, 1 head",
+   "group": "SR 64² → 256²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "diffusion (training)",
+   "value": "2000 timesteps, linear schedule, fixed variances, simple loss, continuous noise conditioning",
+   "group": "SR 64² → 128² / 256²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "diffusion (inference)",
+   "value": "100 steps, linear schedule (retuned after training)",
+   "group": "SR 64² → 128² / 256²",
+   "prov_text": "[Stated, App. B.1, §4.4]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1, §4.4"
+   }
+  },
+  {
+   "name": "training",
+   "value": "Adam, batch 1024, lr 1e-4, 500,000 steps, dropout 0, EMA 0.9999, 128 TPU-v3 cores",
+   "group": "SR 64² → 128² / 256²",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "conditioning augmentation",
+   "value": "Gaussian blur, 3 × 3 kernel, σ ~ U(0.4, 0.6), applied to 50% of training examples, none at inference",
+   "group": "SR 64² → 128² / 256²",
+   "prov_text": "[Stated, §3.1, §4.4, Table 4a]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §4.4, Table 4a"
+   }
+  },
+  {
+   "name": "class conditioning",
+   "value": "class embedding added to the timestep embedding",
+   "group": "All models",
+   "prov_text": "[Stated, §2.3, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3, §4.1"
+   }
+  },
+  {
+   "name": "hybrid weight λ",
+   "value": "0.001 (Improved DDPM)",
+   "group": "Losses",
+   "prov_text": "[Assumed, the paper cites the Improved-DDPM hybrid loss without restating λ]",
+   "prov": {
+    "label": "assumed",
+    "cite": "the paper cites the Improved-DDPM hybrid loss without restating λ"
+   }
+  },
+  {
+   "name": "β range",
+   "value": "Not specified (DDPM uses 1e-4 … 0.02)",
+   "group": "Linear schedule",
+   "prov_text": "Not specified; [Assumed, DDPM values in the skeleton]",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "name": "architecture / training",
+   "value": "128 channels, multipliers 1, 2, 3, 4, 3 blocks, attention at 8, 16, 32 (head dim 64); cosine, simple loss, continuous noise, 256 sampling steps; batch 2048, lr 3e-4, 100K steps, dropout 0.1",
+   "group": "LSUN 64² base",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "architecture / training",
+   "value": "64 channels, multipliers 1, 2, 4, 6, 8, 3 blocks, attention at 8, 16, 32 (head dim 64); cosine, simple loss, 256 sampling steps; batch 1024, lr 2e-4, 220K steps, dropout 0.1",
+   "group": "LSUN 64² → 128²",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "FID / IS samples",
+   "value": "50K samples (model selection on 10K-sample FID)",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  }
+ ],
+ "config_note": "Images are channels first, `(B, C, H, W)`, with pixel values in [−1, 1] [Assumed, DDPM convention; alternatives: none stated]. The paper writes `x` for the high-resolution image and `z` for its low-resolution counterpart in a two-stage cascade [Stated, §3]; in the three-stage pipeline the 64 × 64 image is the \"x\" of the second model and the \"z\" of the third. Steps are indexed 1 … T as in the paper. The main configuration is the 256 × 256 ImageNet pipeline (base 32², SR 32² → 64², SR 64² → 256²); the 128 × 128 pipeline replaces the last model with the 64² → 128² one [Stated, §4.1, App. B.1].",
+ "stages_intro": "CDM runs in 11 stages. Stage 3.1 prepares the training pairs and the noise schedules; 3.2 is the forward noising and the class/step embedding shared by all models; 3.3 is the base model; 3.4–3.7 build the 32 → 64 super-resolution model and its Gaussian conditioning augmentation; 3.8–3.9 are the high-resolution super-resolution models with blur augmentation; 3.10 is the training objective and 3.11 the sampling chain. Worked examples use the main 256 × 256 pipeline at the training batch sizes of App. B (B = 2048 for the 32² and 64² models, B_h = 1024 for the 256² model), fp32. Because no official code exists, the inside of each U-Net block (normalization, embedding width, resampling layers) follows the Improved-DDPM U-Net, which the paper names as the basis of its 32² and 64² models [Stated, §4.1, App. B.1]; these internals are marked Assumed.",
+ "interactions": {
+  "intro": "CDM has three trained networks, all diffusion U-Nets, connected only through their inputs: the base model's 32 × 32 output is the hint of the 32 → 64 model, whose 64 × 64 output is the hint of the 64 → 256 model. Nothing is trained end to end: each model learns from real downsampled images (3.1), and conditioning augmentation (3.4 Gaussian noise, 3.8 blur) is the only place where the training of one model anticipates the imperfections of the model before it. The paper's contributions act at the joints of the chain: the augmentation itself (3.4, 3.8), the `s` embedding that amortizes it (3.6) and the hand-over at sampling time (3.11). The U-Nets (3.3, 3.7, 3.9) and losses (3.10) are standard Improved-DDPM and SR3 components, scaled per resolution.",
+  "roles": [
+   {
+    "component": "Image pyramid and schedules (3.1)",
+    "text": "aligned 256², 64² and 32² training images and the cosine (T = 4000) and linear (T_h = 2000) noise schedules."
+   },
+   {
+    "component": "Forward noising and step/class embedding (3.2)",
+    "text": "the noisy training input, the noise target and the conditioning vector of every model."
+   },
+   {
+    "component": "Base U-Net (3.3)",
+    "text": "draws the 32 × 32 image of the requested class; decides content and layout."
+   },
+   {
+    "component": "Gaussian conditioning augmentation (3.4)",
+    "text": "corrupts the 32 × 32 hint to step `s` so that training and sampling inputs of the 32 → 64 model match."
+   },
+   {
+    "component": "Upsample and concatenate (3.5)",
+    "text": "aligns the hint with the target pixel by pixel as three extra input channels."
+   },
+   {
+    "component": "Augmentation-level embedding (3.6)",
+    "text": "tells the 32 → 64 model how noisy its hint is, so one model serves every `s`."
+   },
+   {
+    "component": "32 → 64 U-Net (3.7)",
+    "text": "adds detail at 64 × 64, still a full-size, 4000-step model."
+   },
+   {
+    "component": "Blur augmentation (3.8)",
+    "text": "imitates the softness of generated 64 × 64 images when training the high-resolution model."
+   },
+   {
+    "component": "64 → 128 / 256 U-Net (3.9)",
+    "text": "adds texture at high resolution with 100 sampling steps thanks to continuous noise conditioning."
+   },
+   {
+    "component": "Objectives (3.10)",
+    "text": "hybrid loss (learned variances) at low resolution, simple loss at high resolution; each model trained alone."
+   },
+   {
+    "component": "Cascaded sampler (3.11)",
+    "text": "runs the three models in sequence with the truncated or non-truncated hand-over."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load a batch of ImageNet images with labels; build the 256², 64² and 32² versions and apply the same random flip where used (3.1)."
+     },
+     {
+      "md": "Base model (B = 2048): draw `t ~ U{1, …, 4000}` and `ε`, form `z_t = √ᾱ_t z_0 + √(1 − ᾱ_t) ε` (Alg. 1 lines 2–5); run the base U-Net with `(t, y)` to get `[ε̂; v]` (3.2–3.3); loss `L_hybrid` (3.10); Adam step at lr 1e-4, EMA 0.9999; 700K steps [Stated, App. B.1]."
+     },
+     {
+      "md": "32 → 64 model (B = 2048, in parallel): draw `s, t ~ U{1, …, 4000}`, `ε_z`, `ε_x` (Alg. 1 lines 9–11); `z_s = √ᾱ_s z_0 + √(1 − ᾱ_s) ε_z` (line 12, 3.4); `x_t = √ᾱ_t x_0 + √(1 − ᾱ_t) ε_x` (line 13); input `[x_t ; up(z_s)]` (3.5), embedding of `(t, s, y)` (3.6); U-Net (3.7); loss `L_hybrid` with target `ε_x` (line 14, 3.10); 400K steps."
+     },
+     {
+      "md": "64 → 256 model (B_h = 1024, in parallel): blur the 64² image with probability 0.5 and σ ~ U(0.4, 0.6) (3.8); draw a continuous noise level `γ` and `ε`, form `x_t` at 256² (3.9); input `[x_t ; up(z_b)]`, embedding of `(γ, y)`; loss `L_simple` (3.10); 500K steps on 128 TPU-v3 cores. The 64 → 128 model is trained the same way at 128²."
+     },
+     {
+      "md": "Select checkpoints by 10K-sample FID; for the 32 → 64 model, sweep `s` after training (Table 3a) [Stated, §4, §4.3]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose the class `c` and the hand-over mode and step (`s = 501` truncated for the reported result; non-truncated recommended) (3.11)."
+     },
+     {
+      "md": "Base model: from `z_T ~ N(0, I)` at 32 × 32, run reverse steps `T … s + 1` (truncated) or `T … 1` and re-noise to `s` (non-truncated) (Alg. 2 lines 1–11)."
+     },
+     {
+      "md": "32 → 64 model: from `x_T ~ N(0, I)` at 64 × 64, run 4000 reverse steps with `(z_s, s, c)` (Alg. 2 lines 12–15)."
+     },
+     {
+      "md": "64 → 256 model: from noise at 256 × 256, run 100 steps of the retuned linear schedule with the unblurred 64 × 64 sample and `c` (3.9)."
+     },
+     {
+      "md": "Return the 256 × 256 image (or the 128 × 128 one with the 64 → 128 model)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "Base: step MLP and class table (3.2)",
+   "value": 2336768,
+   "how": "20·C_b² + 8·C_b + 4·n_cls·C_b at C_b = 256",
+   "expr": "20*C_b^2 + 8*C_b + 4*n_cls*C_b",
+   "nodes": [
+    "emb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "20·C_b² + 8·C_b + 4·n_cls·C_b at C_b = 256"
+   }
+  },
+  {
+   "name": "Base: stem conv (3.3)",
+   "value": 7168,
+   "how": "9·C_img·C_b + C_b",
+   "expr": "9*C_img*C_b + C_b",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9·C_img·C_b + C_b"
+   }
+  },
+  {
+   "name": "Base: encoder residual blocks and downsamplers (3.3)",
+   "value": 248178944,
+   "how": "6·RB(C,C) + RB(C,2C) + 5·RB(2C,2C) + RB(2C,3C) + 5·RB(3C,3C) + RB(3C,4C) + 5·RB(4C,4C) + 3 strided convs = 3785·C_b² + 489·C_b",
+   "expr": "3785*C_b^2 + 489*C_b",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "6·RB(C,C) + RB(C,2C) + 5·RB(2C,2C) + RB(2C,3C) + 5·RB(3C,3C) + RB(3C,4C) + 5·RB(4C,4C) + 3 strided convs = 3785·C_b² + 489·C_b"
+   }
+  },
+  {
+   "name": "Base: 27 attention blocks (3.3)",
+   "value": 48602624,
+   "how": "13 at 2C, 13 at 3C, 1 at 4C (middle), each 4c² + 6c: 740·C_b² + 414·C_b",
+   "expr": "740*C_b^2 + 414*C_b",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "13 at 2C, 13 at 3C, 1 at 4C (middle), each 4c² + 6c: 740·C_b² + 414·C_b"
+   }
+  },
+  {
+   "name": "Base: middle residual blocks (3.3)",
+   "value": 41959424,
+   "how": "2·RB(4C,4C) = 640·C_b² + 64·C_b",
+   "expr": "640*C_b^2 + 64*C_b",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·RB(4C,4C) = 640·C_b² + 64·C_b"
+   }
+  },
+  {
+   "name": "Base: decoder residual blocks and upsamplers (3.3)",
+   "value": 451152640,
+   "how": "28 blocks on concatenated skips (7 per level) + 3 upsampling convs = 6881·C_b² + 779·C_b",
+   "expr": "6881*C_b^2 + 779*C_b",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "28 blocks on concatenated skips (7 per level) + 3 upsampling convs = 6881·C_b² + 779·C_b"
+   }
+  },
+  {
+   "name": "Base: output head (3.3)",
+   "value": 14342,
+   "how": "GroupNorm 2·C_b + conv 9·C_b·C_out + C_out",
+   "expr": "2*C_b + 9*C_b*C_out + C_out",
+   "nodes": [
+    "base"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "GroupNorm 2·C_b + conv 9·C_b·C_out + C_out"
+   }
+  },
+  {
+   "name": "SR 32 → 64: step MLP, s MLP and class table (3.6)",
+   "value": 3649536,
+   "how": "2·(20·C_s² + 8·C_s) + 4·n_cls·C_s at C_s = 256",
+   "expr": "2*(20*C_s^2 + 8*C_s) + 4*n_cls*C_s",
+   "nodes": [
+    "semb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·(20·C_s² + 8·C_s) + 4·n_cls·C_s at C_s = 256"
+   }
+  },
+  {
+   "name": "SR 32 → 64: U-Net body, stem to head (3.7)",
+   "value": 714787590,
+   "how": "stem 55·C_s + encoder 3165·C_s² + 409·C_s + 23 attention blocks 1164·C_s² + 486·C_s + middle 640·C_s² + 64·C_s + decoder 5931·C_s² + 669·C_s + head 56·C_s + 6 = 10900·C_s² + 1739·C_s + 6",
+   "expr": "10900*C_s^2 + 1739*C_s + C_out",
+   "nodes": [
+    "sr64"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "stem 55·C_s + encoder 3165·C_s² + 409·C_s + 23 attention blocks 1164·C_s² + 486·C_s + middle 640·C_s² + 64·C_s + decoder 5931·C_s² + 669·C_s + head 56·C_s + 6 = 10900·C_s² + 1739·C_s + 6"
+   }
+  },
+  {
+   "name": "SR 64 → 256: whole U-Net (3.9)",
+   "value": 589032067,
+   "how": "embeddings 20·C_h² + 4008·C_h + stem 55·C_h + encoder 10131·C_h² + 667·C_h + 8 attention blocks 2048·C_h² + 384·C_h + middle 2432·C_h² + 128·C_h + decoder 21270·C_h² + 1214·C_h + head 29·C_h + 3 = 35901·C_h² + 6485·C_h + 3 at C_h = 128",
+   "expr": "35901*C_h^2 + 6485*C_h + C_img",
+   "nodes": [
+    "sr256"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "embeddings 20·C_h² + 4008·C_h + stem 55·C_h + encoder 10131·C_h² + 667·C_h + 8 attention blocks 2048·C_h² + 384·C_h + middle 2432·C_h² + 128·C_h + decoder 21270·C_h² + 1214·C_h + head 29·C_h + 3 = 35901·C_h² + 6485·C_h + 3 at C_h = 128"
+   }
+  },
+  {
+   "name": "SR 64 → 128: whole U-Net (3.9, not in total)",
+   "value": 536043139,
+   "how": "32669·C_h² + 6205·C_h + 3 (multipliers 1, 2, 4, 8, 8)",
+   "expr": "32669*C_h^2 + 6205*C_h + C_img",
+   "nodes": [
+    "sr256"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "32669·C_h² + 6205·C_h + 3 (multipliers 1, 2, 4, 8, 8)"
+   },
+   "in_total": false
+  }
+ ],
+ "params_note": "The paper reports no parameter counts. All counts below are [Derived] from the App. B.1 sizes (base channels, multipliers, residual blocks, attention resolutions and heads) with an Improved-DDPM-style U-Net whose internals are [Assumed]: GroupNorm(32), scale-shift timestep conditioning, embedding width 4C, strided-conv downsampling and nearest-plus-conv upsampling, decoder with R + 1 blocks per level, a 1000 × 4C class table, and a second embedding MLP for `s` in the 32 → 64 model. They equal the §6.1 skeleton counted module by module. A residual block from a to b channels with embedding width 4C has 9ab + 9b² + 8Cb + 2a + 6b parameters, plus ab + b for the 1 × 1 skip when a ≠ b, so every module is a quadratic in its model's C. The total is for the 256 × 256 pipeline (three models); the 64 → 128 model is listed for reference and not included in the total.\n\nTotal: base 792,251,910 + SR 32 → 64 718,437,126 + SR 64 → 256 589,032,067 = 2,099,721,103 [Derived]. Under these assumptions the 256 × 256 pipeline has about 2.1 B parameters, 72% of them in the two low-resolution models, consistent with the paper's statement that most of the modeling capacity of a cascade is dedicated to low resolutions [Stated, §3]. In every model the decoder is about twice the encoder because concatenated skips widen its inputs. The counts are sensitive to the assumed internals (for example, BigGAN-style residual blocks with built-in resampling in the SR3-style models would change the 64 → 256 count); see §6.3.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Image pyramid and schedules",
+    "input": "`(1024, 3, 256, 256)` + labels",
+    "ops": "downsample to 64² and 32², flips, cosine (T = 4000) and linear (T_h = 2000) schedules",
+    "output": "`(2048, 3, 64, 64)`, `(2048, 3, 32, 32)`, schedules `(4000,)`, `(2000,)`",
+    "prov": "[Stated, §4, App. B.1]; downsampling [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Forward noising and embeddings",
+    "input": "`(2048, 3, 32, 32)`, t, y",
+    "ops": "z_t = √ᾱ_t z_0 + √(1 − ᾱ_t) ε; MLP(PE(t)) + E[y]",
+    "output": "`(2048, 3, 32, 32)`, `(2048, 1024)`",
+    "prov": "[Stated, §2, Alg. 1]; widths [Assumed]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Base U-Net 32²",
+    "input": "`(2048, 3, 32, 32)`",
+    "ops": "4 levels (256, 512, 768, 1024), 6 ResBlocks each, 4-head attention at 16², 8², concat skips",
+    "output": "`(2048, 6, 32, 32)`",
+    "prov": "[Stated, Fig. 3, App. B.1]; internals [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Gaussian conditioning augmentation",
+    "input": "`(2048, 3, 32, 32)`, s",
+    "ops": "z_s = √ᾱ_s z_0 + √(1 − ᾱ_s) ε_z; truncated or non-truncated at sampling",
+    "output": "`(2048, 3, 32, 32)`, s `(2048,)`",
+    "prov": "[Stated, §3.2–3.3, Alg. 1–2]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Upsample and concatenate",
+    "input": "`(2048, 3, 32, 32)`, `(2048, 3, 64, 64)`",
+    "ops": "bicubic ×2, channel concat",
+    "output": "`(2048, 6, 64, 64)`",
+    "prov": "[Stated, §2.3]; bicubic [Assumed]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Augmentation-level embedding",
+    "input": "t, s, y `(2048,)`",
+    "ops": "MLP_t(PE(t)) + MLP_s(PE(s)) + E[y]",
+    "output": "`(2048, 1024)`",
+    "prov": "[Stated, §3.2]; form [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "SR U-Net 32² → 64²",
+    "input": "`(2048, 6, 64, 64)`",
+    "ops": "4 levels, 5 ResBlocks each, 4-head attention at 16², 8²",
+    "output": "`(2048, 6, 64, 64)`",
+    "prov": "[Stated, App. B.1]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Blur conditioning augmentation",
+    "input": "`(1024, 3, 64, 64)`",
+    "ops": "3 × 3 Gaussian, σ ~ U(0.4, 0.6), p = 0.5, train only",
+    "output": "`(1024, 3, 64, 64)`",
+    "prov": "[Stated, §3.1, §4.4]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "SR U-Net 64² → 256² (128²)",
+    "input": "`(1024, 6, 256, 256)`",
+    "ops": "6 levels (128 … 1024), 3 ResBlocks, 1-head attention at 16², continuous noise level",
+    "output": "`(1024, 3, 256, 256)`",
+    "prov": "[Stated, App. B.1, §4.4]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Objectives",
+    "input": "ε, ε̂ (and v)",
+    "ops": "L_simple; L_hybrid = L_simple + λ L_vb; Eq. 3 separation",
+    "output": "loss per model",
+    "prov": "[Stated, §2.1, §3.2]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Cascaded sampling",
+    "input": "class c, noise",
+    "ops": "base T (or T − s) steps → z_s → 4000 SR steps → 100 SR steps",
+    "output": "`(B, 3, 256, 256)`",
+    "prov": "[Stated, Alg. 2, §4.4]",
+    "stage": "s3-11"
+   }
+  ],
+  "intro": "Shapes for the 256 × 256 pipeline at the training batch sizes (B = 2048, B_h = 1024)."
+ },
+ "impl": {
+  "intro": "No official code was released for CDM; the paper and its appendix are the only sources, and the project page links only the paper. The skeleton below is written from scratch. Where the paper is silent about the inside of a U-Net block, it follows the Improved-DDPM U-Net, which the paper names as the basis of its 32² and 64² models [Stated, §4.1]; those choices are listed in §6.3. It was run on CPU: the four App. B.1 models were instantiated on PyTorch's meta device (no memory) to count parameters and propagate shapes at full size, and a small-width version of the whole training step (base, Gaussian augmentation, 32 → 64, blur, high-resolution model) ran with real tensors and a backward pass.",
+  "full_code": "# CDM (Ho, Saharia et al., 2021/JMLR 2022): from-scratch skeleton of a cascaded diffusion pipeline.\n# No official code exists. Sizes come from paper App. B; block internals follow the Improved-DDPM-style U-Net\n# the paper says it builds on (Assumed), so parameter counts are [Derived] from an [Assumed] block design.\nimport math, sys\nimport numpy as np\nimport torch, torch.nn as nn, torch.nn.functional as F\n\n\n# ----------------------------------------------------------------------------- 3.1 schedules\ndef cosine_abar(T, s=0.008, max_beta=0.999):\n    f = lambda u: math.cos((u + s) / (1 + s) * math.pi / 2) ** 2\n    betas = np.array([min(1 - f((i + 1) / T) / f(i / T), max_beta) for i in range(T)])\n    return np.cumprod(1 - betas)                                  # abar[t-1] for t = 1..T\n\n\ndef linear_abar(T, b0=1e-4, b1=0.02):\n    return np.cumprod(1 - np.linspace(b0, b1, T))\n\n\ndef timestep_embedding(t, dim, max_period=10000):\n    half = dim // 2\n    freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32, device=t.device) / half)\n    args = t[:, None].float() * freqs[None]\n    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)\n\n\ndef zero(m):\n    for p in m.parameters():\n        nn.init.zeros_(p)\n    return m\n\n\n# ----------------------------------------------------------------------------- 3.3 U-Net blocks (Fig. 3)\nclass ResBlock(nn.Module):\n    def __init__(self, cin, cout, E, dropout=0.0):\n        super().__init__()\n        self.cout = cout\n        self.in_layers = nn.Sequential(nn.GroupNorm(32, cin), nn.SiLU(), nn.Conv2d(cin, cout, 3, padding=1))\n        self.emb = nn.Sequential(nn.SiLU(), nn.Linear(E, 2 * cout))\n        self.norm2 = nn.GroupNorm(32, cout)\n        self.out_layers = nn.Sequential(nn.SiLU(), nn.Dropout(dropout), zero(nn.Conv2d(cout, cout, 3, padding=1)))\n        self.skip = nn.Identity() if cin == cout else nn.Conv2d(cin, cout, 1)\n\n    def forward(self, x, emb):\n        B, _, H, W = x.shape\n        h = self.in_layers(x)\n        w, b = self.emb(emb)[:, :, None, None].chunk(2, dim=1)\n        out = self.skip(x) + self.out_layers(self.norm2(h) * (1 + w) + b)\n        assert out.shape == (B, self.cout, H, W)\n        return out\n\n\nclass AttnBlock(nn.Module):\n    def __init__(self, c, heads):\n        super().__init__()\n        self.heads, self.norm = heads, nn.GroupNorm(32, c)\n        self.qkv = nn.Conv1d(c, 3 * c, 1)\n        self.proj = zero(nn.Conv1d(c, c, 1))\n\n    def forward(self, x):\n        B, c, H, W = x.shape\n        N, nh = H * W, self.heads\n        xf = x.reshape(B, c, N)\n        q, k, v = self.qkv(self.norm(xf)).reshape(B * nh, 3 * c // nh, N).chunk(3, dim=1)\n        sc = 1 / math.sqrt(math.sqrt(c // nh))\n        att = torch.softmax(torch.einsum(\"bct,bcs->bts\", q * sc, k * sc), dim=-1)\n        out = (xf + self.proj(torch.einsum(\"bts,bcs->bct\", att, v).reshape(B, c, N))).reshape(B, c, H, W)\n        assert out.shape == x.shape\n        return out\n\n\nclass Down(nn.Module):\n    def __init__(self, c):\n        super().__init__(); self.op = nn.Conv2d(c, c, 3, stride=2, padding=1)\n    def forward(self, x):\n        return self.op(x)\n\n\nclass Up(nn.Module):\n    def __init__(self, c):\n        super().__init__(); self.conv = nn.Conv2d(c, c, 3, padding=1)\n    def forward(self, x):\n        return self.conv(F.interpolate(x, scale_factor=2, mode=\"nearest\"))\n\n\nclass Seq(nn.ModuleList):\n    def forward(self, x, emb):\n        for m in self:\n            x = m(x, emb) if isinstance(m, ResBlock) else m(x)\n        return x\n\n\nclass UNet(nn.Module):\n    \"\"\"One model of the cascade. in_ch = 3 (base) or 6 (super-resolution: x_t ++ upsampled z).\n    aug_embed: extra time embedding for the conditioning-augmentation level s (3.6).\"\"\"\n\n    def __init__(self, N, C, mult, R, attn_res, heads, in_ch=3, out_ch=6, num_classes=1000, aug_embed=False, dropout=0.0):\n        super().__init__()\n        E = 4 * C\n        self.N, self.C, self.in_ch, self.out_ch, self.c_low, self.K = N, C, in_ch, out_ch, mult[-1] * C, len(mult)\n        self.temb = nn.Sequential(nn.Linear(C, E), nn.SiLU(), nn.Linear(E, E))\n        self.semb = nn.Sequential(nn.Linear(C, E), nn.SiLU(), nn.Linear(E, E)) if aug_embed else None\n        self.label = nn.Embedding(num_classes, E) if num_classes else None\n        self.stem = nn.Conv2d(in_ch, C, 3, padding=1)\n        self.down, chans, ch, res = nn.ModuleList(), [C], C, N\n        for lvl, m in enumerate(mult):\n            for _ in range(R):\n                blk = [ResBlock(ch, m * C, E, dropout)]; ch = m * C\n                if res in attn_res: blk.append(AttnBlock(ch, heads))\n                self.down.append(Seq(blk)); chans.append(ch)\n            if lvl != len(mult) - 1:\n                self.down.append(Seq([Down(ch)])); chans.append(ch); res //= 2\n        self.mid = Seq([ResBlock(ch, ch, E, dropout), AttnBlock(ch, heads), ResBlock(ch, ch, E, dropout)])\n        self.up = nn.ModuleList()\n        for lvl, m in list(enumerate(mult))[::-1]:\n            for i in range(R + 1):\n                blk = [ResBlock(ch + chans.pop(), m * C, E, dropout)]; ch = m * C\n                if res in attn_res: blk.append(AttnBlock(ch, heads))\n                if lvl and i == R: blk.append(Up(ch)); res *= 2\n                self.up.append(Seq(blk))\n        self.out = nn.Sequential(nn.GroupNorm(32, ch), nn.SiLU(), zero(nn.Conv2d(C, out_ch, 3, padding=1)))\n\n    def forward(self, x, t, y=None, s=None):\n        B, _, H, W = x.shape\n        assert x.shape == (B, self.in_ch, self.N, self.N) and t.shape == (B,)\n        emb = self.temb(timestep_embedding(t, self.C))\n        if self.label is not None:\n            emb = emb + self.label(y)\n        if self.semb is not None:\n            emb = emb + self.semb(timestep_embedding(s, self.C))\n        h = self.stem(x); hs = [h]\n        for m in self.down:\n            h = m(h, emb); hs.append(h)\n        f = 2 ** (self.K - 1)\n        assert h.shape == (B, self.c_low, H // f, W // f)\n        h = self.mid(h, emb)\n        for m in self.up:\n            h = m(torch.cat([h, hs.pop()], dim=1), emb)\n        out = self.out(h)\n        assert out.shape == (B, self.out_ch, H, W) and not hs\n        return out\n\n\n# ----------------------------------------------------------------------------- 3.2, 3.4, 3.5, 3.8 noising and conditioning\ndef q_sample(x0, t, abar, eps):                                        # 3.2, Alg. 1 line 5\n    a = torch.as_tensor(abar, dtype=x0.dtype, device=x0.device)[t - 1].view(-1, 1, 1, 1)\n    xt = a.sqrt() * x0 + (1 - a).sqrt() * eps\n    assert xt.shape == x0.shape\n    return xt\n\n\ndef gaussian_cond_aug(z0, s, abar):                                    # 3.4, Alg. 1 line 12\n    a = torch.as_tensor(abar, dtype=z0.dtype, device=z0.device)[s - 1].view(-1, 1, 1, 1)\n    zs = a.sqrt() * z0 + (1 - a).sqrt() * torch.randn_like(z0)\n    assert zs.shape == z0.shape\n    return zs\n\n\ndef gaussian_kernel(sigma, k=3):                                       # 3.8\n    r = torch.arange(k, dtype=torch.float32) - (k - 1) / 2\n    g = torch.exp(-r[None] ** 2 / (2 * sigma[:, None] ** 2)); g = g / g.sum(1, keepdim=True)\n    return g[:, :, None] * g[:, None, :]                               # (B, k, k)\n\n\ndef blur_aug(z, lo=0.4, hi=0.6, p=0.5, k=3):                          # 3.8: train only\n    B, Cc, h, w = z.shape\n    sigma = torch.empty(B).uniform_(lo, hi)\n    ker = gaussian_kernel(sigma, k).repeat_interleave(Cc, 0)[:, None]  # (B*3, 1, k, k)\n    zb = F.conv2d(F.pad(z.reshape(1, B * Cc, h, w), (k // 2,) * 4, mode=\"reflect\"), ker, groups=B * Cc).reshape(B, Cc, h, w)\n    keep = (torch.rand(B) < p).view(B, 1, 1, 1)\n    out = torch.where(keep, zb, z)\n    assert out.shape == z.shape\n    return out\n\n\ndef upsample_concat(x_t, z, N):                                       # 3.5\n    zu = F.interpolate(z, size=(N, N), mode=\"bicubic\", align_corners=False)\n    out = torch.cat([x_t, zu], dim=1)\n    assert out.shape == (x_t.shape[0], 6, N, N)\n    return out\n\n\n# ----------------------------------------------------------------------------- configurations (paper App. B.1)\nCFG = {\n    \"base32\":  dict(N=32,  C=256, mult=(1, 2, 3, 4),       R=6, attn_res=(8, 16), heads=4, in_ch=3, out_ch=6, aug_embed=False),\n    \"sr64\":    dict(N=64,  C=256, mult=(1, 2, 3, 4),       R=5, attn_res=(8, 16), heads=4, in_ch=6, out_ch=6, aug_embed=True),\n    \"sr128\":   dict(N=128, C=128, mult=(1, 2, 4, 8, 8),    R=3, attn_res=(16,),   heads=1, in_ch=6, out_ch=3, aug_embed=False),\n    \"sr256\":   dict(N=256, C=128, mult=(1, 2, 4, 4, 8, 8), R=3, attn_res=(16,),   heads=1, in_ch=6, out_ch=3, aug_embed=False),\n}\n\n\ndef n(m):\n    return sum(p.numel() for p in m.parameters()) if m is not None else 0\n\n\ndef breakdown(net):\n    res_down = sum(n(b) for blk in net.down for b in blk if not isinstance(b, AttnBlock))\n    res_up = sum(n(b) for blk in net.up for b in blk if not isinstance(b, AttnBlock))\n    attn = sum(n(b) for seq in list(net.down) + [net.mid] + list(net.up) for b in seq if isinstance(b, AttnBlock))\n    n_attn = sum(1 for seq in list(net.down) + [net.mid] + list(net.up) for b in seq if isinstance(b, AttnBlock))\n    mid = sum(n(b) for b in net.mid if isinstance(b, ResBlock))\n    return {\"embeddings\": n(net.temb) + n(net.semb) + n(net.label), \"stem\": n(net.stem), \"encoder\": res_down,\n            \"attention\": attn, \"middle\": mid, \"decoder\": res_up, \"head\": n(net.out), \"total\": n(net), \"n_attn\": n_attn}\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    # 1) parameter counts of the four App. B models (meta device: no memory)\n    tot = 0\n    for name, cfg in CFG.items():\n        with torch.device(\"meta\"):\n            net = UNet(**cfg)\n        bd = breakdown(net)\n        print(f\"{name}: \" + \", \".join(f\"{k} {v:,}\" for k, v in bd.items()))\n        assert sum(v for k, v in bd.items() if k not in (\"total\", \"n_attn\")) == bd[\"total\"]\n        # shape check of the real configuration on the meta device\n        B = 2\n        x = torch.empty(B, cfg[\"in_ch\"], cfg[\"N\"], cfg[\"N\"], device=\"meta\")\n        t = torch.zeros(B, dtype=torch.long, device=\"meta\"); y = torch.zeros(B, dtype=torch.long, device=\"meta\")\n        out = net(x, t, y, s=t if cfg[\"aug_embed\"] else None)\n        print(f\"   forward {tuple(x.shape)} -> {tuple(out.shape)}\")\n    # 2) per-module quadratics in C (fit at three widths, checked at a fourth)\n    print(\"quadratics a*C^2 + b*C + c per module:\")\n    for name, cfg in CFG.items():\n        pts = {}\n        for C in (64, 128, 192, 256):\n            with torch.device(\"meta\"):\n                pts[C] = breakdown(UNet(**{**cfg, \"C\": C}))\n        for key in (\"embeddings\", \"stem\", \"encoder\", \"attention\", \"middle\", \"decoder\", \"head\", \"total\"):\n            ys = [pts[C][key] for C in (64, 128, 192)]\n            a, b, c = np.round(np.polyfit([64, 128, 192], ys, 2)).astype(int)\n            ok = a * 256 ** 2 + b * 256 + c == pts[256][key]\n            print(f\"  {name:6s} {key:10s} {a}*C^2 + {b}*C + {c}   check@256 {ok}\")\n    # 3) tiny CPU pipeline run with real tensors: Alg. 1 (training) and Alg. 2 (sampling, 3 steps)\n    tiny = dict(C=32, attn_res=(8, 16), heads=4, mult=(1, 2))\n    base = UNet(N=32, R=1, in_ch=3, out_ch=6, **tiny)\n    sr = UNet(N=64, R=1, in_ch=6, out_ch=6, aug_embed=True, **tiny)\n    srh = UNet(N=128, R=1, in_ch=6, out_ch=3, C=32, mult=(1, 2, 2), attn_res=(16,), heads=1)\n    abar = cosine_abar(4000)\n    B = 2\n    x256 = torch.rand(B, 3, 128, 128) * 2 - 1\n    z64 = F.interpolate(x256, size=(64, 64), mode=\"area\"); z32 = F.interpolate(x256, size=(32, 32), mode=\"area\")\n    y = torch.randint(0, 1000, (B,))\n    t = torch.randint(1, 4001, (B,)); s = torch.randint(1, 4001, (B,))\n    eps = torch.randn_like(z32)\n    zt = q_sample(z32, t, abar, eps)                                    # Alg. 1 line 5\n    out = base(zt, t, y); assert out.shape == (B, 6, 32, 32)\n    zs = gaussian_cond_aug(z32, s, abar)                                # Alg. 1 line 12\n    ex = torch.randn_like(z64)\n    xt = q_sample(z64, t, abar, ex)\n    out = sr(upsample_concat(xt, zs, 64), t, y, s); assert out.shape == (B, 6, 64, 64)\n    loss = ((out[:, :3] - ex) ** 2).mean(); loss.backward()\n    zb = blur_aug(z64)\n    gam = torch.rand(B)                                                 # continuous noise level (3.9)\n    xh = gam.sqrt().view(-1, 1, 1, 1) * x256 + (1 - gam).sqrt().view(-1, 1, 1, 1) * torch.randn_like(x256)\n    out = srh(upsample_concat(xh, zb, 128), gam * 1000, y); assert out.shape == (B, 3, 128, 128)\n    print(\"tiny pipeline OK: base\", tuple(zt.shape), \"sr64 in\", (B, 6, 64, 64), \"sr-high out\", tuple(out.shape), \"loss\", round(float(loss.detach()), 4))\n    # 4) schedule facts for the worked examples\n    for s_ in (101, 251, 501, 1001, 1501):\n        ab = abar[s_ - 1]\n        print(f\"  cosine T=4000: s={s_}: abar={ab:.4f} sqrt(abar)={math.sqrt(ab):.4f} noise std={math.sqrt(1-ab):.4f} SNR={ab/(1-ab):.2f}\")\n    k = gaussian_kernel(torch.tensor([0.4, 0.5, 0.6]))\n    print(\"  blur kernel centre weight sigma 0.4/0.5/0.6:\", [round(float(v), 3) for v in k[:, 1, 1]])",
+  "notes": [
+   "GroupNorm with 32 groups in every residual block, attention block and output head [Assumed, Improved-DDPM U-Net; alternatives: none stated]; all widths in App. B.1 are multiples of 32.",
+   "Zero initialization of the last conv of each residual block, the attention output projection and the final conv, so every block starts as an identity [Assumed, Improved-DDPM U-Net].",
+   "Step, class and augmentation-level conditioning by scale and shift of the second GroupNorm in each residual block, `GN(h)(1 + w) + b` [Assumed, Improved-DDPM U-Net; the paper only says embeddings are added into intermediate layers, §2.3].",
+   "No positional encoding of pixels; the only sinusoidal codes are the embeddings of `t`, `s` (3.6) and the continuous noise level `γ` (3.9) [Stated, §2.3, §3.2, §4.4; form Assumed].",
+   "Dropout 0.1 in the 32² and 64² models, 0 in the 128² and 256² models [Stated, App. B.1].",
+   "Adam with learning rate 1e-4 for all ImageNet models, EMA of weights 0.9999, used for sampling [Stated, App. B.1]; learning-rate warm-up and weight decay are Not specified.",
+   "Pixels scaled to [−1, 1] [Assumed, DDPM convention]."
+  ],
+  "ambiguities": [
+   {
+    "title": "No official code",
+    "md": "No official code. Every block-internal choice (GroupNorm, scale-shift conditioning, embedding width 4C, resampling layers, R + 1 decoder blocks) is assumed from the Improved-DDPM U-Net the paper names [Stated, §4.1]. Consequence: the parameter counts of §4.4 (2.1 B for the 256² pipeline) are not confirmed by the paper, which states none. Test: none available without code; compare against SR3 / Imagen-style re-implementations only as a sanity check."
+   },
+   {
+    "title": "SR3-style blocks at 128² and 256²",
+    "md": "SR3-style blocks at 128² and 256². The paper says these models use \"architectures similar to SR3\" [Stated, §4.1]; SR3 replaced DDPM residual blocks with BigGAN residual blocks and rescaled skip connections by 1/√2 [Assumed, from the SR3 paper; not restated here]. The page uses the same block design for all four models. Consequence: different parameter counts and possibly different optimization. Test: build both variants and compare counts; quality would need training."
+   },
+   {
+    "title": "Meaning of \"attention resolutions",
+    "md": "Meaning of \"attention resolutions: 8, 16\". Taken as feature-map sizes (as in the Improved-DDPM code, which converts them to downsampling factors). Consequence: in the 32² base model attention sits at levels 1 and 2. Alternative: downsampling factors 8 and 16, which would not exist in a 4-level 32² model; the feature-size reading is the only consistent one."
+   },
+   {
+    "title": "Upsampling of the conditioning image",
+    "md": "Upsampling of the conditioning image. The paper says \"bilinear or bicubic\" [Stated, §2.3] without saying which CDM uses. The page uses bicubic [Assumed, SR3 practice]. Test: train both; the difference is expected to be small because the network learns to sharpen either way."
+   },
+   {
+    "title": "How `s` enters the network",
+    "md": "How `s` enters the network. \"A single network with an extra time embedding input for s\" [Stated, §3.2]; the page uses a separate sinusoid + MLP whose output is added to the step embedding [Assumed; alternatives: concatenate the two sinusoids before one MLP]. Consequence: 1.3 M parameters and a slightly different conditioning path."
+   },
+   {
+    "title": "The reported 64 × 64 configuration",
+    "md": "The reported 64 × 64 configuration. Table 1a's 64² numbers (1.48 / 2.48 / 67.95 ± 1.97) equal the truncated `s = 501` row of Table 3a [Derived]; the page uses `s = 501` as the main value. Which `s` and mode were used inside the 128² and 256² pipelines is Not specified."
+   },
+   {
+    "title": "Continuous noise conditioning",
+    "md": "Continuous noise conditioning. The paper conditions the high-resolution models on `ᾱ_t` \"for post-training sampler tuning\" [Stated, App. B.1]; the training distribution of the level and its encoding are Not specified. The page follows WaveGrad / SR3 (uniform between neighbouring schedule values, sinusoid of 1000·γ) [Assumed]. The tuned 100-step inference schedule is \"linear\" with Not specified endpoints."
+   },
+   {
+    "title": "Linear schedule endpoints for the 2000-step training schedule are Not specified; DDPM's 10⁻⁴ … 0.02 are used in the skeleton [Assumed].",
+    "md": "Linear schedule endpoints for the 2000-step training schedule are Not specified; DDPM's 10⁻⁴ … 0.02 are used in the skeleton [Assumed]."
+   },
+   {
+    "title": "Blur details",
+    "md": "Blur details. Kernel size 3 × 3 and σ range are stated; whether σ is drawn per example, the padding mode, and the σ range of the 64 → 128 model are Not specified [Assumed: per example, reflect padding, same range]."
+   },
+   {
+    "title": "Hybrid-loss weight",
+    "md": "Hybrid-loss weight. The paper uses the Improved-DDPM hybrid loss without restating `λ` [Stated, §2.1]; the page assumes 0.001."
+   },
+   {
+    "title": "Downsampling of the training pyramid (area, bicubic or other) is Not specified [Assumed",
+    "md": "Downsampling of the training pyramid (area, bicubic or other) is Not specified [Assumed: area]."
+   },
+   {
+    "title": "Variance weight form",
+    "md": "Variance weight form. The paper writes `Σ = exp(log β̃_t + (log β_t − log β̃_t) v)` with `v` used directly [Stated, §2.1]; Improved-DDPM code maps the raw output as `(v + 1)/2`. Both span the same family; the page's sketch takes `v` in [0, 1]."
+   }
+  ],
+  "checklist": [
+   "Dummy forward pass of each App. B.1 model at full size on the meta device: base `(2, 3, 32, 32) → (2, 6, 32, 32)`, 32 → 64 `(2, 6, 64, 64) → (2, 6, 64, 64)`, 64 → 128 `(2, 6, 128, 128) → (2, 3, 128, 128)`, 64 → 256 `(2, 6, 256, 256) → (2, 3, 256, 256)`; all asserts pass (checked).",
+   "Small-width training step with real tensors: base loss, Gaussian augmentation, 32 → 64 loss with backward, blur, high-resolution forward (checked on CPU).",
+   "Parameter counts under the assumed block design: 792,251,910 / 718,437,126 / 536,043,139 / 589,032,067; per-module quadratics in C fitted at C = 64, 128, 192 reproduce the counts at C = 256 exactly (checked). No paper count to compare against.",
+   "Gaussian augmentation: for `s = 501` the empirical standard deviation of `z_s − √ᾱ_s z_0` is 0.206 (cosine, T = 4000).",
+   "Truncated and non-truncated hand-overs give `z_s` with matching per-pixel mean and variance on a well-trained base model (paper §3.3).",
+   "FID vs `s` of a trained 32 → 64 model is non-monotonic with a minimum near `s` = 500–1250, and monotonic when conditioning on ground truth (Tables 3a, 3b; needs trained models, not run).",
+   "Blur: kernel sums to 1; centre weight 0.845 / 0.619 / 0.445 at σ = 0.4 / 0.5 / 0.6; half the batch unchanged on average.",
+   "64 → 256 FID with 100 vs 1000 inference steps differs only marginally (Fig. 10; needs trained models, not run)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

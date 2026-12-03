@@ -1,0 +1,134 @@
+\section{Generating Gaussian splats}\label{sec:07_gaussians}
+
+Fig.~\ref{fig:m-native3d}(e) illustrates how a decoder emits Gaussians from a latent. Gaussians are the explicit primitives of the framework (Sec.~\ref{sec:04_framework}): they can be denoised directly or
+emitted by a decoder from a latent like those of Sec.~\ref{sec:06_native3d}. 3D Gaussian splatting renders fast and
+with high visual quality, which makes it an attractive output for a generator. It is
+also an awkward thing to denoise. A splat scene is an unordered set of tens of thousands of primitives, each with a
+position, scale, rotation, opacity and color (14 parameters per Gaussian in several of the papers below), the number
+of primitives varies from asset to asset, and the attributes have very different ranges. A transformer needs a
+fixed or at least well-structured token set. The nine papers in this group answer one question: \emph{how are
+Gaussians tokenized so that a standard denoiser can generate them?} The answers are pixel-aligned splatter images,
+UV patches, point latents, structured grids and voxel anchors (Table~\ref{tab:07_gaussians-1}). The denoisers
+are mixed: of these nine papers, two use a DiT, one an MM-DiT, one another transformer and four a U-Net, while one
+(LGM) has no generator of its own. The primary consistency mechanism is a native 3D latent in four papers and
+multi-view attention in two (Fig.~\ref{fig:f2}).
+
+\subsection{How Gaussians are tokenized}\label{sec:07_gaussians-tok}
+\paragraph{What a splat is.}
+A Gaussian scene is a set $S = \{ (\mu_k, \Sigma_k, \alpha_k, c_k) \}_{k=1}^{G}$ with center $\mu_k \in \mathbb{R}^3$,
+opacity $\alpha_k \in [0, 1]$, color $c_k$ (RGB, or spherical-harmonic coefficients for view-dependent color) and
+covariance
+\begin{equation}
+  \Sigma_k = R_k S_k S_k^\top R_k^\top ,
+  \label{eq:07_gaussians-cov}
+\end{equation}
+where $R_k$ is a rotation stored as a unit quaternion and $S_k$ a diagonal matrix of scales; the factorization keeps
+$\Sigma_k$ positive semi-definite whatever values a network or an optimizer produces. With RGB color this gives
+$3 + 3 + 4 + 1 + 3 = 14$ numbers per Gaussian (position, scale, rotation, opacity, color), the 14 channels used below. %NUM-OK: 3+3+4+1+3=14
+A pixel $u$ is rendered by projecting each Gaussian to the image, with 2D center $\mu'_k$ and covariance $\Sigma'_k$
+(the image-plane block of $J W \Sigma_k W^\top J^\top$, with $W$ the viewing transform and $J$ the Jacobian of the
+projection), sorting by depth and compositing front to back:
+\begin{equation}
+  C(u) = \sum_{k=1}^{G} c_k \, \alpha'_k \prod_{j<k} \big( 1 - \alpha'_j \big), \qquad
+  \alpha'_k = \alpha_k \exp\Big( -\tfrac{1}{2} (u - \mu'_k)^\top \Sigma'^{-1}_k (u - \mu'_k) \Big).
+  \label{eq:07_gaussians-render}
+\end{equation}
+This renderer $\mathcal{R}(S, \pi)$ is differentiable in every parameter, so Gaussians can be fitted by
+Eq.~\eqref{eq:recon} and a generator can be trained with rendering losses. It also shows why denoising $S$ is awkward:
+the set is unordered and of variable size $G$, its attributes live on different domains (unit quaternions, positive
+scales, opacities in $[0, 1]$), and many different sets render the same images. The designs below differ in how they
+impose an order or a grid on $S$.
+
+
+\paragraph{Splatter images: reuse an image backbone.}
+The most direct route attaches one or a few Gaussians to every pixel of a few views, so the splat set becomes a stack
+of multi-channel images that 2D networks already handle. \citet{lgm} regress such maps without diffusion: an
+asymmetric U-Net turns four $256\times256$ views produced by MVDream or ImageDream into $128\times128$ maps with 14
+channels per pixel, 65,536 Gaussians in total, in about 5 s. Its quality is bounded by the multi-view model, whose
+views can be inconsistent. \citet{diffsplat} make the splat image itself the diffusion target. An image VAE with widened input and output layers encodes each splat grid into an image-like latent, and a pretrained
+text-to-image denoiser (mainly SD1.5) is fine-tuned on four such latents with a rendering loss; the result has 262,144
+Gaussians.
+On GSO image-to-3D it reaches PSNR 22.91 against 19.14 for InstantMesh. \citet{splatflow} extend the idea to
+scenes: an SD3-medium MM-DiT jointly denoises, for 8 views, 16-channel image latents, 16-channel depth latents and
+6-channel Pl\"ucker rays (2048 image tokens plus 154 text tokens), and a GSDecoder initialized from the SD3 VAE
+decoder outputs 524,288 pixel-aligned Gaussians. On MVImgNet text-to-3DGS it reports FID-10K 34.85 against 39.55 for
+Director3D. \citet{ggs} go one step further and place feature splats \emph{inside} a pose-conditioned video U-Net of
+about 2B parameters: features of the last upsampling block are lifted to 69,120 feature splats per 8-frame clip and
+rendered back before the output head, so every generated frame is a rendering of shared splats. On RealEstate10K this raises the 3D-consistency score
+TSED to 0.999 (variant with depth) against 0.947 for ViewCrafter.
+
+\paragraph{Latent sets and point latents: decouple tokens from Gaussians.}
+Splatter images tie the Gaussian count to image resolution and to the chosen views. Two papers instead use a short
+3D latent and let the decoder decide how many Gaussians to emit. \citet{atlas-gaussians} generate a 512-token latent
+set (16 channels on Objaverse) with EDM; the VAE decoder maps it to 2048 UV-parameterized patches and samples 49
+Gaussians per patch, 100,352 in total, so about 170 times fewer values are denoised than are emitted. Because the
+patches are continuous, the same latent can be decoded at different densities. On ShapeNet Chair it reports FID 9.90 against 16.90 for
+the triplane-based LN3Diff. \citet{gaussiananything} encode multi-view RGB-D-normal renderings into 768 latent points
+and generate them with two cascaded 458M flow transformers, first the 768 positions and then 10 feature channels on
+those fixed positions, which separates geometry from appearance and allows point-level editing. Its decoder
+upsamples each point into surfel Gaussians (73,728 in total). The paper reports that rendering quality still
+trails multi-view generators: LGM reaches FID 19.93 against its 24.21 on its Objaverse image-to-3D set.
+
+\paragraph{Structured grids and voxel anchors: give Gaussians a place.}
+The remaining papers fix where Gaussians live. \citet{gaussiancube} fit each object with exactly 32,768 Gaussians
+and use optimal transport to assign them to a $32^3$ grid with 14 channels per cell, so a 3D U-Net denoises the
+Gaussian parameters directly, without a VAE. On OmniObject3D it reports FID-50K 11.62 against 46.06 for DiffTF,
+but constructing each training object takes about 5 minutes. \citet{l3dg} assign Gaussians to a $128^3$ grid,
+compress them with a sparse VQ-VAE to a $32^3$ latent with an occupancy channel, and denoise that latent with a 3D
+U-Net; it decodes to about 8k Gaussians per object or 200k per room, and improves FID on PhotoShape Chairs from 15.95
+for DiffRF to 8.49 in unconditional generation. \citet{gs-voxel} convert optimized aerial 3DGS tiles into sparse
+voxels with a fixed number of Gaussian slots per voxel (4 by default) and generate them with TRELLIS.2-style
+flow transformers. This is the same
+structure-then-detail pattern as the sparse native latents of Sec.~\ref{sec:06_native3d}, where TRELLIS \citep{trellis}, Flux3D \citep{flux3d} (32
+Gaussians per active voxel) and EarthCrafter \citep{earthcrafter} (16 2D Gaussians per voxel) also decode Gaussians from per-voxel latents.
+
+\subsection{The decoder, not the denoiser, emits the Gaussians}\label{sec:07_gaussians-dec}
+
+Across the nine papers, only GaussianCube \citep{gaussiancube} denoises Gaussian parameters directly. In the others the denoiser
+generates a latent (splat-image latents, a latent set, latent points, voxel latents or a VQ grid) and a learned
+decoder emits the Gaussians \citep{diffsplat,splatflow,atlas-gaussians,gaussiananything,l3dg,gs-voxel}.
+LGM \citep{lgm} is a decoder only, and GGS \citep{ggs} still relies on a small decoder for the final splats. Three
+reasons recur in the records. First, the decoder sets the Gaussian count independently of
+the token budget: 512 tokens become 100,352 Gaussians in Atlas Gaussians and 4096 latent positions become 262,144 in
+DiffSplat. Second, the decoder can be trained with rendering losses, which most of these papers use alongside the
+diffusion loss, whereas a denoiser that outputs raw parameters must learn their heterogeneous ranges directly.
+Third, image-space tokenizations let the method inherit a pretrained image denoiser (SD1.5 in DiffSplat, SD3 in
+SplatFlow, a video U-Net in GGS). The cost of the explicit alternative is visible in GaussianCube, whose per-object
+fitting time limits dataset scale. Training data stay modest compared with Sec.~\ref{sec:06_native3d}, from about 18K to about 265K objects
+(Table~\ref{tab:07_gaussians-1}).
+
+\begin{table*}[!htbp]
+\centering
+\caption{Gaussian-splat generators. Tokens are those of the main generative stage; Gaussian counts as stated by
+each paper. ``Emits'' names the component that outputs the Gaussians.}
+\label{tab:07_gaussians-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{lYYYYYY}
+\toprule
+Method & Gaussian tokenization & Denoiser (init.) & Tokens / sample & Gaussians / sample & Emits & Data \\
+\midrule
+LGM \cite{lgm} & splatter images, 4 views & none (regression U-Net) & -- & 65,536 & regression U-Net & about 80K Objaverse \\
+DiffSplat \cite{diffsplat} & splat-image latents, 4 views & U-Net (SD1.5) & 4096 latent positions & 262,144 & splat VAE decoder & about 265K G-Objaverse \\
+SplatFlow \cite{splatflow} & image + depth + ray latents, 8 views & MM-DiT (SD3-medium) & 2048 + 154 text & 524,288 & GSDecoder & MVImgNet, DL3DV \\
+GGS \cite{ggs} & feature splats inside the denoiser & video U-Net (about 2B) & 69,120 feature splats & per pixel & 3D decoder & RealEstate10K, ScanNet \\
+Atlas Gaussians \cite{atlas-gaussians} & latent set $\to$ UV patches & transformer (EDM) & 512 & 100,352 & VAE decoder & about 18K Objaverse \\
+GaussianAnything \cite{gaussiananything} & latent points & 2 DiTs, 458M each & 768 & 73,728 surfels & VAE decoder & about 176K G-Objaverse \\
+GaussianCube \cite{gaussiancube} & OT-structured $32^3\times14$ grid & 3D U-Net & 32768 cells & 32,768 & denoiser & up to 125,653 Objaverse \\
+L3DG \cite{l3dg} & VQ latent grid $32^3$ & 3D U-Net & 32768 cells & about 8k / 200k & VQ-VAE decoder & PhotoShape, ABO, 3D-FRONT \\
+GS-Voxel \cite{gs-voxel} & voxel-anchored slots & 3 DiTs (TRELLIS.2-style) & sparse, not reported & 4 per voxel & attribute VAE & about 18K aerial tiles \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\paragraph{Takeaways.}
+(i) Generating Gaussians is in practice generating a latent: in eight of nine papers a decoder or regression network,
+not the denoiser, emits the splats, and only GaussianCube denoises Gaussian parameters directly. %NUM-OK: 9 papers minus GaussianCube = 8
+(ii) The tokenization decides what can be inherited: splatter-image latents reuse SD1.5, SD3 or video backbones,
+while 3D latent sets and voxel anchors reuse the vecset and TRELLIS designs of Sec.~\ref{sec:06_native3d}.
+(iii) Decoupling token count from Gaussian count is the main lever: 512 tokens decode to 100,352 Gaussians in
+Atlas Gaussians \citep{atlas-gaussians}, while pixel-aligned methods emit 65,536 to 524,288 Gaussians tied to
+view count and resolution \citep{lgm,splatflow}.
+(iv) Unresolved: the papers rarely share a benchmark protocol (GS-Voxel \citep{gs-voxel} itself flags its
+comparison with EarthCrafter as not comparable), 3D-latent methods such as GaussianAnything still trail a
+multi-view pipeline in rendering quality, and DiffSplat \citep{diffsplat} notes that converting Gaussians to a
+high-quality mesh remains unsolved.

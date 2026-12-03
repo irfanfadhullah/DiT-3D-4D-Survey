@@ -1,0 +1,2666 @@
+{
+ "schema_version": 1,
+ "id": "nvs-solver",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-24",
+  "notes": [
+   "Paper Eq. 17 is solved directly in the illustrative sketch; release scripts use a modified table search and frame-offset proxies.",
+   "No SVD checkpoint or GPU rendering run."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2405.15364v2"
+ },
+ "meta": {
+  "title": "NVS-Solver — Video Diffusion Model as Zero-Shot Novel View Synthesizer",
+  "short_name": "NVS-Solver",
+  "byline": "You et al., 2025 · Paper: https://arxiv.org/abs/2405.15364v2",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2405.15364v2",
+   "pdf": "https://arxiv.org/pdf/2405.15364v2",
+   "code": "https://github.com/ZHU-Zhiyu/NVS_Solver/tree/40c6555e53f45d6532a00b5c1e13aaa120dc9973"
+  },
+  "year": 2025,
+  "authors": [
+   "Meng You",
+   "Zhiyu Zhu",
+   "Hui Liu",
+   "Junhui Hou"
+  ],
+  "summary": "NVS-Solver synthesizes posed views without training a new video denoiser. It depth-warps the input into requested cameras, then modifies the frozen Stable Video Diffusion sampler using the reliable parts of those approximate views [Stated, §§4.1–4.3]. The direct path alters the clean prediction used by Euler; the slower posterior path differentiates an agreement loss with respect to the current noisy latent, then resumes ordinary denoising [Stated, Eqs. 11–18, Algorithm 1].",
+  "overview": [
+   {
+    "md": "**The geometry is incomplete on purpose.** Warping can relocate a visible tabletop texture, but it cannot tell you what was behind the table. SVD can invent plausible content there but ordinarily has no reason to land exactly at the requested pose. NVS-Solver combines those imperfect sources at sampling time: neither becomes a trainable adapter and neither is trusted equally at every location and noise level."
+   },
+   {
+    "md": "**Two workflows, not two checkpoints.** DGS and Post supervise the same base diffusion prior. DGS substitutes a modulated clean estimate into the reverse derivative. Post changes the latent itself to make the *model's* prediction agree with the selected geometry, runs another forward and then takes a regular reverse step. This explains both the output and the runtime difference."
+   },
+   {
+    "md": "**Pinned release aliases.** `DGS` = `svd_interpolate_single_img_dgs.py`, `Post` = `svd_interpolate_single_img.py`, `Euler` = `src/diffusers/schedulers/scheduling_euler_discrete.py`. The active scripts override the stock SVD pipeline; reading only the stock pipeline under `src/diffusers/pipelines` misses where this method is implemented. The PyTorch sketch exercises published equations and routing with synthetic inputs and is not an exact reproduction of the repository's dataset-specific thresholds, masks or trained SVD output."
+   },
+   {
+    "md": "**Engineering workbook (§§4.8–4.13).** Project a pixel into a new camera, audit mask and ranking conventions, solve the adaptive reliability objective, and compare the first latent update in the direct and posterior solvers."
+   }
+  ],
+  "catalog_no": "81",
+  "focus": "Baseline",
+  "venue": "ICLR 2025",
+  "takeaways": [
+   "Camera control enters as a geometric scene prior at sampling time, rather than new learned weights [Stated, §4].",
+   "The formal clean-estimate blend and the ranked hard replacements used in experiments are different operators [Stated, Eq. 12, §5].",
+   "Posterior guidance differentiates with respect to the noisy latent only; it is not score distillation of a 3D field [Stated, Eq. 14]."
+  ],
+  "tags": {
+   "task": [
+    "novel view synthesis",
+    "image-to-video"
+   ],
+   "family": [
+    "latent diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "image → video"
+   ],
+   "representation": [
+    "depth",
+    "VAE latent",
+    "camera trajectory"
+   ]
+  }
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 820 415\" role=\"img\" aria-label=\"NVS-Solver stage map\" font-family=\"system-ui\">\n<text x=\"18\" y=\"35\" font-size=\"24\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">NVS-Solver · from inputs to output</text>\n<text x=\"18\" y=\"59\" font-size=\"13\" fill=\"var(--cds-text-secondary)\">Read left to right, then down. Select a box to open its stage. Shapes label stage outputs.</text>\n<g data-claude-anchor=\"m1\"><rect x=\"18\" y=\"77\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/>\n<text x=\"31\" y=\"96\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.1] Choose source evidence for each target pose</text>\n<text x=\"31\" y=\"113\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, 4, 4)</text></g>\n<text x=\"400\" y=\"107\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m2\"><rect x=\"428\" y=\"77\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"96\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.2] Estimate and put depth in a common convention</text>\n<text x=\"441\" y=\"113\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, M, 1, H, W)</text></g>\n<g data-claude-anchor=\"m3\"><rect x=\"18\" y=\"139\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-5)\"/>\n<text x=\"31\" y=\"158\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.3] Forward-warp RGB and mark disocclusions</text>\n<text x=\"31\" y=\"175\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, N, 3, H, W)</text></g>\n<text x=\"400\" y=\"169\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m4\"><rect x=\"428\" y=\"139\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"158\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.4] Keep SVD&#x27;s original conditioning and noisy state</text>\n<text x=\"441\" y=\"175\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, w)</text></g>\n<g data-claude-anchor=\"m5\"><rect x=\"18\" y=\"201\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"31\" y=\"220\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.5] Encode warped guidance and downsample visibility</text>\n<text x=\"31\" y=\"237\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, w)</text></g>\n<text x=\"400\" y=\"231\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m6\"><rect x=\"428\" y=\"201\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"220\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.6] Set reliability by noise and pose separation</text>\n<text x=\"441\" y=\"237\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (S, T)</text></g>\n<g data-claude-anchor=\"m7\"><rect x=\"18\" y=\"263\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"31\" y=\"282\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.7] Modulate the clean estimate using valid geometry</text>\n<text x=\"31\" y=\"299\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, w)</text></g>\n<text x=\"400\" y=\"293\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m8\"><rect x=\"428\" y=\"263\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n<text x=\"441\" y=\"282\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.8] DGS: replace the clean estimate inside Euler</text>\n<text x=\"441\" y=\"299\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, w)</text></g>\n<g data-claude-anchor=\"m9\"><rect x=\"18\" y=\"325\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-bad)\"/>\n<text x=\"31\" y=\"344\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.9] Post: optimize the noisy latent, not weights</text>\n<text x=\"31\" y=\"361\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, w)</text></g>\n<text x=\"400\" y=\"355\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"428\" y=\"325\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n<text x=\"441\" y=\"344\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.10] Decode and optionally extend angular range</text>\n<text x=\"441\" y=\"361\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, 3, H, W)</text></g>\n<text x=\"18\" y=\"406\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">Purple: inputs · blue: attention · green: convolutions · teal: rendering · orange: sampling</text></svg>",
+   "caption": "Figure 1. Target-camera warp, frozen video prior and the two solver interventions (cf. Algorithm 1 and Appendix Fig. E-5).",
+   "number": "1",
+   "anchors": {
+    "m1": "s3-1",
+    "m2": "s3-2",
+    "m3": "s3-3",
+    "m4": "s3-4",
+    "m5": "s3-5",
+    "m6": "s3-6",
+    "m7": "s3-7",
+    "m8": "s3-8",
+    "m9": "s3-9",
+    "m10": "s3-10"
+   }
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, M, 3, H, W)\"| n0[\"Load RGB and source cameras\"]\n  n0 -->|\"(B, M, 3, H, W)\"| n1[\"Decide target camera slots\"]\n  n1 -->|\"(B, T, 4, 4)\"| n2[\"Assign source IDs\"]\n  n2 -->|\"(B, T, 4, 4)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n0",
+      "label": "Load RGB and source cameras",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n1",
+      "label": "Decide target camera slots",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n2",
+      "label": "Assign source IDs",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-1"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, M, 3, H, W)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, M, 3, H, W)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Choose source evidence for each target pose: input, intermediate tensors and output.",
+   "number": "2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, M, 3, H, W)\"| n0[\"Predict monocular depth\"]\n  n0 -->|\"(B, M, 1, H, W)\"| n1[\"Convert disparity / depth units\"]\n  n1 -->|\"(B, M, 1, H, W)\"| n2[\"Resample to render grid\"]\n  n2 -->|\"(B, M, 1, H, W)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n0",
+      "label": "Predict monocular depth",
+      "type": "other",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n1",
+      "label": "Convert disparity / depth units",
+      "type": "conv",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n2",
+      "label": "Resample to render grid",
+      "type": "render",
+      "stage": "s3-2"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-2"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, M, 3, H, W)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, M, 1, H, W)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, M, 1, H, W)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, M, 1, H, W)"
+     }
+    ]
+   },
+   "caption": "Figure 3. Estimate and put depth in a common convention: input, intermediate tensors and output.",
+   "number": "3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, M, 1, H, W)\"| n0[\"Back-project source pixels\"]\n  n0 -->|\"(B, M, H*W, 3)\"| n1[\"Transform to target view\"]\n  n1 -->|\"(B, N, H*W, 3)\"| n2[\"Splat and normalize\"]\n  n2 -->|\"(B, N, 3, H, W)\"| n3[\"Record support\"]\n  n3 -->|\"(B, N, 3, H, W)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n0",
+      "label": "Back-project source pixels",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n1",
+      "label": "Transform to target view",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n2",
+      "label": "Splat and normalize",
+      "type": "norm",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n3",
+      "label": "Record support",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-3"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, M, 1, H, W)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, M, H*W, 3)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, N, H*W, 3)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B, N, 3, H, W)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, N, 3, H, W)"
+     }
+    ]
+   },
+   "caption": "Figure 4. Forward-warp RGB and mark disocclusions: input, intermediate tensors and output.",
+   "number": "4"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, M, 3, H, W)\"| n0[\"Encode source image embedding\"]\n  n0 -->|\"(B, context)\"| n1[\"Encode source latent\"]\n  n1 -->|\"(B, C, h, w)\"| n2[\"Initialize noisy video\"]\n  n2 -->|\"(B, T, C, h, w)\"| n3[\"Feed concatenated states\"]\n  n3 -->|\"(B, T, C, h, w)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n0",
+      "label": "Encode source image embedding",
+      "type": "embed",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n1",
+      "label": "Encode source latent",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n2",
+      "label": "Initialize noisy video",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n3",
+      "label": "Feed concatenated states",
+      "type": "concat",
+      "stage": "s3-4"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-4"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, M, 3, H, W)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, context)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, C, h, w)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Keep SVD's original conditioning and noisy state: input, intermediate tensors and output.",
+   "number": "5"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, N, 3, H, W)\"| n0[\"Dilate unreliable edges\"]\n  n0 -->|\"(B, N, 1, H, W)\"| n1[\"Average to latent grid\"]\n  n1 -->|\"(B, N, 1, h, w)\"| n2[\"Encode warped RGB\"]\n  n2 -->|\"(B, N, C, h, w)\"| n3[\"Align source and target slots\"]\n  n3 -->|\"(B, T, C, h, w)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n0",
+      "label": "Dilate unreliable edges",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n1",
+      "label": "Average to latent grid",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n2",
+      "label": "Encode warped RGB",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n3",
+      "label": "Align source and target slots",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-5"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, N, 3, H, W)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, N, 1, H, W)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, N, 1, h, w)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B, N, C, h, w)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     }
+    ]
+   },
+   "caption": "Figure 6. Encode warped guidance and downsample visibility: input, intermediate tensors and output.",
+   "number": "6"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(S, T)\"| n0[\"Estimate diffusion error\"]\n  n0 -->|\"(S, T)\"| n1[\"Estimate warp error\"]\n  n1 -->|\"(S, T)\"| n2[\"Choose positive λ\"]\n  n2 -->|\"(S, T)\"| n3[\"Convert to fraction\"]\n  n3 -->|\"(S, T)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n0",
+      "label": "Estimate diffusion error",
+      "type": "diffusion",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n1",
+      "label": "Estimate warp error",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n2",
+      "label": "Choose positive λ",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n3",
+      "label": "Convert to fraction",
+      "type": "conv",
+      "stage": "s3-6"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(S, T)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(S, T)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(S, T)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(S, T)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(S, T)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Set reliability by noise and pose separation: input, intermediate tensors and output.",
+   "number": "7"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, w)\"| n0[\"Predict a clean video\"]\n  n0 -->|\"(B, T, C, h, w)\"| n1[\"Measure warped disagreement\"]\n  n1 -->|\"(B, T, h, w)\"| n2[\"Select or blend\"]\n  n2 -->|\"(B, T, C, h, w)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n0",
+      "label": "Predict a clean video",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n1",
+      "label": "Measure warped disagreement",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n2",
+      "label": "Select or blend",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-7"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, h, w)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     }
+    ]
+   },
+   "caption": "Figure 8. Modulate the clean estimate using valid geometry: input, intermediate tensors and output.",
+   "number": "8"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, w)\"| n0[\"Run the frozen U-Net\"]\n  n0 -->|\"(B, T, C, h, w)\"| n1[\"Substitute modulated estimate\"]\n  n1 -->|\"(B, T, C, h, w)\"| n2[\"Integrate to next σ\"]\n  n2 -->|\"(B, T, C, h, w)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n0",
+      "label": "Run the frozen U-Net",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n1",
+      "label": "Substitute modulated estimate",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n2",
+      "label": "Integrate to next σ",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     }
+    ]
+   },
+   "caption": "Figure 9. DGS: replace the clean estimate inside Euler: input, intermediate tensors and output.",
+   "number": "9"
+  },
+  {
+   "id": "fig-19",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 820 282\" role=\"img\" aria-label=\"The two sampling modes intervene at different tensors\" font-family=\"system-ui\">\n<text x=\"18\" y=\"32\" font-size=\"21\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">The two sampling modes intervene at different tensors</text>\n<text x=\"18\" y=\"72\" font-size=\"12\" font-weight=\"700\" fill=\"var(--cds-text-secondary)\">DIRECTLY GUIDED</text>\n<g data-claude-anchor=\"m7\"><rect x=\"18\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"29\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Build modulated clean estimate</text><text x=\"29\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Frozen U-Net branches</text></g>\n<text x=\"262\" y=\"115\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m8\"><rect x=\"283\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"294\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Substitute clean estimate</text><text x=\"294\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">No autograd on the latent</text></g>\n<text x=\"527\" y=\"115\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"548\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"559\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Euler step from x</text><text x=\"559\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Use (x − guided clean) / sigma</text></g>\n<text x=\"18\" y=\"172\" font-size=\"12\" font-weight=\"700\" fill=\"var(--cds-text-secondary)\">POSTERIOR</text>\n<g data-claude-anchor=\"m7\"><rect x=\"18\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"29\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Build agreement target</text><text x=\"29\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Warp supplies reliable evidence</text></g>\n<text x=\"262\" y=\"215\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m9\"><rect x=\"283\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"294\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Differentiate with respect to x</text><text x=\"294\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Take a normalized update to x′</text></g>\n<text x=\"527\" y=\"215\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"548\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-5)\"/><text x=\"559\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Predict again and step</text><text x=\"559\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Use original model at x′</text></g>\n</svg>",
+   "caption": "Figure 19. The direct route updates the clean prediction; the posterior route updates the state using a model gradient (cf. Eqs. 13–14).",
+   "number": "19",
+   "anchors": {
+    "m10": "s3-10",
+    "m8": "s3-8",
+    "m7": "s3-7",
+    "m9": "s3-9"
+   }
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, w)\"| n0[\"Expose the latent to autograd\"]\n  n0 -->|\"(B, T, C, h, w)\"| n1[\"Measure geometric agreement\"]\n  n1 -->|\"(B, loss)\"| n2[\"Step against the gradient\"]\n  n2 -->|\"(B, T, C, h, w)\"| n3[\"Re-evaluate and advance\"]\n  n3 -->|\"(B, T, C, h, w)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n0",
+      "label": "Expose the latent to autograd",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n1",
+      "label": "Measure geometric agreement",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n2",
+      "label": "Step against the gradient",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n3",
+      "label": "Re-evaluate and advance",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, loss)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     }
+    ]
+   },
+   "caption": "Figure 10. Post: optimize the noisy latent, not weights: input, intermediate tensors and output.",
+   "number": "10"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, w)\"| n0[\"Finish the reverse schedule\"]\n  n0 -->|\"(B, T, C, h, w)\"| n1[\"Decode output video\"]\n  n1 -->|\"(B, T, 3, H, W)\"| n2[\"Optionally synthesize neighboring sectors\"]\n  n2 -->|\"(B, T, 3, H, W)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n0",
+      "label": "Finish the reverse schedule",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n1",
+      "label": "Decode output video",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n2",
+      "label": "Optionally synthesize neighboring sectors",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-10"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, w)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, 3, H, W)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, 3, H, W)"
+     }
+    ]
+   },
+   "caption": "Figure 11. Decode and optionally extend angular range: input, intermediate tensors and output.",
+   "number": "11"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "Independent video batches",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Assumed, single clip example]",
+   "prov": {
+    "label": "assumed",
+    "cite": "single clip example"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1,
+   "value": 1
+  },
+  {
+   "id": "M",
+   "latex": "M",
+   "name": "Given-image count (single example)",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, Algorithm 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Algorithm 1"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1,
+   "value": 1
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "Clip slots including the reference",
+   "kind": "input",
+   "display": "25",
+   "prov_text": "[Assumed, DGS:L940–945,L1000–1004]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L940–945,L1000–1004"
+   },
+   "min": 5,
+   "max": 45,
+   "step": 1,
+   "value": 25
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "Other slots in reference-first pack",
+   "kind": "derived",
+   "display": "24",
+   "prov_text": "[Derived] T−1",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T-1"
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "Output height",
+   "kind": "input",
+   "display": "576",
+   "prov_text": "[Assumed, DGS:L945–957]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L945–957"
+   },
+   "min": 320,
+   "max": 768,
+   "step": 64,
+   "value": 576
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "Output width",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Assumed, DGS:L945–957]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L945–957"
+   },
+   "min": 512,
+   "max": 1024,
+   "step": 64,
+   "value": 1024
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "SVD latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, inherited SVD-XT U-Net configuration]",
+   "prov": {
+    "label": "assumed",
+    "cite": "inherited SVD-XT U-Net configuration"
+   },
+   "value": 4
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "Latent height",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] H/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/8"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "Latent width",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] W/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/8"
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "Reverse steps in experiment",
+   "kind": "const",
+   "display": "100",
+   "prov_text": "[Stated, §5; Assumed, DGS:L1000–1004]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5; Assumed, DGS:L1000–1004"
+   },
+   "value": 100
+  },
+  {
+   "id": "A",
+   "latex": "A",
+   "name": "SVD attention head count at example scale",
+   "kind": "input",
+   "display": "Not specified",
+   "prov_text": "Not specified for the solver",
+   "prov": {
+    "label": "unspecified"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released single-image SVD-XT example · 25 frames (24 novel)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "m1",
+    "label": "Choose source evidence for each target pose",
+    "type": "io",
+    "stage": "s3-1",
+    "phase": "infer"
+   },
+   {
+    "id": "m2",
+    "label": "Estimate and put depth in a common convention",
+    "type": "preprocess",
+    "stage": "s3-2",
+    "phase": "infer"
+   },
+   {
+    "id": "m3",
+    "label": "Forward-warp RGB and mark disocclusions",
+    "type": "render",
+    "stage": "s3-3",
+    "phase": "infer"
+   },
+   {
+    "id": "m4",
+    "label": "Keep SVD's original conditioning and noisy state",
+    "type": "vae",
+    "stage": "s3-4",
+    "phase": "infer"
+   },
+   {
+    "id": "m5",
+    "label": "Encode warped guidance and downsample visibility",
+    "type": "concat",
+    "stage": "s3-5",
+    "phase": "infer"
+   },
+   {
+    "id": "m6",
+    "label": "Set reliability by noise and pose separation",
+    "type": "mlp",
+    "stage": "s3-6",
+    "phase": "infer"
+   },
+   {
+    "id": "m7",
+    "label": "Modulate the clean estimate using valid geometry",
+    "type": "diffusion",
+    "stage": "s3-7",
+    "phase": "infer"
+   },
+   {
+    "id": "m8",
+    "label": "DGS: replace the clean estimate inside Euler",
+    "type": "sample",
+    "stage": "s3-8",
+    "phase": "infer"
+   },
+   {
+    "id": "m9",
+    "label": "Post: optimize the noisy latent, not weights",
+    "type": "loss",
+    "stage": "s3-9",
+    "phase": "infer"
+   },
+   {
+    "id": "m10",
+    "label": "Decode and optionally extend angular range",
+    "type": "sample",
+    "stage": "s3-10",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "m1",
+    "to": "m2",
+    "shape": [
+     "B",
+     "M",
+     "3",
+     "H",
+     "W"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m2",
+    "to": "m3",
+    "shape": [
+     "B",
+     "M",
+     "1",
+     "H",
+     "W"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m1",
+    "to": "m4",
+    "shape": [
+     "B",
+     "M",
+     "3",
+     "H",
+     "W"
+    ],
+    "kind": "cross",
+    "phase": "infer"
+   },
+   {
+    "from": "m3",
+    "to": "m5",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "H",
+     "W"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m4",
+    "to": "m5",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m1",
+    "to": "m6",
+    "shape": [
+     "B",
+     "T",
+     "4",
+     "4"
+    ],
+    "kind": "cross",
+    "phase": "infer"
+   },
+   {
+    "from": "m5",
+    "to": "m7",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m6",
+    "to": "m7",
+    "shape": [
+     "S",
+     "T"
+    ],
+    "kind": "gate",
+    "phase": "infer"
+   },
+   {
+    "from": "m7",
+    "to": "m8",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m7",
+    "to": "m9",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m8",
+    "to": "m10",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m9",
+    "to": "m10",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Choose source evidence for each target pose",
+   "purpose": "Build an explicit mapping from available images to target views before denoising [Stated, §4.3, Appendix E].",
+   "input": {
+    "md": "`(B, M, 3, H, W)` in the page's notation.",
+    "shape": [
+     "B",
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "For one photo, warp that photo to every requested camera. For a static multi-image case, choose appropriate nearby source views per target; for a moving scene use the input frame at the same timestamp rather than a visually close frame at a different time.",
+   "output": {
+    "md": "`(B, T, 4, 4)`.",
+    "shape": [
+     "B",
+     "T",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "A nearby camera can decrease spatial error, but it cannot fix a moving object imported from the wrong time.",
+   "example": "For a single photo plus 24 new viewpoints, the release sets 25 video slots: the first is the original, and targets occupy indices 1–24. The paper also distinguishes 25-frame monocular videos from 24 newly rendered views in its single-image experiment [Stated, §5] [Assumed, DGS:L940–965,L1000–1004].",
+   "pitfalls": [
+    "Do not equate target time with the diffusion step index.",
+    "When warping video, each target timestamp uses its corresponding scene state even if another input view is spatially closer."
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "source_for_target = torch.cdist(target_centers, source_centers).argmin(-1)\nassert source_for_target.shape[-1] == N",
+   "extra": [
+    {
+     "md": "**Scale belongs to the camera–depth pair.** With monocular relative depth, numerical depth and camera translation have an arbitrary common scale. Multiplying both by the same nonzero positive factor leaves the perspective projection unchanged. Scaling only one changes the expected direction and amount of parallax, which later affects both pose fidelity and the reliability of the warp."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, Appendix E"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m1"
+   ],
+   "links": {
+    "from": [],
+    "to": [
+     "s3-2",
+     "s3-4",
+     "s3-6"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Load RGB and source cameras",
+     "shape": [
+      "B",
+      "M",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "One photograph, sparse set or timed clip",
+     "type": "io"
+    },
+    {
+     "label": "Decide target camera slots",
+     "shape": [
+      "B",
+      "T",
+      "4",
+      "4"
+     ],
+     "op": "Preserve output order",
+     "type": "io"
+    },
+    {
+     "label": "Assign source IDs",
+     "shape": [
+      "B",
+      "T"
+     ],
+     "op": "Nearest view or matching video timestamp",
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Estimate and put depth in a common convention",
+   "purpose": "Provide a 3D distance for back-projecting each observed pixel [Stated, Eq. 9, §5].",
+   "input": {
+    "md": "`(B, M, 3, H, W)` in the page's notation.",
+    "shape": [
+     "B",
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "The paper uses off-the-shelf depth estimation. The pinned single-image demo reads a saved prediction, clamps its minimum, applies `10000 / prediction`, clips to near/far and resizes with nearest neighbors [Assumed, DGS:L940–957]. This is script-specific calibration, not a universal conversion from arbitrary depth models.",
+   "output": {
+    "md": "`(B, M, 1, H, W)`.",
+    "shape": [
+     "B",
+     "M",
+     "1",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Larger positive depth means a pixel moves less under the same camera translation; a wrong depth gives the right color at the wrong location.",
+   "example": "At equal focal length and lateral displacement, a surface at depth 2 moves twice as far in screen space as one at depth 4 [Derived from perspective projection].",
+   "pitfalls": [
+    "Predictors can return inverse-depth-like values; don't blindly invert metric depth.",
+    "Near-constant output can cause splatting weights to lose useful foreground discrimination."
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "assert depths.shape == (M,H,W)\nassert (depths[known] > 0).all()",
+   "extra": [
+    {
+     "md": "**Read the depth ablation carefully.** Table F-4 shows that one depth estimator can improve FID yet worsen pose metrics. A visually modest baseline can be easier for the generator to make plausible while reducing actual trajectory fidelity. Evaluate with geometric checks in addition to inspecting the video [Stated, Appendix F]."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 9, §5"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m2"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Predict monocular depth",
+     "shape": [
+      "B",
+      "M",
+      "1",
+      "H",
+      "W"
+     ],
+     "op": "DepthAnything in experiments",
+     "type": "preprocess"
+    },
+    {
+     "label": "Convert disparity / depth units",
+     "shape": [
+      "B",
+      "M",
+      "1",
+      "H",
+      "W"
+     ],
+     "op": "Match camera translation scale",
+     "type": "preprocess"
+    },
+    {
+     "label": "Resample to render grid",
+     "shape": [
+      "B",
+      "M",
+      "1",
+      "H",
+      "W"
+     ],
+     "op": "Keep intrinsic calibration consistent",
+     "type": "preprocess"
+    }
+   ],
+   "track": {
+    "length": "M*H*W",
+    "width": "1",
+    "length_label": "depth pixels"
+   }
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Forward-warp RGB and mark disocclusions",
+   "purpose": "Transport observed evidence into the predicted camera even when the result is incomplete [Stated, Eqs. 9–10, Appendix E].",
+   "input": {
+    "md": "`(B, M, 1, H, W)` in the page's notation.",
+    "shape": [
+     "B",
+     "M",
+     "1",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Use a source pixel and its depth to construct a 3D point; apply target-W2C times source-C2W, project with target K, then forward splat color and confidence. The release does bilinear splatting with an exponential depth penalty, weighted accumulation, and a positive-weight validity test [Assumed, DGS:L701–863]. This is not inverse grid sampling with a target depth map.",
+   "output": {
+    "md": "`(B, N, 3, H, W)`.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "When the camera moves around a chair, the pixels you saw are relocated; previously hidden pixels behind it have no corresponding source sample.",
+   "example": "A source point at `(0,0,2)` with f=100 px viewed from a camera translated +1 along x goes to centered x=−50 px; at depth 4 the shift would be −25 px. Multiple source points at one target pixel should not be averaged without considering visibility [Derived].",
+   "pitfalls": [
+    "Keep invalid pixels separate from truly black source pixels.",
+    "Reject points behind the target camera in a clean geometric implementation; relying on a clamp after division can create spurious evidence near image borders."
+   ],
+   "equations": [
+    {
+     "latex": "X_s=D_s(u)K_s^{-1}\\tilde u,\\quad X_t=W_tW_s^{-1}[X_s;1],\n\\qquad u_t=\\operatorname{dehom}(K_t X_{t,xyz})",
+     "where": "This standard homogeneous form makes the warp in Eqs. 9–10 executable. The paper uses a pose-change shorthand in its error analysis; do not multiply a raw five-component pose difference by pixel coordinates as if it were a 4×4 transform."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "pixels, positive = reproject(uv, depth, K_s, K_t, W_s, W_t)\nassert pixels.shape == uv.shape and positive.shape == uv.shape[:-1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eqs. 9–10, Appendix E"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m3"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Back-project source pixels",
+     "shape": [
+      "B",
+      "M",
+      "H*W",
+      "3"
+     ],
+     "op": "Use depth and K inverse",
+     "type": "render"
+    },
+    {
+     "label": "Transform to target view",
+     "shape": [
+      "B",
+      "N",
+      "H*W",
+      "3"
+     ],
+     "op": "Relative poses plus perspective divide",
+     "type": "render"
+    },
+    {
+     "label": "Splat and normalize",
+     "shape": [
+      "B",
+      "N",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "Depth-aware image evidence",
+     "type": "render"
+    },
+    {
+     "label": "Record support",
+     "shape": [
+      "B",
+      "N",
+      "1",
+      "H",
+      "W"
+     ],
+     "op": "Hole vs known pixel",
+     "type": "render"
+    }
+   ],
+   "track": {
+    "length": "N*H*W",
+    "width": "3",
+    "length_label": "warped pixels"
+   }
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Keep SVD's original conditioning and noisy state",
+   "purpose": "Reuse the trained image-to-video prior rather than training a pose-aware U-Net [Stated, §4].",
+   "input": {
+    "md": "`(B, M, 3, H, W)` in the page's notation.",
+    "shape": [
+     "B",
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "SVD uses an image embedding and repeated image latent as its inherited conditioning, plus timing/augmentation IDs in the release. The denoiser concatenates the scaled noisy state and the source conditioning state. The external warped latent is separate; it modulates the scheduler rather than becoming a new learned input channel [Assumed, DGS:L429–558].",
+   "output": {
+    "md": "`(B, T, C, h, w)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "The U-Net still behaves like SVD. The new method changes the trajectory through latent space, not the trained architecture generating its prediction.",
+   "example": "At 25×576×1024, a four-channel SVD latent state is `(1,25,4,72,128)`; concatenating repeated source channels gives `(1,25,8,72,128)`, and the frozen model returns four prediction channels. The 24 warped targets do not become 24 extra channels [Derived].",
+   "pitfalls": [
+    "Treat the inherited SVD prediction type carefully; use a wrapper returning clean estimates to the solver.",
+    "Pose guidance is not the inherited image CFG weight. One combines scene conditions for a network prediction; the other selects geometry to use afterward."
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "packed = torch.cat((scaled_noisy, image_latents), dim=2)\nassert packed.shape == (B,T,8,h,w)",
+   "extra": [
+    {
+     "md": "**Parameter boundary.** The SVD weights, image encoder and VAE are required to generate photorealistic output, but NVS-Solver adds no learned tensors on top of them. An input-latent gradient in posterior mode thus signals neither a training run nor changes to the checkpoint."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m4"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Encode source image embedding",
+     "shape": [
+      "B",
+      "'context'"
+     ],
+     "op": "Inherit SVD image conditioning",
+     "type": "vae"
+    },
+    {
+     "label": "Encode source latent",
+     "shape": [
+      "B",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Repeat along video axis",
+     "type": "vae"
+    },
+    {
+     "label": "Initialize noisy video",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Separate from geometry warped targets",
+     "type": "vae"
+    },
+    {
+     "label": "Feed concatenated states",
+     "shape": [
+      "B",
+      "T",
+      "2*C",
+      "h",
+      "w"
+     ],
+     "op": "Frozen SVD layout",
+     "type": "vae"
+    }
+   ],
+   "track": {
+    "length": "T*h*w",
+    "width": "C",
+    "length_label": "latent cells"
+   }
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Encode warped guidance and downsample visibility",
+   "purpose": "Convert warped imagery into a comparison target where the SVD prediction lives [Stated, Eq. 11, §5].",
+   "input": {
+    "md": "`(B, N, 3, H, W)` in the page's notation.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "The single-image release uses a 5×5 dilation on hole masks, blanks unreliable RGB, then averages each 8×8 block and marks it a hole when fraction ≥0.2. Encode the warped targets through the VAE; include the source slot in the latent mask bookkeeping [Assumed, DGS:L971–998; Euler:L925–959].",
+   "output": {
+    "md": "`(B, T, C, h, w)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Exclude a little more than the raw geometric holes so a sample right on an occlusion edge does not hard-wire a spurious color.",
+   "example": "Thirteen of 64 invalid pixels give 0.2031, above threshold and mapped to a latent hole. Twelve give 0.1875 and remain valid by this heuristic. An empty mask should leave the native prediction unchanged [Derived].",
+   "pitfalls": [
+    "The demo carries holes as 1 then inverts the mask inside the scheduler; write down which convention enters each function.",
+    "A low-resolution mask cell does not exactly correspond to a disjoint VAE receptive field; the preprocessing is approximate."
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "holes_latent = torch.nn.functional.avg_pool2d(holes.float(),8) >= .2\nassert holes_latent.shape[-2:] == (h,w)",
+   "extra": [
+    {
+     "md": "**The support mask is not the adaptive weight.** The first says whether the geometric observation exists at all. The second controls how aggressively to select even the supported candidates. Masking after selecting the most similar cells can waste the replacement budget on invalid black regions; the illustrative sketch ranks valid positions only."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 11, §5"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m5"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Dilate unreliable edges",
+     "shape": [
+      "B",
+      "N",
+      "1",
+      "H",
+      "W"
+     ],
+     "op": "Conservative hole margin",
+     "type": "concat"
+    },
+    {
+     "label": "Average to latent grid",
+     "shape": [
+      "B",
+      "N",
+      "1",
+      "h",
+      "w"
+     ],
+     "op": "Threshold fractional coverage",
+     "type": "concat"
+    },
+    {
+     "label": "Encode warped RGB",
+     "shape": [
+      "B",
+      "N",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Match clean latent conventions",
+     "type": "concat"
+    },
+    {
+     "label": "Align source and target slots",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Reference-first release layout",
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Set reliability by noise and pose separation",
+   "purpose": "Allocate trust to the less uncertain source as the denoising state and camera move [Stated, Eqs. 15–18].",
+   "input": {
+    "md": "`(S, T)` in the page's notation.",
+    "shape": [
+     "S",
+     "T"
+    ]
+   },
+   "operations": "The paper minimizes a weighted combination of error proxies v₂σ and v₃‖Δp‖ plus v₁|log λ|. Use σ, not the integer diffusion-step index. The pinned script normalizes sigma, substitutes a normalized frame-offset proxy, searches constants, and computes a stored table of fractions [Assumed, DGS:L1012–1105].",
+   "output": {
+    "md": "`(S, T)`.",
+    "shape": [
+     "S",
+     "T"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Early high noise favors the geometry when it is available; large extrapolation makes the geometric guess less trustworthy. A regularizer prevents choosing an extreme solely from uncertain proxies.",
+   "example": "For d=0.2, σ=0.8 and v₂=v₃=1 with v₁=0.01 (toy), the warp is favored, but for d=0.8 and σ=0.1 the preference reverses. When the proxies match, λ=1 minimizes the log penalty [Derived].",
+   "pitfalls": [
+    "Eq. 18's printed root is not a universal real positive answer across every sign of Q. Solve piecewise across λ=1 or compare the objective numerically rather than forcing a complex root.",
+    "Imported table indices must use the same frame and sigma discretization as the sampler."
+   ],
+   "equations": [
+    {
+     "latex": "r=\\frac{\\lambda}{1+\\lambda},\\quad\nF(r)=E_D(1-r)+E_P r+v_1\\left|\\log\\frac{r}{1-r}\\right|",
+     "where": "On either smooth side the derivative is (Q\\pm v_1/[r(1-r)]), where (Q=E_P-E_D). If (|Q|\\le 4v_1), the optimum is at the kink (r=1/2). Otherwise select the root on the side favoring the smaller error; the stable small root is (2v_1/(|Q|+\\sqrt{|Q|(|Q|-4v_1)})), reflected as (1-r) when favoring the warp [Derived, Eq. 17]. This is a direct derivation of the published objective, not the demo’s modified hyperparameter search."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "fraction = warp_fraction(sigmas[:,None], distances[None,:], v1, v2, v3)\nassert fraction.shape == (S,T)",
+   "prov": {
+    "label": "stated",
+    "cite": "Eqs. 15–18"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m6"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Estimate diffusion error",
+     "shape": [
+      "S",
+      "T"
+     ],
+     "op": "Larger at larger σ",
+     "type": "mlp"
+    },
+    {
+     "label": "Estimate warp error",
+     "shape": [
+      "S",
+      "T"
+     ],
+     "op": "Larger at larger pose gap",
+     "type": "mlp"
+    },
+    {
+     "label": "Choose positive λ",
+     "shape": [
+      "S",
+      "T"
+     ],
+     "op": "Solve paper objective or read release table",
+     "type": "mlp"
+    },
+    {
+     "label": "Convert to fraction",
+     "shape": [
+      "S",
+      "T"
+     ],
+     "op": "λ divided by one plus λ",
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Modulate the clean estimate using valid geometry",
+   "purpose": "Fuse the current generative hypothesis with geometrically transported evidence [Stated, Eqs. 11–12, §5].",
+   "input": {
+    "md": "`(B, T, C, h, w)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "The mathematical formulation minimizes two squared distances, giving a convex blend of clean SVD estimate and warped estimate. In experiments, the authors rank latent differences and take the least-disagreeing fraction from the warp to avoid the blur of arithmetic interpolation. For the pinned single-image DGS function this thresholding is done on flattened absolute differences gated by visibility [Assumed, Euler:L925–959].",
+   "output": {
+    "md": "`(B, T, C, h, w)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "A chair edge predicted near the warped edge can be reinforced. Far-away conflicting evidence is less likely to be chosen just because it is visible.",
+   "example": "If clean=0.2, warped=1.0 and λ=3, r=0.75 and the blend becomes 0.8 at a supported point. A hard version instead keeps either 0.2 or 1.0 at any chosen feature, selecting the best-matching fraction of the valid set [Derived].",
+   "pitfalls": [
+    "Compute disagreement in comparable latent scale and channel order.",
+    "Handle ties, empty masks and zero selected elements explicitly; thresholding by a value can keep more locations than a strict rank-count implementation."
+   ],
+   "equations": [
+    {
+     "latex": "\\widetilde{\\mu}_t=(1-r)\\mu_t+r\\widehat X_{0,p},\\qquad r=\\lambda/(1+\\lambda)",
+     "where": "The clean-estimate interpolation is not performed on the raw velocity prediction. Decode colors are not a suitable supervision tensor for this call unless the whole objective and gradient path are redefined in pixel space."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "selected = select_cells(clean, warped, visible, fraction_at_step)\nassert not (selected & ~visible).any()",
+   "prov": {
+    "label": "stated",
+    "cite": "Eqs. 11–12, §5"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m7"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Predict a clean video",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Convert native SVD output",
+     "type": "diffusion"
+    },
+    {
+     "label": "Measure warped disagreement",
+     "shape": [
+      "B",
+      "T",
+      "h",
+      "w"
+     ],
+     "op": "Rank valid sites for hard replacement",
+     "type": "diffusion"
+    },
+    {
+     "label": "Select or blend",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "DGS target / posterior reference",
+     "type": "diffusion"
+    }
+   ],
+   "track": {
+    "length": "T*h*w",
+    "width": "C",
+    "length_label": "guided cells"
+   }
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "DGS: replace the clean estimate inside Euler",
+   "purpose": "Use the cheapest form of geometry guidance at every reverse step [Stated, Eq. 13].",
+   "input": {
+    "md": "`(B, T, C, h, w)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Given current latent x and noise scale σ, form the usual derivative `(x−clean)/σ` but insert the modulated estimate. Multiply by the next-minus-current sigma interval and add to the state. The release uses `step_single_dgs`, not the unmodified stock `step` [Assumed, DGS:L515–559; Euler:L818–970].",
+   "output": {
+    "md": "`(B, T, C, h, w)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Move the current draft toward the geometrically preferred prediction without asking the U-Net how to change the draft beforehand.",
+   "example": "x=0.8, σ=2 and following σ=1; native clean=0.2 gives next x=0.5. Modulated clean=0.6 instead gives next x=0.7. Descending sigma controls the sign: switching the subtraction order pushes away from the target [Derived].",
+   "pitfalls": [
+    "Do not divide by terminal zero sigma; the derivative uses current positive sigma.",
+    "If a target frame has no valid geometric evidence, route native SVD output there instead of a black warp."
+   ],
+   "figures": [
+    "fig-9",
+    "fig-19"
+   ],
+   "code": "x_next = euler(x, modulated_clean, sigma, next_sigma)\nassert x_next.shape == x.shape",
+   "extra": [
+    {
+     "md": "**When to expect failure.** Incorrect depth or a hard replacement cliff at a support boundary can override plausible model predictions and create small inconsistencies across neighboring frames. This is why the paper distinguishes the fast direct method from posterior guidance, and why a nearly identical FID does not imply nearly identical pose tracking."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 13"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m8"
+   ],
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Run the frozen U-Net",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Native denoiser with image CFG",
+     "type": "sample"
+    },
+    {
+     "label": "Substitute modulated estimate",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Preserve unsupported predictions",
+     "type": "sample"
+    },
+    {
+     "label": "Integrate to next σ",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "No input-gradient round trip",
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Post: optimize the noisy latent, not weights",
+   "purpose": "Use the denoiser's Jacobian to guide a latent update before advancing time [Stated, Eq. 14, Algorithm 1].",
+   "input": {
+    "md": "`(B, T, C, h, w)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Differentiate a clean-estimate agreement loss with respect to the current noisy latent. Apply the normalized correction with the paper's nominal σ-dependent gain, then recompute the model output at the changed latent and use a standard step. The released single-image implementation uses four overlapping latent crops, stitches gradients, and performs a fresh full forward afterward [Assumed, Post:L547–629].",
+   "output": {
+    "md": "`(B, T, C, h, w)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Instead of just replacing the current answer, change the draft so the next model prediction itself agrees better with the scene evidence.",
+   "example": "In a toy denoiser μ=0.5x, x=1 and target=0.7, the loss derivative of `(0.5x−0.7)²` is −0.2. Subtracting that gradient increases x, which moves subsequent prediction toward 0.7. The model constant 0.5 is not optimized [Derived].",
+   "pitfalls": [
+    "Freezing denoiser parameters is not `no_grad` for the posterior forward; the latent still needs a gradient.",
+    "Stop unintended paths through target construction, avoid division by a zero gradient norm, and do not confuse inference-time latent improvement with training a 3D scene."
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "x_next = guided_step(predict_clean, x, warp_z, valid, fraction,\n                     sigma, next_sigma, posterior=True)\nassert torch.isfinite(x_next).all()",
+   "extra": [
+    {
+     "md": "**Memory consequence.** With Post, activations needed to differentiate the predictor live longer than in a normal no-grad call. Running four cropped tiles saves peak activations at the cost of repeated forwards and less context per tile. Seams and cropping boundaries are release details; an uncropped global gradient implements the mathematical idea, not necessarily the exact demo trajectory."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 14, Algorithm 1"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m9"
+   ],
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Expose the latent to autograd",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Model parameters remain frozen",
+     "type": "loss"
+    },
+    {
+     "label": "Measure geometric agreement",
+     "shape": [
+      "B",
+      "'loss'"
+     ],
+     "op": "Mask selected positions",
+     "type": "loss"
+    },
+    {
+     "label": "Step against the gradient",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Normalize correction",
+     "type": "loss"
+    },
+    {
+     "label": "Re-evaluate and advance",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Use a standard reverse update",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Decode and optionally extend angular range",
+   "purpose": "Return a sequence of requested view images; optionally compose shorter arcs into a full orbit [Stated, Algorithm 1, Appendix H].",
+   "input": {
+    "md": "`(B, T, C, h, w)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "After reverse steps decode RGB using the SVD image/video codec. The single-image demo uses a decode chunk size of eight. For 360°, the paper grows 30°→60°→120° sectors, reuses generated views as prompts, and fills the remaining sector from both sides [Stated, Appendix H] [Assumed, DGS:L1000–1004].",
+   "output": {
+    "md": "`(B, T, 3, H, W)`.",
+    "shape": [
+     "B",
+     "T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Generate overlapping pieces of the view circle rather than asking one input to predict a distant back view with no intermediate evidence.",
+   "example": "The appendix uses 24 generated views to develop an initial 30° sector and chooses 12 as further prompts for a wider sector. Those generated prompts are not real new observations; drift can compound when they are reused [Stated, Appendix H].",
+   "pitfalls": [
+    "A completed RGB orbit is not an output mesh; the paper's mesh is a separate reconstruction experiment (Appendix J).",
+    "Validate image order and pose metadata before making comparisons with external reconstructions."
+   ],
+   "figures": [
+    "fig-11"
+   ],
+   "code": "decoded = decode(latents)\nassert decoded.shape == (B,T,3,H,W)",
+   "extra": [
+    {
+     "md": "**Choosing between DGS and Post.** The authors report both approaches for static and dynamic scenes. Post yields substantially better single-view ATE in Table 1, while the dynamic table shows that not every metric is monotonic with the expensive method. This is evidence for a computational tradeoff, not a rule that Post always improves all metrics."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Algorithm 1, Appendix H"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m10"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-9"
+    ],
+    "to": []
+   },
+   "steps": [
+    {
+     "label": "Finish the reverse schedule",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "w"
+     ],
+     "op": "Take DGS or Post, not both consecutively",
+     "type": "sample"
+    },
+    {
+     "label": "Decode output video",
+     "shape": [
+      "B",
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "Release chunks decoder frames",
+     "type": "sample"
+    },
+    {
+     "label": "Optionally synthesize neighboring sectors",
+     "shape": [
+      "B",
+      "'views'",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "Use intermediate views as further evidence",
+     "type": "sample"
+    }
+   ],
+   "track": {
+    "length": "T*H*W",
+    "width": "3",
+    "length_label": "RGB pixels"
+   }
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "New NVS-Solver model weights",
+   "value": "0",
+   "group": "Training",
+   "prov_text": "[Stated, §§4–5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§§4–5"
+   }
+  },
+  {
+   "name": "Checkpoint",
+   "value": "stable-video-diffusion-img2vid-xt",
+   "group": "Single-image release",
+   "prov_text": "[Assumed, DGS:L1000–1004]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L1000–1004"
+   }
+  },
+  {
+   "name": "Pixels, focal length",
+   "value": "1024×576; 260 px both axes",
+   "group": "Single-image release",
+   "prov_text": "[Assumed, DGS:L940–957]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L940–957"
+   }
+  },
+  {
+   "name": "v1/v2/v3",
+   "value": "single 1e−6/0.9/0.05; sparse 1e−6/0.7/0.01; dynamic 1e−6/1.75/0.03",
+   "group": "Paper numerical example settings",
+   "prov_text": "[Stated, §5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5"
+   }
+  },
+  {
+   "name": "Posterior step gain",
+   "value": "0.02 × sqrt(σ), normalized gradient",
+   "group": "Paper solver",
+   "prov_text": "[Stated, Eq. 14]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 14"
+   }
+  },
+  {
+   "name": "Single-image mask processing",
+   "value": "dilate 5×5; 8×8 averaging, threshold 0.2",
+   "group": "Release",
+   "prov_text": "[Assumed, DGS:L971–995]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DGS:L971–995"
+   }
+  }
+ ],
+ "interactions": {
+  "roles": [
+   {
+    "component": "Depth estimator",
+    "text": "proposes a coarse 3D depth for reprojection from observed frames."
+   },
+   {
+    "component": "Calibrated warp",
+    "text": "gives camera-compatible but incomplete target-side observations."
+   },
+   {
+    "component": "Frozen SVD",
+    "text": "provides a learned prior over temporally coherent video; training-free refers to the solver, not the provenance of the weights."
+   },
+   {
+    "component": "Adaptive mixer",
+    "text": "trades confidence in warp vs denoiser across targets and sigma."
+   },
+   {
+    "component": "Euler integrator",
+    "text": "advances the latent state based on native or guided clean estimates; only Post uses gradients."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow",
+    "title": "Training flow",
+    "steps": [
+     {
+      "md": "No new training is performed for NVS-Solver. Fetch or supply an existing SVD checkpoint and a depth estimator. Neither is fit on the test scene [Stated, §§4–5]."
+     },
+     {
+      "md": "Define calibration, source assignment and the sigma-dependent guidance settings. A hyperparameter search over a schedule in the demo is not gradient training of the model [Assumed, DGS:L1012–1105]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow",
+    "title": "Inference flow",
+    "steps": [
+     {
+      "md": "Build source and target poses with a common scale. Forward-warp each source assignment and prepare validity masks at the latent grid."
+     },
+     {
+      "md": "Initialize a noise video; encode image conditioning and the warped guidance. Step through the chosen schedule with DGS or Post. Reference, clip time and diffusion time are separate."
+     },
+     {
+      "md": "Decode after the final step. For 360° coverage use successive partial arcs and match both pose IDs and visual evidence around any seam [Stated, Appendix H]."
+     }
+    ]
+   }
+  ],
+  "extra": [
+   {
+    "heading": "4.5 Results and tests that can disagree",
+    "md": "FID rewards distribution-level plausibility, while ATE compares recovered trajectories after pose estimation. DGS has better multiview FID than Post in the table, even though Post has much lower ATE. A pose estimator can fail on individual sequences; starred comparisons in the paper are incomplete. Training-free solvers and per-scene optimized 3D methods do not use equivalent time budgets [Stated, §§5.1–5.3].\n\nThe paper reports about six minutes for 25 views in DGS and about one hour in Post under its experiment setup; those timings are not benchmarks of this CPU sketch. Pose error improves substantially as schedules grow from 25 to 100 steps, whereas FID changes less in relative terms. Shortening the timeline may be a poor latency optimization if trajectory accuracy is what you need. Separately, Table 4 compares gradient update sizes and normalization: an overly large update or removing gradient normalization changes pose and image metrics, not just runtime [Stated, §5.3]."
+   },
+   {
+    "heading": "4.6 Work a frame and two noise levels by hand",
+    "md": "Take a photograph showing the front of a toy truck near a wall. Let one visible corner project at centered pixel `(0,0)` and have estimated depth 2 in the same units as the requested camera translation. Ask for a camera shifted by +1 along x with no rotation and f=100 px. The foreground pixel moves to `(−50,0)` by the calculation in stage 3.3, while a wall patch at depth 4 moves only 25 pixels left. A strip behind the truck is newly visible; no source sample projects there, so its support mask is false. These shifts are illustrative calculations, not sampled NVS-Solver results.\n\nSuppose a certain valid latent cell has native clean 0.4 and warped clean 0.5, and a different valid cell has disagreement 0.8. At high noise your reliability fraction might select the first but not the second. Once the first cell is selected, a hard DGS step uses the actual value 0.5 there rather than the convex 0.4–0.5 blend. An adjacent unsupported cell with similarly low disagreement is still prohibited: agreement with a zeroed invalid input is accidental. When comparing rank policies, take account of whether the release ranks absolute difference per channel or a candidate implementation ranks vector distance per spatial site [Stated, §5] [Assumed, Euler:L925–959].\n\nAt late noise, the uncertainty on the native estimate may become small. If the target pose is far away, the pose-proxy error stays relatively high, so the selected fraction can shrink. Nothing magical happens just because the frame is the last video index: for a looping camera trajectory, video-order distance might disagree with actual pose distance. The paper describes geometric pose difference; the single-image release uses a frame-offset proxy suitable for its specified arc. Two frames far apart in index but geometrically close provide a useful test for that distinction [Stated, Eqs. 15–18] [Assumed, DGS:L1012–1105].\n\nFinally, compare two states at the same timestep. DGS inserts a better clean estimate into the derivative still measured at `x`. Post first changes `x` to `x′`, and the next derivative is measured using a clean prediction from `x′`. The gradient is coupled through the video U-Net: even unselected pixels can change channel or spatial features when the model reacts to the modified noisy video. Thus posterior guidance is not equivalent to masking only the final RGB output [Derived, Eqs. 13–14]."
+   },
+   {
+    "heading": "4.8 Warp workbook: verify geometry before trusting the solver",
+    "md": "**Choose the source by scene type.** From a single photo every synthesized camera receives evidence from the same timestamp and same source image, so only pose changes. With several photos of a static scene, a target may be nearer to one real camera than another; using a nearby source reduces disoccluded area and typical errors in reprojection. With monocular footage of motion, the source should instead be the frame at the target timestamp so that a moving subject is initially at the right time-specific location. That may force a pose gap even when another input frame is geometrically nearer. An apparent temporal flicker bug can start before diffusion when the wrong source time is chosen. Audit this mapping independently of the clip's latent-frame index and diffusion-step index [Stated, §4.3, Appendix E].\n\n**Work a calibrated reprojection.** Let source pixel `(620,280)` be measured under K with `(cx,cy)=(512,288)` and focal 260 in both axes. With depth 2, the point in source coordinates is approximately `(0.831,-0.062,2)`. Move the target camera +0.5 along source x with no rotation and the same intrinsics. In target coordinates the point becomes `(0.331,-0.062,2)` and projects to about `(555,280)`. The −65-pixel shift is `−260×0.5/2`. A wall pixel at depth 4 would shift only −32.5 pixels. If a custom implementation moves both points right by the same amount, inspect transform direction and perspective division; a learned adaptor cannot fix a warp that provides the wrong camera evidence on every step. The numeric focal matches the pinned example setting, not a universal intrinsics estimate for arbitrary images [Derived, pinhole projection] [Assumed, DGS:L940–957].\n\n**Separate geometry scaling from depth conversion.** A relative-depth estimator's output may be monotonically related to inverse depth rather than metric Z, so the demo clamps and inverts the supplied depth array with a fixed numerator. With an estimator that already returns metric Z, applying that conversion reverses foreground/background separation. Relative scale affects the absolute amount of parallax inferred from a specified translation. A synthetic example is helpful: a translation of 0.5 at depth 2 gives the same shift as translation 1.0 at depth 4. If a source array gets rescaled without matching the motion scale, render displacement changes while camera axes still look correct. For an end-to-end comparison record actual depth values before and after conversion, rather than assuming all “Depth Anything” configurations have the same output units [Assumed, DGS:L949–957] [Stated, §5, Appendix F].\n\n**Forward splatting is many-to-one and can be none-to-one.** Several foreground and background pixels may land at the same target pixel after projection. Conversely a newly revealed area may receive no point at all. The code computes a target position for each source pixel, distributes weighted contributions to nearby target cells, applies a depth-dependent penalty, and divides accumulated color by accumulated weight in supported areas. That is why output is accompanied by a mask; one cannot infer the mask from intensity alone. A z-buffered nearest sample gives a simple shape check (and is used as a didactic reference in `model.py`), but the pinned script's bilinear splatting can yield different gradients across edges and different support. Those differences can matter when ranking how closely the denoiser agrees with a target already encoded through the VAE [Assumed, DGS:L701–863].\n\n| Synthetic test | Expected geometric signal | Failure to investigate |\n|---|---|---|\n| Identity poses and equal intrinsics | A supported pixel maps to itself | Swapped image axes or incorrect pixel-center convention |\n| Near/far plane under lateral motion | Shift magnitude is inversely proportional to depth | Treating inverse depth as metric Z or applying translation twice |\n| Foreground occluder | A newly visible strip can have no source evidence | Copying invalid colors or using an inverse lookup without target depth |\n| Same source and target center, pure rotation | Direction changes, no translational parallax | Applying depth or baseline where only a rotation is required |\n| Two source pixels hit the same cell | Depth affects which observation contributes most | Unweighted averaging of a close object and distant wall |\n\n**Pose gaps aren't all equivalent.** Translating a camera and rotating it by equal numeric vector norms may change the image in different ways. Aperture, scene depth distribution and occlusions determine the actual loss of view overlap. Paper §4.2 uses a pose-distance proxy useful for calibration over examples, not an exact projection-error theorem for arbitrary scenes. In the release there are different scripts for single and two-image cases; the single-image table search uses normalized angular progress by frame index, whereas the sparse-view script computes distances using the interpolated poses and branches over source assignments. Do not take a table generated for one orbit and reuse it in a reversing or closed-loop path without checking what the inputs to its proxy mean [Stated, §4.2] [Assumed, DGS:L1012–1105; svd_interpolate_two_img_dgs.py:L1023–1081,L1175–1250]."
+   },
+   {
+    "heading": "4.9 Trace masks and ranked replacements at one location",
+    "md": "**What happens at the edge of the repaired region?** Assume a warp has 10 unsupported pixels inside an 8×8 cell. The average hole fraction is 0.15625, so it falls below 0.2 in the example mask rule. A preceding 5×5 dilation can expand nearby holes into that cell, pushing it above threshold. The order matters: applying dilation after downsampling instead expands holes by several *latent cells* rather than several RGB pixels. The code first constructs an invalidity mask, dilates it at image resolution, zeroes invalid RGB, then downsamples to the latent grid. The scheduler uses the opposite convention after inversion. If you can only save one diagnostic, save the raw support overlay at full resolution and downsampled mask together; it reveals off-by-one alignment and prevents a real black texture from being mistaken for invalid geometry [Assumed, DGS:L967–998; Euler:L918–935].\n\n**Apply selection independently of warp availability.** Suppose four neighboring latent positions have absolute difference `0.08, 0.15, 0.02, 0.36`, but the position with 0.02 is unsupported. At a target fraction of one third and three valid candidates, a strict rank implementation selects only 0.08. Ranking before applying validity instead chooses the nonexistent evidence and updates nothing after masking. An exact sort over *valid* positions also differs from thresholding all absolute differences: thresholding can select several ties at the cutoff. In the release the scheduler multiplies arrays by a mask, flattens differences, adjusts the cutoff by an invalid count, clamps the scheduled ratio and then intersects with visibility after thresholding. The given numbers demonstrate the concept, not an exact cardinality guarantee for the released ranking implementation [Stated, §5] [Assumed, Euler:L929–958].\n\n**Be precise about the unit of a decision.** In these scripts a flattened threshold can replace different latent channels at the same spatial location independently. The readable `select_cells` reference uses summed squared channel distance at each position and replaces the entire channel vector when selected. The two semantics are not equal: a cell might have one very reliable channel and three strongly disagreeing ones, or four moderately agreeing channels. If reproducing results, log the fraction of scalars replaced, the fraction of pixels where any channel was replaced, and fraction of pixels where all channels were replaced. Keep the valid mask dimensions explicit when reporting these quantities. A ratio of 0.4 over valid cells in an explanatory example is not a guarantee of 0.4 over all generated positions [Assumed, Euler:L929–958].\n\n**Inspect anchors and targets separately.** In the pinned single-image DGS implementation, target-ranking indices are 1 through 24, and the original first slot's clean prediction is directly replaced from the encoded condition. Seeing high consistency at index zero is therefore not sufficient evidence of pose accuracy on the generated indices. A sparse two-image run can pin endpoint evidence as well. When saving output, tag repeated and source slots so an evaluator doesn't accidentally measure observed frames as held-out novel frames. For video inputs, a source can align perfectly in time while being quite far in pose; again the first few apparently stable frames do not validate the camera sequence [Assumed, Euler:L923–966] [Stated, Algorithm 1, §4.3]."
+   },
+   {
+    "heading": "4.10 Solve the reliability objective instead of guessing a schedule",
+    "md": "The blend puts weight r on geometry, so its error bound from the triangle inequality is `(1−r)·E_D+r·E_P`. If two estimates err in opposite directions their actual combined error can be smaller than the bound; if their errors share direction, there is no cancellation. The paper therefore models relative reliability with monotonic empirical proxies rather than claiming measured ground truth error online. Without a regularizer, minimizing a linear function of r simply chooses either zero or one. The log-odds penalty pulls the solution away from those extremes and expresses reluctance to discard one noisy source entirely. The scalar optimization is small enough to check independently of any images [Stated, Eqs. 15–17].\n\n**Numerical examples on both sides of the kink.** Set v₁=.01 and consider three proxy differences Q: +.30, −.30 and +.02. For +.30, `r(1−r)=.01/.30`, so the relevant little root is about .0345 and λ≈.0358. For −.30 the complementary fraction is about .9655 and λ≈28.0. For +.02, the objective is minimized at r=.5 because `|Q|≤4v₁`. This explains how flipping the same magnitude of error difference switches trust, while small differences leave the mix balanced. As v₁ becomes very small, the transition near Q=0 is increasingly sharp. In experiments a floor on the replacement fraction can have a pronounced effect near the extremes, so a theoretical r plot alone may not predict the actual demo visibility mix [Derived, Eq. 17] [Assumed, Euler:L929–958].\n\n**A useful distinction: penalty weight vs. spatial error.** Lambda does not know which latent cell corresponds to an occlusion; it gives a prior on how much to trust a warped view at a pose and timestep. In the ideal blend that same scalar affects every eligible element of that frame. In the experimental heuristic the estimated fraction is turned into a ranking quota, so *local disagreement* determines the sites. Changes to lambda can make the rendered result switch some latent entries discretely, especially when the frame contains tied differences. Debug by plotting the proposed fraction, effective fraction after clipping, and final count of valid replacements; if you only log one of the three variables you can infer the wrong cause of a flat schedule [Stated, Eqs. 11–18, §5] [Assumed, Euler:L929–958].\n\n**Read the derivation with its assumptions.** Appendix A studies idealized score modulation and a local-manifold argument, while §5 uses ranked hard replacement and the release has additional thresholds. A tighter bound for a blend under the error proxies does not prove that replacing an arbitrary fraction of individual features always reduces perceptual error. It also does not prove exact consistency across all views. The manuscript's manifold discussion uses a denoiser transition viewed as a local projection. In actual code the derivative of a squared residual with a detached target is a transpose-Jacobian product; where that vector points depends on the predictor and local projection assumption. Treat the appendix as motivation for low-amplitude updates, not as a formal guarantee about arbitrary neural modules, tile overlaps, or zero-depth failures [Stated, Appendix A] [Derived, chain rule]."
+   },
+   {
+    "heading": "4.11 Work the same solver state through velocity and posterior guidance",
+    "md": "**Unnormalized solver state is not the raw U-Net input.** The patched Euler scheduler operates on a state scaled in sigma units. When the native prediction type is velocity, the release's clean conversion is `clean = state/(1+σ²) − σ·v/√(1+σ²)` in the no-churn example. With state 0.8, sigma 2 and model velocity −0.2, the estimate is `0.8/5 + 0.4/√5 ≈ 0.3389`. Treating that model output as raw epsilon would give `0.8−2×(−0.2)=1.2`, which is radically different. The U-Net receives a scaled noisy input plus the original image condition. The geometry objective compares clean latents, so perform the conversion before any masking or ranking. This also explains why a numeric comparison with a DDIM example using normalized alpha and sigma cannot simply reuse the same scalar state [Assumed, Euler:L885–915; DGS:L502–558].\n\n**Differentiate a toy two-coordinate denoiser.** Suppose clean predictions are `μ₁=x₁+0.5x₂` and `μ₂=x₂`, and the selected geometry residual in the first coordinate is μ₁−target=0.2. The agreement loss on the first coordinate contributes gradient `(0.4,0.2)` to `(x₁,x₂)`, even though there was no direct target in the second coordinate. This is the transpose-Jacobian role: a selected view or pixel can alter unselected latent states to which that prediction is sensitive. In a real video network the dependency may include nearby frames and spatial locations. Direct substitution changes only those clean estimates that get overwritten at the current step, but the subsequent denoiser calls can propagate those changes. Compare the *first* post-guidance state at a fixed noise level to isolate mechanisms before repeating many Euler steps [Derived, Eqs. 13–14].\n\n**Know what a tile changes.** The pinned posterior implementation loops over four overlapping crops and processes them with gradients, then assembles gradients from subregions into one correction before a full forward. The crop boundaries lie in the latent grid, not in RGB pixels. In an 8× compression convention, shifting a boundary eight latent cells moves the corresponding position by 64 RGB pixels. Cropping removes context that would exist in a full-frame backward pass. If the correction contains discontinuities where two tile regions meet, inspect gradient tiles and which overlap rows or columns are retained. Replacing this with one uncropped backward can be a reasonable theoretical comparison, but it is a different run with different memory use. Don't apply a gradient update to the predicted RGB or move the U-Net optimizer: the correction belongs to noisy state and no learned weights change [Assumed, Post:L547–629] [Stated, Eq. 14]."
+   },
+   {
+    "heading": "4.12 Evaluate small baselines before longer and dynamic captures",
+    "md": "Run a sequence of tests rather than one photorealistic showcase. First keep the camera static, use a simple plane at known depth, and ensure that the ground-truth view lies exactly where the warp is intended. Next include near/far geometry and small lateral movement, then a large excursion that introduces a real disocclusion. For moving subjects begin with timestamp synchronization before changing pose. If the algorithm fails only after a temporal change, inspect frame assignments even if pose metrics for static scenes looked good. In the final test use a returning arc and compare the same viewpoint reached from opposite directions. Reused synthetic evidence may make each segment stable while leaving an abrupt appearance change at their meeting point.\n\n**Reproduce comparisons at the correct scope.** Table 1 uses pose estimation from finished samples to measure ATE and translations/rotations separately; the paper's aggregate captions mark incomplete runs where certain metrics can't be computed. Log failures instead of computing a mean only over whichever sequences happened to return poses. Appendix F shows depth estimators can shift image and pose metrics in different directions, and Appendix L compares adaptive weighting to constant, linear and exponential alternatives. In the appendix's single-view experiment, the linear rule reports FID 174.23 and ATE 1.04, compared with 165.12 and 0.767 for the adaptive method. That doesn't make the optimized weight immune to other depth and noise distributions [Stated, Table 1, Appendices F and L].\n\n**What is and isn't being reconstructed?** The primary algorithm outputs a view sequence at supplied poses. For example the 360° use in Appendix H gradually increases coverage, reuses selected view images as prompts and interpolates the gap between rotated sectors. An optional mesh from those view images is an additional reconstruction experiment in Appendix J, not another return value of the solver. Track whether video-only metrics, fitted 3D metrics, or subjective visual comparisons are being reported. Comparisons to trained pose controllers are informative about model constraints but are not substitutes for the algorithm's own warp and schedule checks. Record model identities, source-depth units, camera paths, support masks, guidance branch, sigma table and correction settings with the generated clip. Then each reported effect can be traced back to a specific geometrical, statistical, or scheduling choice instead of the vague label “zero-shot”."
+   },
+   {
+    "heading": "4.13 Set up an ablation that distinguishes three independent controls",
+    "md": "**Separate checkpoint image guidance from warp guidance.** Image CFG changes the prediction of the frozen conditional SVD model by combining its conditioned and unconditioned estimates. The adaptive λ controls how much the reverse process trusts a different input, namely the approximate view from the warp. A strength of one in the CFG convention means keeping the conditional network prediction, not keeping the entire warp. A fraction of zero in the geometry intervention means reverting to native clean predictions on novel slots, not disabling the model's inherited image conditioning. The source anchor may have a separate overwrite rule, so “no geometry” for a fair native baseline needs that rule disabled as well. To compare the two guides, start from the same Gaussian latent, checkpoint and static source image condition. Change only one guide at a time and log the pre-guidance clean estimate, post-guidance estimate, selected replacement count and next Euler state [Assumed, DGS:L429–558; Euler:L918–968] [Derived, controlled comparison].\n\n**Audit a literal scheduler table against its caller.** Once a reliability table is computed its row index must correspond to the actual inference sigma list, not the denoiser's training timestep labels. Save a few adjoining sigma values and table rows before running 100 expensive steps. For example, if you shorten the schedule to 50 steps, taking the first 50 rows of a 100-step table would associate the wrong pose weighting with most noise values. A correctly reconstructed table changes length and usually places its final row near the new integration endpoint. The number of columns is indexed by video slots, quite apart from the number of diffusion iterations. If a reference frame was inserted into a 24-target video, it still occupies a slot in the 25-column single-image example. Don't offset it twice by also indexing the raw target masks as if they already included the prepended reference row [Assumed, DGS:L1000–1105; Euler:L918–935].\n\n**Measure ranking artifacts without trusting a color comparison.** A reliable unit test makes a small tensor of four feature channels and chooses one invalid spatial cell whose numeric difference becomes zero after masking. Count the fraction selected with all cells valid, then compare against the mixed case. In the pinned implementation the masked difference array is flattened across feature channels, but the invalid-count expression is calculated over the single-channel mask. That and the use of an inclusive threshold make the observed number of replaced scalar entries dependent on mask occupancy and repeated differences; one should not assume the requested fraction is the exact keep ratio. Repeat with very large valid errors to check that the mask excludes them before blending when the geometry should be ignored. Repeat again with equal valid errors to distinguish stable rank order from value-threshold tie behavior. The pedagogical sketch chooses strict rank counts at spatial sites, so do not expect these tests to produce identical tensors across it and the pinned scheduler [Assumed, Euler:L929–958].\n\n**Compare speed only after controlling the backward path.** A direct sampling run needs no latent-gradient tape. In Post, freezing all network weights still leaves saved activations for backpropagation with respect to input, and recomputing the output after the correction adds work. A time profile that disables latent gradients is not a measurement of the posterior variant. Keep geometry generation, model forward, per-step ranking, backward/crop assembly and codec decoding timed separately. Then report frame count, schedule length, GPU precision and whether warmup/model loading are included. A smaller synthetic tile test can verify gradient flow and units without the full runtime, but it does not verify the paper's reported timing or pose metrics. These distinctions matter if changing the number of reverse steps or altering the tile overlap to save memory [Stated, §5.3] [Assumed, Post:L547–629]."
+   }
+  ]
+ },
+ "params": [
+  {
+   "name": "Added trainable solver parameters",
+   "value": 0,
+   "how": "[Derived] No trainable modules in the sampler modification",
+   "expr": "0"
+  }
+ ],
+ "params_note": "This chart does not count SVD, the latent codec or Depth Anything. In DGS, most FLOPs still come from the U-Net plus the cost of per-frame ranking. In Post, backward passes through the predictor and a fresh denoiser pass add cost and memory; no optimizer updates the SVD parameters. That is why “zero-shot” does not mean low compute.",
+ "tables": [
+  {
+   "id": "s-4-5-results-and-tests-that-can-disagree",
+   "title": "Results and tests that can disagree",
+   "columns": [
+    "Variant from paper Table 1",
+    "Single FID",
+    "Single ATE",
+    "Multiview FID",
+    "Multiview ATE"
+   ],
+   "rows": [
+    [
+     "MotionCtrl",
+     "179.24",
+     "3.851",
+     "154.27",
+     "37.68"
+    ],
+    [
+     "DGS",
+     "166.50",
+     "4.533",
+     "124.31",
+     "22.00"
+    ],
+    [
+     "Post",
+     "165.12",
+     "0.767",
+     "126.44",
+     "4.052"
+    ]
+   ]
+  },
+  {
+   "id": "s-4-5-results-and-tests-that-can-disagree",
+   "title": "Results and tests that can disagree",
+   "columns": [
+    "Reverse steps, paper Table 3",
+    "FID",
+    "ATE",
+    "RPE-T",
+    "RPE-R"
+   ],
+   "rows": [
+    [
+     "25",
+     "175.432",
+     "5.317",
+     "0.691",
+     "0.847"
+    ],
+    [
+     "50",
+     "168.938",
+     "2.275",
+     "0.428",
+     "0.402"
+    ],
+    [
+     "100",
+     "165.12",
+     "0.767",
+     "0.156",
+     "0.170"
+    ]
+   ]
+  },
+  {
+   "id": "s-4-7-stage-by-stage-failure-diagnosis",
+   "title": "Stage-by-stage failure diagnosis",
+   "columns": [
+    "Symptom",
+    "Inspect upstream stage",
+    "Targeted test"
+   ],
+   "rows": [
+    [
+     "Near and far features slide by the same amount",
+     "Depth conversion or warp",
+     "Use a two-plane scene of known relative depth and compare analytic pixel shifts."
+    ],
+    [
+     "Black halos harden during denoising",
+     "Support-mask polarity or dilation",
+     "Overlay mask on the warp; check an invalid cell can never be selected even if its feature difference is zero."
+    ],
+    [
+     "Every frame uses the same geometry fraction",
+     "Sigma/pose table indexing",
+     "Log the (reverse step, view slot) pair; compare three distinct poses at the same step and one fixed pose across the schedule."
+    ],
+    [
+     "Posterior output equals DGS precisely",
+     "Wrong sampling branch or missing autograd",
+     "Hold CFG and initial state fixed and compare the latent before and after the posterior-only correction; the second forward should see the changed state."
+    ],
+    [
+     "A dynamic subject is spatially plausible but moves out of sync",
+     "Source timestamp mixed with camera order",
+     "Log the source video frame used for each warp. Pose distance is not a substitute for matching timestamps."
+    ],
+    [
+     "360° output shows a sudden appearance jump",
+     "Drift across synthesized prompts",
+     "Compare matching camera poses from both sectors and identify which reused anchors were generated rather than observed."
+    ]
+   ]
+  }
+ ],
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Choose source evidence for each target pose",
+    "input": "`(B, M, 3, H, W)`",
+    "ops": "Load RGB and source cameras → Assign source IDs",
+    "output": "`(B, T, 4, 4)`",
+    "prov": "[Stated, §4.3]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Estimate and put depth in a common convention",
+    "input": "`(B, M, 3, H, W)`",
+    "ops": "Predict monocular depth → Resample to render grid",
+    "output": "`(B, M, 1, H, W)`",
+    "prov": "[Stated, §5]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Forward-warp RGB and mark disocclusions",
+    "input": "`(B, M, 1, H, W)`",
+    "ops": "Back-project source pixels → Record support",
+    "output": "`(B, N, 3, H, W)`",
+    "prov": "[Stated, Eqs. 9–10]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Keep SVD's original conditioning and noisy state",
+    "input": "`(B, M, 3, H, W)`",
+    "ops": "Encode source image embedding → Feed concatenated states",
+    "output": "`(B, T, C, h, w)`",
+    "prov": "[Assumed, DGS:L319–558]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Encode warped guidance and downsample visibility",
+    "input": "`(B, N, 3, H, W)`",
+    "ops": "Dilate unreliable edges → Align source and target slots",
+    "output": "`(B, T, C, h, w)`",
+    "prov": "[Stated, Algorithm 1]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Set reliability by noise and pose separation",
+    "input": "`(S, T)`",
+    "ops": "Estimate diffusion error → Convert to fraction",
+    "output": "`(S, T)`",
+    "prov": "[Stated, Eqs. 15–18]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Modulate the clean estimate using valid geometry",
+    "input": "`(B, T, C, h, w)`",
+    "ops": "Predict a clean video → Select or blend",
+    "output": "`(B, T, C, h, w)`",
+    "prov": "[Stated, Eq. 12 and §5]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "DGS: replace the clean estimate inside Euler",
+    "input": "`(B, T, C, h, w)`",
+    "ops": "Run the frozen U-Net → Integrate to next σ",
+    "output": "`(B, T, C, h, w)`",
+    "prov": "[Stated, Eq. 13]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Post: optimize the noisy latent, not weights",
+    "input": "`(B, T, C, h, w)`",
+    "ops": "Expose the latent to autograd → Re-evaluate and advance",
+    "output": "`(B, T, C, h, w)`",
+    "prov": "[Stated, Eq. 14]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Decode and optionally extend angular range",
+    "input": "`(B, T, C, h, w)`",
+    "ops": "Finish the reverse schedule → Optionally synthesize neighboring sectors",
+    "output": "`(B, T, 3, H, W)`",
+    "prov": "[Stated, Algorithm 1, Appendix H]",
+    "stage": "s3-10"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "\"\"\"NVS-Solver's math and mask-aware sampling hooks, independent of SVD weights.\"\"\"\nimport torch\n\n\ndef reproject(uv, depth, K_source, K_target, world_to_source, world_to_target):\n    rays = torch.linalg.solve(K_source, torch.cat((uv,torch.ones_like(uv[...,:1])),dim=-1).T)\n    xyz = rays*depth\n    src_to_tgt = world_to_target @ torch.linalg.inv(world_to_source)\n    dst = src_to_tgt[:3,:3] @ xyz + src_to_tgt[:3,3,None]\n    pix = K_target @ dst\n    return (pix[:2]/pix[2:]).T, dst[2] > 0\n\n\ndef nearest_splat(projected, target_z, color, h, w):\n    \"\"\"Readable nearest-pixel z-buffer reference, not the release's soft splat.\"\"\"\n    assert projected.shape == (len(color),2) and target_z.shape == (len(color),)\n    xy = projected.round().long()\n    inside = torch.isfinite(projected).all(-1) & (target_z > 0)\n    inside &= (xy[:,0] >= 0) & (xy[:,0] < w) & (xy[:,1] >= 0) & (xy[:,1] < h)\n    ids = inside.nonzero().flatten()\n    ids = ids[target_z[ids].argsort(descending=True,stable=True)]\n    image = color.new_zeros(h,w,color.shape[-1])\n    valid = torch.zeros(h,w,device=color.device,dtype=torch.bool)\n    # Farthest first: the closest point wins if projections collide.\n    for i in ids:\n        u,v = xy[i].tolist()\n        image[v,u] = color[i]\n        valid[v,u] = True\n    return image,valid\n\n\ndef warp_fraction(sigma, pose_distance, v1, v2, v3):\n    \"\"\"Solve the paper Eq. 17 directly in r=lambda/(1+lambda), not release search.\"\"\"\n    q = v3*pose_distance-v2*sigma\n    s = q.abs().clamp_min(torch.finfo(q.dtype).eps)\n    low = 2*v1/(s+(s*(s-4*v1)).clamp_min(0).sqrt())\n    return torch.where(s <= 4*v1, .5, torch.where(q >= 0,low,1-low))\n\n\ndef blend(clean, warped, valid, fraction):\n    assert clean.shape == warped.shape\n    return torch.where(valid,torch.lerp(clean,warped,fraction),clean)\n\n\ndef select_cells(clean, warped, valid, fractions):\n    \"\"\"Paper's ranked replacement concept, counting valid spatial cells per frame.\"\"\"\n    b,l,c,h,w = clean.shape\n    assert warped.shape == clean.shape and valid.shape == (b,l,h,w)\n    assert fractions.shape == (b,l)\n    selected = torch.zeros_like(valid)\n    distance = (clean-warped).square().sum(2).flatten(2)\n    for i in range(b):\n        for j in range(l):\n            ids = valid[i,j].flatten().nonzero().flatten()\n            n = int(len(ids)*fractions[i,j].clamp(0,1))\n            winners = ids[distance[i,j,ids].argsort(stable=True)[:n]]\n            selected[i,j].view(-1)[winners] = True\n    return selected\n\n\ndef euler(x, clean, sigma, next_sigma):\n    return x+(next_sigma-sigma)*(x-clean)/sigma\n\n\ndef guided_step(predict_clean, x, warped, visible, fraction, sigma, next_sigma,\n                posterior=False, lr=.02, ranked=False):\n    \"\"\"The denoiser callback returns a clean prediction in the same latent units.\"\"\"\n    def guide(clean):\n        if not ranked:\n            return blend(clean,warped,visible,fraction)\n        mask = select_cells(clean,warped,visible.squeeze(2),fraction)\n        return torch.where(mask[:,:,None],warped,clean)\n\n    if posterior:\n        with torch.enable_grad():\n            state = x.detach().requires_grad_(True)\n            clean = predict_clean(state,sigma)\n            target = guide(clean.detach())\n            loss = (clean-target).square().mean()\n            gradient, = torch.autograd.grad(loss,state)\n            state = (state-lr*sigma**.5*gradient/gradient.norm().clamp_min(1e-8)).detach()\n        with torch.no_grad():\n            return euler(state,predict_clean(state,sigma),sigma,next_sigma)\n    with torch.no_grad():\n        clean = predict_clean(x,sigma)\n        return euler(x,guide(clean),sigma,next_sigma)\n\n\ndef solve_clip(predict_clean, x, warped, visible, fractions, sigmas, *, posterior=False):\n    \"\"\"An inference loop for the ranked guidance variant with an injected prior.\"\"\"\n    assert len(sigmas) >= 2 and all(a > b >= 0 for a,b in zip(sigmas,sigmas[1:]))\n    assert fractions.shape == (len(sigmas)-1,*x.shape[:2])\n    for i,(s,ss) in enumerate(zip(sigmas,sigmas[1:])):\n        x = guided_step(predict_clean,x,warped,visible,fractions[i],s,ss,\n                        posterior=posterior,ranked=True)\n    return x\n\n\nif __name__ == \"__main__\":\n    k = torch.tensor([[100.,0,0],[0,100.,0],[0,0,1.]])\n    pose = torch.eye(4)\n    pose[0,3] = -1\n    uv, ok = reproject(torch.zeros(1,2),torch.tensor([2.]),k,k,torch.eye(4),pose)\n    torch.testing.assert_close(uv,torch.tensor([[-50.,0.]]))\n    assert ok.all()\n    splatted, mask = nearest_splat(torch.tensor([[1.,0.],[1.,0.],[6.,7.]]),\n                                   torch.tensor([2.,1.,3.]), torch.tensor([[1.],[5.],[3.]]),2,2)\n    assert mask.sum() == 1 and splatted[0,1].item() == 5\n    sigma = torch.tensor([0.8,0.2,0.1])\n    frac = warp_fraction(sigma,torch.tensor([0.2,0.2,0.8]),.01,1.,1.)\n    assert frac[0] > frac[1] > frac[2]\n    grid = torch.sigmoid(torch.linspace(-12,12,10001))\n    for a,d,r in zip(sigma,(.2,.2,.8),frac):\n        f = lambda z: a*(1-z)+d*z+.01*torch.logit(z).abs()\n        assert f(r) <= f(grid).min()+1e-6\n    x = torch.ones(1,2,4,2,2)\n    warped = x*2\n    visible = torch.ones(1,2,2,2,dtype=torch.bool)\n    visible[...,0,0] = False\n    assert select_cells(x,warped,visible,torch.ones(1,2)).sum()==6\n    pred = lambda x,s: .5*x\n    no_warp = guided_step(pred,x,warped,visible[:,:,None],0.,1.,0.)\n    torch.testing.assert_close(no_warp,.5*x)\n    post = guided_step(pred,x,warped,visible[:,:,None],.5,1.,0.,posterior=True)\n    assert post.isfinite().all() and (post>.5).any()\n    all_known = solve_clip(pred,x,warped,visible[:,:,None],torch.ones(2,1,2),[2.,1.,0.])\n    assert torch.equal(all_known[0,0,:,1,1],warped[0,0,:,1,1])\n    print(\"NVS-Solver: projection, bounded adaptive weight, ranked visibility, DGS and posterior gradients passed\")",
+  "notes": [
+   "Use the pretrained SVD components and scheduler convention as a coupled set; do not swap training parameterization without adapting the clean-estimate conversion.",
+   "Maintain visibility and geometric distance as independent evidence. Substituting an all-valid mask can cause a mathematically correct blend to inject obvious geometric holes.",
+   "This sketch implements a valid-cell sketch of ranking, an exact solution to the stated scalar weight objective, and a small differentiable callback. It is not the drop-in patched Diffusers release."
+  ],
+  "ambiguities": [
+   {
+    "title": "Eqs",
+    "md": "Eqs. 11–12 describe blending; §5 uses hard-ranked replacement. On a toy edge compare the blend, the exact-k rank recipe and the repository thresholding to distinguish their behavior."
+   },
+   {
+    "title": "Eq",
+    "md": "Eq. 18 only displays one root expression. Compare the original scalar objective and positive candidates on both sides of λ=1. In code the demo uses normalized sigma, frame-distance proxies and modified searched constants."
+   },
+   {
+    "title": "Post's theoretical gradient is global; the pinned single-image demo computes it in cropped passes",
+    "md": "Post's theoretical gradient is global; the pinned single-image demo computes it in cropped passes. Compare log shapes and boundary gradients before interpreting divergences between two implementations."
+   },
+   {
+    "title": "The code's concrete geometry settings are tied to its precomputed depth and demo camera conventions",
+    "md": "The code's concrete geometry settings are tied to its precomputed depth and demo camera conventions. Adaptive weighting cannot recover the right scale if both warp and target projection are wrong."
+   }
+  ],
+  "checklist": [
+   "At identity pose, project valid source pixels to the same pixel centers.",
+   "Translate a camera with an analytic depth plane; check signed shifts and mask polarity.",
+   "Compare the closed-form fraction to a numerical grid over r with σ and pose varied independently.",
+   "Clamp ranked selection to the valid coverage and preserve native output in holes.",
+   "Confirm posterior autograd changes only latent state and recomputes the model prediction.",
+   "Run `python work/nvs-solver/model.py`; image quality and trajectory metrics require the actual released model and datasets."
+  ]
+ },
+ "overview_figure": "fig-1",
+ "config_note": "H, W and T are inspection values. The pinned single-image script contains hard-coded sizes and 25 slots; sidebar changes are not release flags."
+}

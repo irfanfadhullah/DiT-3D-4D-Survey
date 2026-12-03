@@ -1,0 +1,3594 @@
+{
+ "schema_version": 1,
+ "id": "iddpm",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv v1, 18 Feb 2021) and the official code; completion added symbol kinds/expressions, four configurations (C = 128 main, 64, 96, 192 from the scaling study, with the paper's 120M / 30M / 68M / 270M as reported_params, 2% tolerance), main graph, stage shapes/steps/attention/track/links, parameter expressions (per-module quadratics in C that reproduce the official UNetModel exactly at C = 64, 96, 128, 192: 30,303,494 / 68,126,598 / 121,063,942 / 272,281,350), and anchors for Figures 1, 2 and 4.",
+   "Code pinned at openai/improved-diffusion@1bc7bbb. The U-Net was built on CPU from the repository modules (unet.py, nn.py, fp16_util.py loaded by path, no install) without weights; no checkpoint was downloaded. The §6.1 skeleton reproduces the official parameter counts module by module.",
+   "Paper vs code (page follows the code): three downsampling layers for four levels (paper: 'four steps of downsampling'); variance weight mapped as (v + 1)/2 (paper Eq. 15 uses v); 0.1% uniform mixing in the importance sampler; timestep rescaled to 0 … 1000; the class-conditional README run uses rescale_learned_sigmas False (effective λ = 1/T). See doc §6.3.",
+   "Configs differ only in C (stated scaling study); CIFAR-10 (widths C, 2C, 2C, 2C at 32 × 32, 52,546,438 parameters) and the class-conditional label table are described in the text, not as configs, because their parameter formulas differ.",
+   "H is a what-if input (multiples of 32 keep GroupNorm and three halvings valid); attention stays at H/4 and H/8. T and K only change the schedule and sampler lengths.",
+   "Edge labels: in the timestep-embedding fan-out only the first edge carries 'emb' and a shape; the sampler loop edge carries a short label and no shape, only one of the two parallel skip edges is labelled, and the importance sampler's loss-history feedback (3.12 → 3.2) is kept in the stage links but not drawn as a graph edge, because a back edge to the top pulled the sampler and timestep embedding to the bottom of the layout.",
+   "Tags reuse the catalog vocabulary (task 'density estimation' already exists); no new tags."
+  ],
+  "paper_url": "https://arxiv.org/abs/2102.09672"
+ },
+ "meta": {
+  "title": "#308 IDDPM — Improved Denoising Diffusion Probabilistic Models",
+  "catalog_no": "308",
+  "short_name": "IDDPM",
+  "byline": "Nichol & Dhariwal, ICML 2021 · Paper: https://arxiv.org/abs/2102.09672 · Code: https://github.com/openai/improved-diffusion",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2102.09672",
+   "pdf": "https://arxiv.org/pdf/2102.09672",
+   "code": "https://github.com/openai/improved-diffusion/tree/1bc7bbbdc414d83d4abf2ad8cc1446dc36c4e4d5"
+  },
+  "summary": "Diffusion models generate an image by starting from pure random noise and removing a little of it at a time, with one neural network that has learned how to undo each small amount of noise. The original denoising diffusion model (DDPM) made very good-looking pictures, but it scored poorly on log-likelihood, the standard test of how much of the data distribution a model covers, and it needed hundreds to thousands of network calls per image. This paper keeps the same network and training idea and changes a few things: the network also learns how much randomness each denoising step should add (instead of using a fixed guess), training mixes the simple denoising loss with a small amount of the exact likelihood loss, and noise is added on a gentler \"cosine\" schedule. On ImageNet 64 × 64 this improves the log-likelihood from 3.77 to 3.53 bits per pixel channel, close to the best non-transformer models, and lets the model produce good samples with about 100 network calls instead of 4,000 with almost no loss in quality. The same recipe matches a BigGAN baseline in recall (0.71 vs 0.59) and improves predictably as the U-Net is made larger.",
+  "overview": [
+   {
+    "md": "The task is unconditional (and later class-conditional) image generation with a likelihood-based model, measured in two ways: sample quality (FID, lower is better) and negative log-likelihood (NLL in bits per dimension, lower is better) [Stated, §1, §3]. Likelihood matters because optimizing it is believed to force a model to cover all modes of the data, and small likelihood gains have been linked to large gains in sample quality and learned features [Stated, §3, citing Razavi et al. 2019 and Henighan et al. 2020].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits:"
+   },
+   {
+    "md": "- Diffusion probabilistic models (Sohl-Dickstein et al., 2015) define a fixed process that adds Gaussian noise over many steps and learn to reverse it [Stated, §1, §2]. They established the framework but were not competitive in sample quality.\n- DDPM (Ho et al., 2020) made diffusion practical: the network predicts the added noise and is trained with a reweighted, simplified loss (`L_simple`), while the variance of each reverse step is fixed to a hand-chosen constant (`β_t` or `β̃_t`) [Stated, §2.2]. It produced excellent CIFAR-10 and LSUN samples, but (a) its log-likelihood was not competitive with autoregressive models and VAEs (3.70 bits/dim on CIFAR-10, versus 2.80 for the Sparse Transformer) [Stated, Table 3]; (b) learning the variances directly was unstable in their experiments [Stated, §3.1]; (c) sampling needed as many network passes as training steps, hundreds to thousands [Stated, §1]; and (d) it had not been shown to scale to a diverse dataset such as ImageNet [Stated, §1].\n- Score-based models (Song & Ermon, 2019; 2020) are closely related to DDPM through denoising score matching [Stated, §1]; the continuous SDE view (Song et al., 2020b) offers an ODE sampler with fewer evaluations, but it gives worse samples than ancestral sampling unless combined with Langevin corrector steps that need a hand-tuned signal-to-noise ratio [Stated, §7].\n- DDIM (Song et al., 2020a), developed in parallel, samples in fewer steps by switching to a deterministic implicit model with the same marginals [Stated, §4]; it gives no simple likelihood estimate [Stated, App. E].\n- GANs such as BigGAN-deep reach low FID, but likelihood cannot be measured for them and they tend to miss modes, which shows up as low recall [Stated, §5]."
+   },
+   {
+    "md": "The gap the paper sets out to close: show that DDPMs can reach competitive log-likelihoods, even on high-diversity ImageNet, without losing sample quality; that they can sample in far fewer steps; that they cover the distribution better than a comparable GAN; and that they improve predictably with more compute [Stated, §1]."
+   },
+   {
+    "md": "Core insight: the reverse-step variance, which DDPM fixed because it barely matters for sample quality, matters a lot for likelihood because the first few diffusion steps dominate the likelihood bound; if it is learned in a safe, bounded form with a small extra likelihood loss, likelihood improves, and as a side effect the model can skip most sampling steps [Stated, §3.1, §4, Fig. 2].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Learned reverse-process variances. The network outputs one extra number per pixel channel, `v`, which interpolates (in the log domain) between the two safe extremes `β_t` and `β̃_t` (Eq. 15) [Stated, §3.1]. This fixes the instability that blocked Ho et al. from learning the variance (limitation (b)) and is the main source of the likelihood gain (limitation (a))."
+   },
+   {
+    "md": "2. The hybrid objective `L_hybrid = L_simple + λ·L_vlb` with `λ = 0.001` and a stop-gradient on the mean in the `L_vlb` term (Eq. 16) [Stated, §3.1]. `L_simple` alone gives no signal to the variance; the small `L_vlb` term trains it without hurting the noise prediction that drives sample quality (limitations (a) and keeps FID)."
+   },
+   {
+    "md": "3. A cosine noise schedule (Eq. 17) that destroys information more slowly than DDPM's linear schedule [Stated, §3.2]. On 64 × 64 and 32 × 32 images the linear schedule wastes the last part of the process on near-pure noise; the cosine schedule improves both NLL and FID (limitation (a) and quality)."
+   },
+   {
+    "md": "4. Importance-sampled `L_vlb` (Eq. 18): timesteps are drawn in proportion to the root-mean-square size of their loss terms, which cuts gradient noise and makes direct likelihood training reach the best NLL (3.53 on ImageNet 64 × 64) [Stated, §3.3, Table 1] (limitation (a))."
+   },
+   {
+    "md": "5. Fast sampling with strided timestep subsequences (Eq. 19): because the variance is learned as a fraction of the bounds, it rescales automatically to a shorter process, so a model trained with 4,000 steps samples well with 50–100 steps without fine-tuning [Stated, §4, Fig. 8] (limitation (c))."
+   },
+   {
+    "md": "6. Evidence on scale and coverage: class-conditional ImageNet 64 × 64 models with much higher recall than BigGAN-deep [Stated, §5, Table 4], and smooth, roughly power-law FID improvement as the U-Net width grows from 64 to 192 base channels (30M to 270M parameters) [Stated, §6, Fig. 10] (limitation (d))."
+   },
+   {
+    "md": "The architecture itself is a DDPM-style U-Net with small changes (four attention heads, attention at 16 × 16 and 8 × 8, and timestep injection by scale and shift of a GroupNorm), which the paper says slightly improved FID [Stated, App. A]."
+   },
+   {
+    "md": "The forward (noising) process. Take a training image `x_0`, with pixel values scaled to −1 … 1. Define a fixed chain of `T = 4000` steps [Stated, §3]. At step `t` the image is shrunk slightly and a small amount of Gaussian noise of variance `β_t` is added (Eq. 2). Because every step is Gaussian, we never have to run the chain: the noisy image at any step can be produced in one shot as `x_t = √ᾱ_t · x_0 + √(1 − ᾱ_t) · ε`, where `ε` is fresh standard Gaussian noise and `ᾱ_t` (\"alpha-bar\") is the fraction of the original signal's variance still present at step `t` (Eq. 9). `ᾱ_t` starts at 1 (clean image) and falls to almost 0 (pure noise). The sequence `ᾱ_1 … ᾱ_T` is the noise schedule.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "The cosine schedule. DDPM let `β_t` grow linearly, so `ᾱ_t` collapses quickly: with T = 4,000 steps only 7.9% of the signal variance remains at the halfway point, and the last quarter of the chain is essentially pure noise [Derived from the linear schedule in the code; Stated qualitatively, §3.2, Fig. 3]. IDDPM instead defines `ᾱ_t` directly as a squared cosine of `t/T` (Eq. 17): it stays near 1 at the start, falls almost linearly in the middle (49% remains at the halfway point), and reaches 0 smoothly at the end [Derived]. A small offset `s = 0.008` keeps the first steps from having vanishingly small noise, which would be too hard to predict [Stated, §3.2]. Think of it as spending the step budget evenly across \"how noisy the image looks\", instead of rushing to noise."
+   },
+   {
+    "md": "The reverse (denoising) process. To generate, start from pure noise `x_T` and repeatedly sample `x_{t−1}` from a Gaussian whose mean `μ` and variance `Σ` are produced by the network from `x_t` and `t` (Eq. 3). The exact reverse step is unknown, but if the clean image `x_0` were known, the step back would be a Gaussian with a closed-form mean `μ̃_t` and variance `β̃_t` (Eqs. 10–12). So the network is trained to predict the noise `ε` that was mixed in; from that guess we get a guess of `x_0` and plug it into the closed-form mean (Eq. 13)."
+   },
+   {
+    "md": "The learned variance. `β_t` (the forward noise variance) and `β̃_t` (the posterior variance, always a bit smaller) are the largest and smallest sensible values for the reverse variance [Stated, §2.2]. They differ by a factor of about 2 at the very first step and are almost equal after the first tenth of the process [Stated, Fig. 1; Derived: ratio 0.49 at t = 2, 0.995 at t = 400 for T = 4,000]. Instead of predicting the variance directly, which is hard because its plausible range is so narrow, the network outputs a mixing weight `v` per pixel channel and the variance is `exp(v·log β_t + (1 − v)·log β̃_t)` (Eq. 15). In practice this means the U-Net's last layer has 6 output channels instead of 3: three for the noise guess and three for `v` [Assumed, `script_util.py:L115`]."
+   },
+   {
+    "md": "Training. For each image in a batch, pick a step `t`, make `x_t` from fresh noise, run the U-Net and compute two losses. `L_simple` is the mean squared error between the true and predicted noise (Eq. 14); it trains the mean and drives sample quality. `L_vlb` is one term of the variational lower bound on the log-likelihood: the KL divergence between the true posterior step and the model's step (Eqs. 4–7), measured in bits. It is the only term that trains `v`. The two are added with weight `λ = 0.001`, and the noise guess is detached inside the `L_vlb` term, so the likelihood loss can only adjust the variance (Eq. 16). When training directly on `L_vlb` instead (for the best likelihood), the steps `t` are not drawn uniformly: steps whose loss terms are large and noisy (the early ones) are drawn more often and their losses are down-weighted to keep the estimate unbiased (Eq. 18)."
+   },
+   {
+    "md": "The network. A U-Net (an encoder that halves the resolution three times, a middle block, and a decoder that doubles it back with skip connections from the encoder) maps the noisy image and the step number to the 6-channel output. The step number enters through a sinusoidal embedding and a small MLP, and every residual block uses it to scale and shift its normalized features [Stated, App. A]. Self-attention with four heads lets distant positions interact at the 16 × 16 and 8 × 8 resolutions [Stated, App. A]."
+   },
+   {
+    "md": "Fast sampling. To sample with `K` steps instead of `T`, pick `K` evenly spaced steps out of the `T`, recompute the step variances `β` and `β̃` for this shorter chain from the same `ᾱ` values (Eq. 19), and run the reverse process only on those steps [Stated, §4]. Because the learned variance is a fraction between these two bounds, it automatically adapts to the bigger jumps, which fixed variances cannot do [Stated, §4]. An analogy: the model has learned not only where to step but how cautious each step should be, and that caution transfers when the steps become longer."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Unconditional ImageNet 64 × 64, comparison to DDPM | NLL (bits/dim) | DDPM 3.77 | Improved DDPM 3.53 | [Stated, Table 3] |\n| CIFAR-10, comparison to DDPM | NLL (bits/dim) | DDPM 3.70; DDPM (cont flow) 2.99 | Improved DDPM 2.94 | [Stated, Table 3] |\n| ImageNet 64 × 64, best other likelihood models | NLL (bits/dim) | Glow 3.81, PixelCNN 3.57, Very Deep VAE 3.52, Sparse Transformer 3.44, Routing Transformer 3.43 | 3.53 (competitive with convolutional models, worse than transformers) | [Stated, Table 3] |\n| ImageNet 64 × 64, 200K iters: more diffusion steps (T 1K → 4K), linear, L_simple | NLL / FID | 3.99 / 32.5 | 3.77 / 31.3 | [Stated, Table 1] |\n| Same, add learned Σ + L_hybrid (linear) | NLL / FID | 3.77 / 31.3 | 3.66 / 32.2 | [Stated, Table 1] |\n| Same, cosine instead of linear schedule (L_simple) | NLL / FID | 3.77 / 31.3 | 3.68 / 27.0 | [Stated, Table 1] |\n| Same, cosine + L_hybrid | NLL / FID | 3.77 / 31.3 | 3.62 / 28.0 | [Stated, Table 1] |\n| Same, cosine + L_vlb (importance sampled) | NLL / FID | 3.62 / 28.0 (L_hybrid) | 3.57 / 56.7 | [Stated, Table 1] |\n| ImageNet 64 × 64, 1.5M iters, cosine | NLL / FID | L_hybrid 3.57 / 19.2 | L_vlb 3.53 / 40.1 | [Stated, Table 1] |\n| CIFAR-10, 500K iters: T 1K → 4K (linear, L_simple) | NLL / FID | 3.73 / 3.29 | 3.37 / 2.90 | [Stated, Table 2] |\n| CIFAR-10, cosine + L_hybrid / L_vlb | NLL / FID | 3.37 / 2.90 (4K linear L_simple) | 3.17 / 3.19 (L_hybrid); 2.94 / 11.47 (L_vlb) | [Stated, Table 2] |\n| Training noise of L_vlb (uniform t vs importance-sampled t) | gradient noise / learning curve | uniform L_vlb: much noisier gradients than L_hybrid, worse train NLL | resampled L_vlb: less noisy, best NLL | [Stated, §3.3, Fig. 6, Fig. 7] |\n| Sampling with fewer steps (4K-step models) | FID vs steps | L_simple with fixed σ² = β_t or β̃_t degrades much more as steps drop | L_hybrid with learned Σ: 100 steps near-optimal FID; 50 steps still good | [Stated, §4, Fig. 8] |\n| Sampling, fewer than 50 vs 50+ steps | FID | DDIM better below 50 steps | L_hybrid better at 50 or more steps | [Stated, §4, Fig. 8, Fig. 11] |\n| Class-conditional ImageNet 64 × 64, 50K samples | FID / precision / recall | BigGAN-deep 4.06 / 0.86 / 0.59 | small (100M) 6.92 / 0.77 / 0.72; large (270M) 2.92 / 0.82 / 0.71 | [Stated, Table 4] |\n| Class-conditional ImageNet 256 × 256 | FID | VQ-VAE-2 38.1; BigGAN 7.7; BigGAN-deep 7.0 | single-stage 31.5; two-stage (64 → 256 upsampler) 12.3 | [Stated, Table 5] |\n| Hybrid / VLB ensemble (θ_vlb at the first and last 100 steps) | FID / NLL | θ_hybrid 19.2 / 3.57 | 19.9 / 3.52 | [Stated, App. D] |\n| Model width C = 64 → 192 (30M → 270M parameters) | FID trend | — | FID ≈ 4.00 + (2.5·10⁻²⁵·compute)^−0.22, a power law; NLL 3.40 + (3·10⁻¹⁵·compute)^−0.17, a looser fit | [Stated, §6, Fig. 10] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. Each change helps on its own and they stack: longer chains (T = 4,000) and learned variances mainly improve NLL, the cosine schedule mainly improves FID (27.0 vs 31.3) and also NLL, and the importance-sampled `L_vlb` gives the best NLL at a large FID cost (56.7 vs 28.0 at 200K iterations). `L_hybrid` is the paper's recommended trade-off: better likelihood than DDPM with similar or better FID [Stated, §3.4]. The learned variances are also what makes 50–100-step sampling work, which turns minutes per sample into seconds [Stated, §4]."
+   },
+   {
+    "md": "Costs and limitations the paper admits. Training uses 4,000 diffusion steps, and full-length sampling takes several minutes per image on a modern GPU [Stated, §4]. Optimizing `L_vlb` directly trades sample quality for likelihood (FID 40.1 vs 19.2 at 1.5M iterations), because that model spends capacity on imperceptible details at the start and end of the chain [Stated, Table 1, App. D]. Likelihood is still worse than transformer models on ImageNet 64 × 64 (3.53 vs 3.43) [Stated, Table 3]. Below 50 sampling steps DDIM is better [Stated, §4]. Estimating NLL with fewer steps needs `T/K` extra evaluation steps [Stated, App. E]. Models overfit on CIFAR-10 (faster with the cosine schedule, compensated with dropout 0.3) and even on class-conditional ImageNet 64 × 64, so the paper recommends early stopping [Stated, App. F, App. G]. NLL does not follow a clean power law in model size [Stated, §6]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation and every hyperparameter. Section 3 walks through 13 stages in execution order: the precomputed cosine schedule (3.1), timestep sampling (3.2), forward noising (3.3), the U-Net (3.4–3.10: timestep embedding, stem, encoder residual blocks, multi-head attention, middle block, decoder with skips, output head), the learned variance and reverse-step mean (3.11), the hybrid objective (3.12) and strided sampling (3.13). Section 4 separates training from inference and gives the parameter budget (121,063,942 parameters at C = 128, equal to the official `UNetModel`); section 6 gives a runnable skeleton and the places where the paper and the code at commit `1bc7bbb` differ. Later models reuse this machinery almost unchanged. DiT keeps ε-prediction, the learned-range variance (2C output channels, v interpolating log β̃_t and log β_t), L_simple plus the variational term with a stop-gradient and `space_timesteps` respacing, so that only the backbone changes [Stated, DiT §3.1, §4, as summarized on this site's DiT page]; DiT-family models built on the DiT code base, such as SiT's diffusion baseline, inherit the same files [Assumed, shared `diffusion/` folder derived from this repository; alternatives: re-implementations]."
+   }
+  ],
+  "authors": [
+   "Nichol & Dhariwal"
+  ],
+  "venue": "ICML 2021",
+  "year": 2021,
+  "focus": "Latent diffusion timeline",
+  "tags": {
+   "task": [
+    "unconditional image generation",
+    "class-conditional image generation",
+    "density estimation"
+   ],
+   "family": [
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "noise → image",
+    "class label → image"
+   ],
+   "representation": [
+    "pixels"
+   ]
+  },
+  "takeaways": [
+   "**Learned variances + hybrid loss**: the U-Net outputs a weight v that interpolates log β̃_t and log β_t (Eq. 15), trained by L_simple + 0.001·L_vlb with a stop-gradient on the mean; ImageNet 64 × 64 NLL improves from DDPM's 3.77 to 3.57 (L_hybrid) and 3.53 (importance-sampled L_vlb) [Stated, Tables 1, 3].",
+   "**Cosine schedule**: ᾱ_t = cos² falls linearly in the middle instead of collapsing early; FID 31.3 → 27.0 and NLL 3.77 → 3.68 at 200K iterations with L_simple [Stated, Table 1].",
+   "**Fewer sampling steps**: because Σ_θ is a fraction of the respaced bounds (Eq. 19), a 4,000-step model samples with 100 steps at near-optimal FID, while fixed-variance models degrade much more [Stated, §4, Fig. 8].",
+   "**121.1M parameters at C = 128** (paper: 120M), 54.6% of them in the decoder; FID follows a power law as C grows from 64 to 192 (30M → 270M) [Derived, §4.4; Stated, Fig. 10]."
+  ],
+  "bibtex": "@inproceedings{nichol2021improved,\n  title={Improved Denoising Diffusion Probabilistic Models},\n  author={Nichol, Alexander Quinn and Dhariwal, Prafulla},\n  booktitle={International Conference on Machine Learning},\n  pages={8162--8171},\n  year={2021},\n  organization={PMLR}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 690\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Improved DDPM: cosine-noised image → U-Net → noise and variance weight → hybrid loss (train) or strided sampler (infer)</text>\n  <g data-claude-anchor=\"schedule\">\n    <rect x=\"220\" y=\"48\" width=\"190\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"315\" y=\"71\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Cosine schedule [3.1]</text>\n    <text x=\"315\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ᾱ_t, β_t, β̃_t for T = 4000</text>\n    <text x=\"315\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 17, Eqs. 10–11</text>\n  </g>\n  <g data-claude-anchor=\"tsampler\">\n    <rect x=\"440\" y=\"48\" width=\"200\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"540\" y=\"71\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Timestep sampler [3.2]</text>\n    <text x=\"540\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">uniform, or p_t ∝ √E[L_t²]</text>\n    <text x=\"540\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 18 (train only)</text>\n  </g>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"20\" y=\"48\" width=\"170\" height=\"64\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"105\" y=\"71\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Training image x₀</text>\n    <text x=\"105\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ImageNet 64 × 64</text>\n    <text x=\"105\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">scaled to [−1, 1]</text>\n  </g>\n  <g data-claude-anchor=\"noising\">\n    <rect x=\"20\" y=\"196\" width=\"170\" height=\"64\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"105\" y=\"219\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Forward noising [3.3]</text>\n    <text x=\"105\" y=\"236\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_t = √ᾱ_t x₀ + √(1−ᾱ_t) ε</text>\n    <text x=\"105\" y=\"252\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 9</text>\n  </g>\n  <rect x=\"220\" y=\"160\" width=\"860\" height=\"270\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-text-secondary)\" stroke-dasharray=\"2 3\"/>\n  <text x=\"232\" y=\"176\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">U-Net ε_θ(x_t, t), 121.1 M parameters at C = 128</text>\n  <g data-claude-anchor=\"temb\">\n    <rect x=\"240\" y=\"186\" width=\"170\" height=\"54\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"325\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Timestep embedding [3.4]</text>\n    <text x=\"325\" y=\"226\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">sinusoid C → MLP → 4C</text>\n  </g>\n  <g data-claude-anchor=\"stem\">\n    <rect x=\"240\" y=\"292\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"310\" y=\"315\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Stem conv [3.5]</text>\n    <text x=\"310\" y=\"333\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">3 → C, 3 × 3</text>\n  </g>\n  <g data-claude-anchor=\"encoder\">\n    <rect x=\"410\" y=\"292\" width=\"155\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"487\" y=\"315\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Encoder [3.6]</text>\n    <text x=\"487\" y=\"333\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">12 ResBlocks, 3 downs</text>\n  </g>\n  <g data-claude-anchor=\"middle\">\n    <rect x=\"595\" y=\"292\" width=\"130\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"660\" y=\"315\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Middle [3.8]</text>\n    <text x=\"660\" y=\"333\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Res, Attn, Res</text>\n  </g>\n  <g data-claude-anchor=\"decoder\">\n    <rect x=\"755\" y=\"292\" width=\"155\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"832\" y=\"315\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Decoder [3.9]</text>\n    <text x=\"832\" y=\"333\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">16 ResBlocks, 3 ups</text>\n  </g>\n  <g data-claude-anchor=\"head\">\n    <rect x=\"940\" y=\"292\" width=\"125\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1002\" y=\"315\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Output [3.10]</text>\n    <text x=\"1002\" y=\"333\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">C → 6 = [ε̂; v]</text>\n  </g>\n  <g data-claude-anchor=\"attention\">\n    <rect x=\"410\" y=\"372\" width=\"500\" height=\"44\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"660\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Multi-head self-attention [3.7]</text>\n    <text x=\"660\" y=\"408\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">4 heads at 16 × 16 and 8 × 8: 6 in encoder, 1 in middle, 8 in decoder</text>\n  </g>\n  <g data-claude-anchor=\"variance\">\n    <rect x=\"880\" y=\"462\" width=\"200\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"980\" y=\"485\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Learned Σ and μ [3.11]</text>\n    <text x=\"980\" y=\"502\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">log Σ between log β̃_t, log β_t</text>\n    <text x=\"980\" y=\"518\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 15; μ from ε̂ (Eq. 13)</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"610\" y=\"462\" width=\"220\" height=\"64\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"720\" y=\"485\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Hybrid loss [3.12] (train)</text>\n    <text x=\"720\" y=\"502\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">L_simple + 0.001 · L_vlb</text>\n    <text x=\"720\" y=\"518\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">stop-gradient on ε̂ in L_vlb</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"880\" y=\"566\" width=\"200\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"980\" y=\"589\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Strided sampler [3.13]</text>\n    <text x=\"980\" y=\"606\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">K of T steps, Eq. 19 (infer)</text>\n    <text x=\"980\" y=\"622\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_{t−1} ~ N(μ, Σ)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#ar1)\">\n    <path d=\"M105,112 L105,194\"/>\n    <path d=\"M315,112 C315,150 160,150 140,194\"/>\n    <path d=\"M500,112 C480,160 200,150 175,194\"/>\n    <path d=\"M580,112 C580,150 340,150 330,184\"/>\n    <path d=\"M190,228 C215,228 215,320 238,320\"/>\n    <path d=\"M380,320 L408,320\"/>\n    <path d=\"M565,320 L593,320\"/>\n    <path d=\"M725,320 L753,320\"/>\n    <path d=\"M910,320 L938,320\"/>\n    <path d=\"M1002,348 L1002,460\"/>\n    <path d=\"M880,494 L832,494\"/>\n    <path d=\"M980,526 L980,564\"/>\n    <path d=\"M410,213 L832,213 L832,290\"/>\n    <path d=\"M487,213 L487,290\"/>\n    <path d=\"M660,213 L660,290\"/>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#ar1)\">\n    <path d=\"M520,292 C540,262 780,262 800,290\"/>\n    <path d=\"M880,610 L60,610 L60,262\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"110\" y=\"160\">(B, 3, 64, 64)</text>\n    <text x=\"196\" y=\"280\">x_t</text>\n    <text x=\"400\" y=\"140\">t (B,)</text>\n    <text x=\"566\" y=\"312\">(B, 4C, 8, 8)</text>\n    <text x=\"726\" y=\"284\">(B, 4C, 8, 8)</text>\n    <text x=\"912\" y=\"312\">(B, C, 64, 64)</text>\n    <text x=\"1008\" y=\"410\">(B, 6, 64, 64)</text>\n    <text x=\"640\" y=\"258\">skip concat (16 tensors)</text>\n    <text x=\"580\" y=\"208\">emb (B, 4C) to every ResBlock</text>\n    <text x=\"70\" y=\"604\">infer: x_T ~ N(0, I), then x_{t−1} back into the U-Net, K times</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"650\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"662\" fill=\"var(--cds-text-secondary)\">attention</text>\n    <rect x=\"120\" y=\"650\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"140\" y=\"662\" fill=\"var(--cds-text-secondary)\">conv / MLP (trained)</text>\n    <rect x=\"280\" y=\"650\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"300\" y=\"662\" fill=\"var(--cds-text-secondary)\">fixed diffusion maths (no weights)</text>\n    <line x1=\"510\" y1=\"657\" x2=\"540\" y2=\"657\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"546\" y=\"662\" fill=\"var(--cds-text-secondary)\">skip path / training-only / sampling loop</text>\n    <text x=\"20\" y=\"684\" fill=\"var(--cds-text-secondary)\">Main configuration: unconditional ImageNet 64 × 64, C = 128, B = 128. Bracketed numbers are §3 subsections.</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end view of Improved DDPM: training draws a step t, noises the image with the cosine schedule and trains the U-Net's 6-channel output with the hybrid loss; sampling runs the same U-Net on K strided steps with the learned variance (cf. paper §2–4 and App. A; the paper has no architecture figure).",
+   "number": "1",
+   "anchors": {
+    "schedule": "s3-1",
+    "tsampler": "s3-2",
+    "data": "s3-3",
+    "noising": "s3-3",
+    "temb": "s3-4",
+    "stem": "s3-5",
+    "encoder": "s3-6",
+    "middle": "s3-8",
+    "decoder": "s3-9",
+    "head": "s3-10",
+    "attention": "s3-7",
+    "variance": "s3-11",
+    "loss": "s3-12",
+    "sampler": "s3-13"
+   },
+   "paper_ref": "cf. paper §2–4, App. A (no architecture figure in the paper)"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 560 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Signal remaining ᾱ_t vs t/T (T = 4000), computed from the code's schedules</text>\n  <g data-claude-anchor=\"axes\" stroke=\"var(--cds-chart-axis)\" fill=\"none\">\n    <path d=\"M70,40 L70,250 L480,250\"/>\n    <path d=\"M70,150 L66,150 M70,50 L66,50 M170,250 L170,254 M270,250 L270,254 M370,250 L370,254 M470,250 L470,254\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"60\" y=\"254\" text-anchor=\"end\">0</text>\n    <text x=\"60\" y=\"154\" text-anchor=\"end\">0.5</text>\n    <text x=\"60\" y=\"54\" text-anchor=\"end\">1</text>\n    <text x=\"70\" y=\"268\" text-anchor=\"middle\">0</text>\n    <text x=\"170\" y=\"268\" text-anchor=\"middle\">0.25</text>\n    <text x=\"270\" y=\"268\" text-anchor=\"middle\">0.5</text>\n    <text x=\"370\" y=\"268\" text-anchor=\"middle\">0.75</text>\n    <text x=\"470\" y=\"268\" text-anchor=\"middle\">1</text>\n    <text x=\"270\" y=\"286\" text-anchor=\"middle\">diffusion step t / T</text>\n    <text x=\"22\" y=\"150\" transform=\"rotate(-90 22 150)\" text-anchor=\"middle\">ᾱ_t</text>\n  </g>\n  <g data-claude-anchor=\"cosine\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\" points=\"70,50.0 80,50.5 90,51.6 100,53.3 110,55.6 120,58.5 130,61.9 140,65.8 150,70.3 160,75.3 170,80.7 180,86.5 190,92.7 200,99.2 210,106.1 220,113.2 230,120.6 240,128.1 250,135.8 260,143.5 270,151.3 280,159.0 290,166.7 300,174.4 310,181.8 320,189.1 330,196.2 340,202.9 350,209.4 360,215.5 370,221.1 380,226.4 390,231.2 400,235.5 410,239.3 420,242.5 430,245.2 440,247.3 450,248.8 460,249.7 470,250.0\"/>\n    <text x=\"300\" y=\"120\" fill=\"var(--cds-text-primary)\">cosine [3.1]: 0.494 at t/T = 0.5</text>\n  </g>\n  <g data-claude-anchor=\"linear\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\" points=\"70,50.0 80,51.8 90,55.9 100,62.3 110,70.8 120,81.0 130,92.6 140,105.2 150,118.4 160,131.9 170,145.4 180,158.4 190,170.8 200,182.4 210,193.0 220,202.6 230,211.0 240,218.3 250,224.6 260,229.9 270,234.3 280,237.8 290,240.7 300,243.0 310,244.8 320,246.2 330,247.2 340,248.0 350,248.6 360,249.0 370,249.3 380,249.5 390,249.7 400,249.8 410,249.9 420,249.9 430,249.9 440,250.0 450,250.0 460,250.0 470,250.0\"/>\n    <text x=\"150\" y=\"215\" fill=\"var(--cds-text-primary)\">linear (DDPM): 0.079 at t/T = 0.5</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <line x1=\"70\" y1=\"305\" x2=\"100\" y2=\"305\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\"/>\n    <text x=\"106\" y=\"309\" fill=\"var(--cds-text-secondary)\">cosine, s = 0.008</text>\n    <line x1=\"240\" y1=\"305\" x2=\"270\" y2=\"305\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\"/>\n    <text x=\"276\" y=\"309\" fill=\"var(--cds-text-secondary)\">linear, β 2.5e−5 → 5e−3</text>\n    <text x=\"20\" y=\"326\" fill=\"var(--cds-text-secondary)\" font-size=\"10.5\">The linear schedule leaves almost no signal after t/T ≈ 0.6; the cosine schedule falls roughly linearly in the middle.</text>\n  </g>\n</svg>",
+   "caption": "Figure 2. ᾱ_t for the cosine and linear schedules with T = 4,000, computed from the official schedule functions (cf. paper Fig. 5).",
+   "number": "2",
+   "anchors": {
+    "cosine": "s3-1",
+    "linear": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 5"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X[\"x (B, c_in, H, W)\"] --> N1[\"GroupNorm 32 + SiLU\"]\n  N1 --> C1[\"conv 3x3 c_in to c_out\"]\n  E[\"emb (B, 4C)\"] --> L[\"SiLU + Linear 4C to 2 c_out\"]\n  C1 -->|\"(B, c_out, H, W)\"| SS[\"GN(h) (1 + w) + b\"]\n  L -->|\"w, b (B, c_out, 1, 1)\"| SS\n  SS --> C2[\"SiLU, dropout, zero-init conv 3x3\"]\n  C2 --> ADD[\"add\"]\n  X -->|\"identity or 1x1 conv\"| ADD\n  ADD -->|\"(B, c_out, H, W)\"| Y[\"out\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class C1,C2 conv\n  class N1,SS norm\n  class L mlp",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "x (B, c_in, H, W)",
+      "type": "other"
+     },
+     {
+      "id": "N1",
+      "label": "GroupNorm 32 + SiLU",
+      "type": "norm"
+     },
+     {
+      "id": "C1",
+      "label": "conv 3x3 c_in to c_out",
+      "type": "conv"
+     },
+     {
+      "id": "E",
+      "label": "emb (B, 4C)",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "SiLU + Linear 4C to 2 c_out",
+      "type": "mlp"
+     },
+     {
+      "id": "SS",
+      "label": "GN(h) (1 + w) + b",
+      "type": "norm"
+     },
+     {
+      "id": "C2",
+      "label": "SiLU, dropout, zero-init conv 3x3",
+      "type": "conv"
+     },
+     {
+      "id": "ADD",
+      "label": "add",
+      "type": "other"
+     },
+     {
+      "id": "Y",
+      "label": "out",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "N1",
+      "to": "C1",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "C1",
+      "to": "SS",
+      "kind": "main",
+      "label": "(B, c_out, H, W)"
+     },
+     {
+      "from": "L",
+      "to": "SS",
+      "kind": "main",
+      "label": "w, b (B, c_out, 1, 1)"
+     },
+     {
+      "from": "SS",
+      "to": "C2",
+      "kind": "main"
+     },
+     {
+      "from": "C2",
+      "to": "ADD",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "ADD",
+      "kind": "main",
+      "label": "identity or 1x1 conv"
+     },
+     {
+      "from": "ADD",
+      "to": "Y",
+      "kind": "main",
+      "label": "(B, c_out, H, W)"
+     }
+    ]
+   },
+   "caption": "Figure 3. Residual block with scale-shift timestep conditioning, GroupNorm(h)(w + 1) + b (cf. paper App. A; code `unet.py:L107–197`).",
+   "number": "3",
+   "paper_ref": "cf. paper App. A"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">U-Net shape flow, ImageNet 64 × 64, C = 128 (batch dimension omitted)</text>\n  <g data-claude-anchor=\"enc-l0\">\n    <rect x=\"40\" y=\"50\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"155\" y=\"71\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Stem + 3 ResBlocks [3.5, 3.6]</text>\n    <text x=\"155\" y=\"89\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(128, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"enc-l1\">\n    <rect x=\"80\" y=\"130\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"195\" y=\"151\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Down + 3 ResBlocks [3.6]</text>\n    <text x=\"195\" y=\"169\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(256, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"enc-l2\">\n    <rect x=\"120\" y=\"210\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"235\" y=\"231\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Down + 3 × (Res + Attn) [3.6, 3.7]</text>\n    <text x=\"235\" y=\"249\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(384, 16, 16), 256 tokens</text>\n  </g>\n  <g data-claude-anchor=\"enc-l3\">\n    <rect x=\"160\" y=\"290\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"275\" y=\"311\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Down + 3 × (Res + Attn) [3.6, 3.7]</text>\n    <text x=\"275\" y=\"329\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(512, 8, 8), 64 tokens</text>\n  </g>\n  <g data-claude-anchor=\"mid\">\n    <rect x=\"345\" y=\"362\" width=\"210\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"450\" y=\"383\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Middle: Res, Attn, Res [3.8]</text>\n    <text x=\"450\" y=\"401\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(512, 8, 8)</text>\n  </g>\n  <g data-claude-anchor=\"dec-l3\">\n    <rect x=\"510\" y=\"290\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"625\" y=\"311\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">4 × (Res + Attn), Up [3.9]</text>\n    <text x=\"625\" y=\"329\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">in 1024/1024/1024/896 → 512</text>\n  </g>\n  <g data-claude-anchor=\"dec-l2\">\n    <rect x=\"550\" y=\"210\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"665\" y=\"231\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">4 × (Res + Attn), Up [3.9]</text>\n    <text x=\"665\" y=\"249\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">in 896/768/768/640 → 384</text>\n  </g>\n  <g data-claude-anchor=\"dec-l1\">\n    <rect x=\"590\" y=\"130\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"705\" y=\"151\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">4 × Res, Up [3.9]</text>\n    <text x=\"705\" y=\"169\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">in 640/512/512/384 → 256</text>\n  </g>\n  <g data-claude-anchor=\"dec-l0\">\n    <rect x=\"630\" y=\"50\" width=\"230\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"745\" y=\"71\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">4 × Res + head [3.9, 3.10]</text>\n    <text x=\"745\" y=\"89\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">in 384/256/256/256 → 128 → 6</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#ar3)\">\n    <path d=\"M155,102 L175,128\"/>\n    <path d=\"M195,182 L215,208\"/>\n    <path d=\"M235,262 L255,288\"/>\n    <path d=\"M300,342 L355,362\"/>\n    <path d=\"M545,362 L600,342\"/>\n    <path d=\"M640,290 L660,264\"/>\n    <path d=\"M680,210 L700,184\"/>\n    <path d=\"M720,130 L740,104\"/>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.2\" stroke-dasharray=\"5 4\" marker-end=\"url(#ar3)\">\n    <path d=\"M270,76 L628,76\"/>\n    <path d=\"M310,156 L588,156\"/>\n    <path d=\"M350,236 L548,236\"/>\n    <path d=\"M390,316 L508,316\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"450\" y=\"70\" text-anchor=\"middle\">4 skips (128 ch)</text>\n    <text x=\"450\" y=\"150\" text-anchor=\"middle\">4 skips (1 × 128 + 3 × 256 ch)</text>\n    <text x=\"450\" y=\"230\" text-anchor=\"middle\">4 skips (1 × 256 + 3 × 384 ch)</text>\n    <text x=\"450\" y=\"310\" text-anchor=\"middle\">4 skips</text>\n    <text x=\"112\" y=\"122\">stride-2 conv</text>\n    <text x=\"745\" y=\"122\">nearest ×2 + conv</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"400\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"412\" fill=\"var(--cds-text-secondary)\">levels with attention</text>\n    <rect x=\"20\" y=\"380\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"392\" fill=\"var(--cds-text-secondary)\">convolution-only levels</text>\n    <line x1=\"180\" y1=\"406\" x2=\"210\" y2=\"406\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"216\" y=\"411\" fill=\"var(--cds-text-secondary)\">skip concat</text>\n  </g>\n</svg>",
+   "caption": "Figure 4. Shape flow through the U-Net: the encoder halves the resolution three times, the decoder mirrors it with one extra residual block per level that consumes the downsampler's skip (cf. paper App. A; code `unet.py:L346–437`).",
+   "number": "4",
+   "anchors": {
+    "enc-l0": "s3-6",
+    "enc-l1": "s3-6",
+    "enc-l2": "s3-7",
+    "enc-l3": "s3-7",
+    "mid": "s3-8",
+    "dec-l3": "s3-9",
+    "dec-l2": "s3-9",
+    "dec-l1": "s3-9",
+    "dec-l0": "s3-9"
+   },
+   "paper_ref": "cf. paper App. A"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  O[\"U-Net output (B, 6, H, W)\"] --> EP[\"eps_hat (B, 3, H, W)\"]\n  O --> V[\"v (B, 3, H, W)\"]\n  V -->|\"frac = (v+1)/2\"| LV[\"log Sigma = frac log beta_t + (1-frac) log beta_tilde_t\"]\n  EP --> X0[\"x0_hat = sqrt(1/abar) x_t - sqrt(1/abar - 1) eps_hat\"]\n  XT[\"x_t (B, 3, H, W)\"] --> X0\n  X0 -->|\"clip to [-1,1] when sampling\"| MU[\"mu = coef1 x0_hat + coef2 x_t\"]\n  XT --> MU\n  MU --> P[\"p(x_t-1 given x_t) = N(mu, Sigma)\"]\n  LV --> P\n  classDef head fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class O head\n  class LV,MU,X0,P norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "O",
+      "label": "U-Net output (B, 6, H, W)",
+      "type": "head"
+     },
+     {
+      "id": "EP",
+      "label": "eps_hat (B, 3, H, W)",
+      "type": "other"
+     },
+     {
+      "id": "V",
+      "label": "v (B, 3, H, W)",
+      "type": "other"
+     },
+     {
+      "id": "LV",
+      "label": "log Sigma = frac log beta_t + (1-frac) log beta_tilde_t",
+      "type": "norm"
+     },
+     {
+      "id": "X0",
+      "label": "x0_hat = sqrt(1/abar) x_t - sqrt(1/abar - 1) eps_hat",
+      "type": "norm"
+     },
+     {
+      "id": "XT",
+      "label": "x_t (B, 3, H, W)",
+      "type": "other"
+     },
+     {
+      "id": "MU",
+      "label": "mu = coef1 x0_hat + coef2 x_t",
+      "type": "norm"
+     },
+     {
+      "id": "P",
+      "label": "p(x_t-1 given x_t) = N(mu, Sigma)",
+      "type": "norm"
+     }
+    ],
+    "edges": [
+     {
+      "from": "O",
+      "to": "EP",
+      "kind": "main"
+     },
+     {
+      "from": "O",
+      "to": "V",
+      "kind": "main"
+     },
+     {
+      "from": "V",
+      "to": "LV",
+      "kind": "main",
+      "label": "frac = (v+1)/2"
+     },
+     {
+      "from": "EP",
+      "to": "X0",
+      "kind": "main"
+     },
+     {
+      "from": "XT",
+      "to": "X0",
+      "kind": "main"
+     },
+     {
+      "from": "X0",
+      "to": "MU",
+      "kind": "main",
+      "label": "clip to [-1,1] when sampling"
+     },
+     {
+      "from": "XT",
+      "to": "MU",
+      "kind": "main"
+     },
+     {
+      "from": "MU",
+      "to": "P",
+      "kind": "main"
+     },
+     {
+      "from": "LV",
+      "to": "P",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 5. From the 6-channel output to the Gaussian reverse step: variance by log-interpolation between β̃_t and β_t (Eq. 15), mean from the noise guess through x̂₀ (Eqs. 11, 13) (cf. paper §3.1, Fig. 1).",
+   "number": "5",
+   "paper_ref": "cf. paper §3.1, Fig. 1"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X0[\"x0, eps, t\"] --> XT[\"x_t (3.3)\"]\n  XT --> NET[\"U-Net (3.4-3.10)\"]\n  NET -->|\"eps_hat\"| MSE[\"L_simple = mean (eps - eps_hat)^2\"]\n  NET -->|\"eps_hat.detach()\"| VAR[\"mu, Sigma (3.11)\"]\n  NET -->|\"v\"| VAR\n  VAR --> KL[\"L_t: KL to N(mu_tilde, beta_tilde) or decoder NLL at t = 1, in bits\"]\n  KL -->|\"x T/1000 = lambda T\"| SUM[\"L_hybrid\"]\n  MSE --> SUM\n  SUM -->|\"x importance weight, mean\"| G[\"backprop\"]\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class MSE,KL,SUM loss\n  class NET attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X0",
+      "label": "x0, eps, t",
+      "type": "other"
+     },
+     {
+      "id": "XT",
+      "label": "x_t (3.3)",
+      "type": "other"
+     },
+     {
+      "id": "NET",
+      "label": "U-Net (3.4-3.10)",
+      "type": "attention"
+     },
+     {
+      "id": "MSE",
+      "label": "L_simple = mean (eps - eps_hat)^2",
+      "type": "loss"
+     },
+     {
+      "id": "VAR",
+      "label": "mu, Sigma (3.11)",
+      "type": "other"
+     },
+     {
+      "id": "KL",
+      "label": "L_t: KL to N(mu_tilde, beta_tilde) or decoder NLL at t = 1, in bits",
+      "type": "loss"
+     },
+     {
+      "id": "SUM",
+      "label": "L_hybrid",
+      "type": "loss"
+     },
+     {
+      "id": "G",
+      "label": "backprop",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X0",
+      "to": "XT",
+      "kind": "main"
+     },
+     {
+      "from": "XT",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "MSE",
+      "kind": "main",
+      "label": "eps_hat"
+     },
+     {
+      "from": "NET",
+      "to": "VAR",
+      "kind": "main",
+      "label": "eps_hat.detach()"
+     },
+     {
+      "from": "NET",
+      "to": "VAR",
+      "kind": "main",
+      "label": "v"
+     },
+     {
+      "from": "VAR",
+      "to": "KL",
+      "kind": "main"
+     },
+     {
+      "from": "KL",
+      "to": "SUM",
+      "kind": "main",
+      "label": "x T/1000 = lambda T"
+     },
+     {
+      "from": "MSE",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "SUM",
+      "to": "G",
+      "kind": "main",
+      "label": "x importance weight, mean"
+     }
+    ]
+   },
+   "caption": "Figure 6. The hybrid objective: the MSE trains the noise channels, the λ-weighted VLB term trains only the variance channels because the noise guess is detached (cf. paper §3.1, Eq. 16).",
+   "number": "6",
+   "paper_ref": "cf. paper §3.1, Eq. 16"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  N[\"x_K ~ N(0, I) (B, 3, 64, 64)\"] --> L{\"for i = K-1 ... 0\"}\n  KS[\"kept steps S_i: round(i (T-1)/(K-1))\"] --> SC[\"beta_S, beta_tilde_S from abar at S (Eq. 19)\"]\n  L --> U[\"U-Net(x, S_i x 1000/T) (3.4-3.10)\"]\n  U -->|\"(B, 6, 64, 64)\"| MV[\"mu, Sigma with respaced constants (3.11)\"]\n  SC --> MV\n  MV --> X[\"x = mu + exp(0.5 log Sigma) z, no noise at i = 0\"]\n  X --> L\n  X -->|\"after K steps\"| OUT[\"image in [-1, 1] then uint8\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class U attn\n  class SC,MV,X norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "N",
+      "label": "x_K ~ N(0, I) (B, 3, 64, 64)",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "for i = K-1 ... 0",
+      "type": "other"
+     },
+     {
+      "id": "KS",
+      "label": "kept steps S_i: round(i (T-1)/(K-1))",
+      "type": "other"
+     },
+     {
+      "id": "SC",
+      "label": "beta_S, beta_tilde_S from abar at S (Eq. 19)",
+      "type": "norm"
+     },
+     {
+      "id": "U",
+      "label": "U-Net(x, S_i x 1000/T) (3.4-3.10)",
+      "type": "attention"
+     },
+     {
+      "id": "MV",
+      "label": "mu, Sigma with respaced constants (3.11)",
+      "type": "norm"
+     },
+     {
+      "id": "X",
+      "label": "x = mu + exp(0.5 log Sigma) z, no noise at i = 0",
+      "type": "norm"
+     },
+     {
+      "id": "OUT",
+      "label": "image in [-1, 1] then uint8",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "N",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "KS",
+      "to": "SC",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "MV",
+      "kind": "main",
+      "label": "(B, 6, 64, 64)"
+     },
+     {
+      "from": "SC",
+      "to": "MV",
+      "kind": "main"
+     },
+     {
+      "from": "MV",
+      "to": "X",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "OUT",
+      "kind": "main",
+      "label": "after K steps"
+     }
+    ]
+   },
+   "caption": "Figure 7. Strided ancestral sampling with K of the T training steps; the learned variance adapts to the longer jumps (cf. paper §4, Eq. 19, Fig. 8).",
+   "number": "7",
+   "paper_ref": "cf. paper §4, Fig. 8"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  D[\"images x0 (B, 3, 64, 64)\"] --> Q[\"forward noising 3.3\"]\n  SCH[\"cosine schedule 3.1\"] --> Q\n  TS[\"t sampler 3.2\"] -->|\"t (B,)\"| Q\n  TS --> TE[\"timestep embedding 3.4\"]\n  Q -->|\"x_t\"| UN[\"U-Net 3.5-3.10\"]\n  TE -->|\"emb (B, 4C)\"| UN\n  UN -->|\"(B, 6, 64, 64)\"| MV[\"variance and mean 3.11\"]\n  MV -->|\"train\"| LO[\"L_simple + lambda L_vlb 3.12\"]\n  LO -->|\"L_t history\"| TS\n  MV -->|\"infer\"| SA[\"strided sampler 3.13\"]\n  SA -->|\"x_t-1, K times\"| UN\n  SA --> IMG[\"samples (B, 3, 64, 64)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class UN attn\n  class LO loss\n  class SCH,Q,MV,SA norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "images x0 (B, 3, 64, 64)",
+      "type": "other"
+     },
+     {
+      "id": "Q",
+      "label": "forward noising 3.3",
+      "type": "norm"
+     },
+     {
+      "id": "SCH",
+      "label": "cosine schedule 3.1",
+      "type": "norm"
+     },
+     {
+      "id": "TS",
+      "label": "t sampler 3.2",
+      "type": "sample"
+     },
+     {
+      "id": "TE",
+      "label": "timestep embedding 3.4",
+      "type": "embed"
+     },
+     {
+      "id": "UN",
+      "label": "U-Net 3.5-3.10",
+      "type": "attention"
+     },
+     {
+      "id": "MV",
+      "label": "variance and mean 3.11",
+      "type": "norm"
+     },
+     {
+      "id": "LO",
+      "label": "L_simple + lambda L_vlb 3.12",
+      "type": "loss"
+     },
+     {
+      "id": "SA",
+      "label": "strided sampler 3.13",
+      "type": "norm"
+     },
+     {
+      "id": "IMG",
+      "label": "samples (B, 3, 64, 64)",
+      "type": "sample"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "Q",
+      "kind": "main"
+     },
+     {
+      "from": "SCH",
+      "to": "Q",
+      "kind": "main"
+     },
+     {
+      "from": "TS",
+      "to": "Q",
+      "kind": "main",
+      "label": "t (B,)"
+     },
+     {
+      "from": "TS",
+      "to": "TE",
+      "kind": "main"
+     },
+     {
+      "from": "Q",
+      "to": "UN",
+      "kind": "main",
+      "label": "x_t"
+     },
+     {
+      "from": "TE",
+      "to": "UN",
+      "kind": "main",
+      "label": "emb (B, 4C)"
+     },
+     {
+      "from": "UN",
+      "to": "MV",
+      "kind": "main",
+      "label": "(B, 6, 64, 64)"
+     },
+     {
+      "from": "MV",
+      "to": "LO",
+      "kind": "main",
+      "label": "train"
+     },
+     {
+      "from": "LO",
+      "to": "TS",
+      "kind": "main",
+      "label": "L_t history"
+     },
+     {
+      "from": "MV",
+      "to": "SA",
+      "kind": "main",
+      "label": "infer"
+     },
+     {
+      "from": "SA",
+      "to": "UN",
+      "kind": "main",
+      "label": "x_t-1, K times"
+     },
+     {
+      "from": "SA",
+      "to": "IMG",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 8. Information flow in training (noising, U-Net, hybrid loss, loss history back to the step sampler) and in inference (strided reverse loop) (cf. paper §2–4).",
+   "number": "8",
+   "paper_ref": "cf. paper §2–4"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "images per batch",
+   "kind": "input",
+   "display": "128",
+   "prov_text": "[Stated, App. A] batch size 128 for most experiments",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   },
+   "min": 1,
+   "max": 2048,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height = width",
+   "kind": "input",
+   "display": "64",
+   "prov_text": "[Stated, §3] ImageNet 64 × 64",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "min": 32,
+   "max": 256,
+   "step": 32
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "image channels (RGB)",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Assumed, `script_util.py:L113`] `in_channels=3`",
+   "value": 3,
+   "prov": {
+    "label": "assumed",
+    "cite": "`script_util.py:L113`"
+   }
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "base channel width (first U-Net level)",
+   "kind": "config",
+   "display": "128",
+   "prov_text": "[Stated, App. A] C = 128; 64 / 96 / 192 in §6",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "id": "C_1",
+   "latex": "C_{\\text{1}}",
+   "name": "channels at level 1 (2C)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Stated, App. A] stages use [C, 2C, 3C, 4C]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   },
+   "expr": "2*C"
+  },
+  {
+   "id": "C_2",
+   "latex": "C_{\\text{2}}",
+   "name": "channels at level 2 (3C)",
+   "kind": "derived",
+   "display": "384",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   },
+   "expr": "3*C"
+  },
+  {
+   "id": "C_3",
+   "latex": "C_{\\text{3}}",
+   "name": "channels at level 3 (4C)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   },
+   "expr": "4*C"
+  },
+  {
+   "id": "H_1",
+   "latex": "H_{\\text{1}}",
+   "name": "resolution at level 1 (H/2)",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 64 / 2",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/2"
+  },
+  {
+   "id": "H_2",
+   "latex": "H_{\\text{2}}",
+   "name": "resolution at level 2 (H/4)",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 64 / 4; attention resolution 16 [Stated, App. A]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/4"
+  },
+  {
+   "id": "H_3",
+   "latex": "H_{\\text{3}}",
+   "name": "resolution at level 3 and middle (H/8)",
+   "kind": "derived",
+   "display": "8",
+   "prov_text": "[Derived] 64 / 8; attention resolution 8 [Stated, App. A]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/8"
+  },
+  {
+   "id": "R",
+   "latex": "R",
+   "name": "residual blocks per encoder level",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, App. A] \"each with three residual blocks\"",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "id": "E",
+   "latex": "E",
+   "name": "timestep-embedding width (4C)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Assumed, `unet.py:L336–341`] `time_embed_dim = model_channels * 4`",
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet.py:L336–341`"
+   },
+   "expr": "4*C"
+  },
+  {
+   "id": "C_out",
+   "latex": "C_{\\text{out}}",
+   "name": "U-Net output channels (ε̂ and v)",
+   "kind": "derived",
+   "display": "6",
+   "prov_text": "[Assumed, `script_util.py:L115`] `3 if not learn_sigma else 6`",
+   "prov": {
+    "label": "assumed",
+    "cite": "`script_util.py:L115`"
+   },
+   "expr": "2*C_in"
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, App. A] four heads",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "id": "d_2",
+   "latex": "d_{\\text{2}}",
+   "name": "head width at 16 × 16 (C_2 / n_h)",
+   "kind": "derived",
+   "display": "96",
+   "prov_text": "[Derived] 384 / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_2/n_h"
+  },
+  {
+   "id": "d_3",
+   "latex": "d_{\\text{3}}",
+   "name": "head width at 8 × 8 (C_3 / n_h)",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 512 / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_3/n_h"
+  },
+  {
+   "id": "N_2",
+   "latex": "N_{\\text{2}}",
+   "name": "attention tokens at 16 × 16 (H_2²)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16 × 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_2^2"
+  },
+  {
+   "id": "N_3",
+   "latex": "N_{\\text{3}}",
+   "name": "attention tokens at 8 × 8 (H_3²)",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 8 × 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_3^2"
+  },
+  {
+   "id": "G",
+   "latex": "G",
+   "name": "GroupNorm groups",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, `nn.py:L93–100`] `GroupNorm32(32, channels)`",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`nn.py:L93–100`"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "diffusion steps used in training",
+   "kind": "input",
+   "display": "4000",
+   "prov_text": "[Stated, §3] \"we use T = 4000\"",
+   "value": 4000,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "min": 100,
+   "max": 10000,
+   "step": 100
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "sampling steps (strided)",
+   "kind": "input",
+   "display": "100",
+   "prov_text": "[Stated, §4] \"100 sampling steps is sufficient\"; 25–4000 evaluated",
+   "value": 100,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "min": 25,
+   "max": 4000,
+   "step": 25
+  }
+ ],
+ "configs": [
+  {
+   "id": "c128",
+   "name": "ImageNet 64 × 64, C = 128 (main, paper: 120M)",
+   "values": {
+    "C": {
+     "value": 128,
+     "prov": {
+      "label": "stated",
+      "cite": "App. A (C = 128), §6 (64, 96, 128, 192 channels)"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 120000000.0,
+    "display": "120M (paper App. A, Fig. 10); official module 121,063,942",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "Fig. 10 (and App. A for C = 128)"
+    }
+   }
+  },
+  {
+   "id": "c64",
+   "name": "Scaling study, C = 64 (paper: 30M)",
+   "values": {
+    "C": {
+     "value": 64,
+     "prov": {
+      "label": "stated",
+      "cite": "App. A (C = 128), §6 (64, 96, 128, 192 channels)"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 30000000.0,
+    "display": "30M (paper Fig. 10); official module 30,303,494",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "Fig. 10 (and App. A for C = 128)"
+    }
+   }
+  },
+  {
+   "id": "c96",
+   "name": "Scaling study, C = 96 (paper: 68M)",
+   "values": {
+    "C": {
+     "value": 96,
+     "prov": {
+      "label": "stated",
+      "cite": "App. A (C = 128), §6 (64, 96, 128, 192 channels)"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 68000000.0,
+    "display": "68M (paper Fig. 10); official module 68,126,598",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "Fig. 10 (and App. A for C = 128)"
+    }
+   }
+  },
+  {
+   "id": "c192",
+   "name": "Scaling study, C = 192 (paper: 270M)",
+   "values": {
+    "C": {
+     "value": 192,
+     "prov": {
+      "label": "stated",
+      "cite": "App. A (C = 128), §6 (64, 96, 128, 192 channels)"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 270000000.0,
+    "display": "270M (paper Fig. 10); official module 272,281,350 (unconditional)",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "Fig. 10 (and App. A for C = 128)"
+    }
+   }
+  }
+ ],
+ "default_config": "c128",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "data",
+    "label": "Training image x₀",
+    "type": "io",
+    "stage": "s3-3",
+    "sublabel": "[−1, 1]",
+    "phase": "train"
+   },
+   {
+    "id": "sched",
+    "label": "Cosine schedule",
+    "type": "diffusion",
+    "stage": "s3-1",
+    "sublabel": "ᾱ_t, β_t, β̃_t (Eq. 17)"
+   },
+   {
+    "id": "tsamp",
+    "label": "Timestep sampler",
+    "type": "sample",
+    "stage": "s3-2",
+    "sublabel": "uniform or p_t ∝ √E[L_t²]",
+    "phase": "train"
+   },
+   {
+    "id": "noise",
+    "label": "Forward noising",
+    "type": "diffusion",
+    "stage": "s3-3",
+    "sublabel": "x_t = √ᾱ x₀ + √(1−ᾱ) ε",
+    "phase": "train"
+   },
+   {
+    "id": "temb",
+    "label": "Timestep embedding",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "sinusoid C → MLP → 4C"
+   },
+   {
+    "id": "stem",
+    "label": "Stem conv",
+    "type": "conv",
+    "stage": "s3-5",
+    "sublabel": "3 → C"
+   },
+   {
+    "id": "enc_lo",
+    "label": "Encoder levels 0–1",
+    "type": "conv",
+    "stage": "s3-6",
+    "sublabel": "6 ResBlocks, 2 strided convs"
+   },
+   {
+    "id": "enc_hi",
+    "label": "Encoder levels 2–3",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "6 × (ResBlock + 4-head attn)"
+   },
+   {
+    "id": "mid",
+    "label": "Middle block",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "Res, Attn, Res at 8 × 8"
+   },
+   {
+    "id": "dec_hi",
+    "label": "Decoder levels 3–2",
+    "type": "attention",
+    "stage": "s3-9",
+    "sublabel": "8 × (ResBlock + attn), 2 ups"
+   },
+   {
+    "id": "dec_lo",
+    "label": "Decoder levels 1–0",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "8 ResBlocks, 1 up"
+   },
+   {
+    "id": "head",
+    "label": "Output head",
+    "type": "head",
+    "stage": "s3-10",
+    "sublabel": "C → 6 = [ε̂; v]"
+   },
+   {
+    "id": "var",
+    "label": "Learned Σ and μ",
+    "type": "diffusion",
+    "stage": "s3-11",
+    "sublabel": "Eq. 15, Eq. 13"
+   },
+   {
+    "id": "loss",
+    "label": "L_simple + λ L_vlb",
+    "type": "loss",
+    "stage": "s3-12",
+    "sublabel": "stop-grad on ε̂ (Eq. 16)",
+    "phase": "train"
+   },
+   {
+    "id": "sampler",
+    "label": "Strided sampler",
+    "type": "sample",
+    "stage": "s3-13",
+    "sublabel": "K of T steps (Eq. 19)",
+    "phase": "infer"
+   },
+   {
+    "id": "out",
+    "label": "Generated image",
+    "type": "io",
+    "stage": "s3-13",
+    "sublabel": "after K steps",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "data",
+    "to": "noise",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "sched",
+    "to": "noise",
+    "label": "ᾱ_t"
+   },
+   {
+    "from": "tsamp",
+    "to": "noise",
+    "shape": [
+     "B"
+    ],
+    "label": "t",
+    "phase": "train"
+   },
+   {
+    "from": "tsamp",
+    "to": "temb",
+    "phase": "train"
+   },
+   {
+    "from": "noise",
+    "to": "stem",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "label": "x_t"
+   },
+   {
+    "from": "noise",
+    "to": "loss",
+    "label": "ε target",
+    "phase": "train"
+   },
+   {
+    "from": "stem",
+    "to": "enc_lo",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ]
+   },
+   {
+    "from": "temb",
+    "to": "enc_lo",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "E"
+    ],
+    "label": "emb"
+   },
+   {
+    "from": "temb",
+    "to": "mid",
+    "kind": "cross"
+   },
+   {
+    "from": "temb",
+    "to": "dec_lo",
+    "kind": "cross"
+   },
+   {
+    "from": "enc_lo",
+    "to": "enc_hi",
+    "shape": [
+     "B",
+     "C_1",
+     "H_2",
+     "H_2"
+    ]
+   },
+   {
+    "from": "enc_lo",
+    "to": "dec_lo",
+    "kind": "skip",
+    "label": "skips"
+   },
+   {
+    "from": "enc_hi",
+    "to": "mid",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ]
+   },
+   {
+    "from": "enc_hi",
+    "to": "dec_hi",
+    "kind": "skip"
+   },
+   {
+    "from": "mid",
+    "to": "dec_hi",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ]
+   },
+   {
+    "from": "dec_hi",
+    "to": "dec_lo",
+    "shape": [
+     "B",
+     "C_2",
+     "H_1",
+     "H_1"
+    ]
+   },
+   {
+    "from": "dec_lo",
+    "to": "head",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ]
+   },
+   {
+    "from": "head",
+    "to": "var",
+    "shape": [
+     "B",
+     "C_out",
+     "H",
+     "H"
+    ]
+   },
+   {
+    "from": "var",
+    "to": "loss",
+    "label": "μ, Σ",
+    "phase": "train"
+   },
+   {
+    "from": "var",
+    "to": "sampler",
+    "label": "μ, Σ",
+    "phase": "infer"
+   },
+   {
+    "from": "sampler",
+    "to": "stem",
+    "label": "x_{t−1}, K loops",
+    "phase": "infer"
+   },
+   {
+    "from": "sampler",
+    "to": "out",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "unet",
+    "label": "U-Net ε_θ(x_t, t)",
+    "nodes": [
+     "temb",
+     "stem",
+     "enc_lo",
+     "enc_hi",
+     "mid",
+     "dec_hi",
+     "dec_lo",
+     "head"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Cosine noise schedule and posterior constants (Eq. 17, Eqs. 10–11)",
+   "purpose": "`get_named_beta_schedule(\"cosine\", T)` and the constructor of `GaussianDiffusion`: precompute, once, every per-step constant of the forward process and of its posterior [Stated, §2.1, §3.2; Assumed, `gaussian_diffusion.py:L18–62, L118–169`]. The schedule decides how quickly the image is destroyed, and therefore which noise levels the network spends its training on.",
+   "input": {
+    "md": "The number of steps `T = 4000` and the offset `s = 0.008`.",
+    "shape": [
+     "1"
+    ]
+   },
+   "operations": "Evaluate `f(t) = cos²(((t/T + s)/(1 + s))·π/2)` at `t/T = i/T` and `(i+1)/T`, set `β_{i+1} = min(1 − f((i+1)/T)/f(i/T), 0.999)`; then `α_t = 1 − β_t`, `ᾱ_t = ∏ α_s`, `ᾱ_{t−1}` (with `ᾱ_0 = 1`), the posterior variance `β̃_t`, its log clipped at the first step (where `β̃_1 = 0`) by reusing `β̃_2`, and the two posterior-mean coefficients. All arrays are float64 and have length T [Assumed, `gaussian_diffusion.py:L45–62, L132–169`].",
+   "output": {
+    "md": "Arrays of shape `(T,) = (4000,)`: `β`, `ᾱ`, `ᾱ_prev`, `β̃`, `log β̃` (clipped), two mean coefficients, plus `√ᾱ`, `√(1 − ᾱ)`, `√(1/ᾱ)`, `√(1/ᾱ − 1)`.",
+    "shape": [
+     "T"
+    ]
+   },
+   "connections": "Feeds forward noising (3.3), the variance and mean computation (3.11), the loss (3.12) and, after respacing, the sampler (3.13). No learned parameters.",
+   "plain": "Before any training, the method fixes a timetable that says how noisy the image is at each of the 4,000 steps. The first equation defines this timetable through the \"signal that remains\", `ᾱ_t`: a squared cosine that starts flat near 1, falls almost in a straight line through the middle, and flattens again near 0. The per-step noise amount `β_t` is whatever is needed to move from one value of `ᾱ` to the next; it is capped at 0.999 because the last step would otherwise need infinite noise. The second line computes, for every step, the mean and variance of the ideal reverse step given the clean image. Those are the targets the network's reverse steps are compared with in the likelihood loss, and `β̃_t` is the lower end of the learned variance range.",
+   "why": "DDPM's linear schedule raises `β_t` linearly from 10⁻⁴ to 0.02, which works for 256 × 256 images but is too aggressive at 64 × 64 and 32 × 32: the image is almost pure noise long before the end, so the last part of the chain teaches the model little [Stated, §3.2, Fig. 3]. The paper's evidence is that a linear-schedule model barely loses FID when the first 20% of its reverse process is skipped [Stated, Fig. 4]. With T = 4,000, `ᾱ` at the halfway point is 0.079 for the linear schedule and 0.494 for the cosine schedule; at three quarters, 0.0034 vs 0.144 [Derived, schedules computed from the code]. The cosine form is \"a common mathematical function with the shape we were looking for\"; the paper says the choice is arbitrary and other similar shapes should work [Stated, §3.2]. The offset `s` keeps the first steps from having tiny noise that the network cannot predict accurately; it was chosen so that the first-step noise is slightly smaller than the pixel bin width 1/127.5 [Stated, §3.2] (with T = 1,000 the first noise standard deviation √β₁ is 0.0064 < 0.0078 [Derived]). Ablation: the cosine schedule improves FID from 31.3 to 27.0 and NLL from 3.77 to 3.68 with `L_simple`, and from 32.2 to 28.0 / 3.66 to 3.62 with `L_hybrid` (ImageNet 64 × 64, 200K iterations) [Stated, Table 1]; on CIFAR-10 it improves NLL (3.26 → 3.17 with `L_hybrid`) at slightly worse FID (3.07 → 3.19) [Stated, Table 2]. Trade-off: no compute cost, but cosine models overfit CIFAR-10 sooner and need more dropout (0.3 instead of 0.1) [Stated, App. F]; for 256 × 256 upsampling the linear schedule worked better [Stated, App. C].",
+   "example": "T = 4,000, s = 0.008: `β_1 = 9.87 × 10⁻⁶` (√β₁ = 0.0031), `ᾱ` at t/T = 0.25, 0.5, 0.75 = 0.847, 0.494, 0.144; `ᾱ_T = 1.5 × 10⁻¹⁰`; exactly one β (the last) hits the 0.999 cap [Derived]. The ratio `β̃_t/β_t` is 0.49 at t = 2, 0.66 at t = 3, 0.995 at t = 400 and 0.9992 at t = 2,000 [Derived], matching paper Fig. 1. Memory: 13 arrays × 4,000 × 8 bytes ≈ 0.4 MB.",
+   "pitfalls": [
+    "The code evaluates `f` without dividing by `f(0)`; this is harmless because only ratios of consecutive values are used, but `ᾱ` must still be computed as the cumulative product of `1 − β` (after clipping), not from the formula, or the last steps disagree.",
+    "`log β̃_1` is `log 0`; the code replaces it with `log β̃_2` (`posterior_log_variance_clipped`). Forgetting this gives `−inf` variances at t = 1.",
+    "Keep the constants in float64 and cast per batch; `1 − ᾱ_t` near t = 1 is ~10⁻⁵ and loses precision in float32 arithmetic."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\bar\\alpha_t=\\frac{f(t)}{f(0)},\\qquad f(t)=\\cos^2\\!\\Big(\\frac{t/T+s}{1+s}\\cdot\\frac{\\pi}{2}\\Big),\\qquad \\beta_t=\\min\\Big(1-\\frac{\\bar\\alpha_t}{\\bar\\alpha_{t-1}},\\,0.999\\Big) \\qquad \\text{(Eq. 17)}\\\\\n&\\tilde\\beta_t=\\frac{1-\\bar\\alpha_{t-1}}{1-\\bar\\alpha_t}\\,\\beta_t,\\qquad \\tilde\\mu_t(x_t,x_0)=\\frac{\\sqrt{\\bar\\alpha_{t-1}}\\,\\beta_t}{1-\\bar\\alpha_t}\\,x_0+\\frac{\\sqrt{\\alpha_t}\\,(1-\\bar\\alpha_{t-1})}{1-\\bar\\alpha_t}\\,x_t \\qquad \\text{(Eqs. 10–11)}\n\\end{aligned}",
+     "eq_ref": "Eq. 17",
+     "where": "`t` is the step index (1 … T), `T` the number of steps, `s` a small offset, `f` a squared cosine that falls from about 1 to 0 as `t/T` goes from 0 to 1, and `ᾱ_t` the fraction of the clean image's variance left at step t (normalized by `f(0)` so that `ᾱ_0 = 1`). `β_t` is the variance of the noise added at step t; it follows from consecutive `ᾱ` values because `ᾱ_t = ᾱ_{t−1}(1 − β_t)`. `α_t = 1 − β_t`. `β̃_t` and `μ̃_t` are the variance and mean of the true one-step posterior `q(x_{t−1} | x_t, x_0)`, i.e. the best possible reverse step if the clean image `x_0` were known."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import math, numpy as np\n\ndef cosine_betas(T=4000, s=0.008, max_beta=0.999):\n    f = lambda u: math.cos((u + s) / (1 + s) * math.pi / 2) ** 2\n    betas = np.array([min(1 - f((i + 1) / T) / f(i / T), max_beta) for i in range(T)])\n    assert betas.shape == (T,) and (betas > 0).all() and betas.max() <= max_beta\n    return betas\n\nclass Schedule:\n    def __init__(self, betas):\n        self.betas, self.T = betas, len(betas)\n        self.abar = np.cumprod(1.0 - betas)\n        self.abar_prev = np.append(1.0, self.abar[:-1])\n        self.post_var = betas * (1 - self.abar_prev) / (1 - self.abar)              # beta~_t, Eq. 10\n        self.post_logvar = np.log(np.append(self.post_var[1], self.post_var[1:]))   # clip log 0 at t = 1\n        self.coef_x0 = betas * np.sqrt(self.abar_prev) / (1 - self.abar)            # Eq. 11\n        self.coef_xt = (1 - self.abar_prev) * np.sqrt(1 - betas) / (1 - self.abar)\n        assert self.abar.shape == self.post_var.shape == (self.T,)",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, §3.2; Assumed, `gaussian_diffusion.py:L18–62, L118–169`"
+   },
+   "nodes": [
+    "sched"
+   ],
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-11",
+     "s3-12",
+     "s3-13"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "1",
+    "length_label": "steps"
+   },
+   "steps": [
+    {
+     "label": "f(t) = cos²((t/T + s)/(1 + s)·π/2)",
+     "shape": [
+      "T"
+     ],
+     "op": "s = 0.008",
+     "type": "diffusion"
+    },
+    {
+     "label": "β_t = min(1 − f(t)/f(t−1), 0.999)",
+     "shape": [
+      "T"
+     ],
+     "op": "Eq. 17",
+     "type": "diffusion"
+    },
+    {
+     "label": "ᾱ_t = ∏(1 − β_s), ᾱ_{t−1}",
+     "shape": [
+      "T"
+     ],
+     "op": "cumprod",
+     "type": "diffusion"
+    },
+    {
+     "label": "β̃_t, clipped log β̃_t",
+     "shape": [
+      "T"
+     ],
+     "op": "Eq. 10",
+     "type": "diffusion"
+    },
+    {
+     "label": "posterior-mean coefficients",
+     "shape": [
+      "T"
+     ],
+     "op": "Eq. 11",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Timestep sampling: uniform or importance-sampled (Eq. 18)",
+   "purpose": "`UniformSampler` / `LossSecondMomentResampler`: choose which diffusion step each training image is noised to, and the weight its loss gets [Stated, §2.2, §3.3; Assumed, `resample.py:L42–154`]. Because the loss is a sum over T steps, training estimates it from one random step per image, and how that step is drawn controls the noise of the gradient.",
+   "input": {
+    "md": "Batch size `B = 128`; for the importance sampler, a history of the last 10 loss values for each of the T steps, `(T, 10) = (4000, 10)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "loss history",
+      "shape": [
+       "T",
+       "10"
+      ]
+     }
+    ]
+   },
+   "operations": "Uniform (used for `L_simple` and `L_hybrid`): `t ~ U{0 … T−1}`, weight 1. Importance sampling (used for `L_vlb`): until every step has 10 recorded losses, sample uniformly; afterwards `w_t = √(mean of the last 10 L_t²)`, normalize, mix with 0.1% uniform, draw `t ~ p`, and weight each loss by `1/(T·p_t)`; after the forward pass, push each image's loss value into the history of its `t` [Stated, §3.3; Assumed, `resample.py:L42–58, L124–154`, `train_util.py:L197, L213–218`].",
+   "output": {
+    "md": "`t`: `(B,) = (128,)` integer step indices in 0 … 3,999 and per-image weights `(B,)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "importance weights",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "`t` goes to forward noising (3.3), to the timestep embedding (3.4) and to the constants used in 3.11–3.12; the weights multiply the per-image loss in 3.12, and the per-image `L_t` values flow back to update the history.",
+   "plain": "The likelihood bound is a sum of 4,000 terms, one per step, and their sizes differ by many orders of magnitude: the first few steps contribute most of the bound, the rest almost nothing (paper Fig. 2). Picking steps uniformly means most draws hit tiny terms and a few hit huge ones, so the loss jumps around from batch to batch. The importance sampler keeps a short memory of how big each term has recently been and draws big terms more often, then scales each drawn loss down by how often it is drawn, so on average it still estimates the same total. It is like auditing a company by checking the large accounts often and the small ones rarely, while weighting the findings so the overall total stays correct.",
+   "why": "Ho et al. sampled t uniformly [Stated, §2.2]. The paper expected direct `L_vlb` training to give the best likelihood, but found it hard to optimize on ImageNet 64 × 64: its learning curve is worse than `L_hybrid`'s, and its gradient noise scale is much larger [Stated, §3.3, Fig. 6, Fig. 7]. Sampling proportional to the root-mean-square of each term is the variance-minimizing choice for an importance-sampled sum; with it, `L_vlb` reaches the best NLLs, 3.57 at 200K and 3.53 at 1.5M iterations on ImageNet 64 × 64 and 2.94 on CIFAR-10, and its learning curve is considerably less noisy [Stated, §3.3, Tables 1–2, Fig. 6]. The paper found the technique not helpful for the already less noisy `L_hybrid` [Stated, §3.3], so the main models use uniform sampling. Trade-off: a warm-up of at least 40,000 draws (10 per step) before the sampler takes effect, a small history table, and all-gather synchronization across GPUs in the code [Derived; Assumed, `resample.py:L71–104`].",
+   "example": "Uniform, B = 128: `t` is 128 integers in 0 … 3,999 with weights 1. Importance sampler: warm-up needs ≥ 4,000 × 10 = 40,000 recorded losses, i.e. at least 313 iterations at B = 128 if every draw hit an unfilled step; in practice longer, because uniform draws revisit filled steps [Derived]. If the early terms are 1,000 times larger in RMS than the late ones, they are drawn 1,000 times more often and down-weighted by the same factor.",
+   "pitfalls": [
+    "The weights `1/(T·p_t)` must multiply the loss before averaging (`(loss * weights).mean()`), otherwise the objective changes, not just its variance.",
+    "Update the history with the per-image loss after the forward pass but before reweighting, and detach it.",
+    "In multi-GPU training every rank must hold the same history, otherwise ranks draw from different distributions; the code all-gathers `t` and losses each step."
+   ],
+   "equations": [
+    {
+     "latex": "L_{vlb}=E_{t\\sim p_t}\\Big[\\frac{L_t}{p_t}\\Big],\\qquad p_t\\propto\\sqrt{E[L_t^2]},\\qquad \\sum_t p_t=1 \\qquad \\text{(Eq. 18)}",
+     "eq_ref": "Eq. 18",
+     "where": "`L_t` is the t-th term of the variational bound (3.12), `p_t` the probability of drawing step t, and `E[L_t²]` the running mean of its squared value over the last 10 draws. Dividing by `p_t` makes the estimate unbiased: rarely drawn steps count more when they are drawn."
+    }
+   ],
+   "code": "import numpy as np, torch\n\nclass LossSecondMomentSampler:\n    def __init__(self, T=4000, hist=10, uniform_prob=0.001):\n        self.h, self.n, self.T, self.hist, self.u = np.zeros((T, hist)), np.zeros(T, int), T, hist, uniform_prob\n    def weights(self):\n        if not (self.n == self.hist).all():\n            return np.ones(self.T) / self.T                       # uniform until every t has 10 values\n        w = np.sqrt((self.h ** 2).mean(-1)); w /= w.sum()          # p_t ∝ sqrt(E[L_t^2])\n        return w * (1 - self.u) + self.u / self.T\n    def sample(self, B):\n        p = self.weights(); t = np.random.choice(self.T, size=B, p=p)\n        t, w = torch.from_numpy(t), torch.from_numpy(1 / (self.T * p[t])).float()\n        assert t.shape == w.shape == (B,)\n        return t, w\n    def update(self, t, losses):\n        for ti, li in zip(t.tolist(), losses.tolist()):\n            if self.n[ti] == self.hist: self.h[ti, :-1] = self.h[ti, 1:]; self.h[ti, -1] = li\n            else: self.h[ti, self.n[ti]] = li; self.n[ti] += 1",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2, §3.3; Assumed, `resample.py:L42–154`"
+   },
+   "nodes": [
+    "tsamp"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-12"
+    ],
+    "to": [
+     "s3-3",
+     "s3-4",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "B",
+    "width": "1",
+    "length_label": "images"
+   },
+   "steps": [
+    {
+     "label": "warm-up: uniform t",
+     "shape": [
+      "B"
+     ],
+     "op": "until 10 losses per step",
+     "type": "sample"
+    },
+    {
+     "label": "w_t = √mean(L_t²)",
+     "shape": [
+      "T"
+     ],
+     "op": "Eq. 18",
+     "type": "other"
+    },
+    {
+     "label": "p = 0.999·w/Σw + 0.001/T",
+     "shape": [
+      "T"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "draw t ~ p, weight 1/(T p_t)",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "push L_t into history",
+     "shape": [
+      "T",
+      "10"
+     ],
+     "op": "after the forward pass",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Forward noising of the training image (Eqs. 1–2, 8–9)",
+   "purpose": "`q_sample`: produce the noisy input `x_t` for each image at its drawn step in one shot, without running the chain [Stated, §2.1; Assumed, `gaussian_diffusion.py:L188–206`].",
+   "input": {
+    "md": "Clean images `x_0`: `(B, C_in, H, H) = (128, 3, 64, 64)`, values in [−1, 1] (uint8 / 127.5 − 1, centre crop) [Assumed, `image_datasets.py:L78–101`]; steps `t`: `(128,)`; noise `ε ~ N(0, I)` of the same shape as `x_0`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "steps t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Gather `√ᾱ_t` and `√(1 − ᾱ_t)` for each image, broadcast them to `(B, 1, 1, 1)`, and combine.",
+   "output": {
+    "md": "`x_t`: `(128, 3, 64, 64)`, plus the noise `ε` that was used (the regression target of 3.12).",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "noise ε (target)",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "connections": "`x_t` is the U-Net input (3.5); `ε` and `x_0` go to the loss (3.12).",
+   "plain": "Training needs examples of \"an image at noise level t\" together with the noise that was added. Because adding many small Gaussian noises is the same as adding one bigger Gaussian noise, the method mixes the clean image and fresh noise in the proportions given by the schedule at step t. At small t the result is almost the clean image; at large t it is almost pure noise. Every image in the batch can be at a different step.",
+   "why": "This is DDPM's forward process, kept unchanged [Stated, §2]; the closed form (Eq. 9) is what makes training cheap: any term of the loss can be estimated from one network pass at a random t, instead of simulating up to 4,000 steps [Stated, §2.2]. What the paper changes is the schedule feeding it (3.1) and the length T: going from T = 1,000 to 4,000 improves NLL from 3.99 to 3.77 on ImageNet 64 × 64 (FID 32.5 → 31.3) and from 3.73 to 3.37 on CIFAR-10 [Stated, Tables 1–2]. Trade-off: a longer chain costs nothing in training but makes full-length sampling 4 times slower, which motivates 3.13.",
+   "example": "One image at t = 2,000 (cosine): `x_t = 0.703·x_0 + 0.711·ε` (√0.494, √0.506) [Derived]; at t = 3,000: `0.380·x_0 + 0.925·ε`. Tensor sizes: `x_0`, `ε` and `x_t` are each 128 × 3 × 64 × 64 = 1,572,864 values = 6.3 MB in fp32 [Derived].",
+   "pitfalls": [
+    "Draw a new `ε` for every image and every iteration; reusing noise across steps biases the loss.",
+    "The scale factors are per image (they depend on that image's t), so they must broadcast as `(B, 1, 1, 1)`, not `(1, B, 1, 1)`.",
+    "The data must be in [−1, 1]: the discretized decoder likelihood in 3.12 assumes 256 bins of width 2/255 over that range."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&q(x_t\\mid x_{t-1})=\\mathcal N\\big(x_t;\\sqrt{1-\\beta_t}\\,x_{t-1},\\,\\beta_t I\\big) \\qquad \\text{(Eq. 2)}\\\\\n&q(x_t\\mid x_0)=\\mathcal N\\big(x_t;\\sqrt{\\bar\\alpha_t}\\,x_0,\\,(1-\\bar\\alpha_t)I\\big),\\qquad x_t=\\sqrt{\\bar\\alpha_t}\\,x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon \\qquad \\text{(Eqs. 8–9)}\n\\end{aligned}",
+     "eq_ref": "Eq. 2",
+     "where": "Eq. 2 is one step of the forward chain: shrink the previous image by `√(1 − β_t)` and add Gaussian noise with variance `β_t`; the shrinking keeps the total variance near 1. Eqs. 8–9 compose all t steps into one: the clean image `x_0` scaled by `√ᾱ_t` plus standard Gaussian noise `ε` scaled by `√(1 − ᾱ_t)`. `I` is the identity matrix (independent noise per pixel channel)."
+    }
+   ],
+   "code": "import torch, numpy as np\n\ndef q_sample(S, x0, t, eps):                                       # S: Schedule from 3.1\n    B = x0.shape[0]\n    a = torch.as_tensor(np.sqrt(S.abar), dtype=torch.float32)[t].view(B, 1, 1, 1)\n    b = torch.as_tensor(np.sqrt(1 - S.abar), dtype=torch.float32)[t].view(B, 1, 1, 1)\n    x_t = a * x0 + b * eps                                         # Eq. 9\n    assert x_t.shape == x0.shape == eps.shape and t.shape == (B,)\n    return x_t",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1; Assumed, `gaussian_diffusion.py:L188–206`"
+   },
+   "nodes": [
+    "data",
+    "noise"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-5",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C_in",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "x₀ = uint8/127.5 − 1",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "gather √ᾱ_t, √(1−ᾱ_t)",
+     "shape": [
+      "B",
+      "1",
+      "1",
+      "1"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "x_t = √ᾱ_t x₀ + √(1−ᾱ_t) ε",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eq. 9",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Timestep (and class) embedding",
+   "purpose": "`timestep_embedding` + `time_embed` MLP (+ `label_emb` for class-conditional models): turn the step number into a vector that every residual block uses to adapt its behaviour to the noise level [Stated, App. A, §5; Assumed, `nn.py:L103–121`, `unet.py:L336–344, L476–480`].",
+   "input": {
+    "md": "`t`: `(B,) = (128,)`, rescaled to `t·1000/T` (0 … 999.75) before the embedding [Assumed, `gaussian_diffusion.py:L351–354`]; optionally class labels `y`: `(B,)`.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "Sinusoidal features of width C: half cosines, half sines at frequencies `10000^(−k/(C/2))`, k = 0 … C/2 − 1; then Linear C → 4C, SiLU, Linear 4C → 4C. For class-conditional models add a learned embedding of the label (1,000 classes × 4C) [Stated, §5: \"add a class embedding v_i to the timestep embedding e_t\"].",
+   "output": {
+    "md": "`emb`: `(B, E) = (128, 512)`.",
+    "shape": [
+     "B",
+     "E"
+    ]
+   },
+   "connections": "Broadcast to all 30 residual blocks (12 in the encoder 3.6, 2 in the middle block 3.8, 16 in the decoder 3.9), where a per-block linear layer turns it into a scale and shift.",
+   "plain": "The same network must denoise images that are barely noisy and images that are almost pure noise, which are very different jobs. It is told which job it is doing through this vector. The step number is first written as a pattern of waves (like a binary clock with smooth digits), and a small two-layer network turns that pattern into a learned 512-number description of the noise level. For class-conditional generation, a learned vector for the requested class is simply added, so class and noise level travel through the same channel.",
+   "why": "This is DDPM's sinusoidal-plus-MLP embedding [Assumed, code ported from Ho et al., `gaussian_diffusion.py:L1–6`]; the paper's change is how the vector is used inside the blocks (3.6), and that class information reuses the same pathway [Stated, App. A, §5]. Rescaling t to 0 … 1000 keeps the frequencies identical to the T = 1,000 setting of DDPM, so the embedding does not depend on T [Assumed, `gaussian_diffusion.py:L351–354`; the README's class-conditional run turns this off]. The paper gives no ablation of the embedding itself. Cost: 20C² + 8C = 328,704 parameters at C = 128, 0.27% of the model [Derived].",
+   "example": "C = 128: 64 frequencies from 1 down to 10000^(−63/64) ≈ 1.15 × 10⁻⁴; `PE`: `(128, 128)`; Linear 128 → 512: 66,048 parameters; Linear 512 → 512: 262,656; total 328,704 [Derived]. Class-conditional C = 192: label table 1,000 × 768 = 768,000 parameters [Derived; matches the official module].",
+   "pitfalls": [
+    "The code orders cosines before sines; checkpoints trained one way do not load correctly the other way.",
+    "With `rescale_timesteps=True` the network sees fractional step values (multiples of 0.25 for T = 4,000); integer casts break this.",
+    "During strided sampling (3.13) the network must receive the original step number of each kept step, not its index in the short chain."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{PE}(t)=\\big[\\cos(t\\,\\omega_0),\\dots,\\cos(t\\,\\omega_{C/2-1}),\\ \\sin(t\\,\\omega_0),\\dots,\\sin(t\\,\\omega_{C/2-1})\\big],\\quad \\omega_k=10000^{-2k/C},\\qquad e=W_2\\,\\mathrm{SiLU}(W_1\\,\\mathrm{PE}(t)+b_1)+b_2\\ (+\\,v_y)",
+     "where": "`PE(t)` is a fixed code of the step number made of C waves of geometrically spaced frequencies `ω_k`, so that both small and large differences in t are visible. `W_1, b_1, W_2, b_2` are the two linear layers, SiLU is x·sigmoid(x), `e` is the timestep embedding of width 4C, and `v_y` the learned class vector added for label conditioning."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\ndef timestep_embedding(t, dim, max_period=10000):\n    half = dim // 2\n    freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32) / half)\n    args = t[:, None].float() * freqs[None]\n    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)\n\nclass TimeEmbed(nn.Module):\n    def __init__(self, C=128, num_classes=None):\n        super().__init__()\n        self.C = C\n        self.mlp = nn.Sequential(nn.Linear(C, 4 * C), nn.SiLU(), nn.Linear(4 * C, 4 * C))\n        self.label = nn.Embedding(num_classes, 4 * C) if num_classes else None\n    def forward(self, t, y=None):\n        emb = self.mlp(timestep_embedding(t, self.C))\n        if self.label is not None:\n            emb = emb + self.label(y)\n        assert emb.shape == (t.shape[0], 4 * self.C)\n        return emb",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A, §5; Assumed, `nn.py:L103–121`, `unet.py:L336–344, L476–480`"
+   },
+   "nodes": [
+    "temb"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-6",
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "E",
+    "length_label": "vector"
+   },
+   "steps": [
+    {
+     "label": "t · 1000 / T",
+     "shape": [
+      "B"
+     ],
+     "op": "rescale_timesteps",
+     "type": "preprocess"
+    },
+    {
+     "label": "cos / sin features",
+     "shape": [
+      "B",
+      "C"
+     ],
+     "op": "max period 10⁴",
+     "type": "embed"
+    },
+    {
+     "label": "Linear C → 4C, SiLU",
+     "shape": [
+      "B",
+      "E"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "Linear 4C → 4C (+ class embedding)",
+     "shape": [
+      "B",
+      "E"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Input stem convolution",
+   "purpose": "`input_blocks[0]`: a single 3 × 3 convolution that lifts the 3-channel noisy image to C feature channels [Assumed, `unet.py:L346–353`].",
+   "input": {
+    "md": "`x_t`: `(B, C_in, H, H) = (128, 3, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "`Conv2d(3, C, 3, padding=1)`; no normalization or activation. The output is also the first skip tensor stored for the decoder [Assumed, `unet.py:L353, L483–485`].",
+   "output": {
+    "md": "`h_0`: `(B, C, H, H) = (128, 128, 64, 64)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "Into the encoder (3.6) and, as skip 0, into the last decoder block (3.9).",
+   "plain": "A noisy RGB image has only three numbers per pixel; this layer replaces them with 128 learned local features (edges, colour differences, noise statistics) computed from each pixel's 3 × 3 neighbourhood, which the residual blocks then refine.",
+   "why": "Standard U-Net stem, unchanged from DDPM; the paper gives no ablation for it. A plain convolution is enough because the first residual block normalizes its input. Cost: 28C = 3,584 parameters [Derived], but the feature map it produces (128 × 64 × 64 per image) is the largest activation in the network.",
+   "example": "Parameters 3 × 128 × 9 + 128 = 3,584 [Derived]. Activation: 128 × 128 × 64 × 64 = 67.1 M values = 268 MB in fp32 for the batch [Derived].",
+   "pitfalls": [
+    "`h_0` must be appended to the skip list; the decoder pops 16 tensors, and the first one stored is this stem output.",
+    "For super-resolution models the code concatenates the upsampled low-resolution image, so the stem takes 6 input channels [Assumed, `unet.py:L533–540`]."
+   ],
+   "equations": [
+    {
+     "latex": "h_0=W_{\\text{stem}} * x_t + b_{\\text{stem}},\\qquad W_{\\text{stem}}\\in\\mathbb R^{C\\times 3\\times 3\\times 3}",
+     "where": "`*` is 2D convolution with zero padding 1, `W_stem` and `b_stem` the kernel and bias, and `h_0` the first feature map."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass Stem(nn.Module):\n    def __init__(self, C_in=3, C=128):\n        super().__init__()\n        self.conv = nn.Conv2d(C_in, C, 3, padding=1)\n    def forward(self, x):\n        B, _, H, W = x.shape\n        h = self.conv(x)\n        assert h.shape == (B, self.conv.out_channels, H, W)\n        return h",
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet.py:L346–353`"
+   },
+   "nodes": [
+    "stem"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-13"
+    ],
+    "to": [
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "x_t",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "conv 3×3, 3 → C",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "H"
+     ],
+     "op": "skip 0 stored",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Encoder: residual blocks with scale-shift norm and downsampling",
+   "purpose": "`input_blocks[1:]`: four resolution levels of three `ResBlock`s each, separated by three strided-convolution downsamplers; each block is conditioned on the timestep embedding by scaling and shifting its normalized features [Stated, App. A; Assumed, `unet.py:L107–197, L356–383`].",
+   "input": {
+    "md": "`h_0`: `(128, 128, 64, 64)` and `emb`: `(128, 512)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E"
+      ]
+     }
+    ]
+   },
+   "operations": "Per `ResBlock(c_in → c_out)`: GroupNorm(32) → SiLU → 3 × 3 conv c_in → c_out; in parallel SiLU → Linear 4C → 2c_out split into scale `w` and shift `b`; GroupNorm(32) of the result, multiplied by `1 + w` and shifted by `b`; SiLU → dropout → 3 × 3 conv c_out → c_out (initialized to zero); add the input through an identity, or a 1 × 1 conv when the width changes [Assumed, `unet.py:L142–197`]. Levels: 64 × 64 at C, 32 × 32 at 2C, 16 × 16 at 3C, 8 × 8 at 4C. The first block of a level changes the width; `Downsample` is a 3 × 3 conv with stride 2 [Assumed, `unet.py:L81–104`]. At 16 × 16 and 8 × 8 each block is followed by attention (3.7). All 16 outputs (stem, 12 blocks, 3 downsamplers) are stored as skips.",
+   "output": {
+    "md": "`(B, C_3, H_3, H_3) = (128, 512, 8, 8)`, plus 16 skip tensors (B = 128): the stem output and three blocks at `(128, 64, 64)` in (channels, height, width), the first downsampler at `(128, 32, 32)`, three blocks at `(256, 32, 32)`, the second downsampler at `(256, 16, 16)`, three blocks at `(384, 16, 16)`, the third downsampler at `(384, 8, 8)` and three blocks at `(512, 8, 8)`.",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ],
+    "extra": [
+     {
+      "name": "16 skip tensors (largest)",
+      "shape": [
+       "B",
+       "C",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.5 and 3.4; feeds the middle block (3.8); skips go to the decoder (3.9); attention (3.7) is interleaved at the two lowest resolutions.",
+   "plain": "The encoder looks at the noisy image at four scales. At each scale, residual blocks refine the features while leaving a direct path for the input, and the downsampling steps halve the resolution so that later layers see larger regions. Every block reads the noise-level vector and uses it to stretch (`w`) and shift (`b`) its normalized features channel by channel, so the same weights behave differently for a nearly clean image and a nearly pure-noise one. Copies of the features at every scale are kept so the decoder can recover fine detail.",
+   "why": "DDPM added the timestep vector to the hidden state before normalization (`GroupNorm(h + v)`); IDDPM instead lets it scale and shift the normalized state (adaptive group normalization), which, together with the attention changes, \"slightly improved FID\" in preliminary ImageNet 64 × 64 experiments [Stated, App. A]; the paper reports no numbers for this ablation. Scaling with `1 + w` means a zero output of the embedding layer gives the plain normalization, and the zero-initialized last conv makes every block start as an identity, which stabilizes deep U-Nets [Assumed, `unet.py:L158–160`]. The widths `[C, 2C, 3C, 4C]` and three blocks per level are the paper's ImageNet 64 × 64 design [Stated, App. A]; a ResNet without downsampling gave better likelihood but worse FID [Stated, App. A, footnote 4]. Trade-off: the encoder holds 26.1% of the parameters (31.6 M), and the 64 × 64 level dominates activation memory.",
+   "example": "Level 0: 3 × ResBlock(128 → 128) = 3 × 427,008 parameters; level 1: ResBlock(128 → 256) 1,181,696 + 2 × 1,443,840; level 2: ResBlock(256 → 384) + 2 × ResBlock(384 → 384) (without their attention); level 3 likewise to 512; downsamplers 147,584, 590,080 and 1,327,488. Encoder residual and downsampling parameters: 1,925·C² + 249·C = 31,571,072 [Derived; equal to the official module]. Shapes: `(128, 128, 64, 64)` → `(128, 256, 32, 32)` → `(128, 384, 16, 16)` → `(128, 512, 8, 8)`.",
+   "pitfalls": [
+    "The scale-shift is applied after the second GroupNorm and before its SiLU; applying it after the SiLU changes the function.",
+    "GroupNorm with 32 groups needs channel counts divisible by 32 (fine for C = 64, 96, 128, 192).",
+    "The emb linear outputs `2·c_out` values ordered [scale, shift]; swapping them breaks checkpoint loading.",
+    "The code's `Downsample` sits in its own `input_blocks` entry and its output is also a skip tensor; forgetting it shifts every skip by one."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&h=\\mathrm{Conv}_{3\\times3}\\big(\\mathrm{SiLU}(\\mathrm{GN}(x))\\big),\\qquad [w;\\,b]=\\mathrm{Linear}(\\mathrm{SiLU}(e))\\\\\n&\\mathrm{out}=\\mathrm{skip}(x)+\\mathrm{Conv}^{0}_{3\\times3}\\Big(\\mathrm{Dropout}\\big(\\mathrm{SiLU}\\big(\\mathrm{GN}(h)\\,(w+1)+b\\big)\\big)\\Big)\n\\end{aligned}",
+     "where": "`x` is the block input, `GN` GroupNorm with 32 groups, `e` the timestep embedding of 3.4, `w` and `b` per-channel scale and shift computed from it, `Conv⁰` a convolution whose weights start at zero, and `skip` the identity or a 1 × 1 convolution. The paper writes the conditioning as `GroupNorm(h)(w + 1) + b` [Stated, App. A]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\ndef zero(m):\n    for p in m.parameters(): nn.init.zeros_(p)\n    return m\n\nclass ResBlock(nn.Module):\n    def __init__(self, cin, cout, E, dropout=0.0):\n        super().__init__()\n        self.cout = cout\n        self.in_layers = nn.Sequential(nn.GroupNorm(32, cin), nn.SiLU(), nn.Conv2d(cin, cout, 3, padding=1))\n        self.emb = nn.Sequential(nn.SiLU(), nn.Linear(E, 2 * cout))\n        self.norm2 = nn.GroupNorm(32, cout)\n        self.out_layers = nn.Sequential(nn.SiLU(), nn.Dropout(dropout), zero(nn.Conv2d(cout, cout, 3, padding=1)))\n        self.skip = nn.Identity() if cin == cout else nn.Conv2d(cin, cout, 1)\n    def forward(self, x, emb):\n        B, _, H, W = x.shape\n        h = self.in_layers(x)\n        w, b = self.emb(emb)[:, :, None, None].chunk(2, dim=1)\n        out = self.skip(x) + self.out_layers(self.norm2(h) * (1 + w) + b)\n        assert out.shape == (B, self.cout, H, W)\n        return out\n\nclass Down(nn.Module):\n    def __init__(self, c):\n        super().__init__(); self.op = nn.Conv2d(c, c, 3, stride=2, padding=1)\n    def forward(self, x):\n        y = self.op(x); assert y.shape[-1] == x.shape[-1] // 2; return y",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A; Assumed, `unet.py:L107–197, L356–383`"
+   },
+   "nodes": [
+    "enc_lo",
+    "enc_hi"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-4"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "H_3^2",
+    "width": "C_3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "3 × ResBlock C → C",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "H"
+     ],
+     "op": "GN(h)(1 + w) + b",
+     "type": "conv"
+    },
+    {
+     "label": "stride-2 conv",
+     "shape": [
+      "B",
+      "C",
+      "H_1",
+      "H_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "ResBlock → 2C, 2 × 2C",
+     "shape": [
+      "B",
+      "C_1",
+      "H_1",
+      "H_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "stride-2 conv",
+     "shape": [
+      "B",
+      "C_1",
+      "H_2",
+      "H_2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "3 × (ResBlock → 3C + attn)",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "stride-2 conv",
+     "shape": [
+      "B",
+      "C_2",
+      "H_3",
+      "H_3"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "3 × (ResBlock → 4C + attn)",
+     "shape": [
+      "B",
+      "C_3",
+      "H_3",
+      "H_3"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Multi-head self-attention at 16 × 16 and 8 × 8",
+   "purpose": "`AttentionBlock`: lets every position of a low-resolution feature map exchange information with every other position, with four heads [Stated, App. A; Assumed, `unet.py:L200–252`]. It follows each residual block at 16 × 16 and 8 × 8 (6 in the encoder, 1 in the middle, 8 in the decoder; 15 in total).",
+   "input": {
+    "md": "`(B, c, h, h)`: `(128, 384, 16, 16)` at level 2 or `(128, 512, 8, 8)` at level 3 and in the middle.",
+    "shape": [
+     "B",
+     "C_2",
+     "H_2",
+     "H_2"
+    ]
+   },
+   "operations": "Flatten to `(B, c, h²)`; GroupNorm(32); a 1 × 1 conv to 3c channels; reshape to `(B·n_h, 3c/n_h, h²)` and split into q, k, v of width `d = c/n_h`; scale q and k each by `d^(−1/4)`; softmax over keys; weighted sum of v; reshape back to `(B, c, h²)`; a zero-initialized 1 × 1 projection; add the input; reshape to `(B, c, h, h)` [Assumed, `unet.py:L214–252`].",
+   "output": {
+    "md": "Same shape as the input.",
+    "shape": [
+     "B",
+     "C_2",
+     "H_2",
+     "H_2"
+    ]
+   },
+   "connections": "Placed after each `ResBlock` at the 16 × 16 and 8 × 8 levels in 3.6, inside the middle block 3.8, and after the decoder blocks at those levels in 3.9.",
+   "plain": "Convolutions only see a small neighbourhood, so on their own they struggle to make distant parts of an image agree (two eyes of a face, the two ends of a long object). At the coarse 16 × 16 and 8 × 8 levels, attention lets each position look at all others and pull in whatever information is relevant, using four separate \"heads\" so that different kinds of relations can be tracked at once. The block adds its result to its input, so it can start as a no-op and learn to contribute.",
+   "why": "DDPM used single-head attention at 16 × 16 only; IDDPM uses four heads (same total width) and adds attention at 8 × 8 as well, changes that slightly improved FID in preliminary ImageNet 64 × 64 experiments [Stated, App. A]; no ablation numbers are given. Attention is limited to low resolutions because its cost grows with the square of the number of positions: 256² = 65,536 scores per head at 16 × 16 versus 4,096² = 16.8 M at 64 × 64 [Derived]. Scaling q and k each by `d^(−1/4)` instead of the product by `d^(−1/2)` is numerically the same but more stable in fp16 [Assumed, `unet.py:L247–250`]. Cost: 15 blocks with 764·C² + 318·C = 12,558,080 parameters, 10.4% of the model [Derived].",
+   "example": "Level 2: `(128, 384, 16, 16)` → tokens `(128, 384, 256)`; qkv `(128, 1152, 256)` → `(512, 288, 256)`; q, k, v `(512, 96, 256)`; scores `(512, 256, 256)` = 33.6 M values (134 MB fp32); output `(128, 384, 16, 16)`; parameters 4·384² + 6·384 = 592,128. Level 3: heads of width 128 over 64 tokens; scores `(512, 64, 64)`; parameters 1,051,648 [Derived].",
+   "pitfalls": [
+    "The reshape `(B, 3c, N) → (B·n_h, 3c/n_h, N)` groups channels head by head as [q_i; k_i; v_i]; splitting the 3c channels as [all q; all k; all v] first gives a different (incompatible) model.",
+    "The softmax is computed in float32 even when the rest runs in fp16.",
+    "Attention is placed by downsampling factor (`ds ∈ {4, 8}` for 64 × 64 input); for 32 × 32 CIFAR-10 the same \"16,8\" setting maps to factors 2 and 4."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Attn}(x)=x+W_o\\,\\big[\\mathrm{softmax}\\big(Q_iK_i^{\\top}/\\sqrt{d}\\big)V_i\\big]_{i=1}^{n_h},\\qquad [Q;K;V]=W_{qkv}\\,\\mathrm{GN}(x)",
+     "where": "`x` is the flattened feature map (one token per spatial position), `GN` GroupNorm, `W_qkv` the 1 × 1 convolution producing queries `Q`, keys `K` and values `V`, `i` the head index, `n_h = 4` the number of heads, `d` the head width, and `W_o` the output projection. The softmax row for a query position gives how much it reads from each key position."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass AttnBlock(nn.Module):\n    def __init__(self, c, heads=4):\n        super().__init__()\n        self.heads, self.norm = heads, nn.GroupNorm(32, c)\n        self.qkv = nn.Conv1d(c, 3 * c, 1)\n        self.proj = nn.Conv1d(c, c, 1)\n        nn.init.zeros_(self.proj.weight); nn.init.zeros_(self.proj.bias)\n    def forward(self, x):\n        B, c, H, W = x.shape\n        N, nh = H * W, self.heads\n        xf = x.reshape(B, c, N)\n        q, k, v = self.qkv(self.norm(xf)).reshape(B * nh, 3 * c // nh, N).chunk(3, dim=1)\n        s = 1 / math.sqrt(math.sqrt(c // nh))\n        att = torch.softmax(torch.einsum(\"bct,bcs->bts\", q * s, k * s).float(), dim=-1)\n        h = torch.einsum(\"bts,bcs->bct\", att, v).reshape(B, c, N)\n        out = (xf + self.proj(h)).reshape(B, c, H, W)\n        assert att.shape == (B * nh, N, N) and out.shape == x.shape\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A; Assumed, `unet.py:L200–252`"
+   },
+   "nodes": [
+    "enc_hi",
+    "mid",
+    "dec_hi"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_2",
+    "width": "C_2",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N_2",
+    "keys": "N_2",
+    "toy_tokens": 8,
+    "note": "Self-attention over the 16 × 16 = 256 positions of one feature map, 4 heads of width 96 (illustrative pattern); at 8 × 8: 64 tokens, head width 128."
+   },
+   "steps": [
+    {
+     "label": "flatten positions",
+     "shape": [
+      "B",
+      "C_2",
+      "N_2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "GroupNorm 32",
+     "shape": [
+      "B",
+      "C_2",
+      "N_2"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "1×1 conv → q, k, v",
+     "shape": [
+      "B",
+      "3*C_2",
+      "N_2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "split 4 heads",
+     "shape": [
+      "B*n_h",
+      "3*d_2",
+      "N_2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(qkᵀ/√d)",
+     "shape": [
+      "B*n_h",
+      "N_2",
+      "N_2"
+     ],
+     "op": "scores",
+     "type": "attention"
+    },
+    {
+     "label": "weighted sum of v",
+     "shape": [
+      "B*n_h",
+      "d_2",
+      "N_2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "zero-init proj + residual",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Middle block",
+   "purpose": "`middle_block`: ResBlock → AttentionBlock → ResBlock at the lowest resolution, the bottleneck where global information is mixed [Assumed, `unet.py:L385–403`].",
+   "input": {
+    "md": "`(B, C_3, H_3, H_3) = (128, 512, 8, 8)` and `emb`.",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ]
+   },
+   "operations": "Two `ResBlock(4C → 4C)` with scale-shift conditioning (3.6) around one four-head attention block (3.7).",
+   "output": {
+    "md": "`(128, 512, 8, 8)`.",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ]
+   },
+   "connections": "From the last encoder block (3.6); into the first decoder block (3.9). It stores no skip.",
+   "plain": "At 8 × 8, each position summarizes an 8 × 8 pixel patch of the image. The middle block processes this compact summary once more, with attention in between so that all 64 positions can share information, before the decoder starts rebuilding full resolution.",
+   "why": "Standard DDPM/U-Net bottleneck, kept unchanged apart from the multi-head attention [Stated, App. A: \"similar to that used by Ho et al.\"]; there is no ablation in the paper. Cost: 640·C² + 64·C = 10,493,952 parameters for the two residual blocks (8.7%) plus 1,051,648 for its attention, little compute because the map is only 8 × 8 [Derived].",
+   "example": "Each `ResBlock(512 → 512)`: 9·512² · 2 convs + 512·1024 + 1024 (emb) + 4·512 (norms) + 2·512 (biases) = 5,246,976 parameters [Derived]; output 128 × 512 × 64 values = 4.2 M (16.8 MB fp32).",
+   "pitfalls": [
+    "The middle block's output is not appended to the skip list; the decoder starts by concatenating it with the last encoder output.",
+    "Its attention uses `num_heads` (encoder setting), while decoder attention uses `num_heads_upsample` (equal unless set) [Assumed, `unet.py:L320–321, L394, L425`]."
+   ],
+   "equations": [
+    {
+     "latex": "h_{\\text{mid}}=\\mathrm{Res}_2\\big(\\mathrm{Attn}(\\mathrm{Res}_1(h_{\\text{enc}},e)),\\,e\\big)",
+     "where": "`h_enc` is the encoder output, `e` the timestep embedding, `Res_1`, `Res_2` residual blocks and `Attn` the attention block."
+    }
+   ],
+   "code": "import torch.nn as nn\n\nclass Middle(nn.Module):\n    def __init__(self, ch, E, ResBlock, AttnBlock, heads=4):\n        super().__init__()\n        self.r1, self.a, self.r2 = ResBlock(ch, ch, E), AttnBlock(ch, heads), ResBlock(ch, ch, E)\n    def forward(self, h, emb):\n        out = self.r2(self.a(self.r1(h, emb)), emb)\n        assert out.shape == h.shape\n        return out",
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet.py:L385–403`"
+   },
+   "nodes": [
+    "mid"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-4"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "H_3^2",
+    "width": "C_3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "ResBlock 4C → 4C",
+     "shape": [
+      "B",
+      "C_3",
+      "H_3",
+      "H_3"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "4-head attention, 64 tokens",
+     "shape": [
+      "B",
+      "C_3",
+      "H_3",
+      "H_3"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "ResBlock 4C → 4C",
+     "shape": [
+      "B",
+      "C_3",
+      "H_3",
+      "H_3"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Decoder with skip concatenation and upsampling",
+   "purpose": "`output_blocks`: the mirror image of the encoder, four levels of four `ResBlock`s each (one more than the encoder), each consuming one stored skip tensor by channel concatenation, with nearest-neighbour ×2 upsampling plus a 3 × 3 conv at the end of levels 3, 2 and 1 [Stated, App. A \"mirror image\"; Assumed, `unet.py:L405–431, L487–489`].",
+   "input": {
+    "md": "`(128, 512, 8, 8)` from 3.8, the 16 skip tensors of 3.5–3.6, and `emb`.",
+    "shape": [
+     "B",
+     "C_3",
+     "H_3",
+     "H_3"
+    ],
+    "extra": [
+     {
+      "name": "skip tensors",
+      "shape": [
+       "B",
+       "C_3",
+       "H_3",
+       "H_3"
+      ]
+     }
+    ]
+   },
+   "operations": "For each of the 16 blocks: concatenate the current features with the last unused skip (LIFO), then `ResBlock(c_h + c_skip → c_level)` (its 1 × 1 skip conv handles the width change), attention at 8 × 8 and 16 × 16, and `Upsample` after the fourth block of levels 3, 2, 1. Input widths per level: 8C, 8C, 8C, 7C (level 3); 7C, 6C, 6C, 5C (level 2); 5C, 4C, 4C, 3C (level 1); 3C, 2C, 2C, 2C (level 0) [Derived from `unet.py:L406–431`].",
+   "output": {
+    "md": "`(B, C, H, H) = (128, 128, 64, 64)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "From 3.8 and the skips of 3.5–3.6; attention (3.7) inside levels 3 and 2; into the output head (3.10).",
+   "plain": "The decoder rebuilds a full-resolution answer from the compact middle representation. At every step it reattaches the encoder's features from the same resolution, which carry the fine detail that the bottleneck has thrown away, so the network's prediction of the noise can be sharp at the pixel level while still being informed by the global picture.",
+   "why": "Skip connections are the defining U-Net feature and come from DDPM's architecture [Stated, App. A]. Concatenation (rather than addition) lets each decoder block decide how much to use from each source. The decoder has one more block per level than the encoder because there is one more skip per level (the downsampler outputs). The paper gives no ablation for the decoder layout; it notes that a ResNet without downsampling had better likelihood but worse FID than this U-Net [Stated, App. A, footnote 4]. Cost: the decoder holds most of the model, 4,031·C² + 449·C = 66,101,376 residual and upsampling parameters (54.6%), because its input widths are inflated by the concatenated skips [Derived].",
+   "example": "Level 3 (8 × 8): concat `(128, 512+512, 8, 8)` → ResBlock → `(128, 512, 8, 8)`, three times; fourth block concat with the third downsampler's `(·, 384, 8, 8)` → 896 channels → 512, then upsample to `(128, 512, 16, 16)`. Level 0 ends at `(128, 128, 64, 64)` [Derived]. Largest decoder block: ResBlock(1024 → 512) with attention = 9,183,744 parameters [Derived; official count].",
+   "pitfalls": [
+    "Skips are used last-in first-out; the pop order must mirror the push order exactly, including the downsampler outputs.",
+    "Upsampling happens after the last block of a level (and after its attention); placing it before the block changes every shape.",
+    "The encoder pushes 16 tensors and the decoder has 16 blocks; an off-by-one leaves a skip unused or runs out."
+   ],
+   "equations": [
+    {
+     "latex": "h\\leftarrow \\mathrm{Res}\\big([\\,h\\,;\\,s_{k}\\,],\\,e\\big),\\qquad k=15,14,\\dots,0;\\qquad h\\leftarrow \\mathrm{Conv}_{3\\times3}\\big(\\mathrm{Up}_{\\times2}(h)\\big)\\ \\text{at level ends}",
+     "where": "`h` is the running decoder feature, `s_k` the k-th stored encoder tensor (used in reverse order), `[ ; ]` concatenation along channels, `e` the timestep embedding and `Up×2` nearest-neighbour upsampling."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass Up(nn.Module):\n    def __init__(self, c):\n        super().__init__(); self.conv = nn.Conv2d(c, c, 3, padding=1)\n    def forward(self, x):\n        y = self.conv(F.interpolate(x, scale_factor=2, mode=\"nearest\"))\n        assert y.shape[-1] == 2 * x.shape[-1]\n        return y\n\ndef decode(up_blocks, h, skips, emb):\n    \"\"\"up_blocks: 16 lists [ResBlock, (AttnBlock), (Up)]; skips: the 16 encoder tensors (LIFO).\"\"\"\n    assert len(up_blocks) == len(skips) == 16\n    for blk in up_blocks:\n        h = torch.cat([h, skips.pop()], dim=1)\n        for m in blk:\n            h = m(h, emb) if m.__class__.__name__ == \"ResBlock\" else m(h)\n    assert not skips\n    return h",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A \"mirror image\"; Assumed, `unet.py:L405–431, L487–489`"
+   },
+   "nodes": [
+    "dec_hi",
+    "dec_lo"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-6",
+     "s3-5",
+     "s3-4"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "concat skip",
+     "shape": [
+      "B",
+      "2*C_3",
+      "H_3",
+      "H_3"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "4 × (Res + attn) → 4C, up",
+     "shape": [
+      "B",
+      "C_3",
+      "H_2",
+      "H_2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "4 × (Res + attn) → 3C, up",
+     "shape": [
+      "B",
+      "C_2",
+      "H_1",
+      "H_1"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "4 × Res → 2C, up",
+     "shape": [
+      "B",
+      "C_1",
+      "H",
+      "H"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "4 × Res → C",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "H"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Output head: noise and variance channels",
+   "purpose": "`out`: GroupNorm → SiLU → zero-initialized 3 × 3 conv from C to `C_out = 6` channels; channels 0–2 are the predicted noise `ε̂`, channels 3–5 the variance weights `v` [Assumed, `unet.py:L433–437`, `script_util.py:L115`, `gaussian_diffusion.py:L262–264`].",
+   "input": {
+    "md": "`(128, 128, 64, 64)` from the decoder.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "`GroupNorm(32, C)`, SiLU, `Conv2d(C, 2·C_in, 3, padding=1)` with weights and bias initialized to 0; split along channels into two halves of 3.",
+   "output": {
+    "md": "`(B, C_out, H, H) = (128, 6, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_out",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "Into the variance and mean computation (3.11), the hybrid loss (3.12) and the sampler (3.13).",
+   "plain": "The last layer turns the 128 decoder features at each pixel into six numbers: three are the network's guess of the noise in that pixel's red, green and blue values, three say how much randomness the next denoising step should keep for each of them. Starting the layer at zero means the untrained network predicts \"no noise\" and \"middle of the variance range\".",
+   "why": "DDPM's U-Net output 3 channels (noise only) because its variance was fixed [Stated, §2.2]. Learning the variance needs one value per output dimension [Stated, §3.1: \"our model outputs a vector v containing one component per dimension\"], and the cheapest way is to double the output channels of the existing network rather than add a second network. Cost: 54·C + 6 extra parameters for the 3 additional channels' kernel and bias; output head total 56·C + 6 = 7,174 parameters [Derived]. The evidence for learning the variance is in 3.11–3.13.",
+   "example": "Parameters: GroupNorm 256 + conv 128 × 6 × 9 + 6 = 6,918; total 7,174 [Derived; equal to the official module]. Output 6 × 64 × 64 = 24,576 values per image.",
+   "pitfalls": [
+    "The split is [ε̂ (first C_in channels), v (last C_in)]; reversing it silently trains the variance with the MSE loss.",
+    "With `learn_sigma=False` the head has 3 channels and the fixed-variance branch of 3.11 is used; checkpoints of the two variants are not interchangeable."
+   ],
+   "equations": [
+    {
+     "latex": "[\\hat\\epsilon_\\theta(x_t,t);\\ v_\\theta(x_t,t)]=\\mathrm{Conv}^{0}_{3\\times3}\\big(\\mathrm{SiLU}(\\mathrm{GN}(h))\\big)\\in\\mathbb R^{B\\times 6\\times H\\times H}",
+     "where": "`ε̂_θ` is the network's estimate of the noise `ε` mixed into `x_t`, `v_θ` the per-pixel-channel variance weight used in 3.11, `θ` the network parameters, and `Conv⁰` a convolution initialized to zero."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass OutHead(nn.Module):\n    def __init__(self, C=128, C_in=3, learn_sigma=True):\n        super().__init__()\n        self.C_out = 2 * C_in if learn_sigma else C_in\n        self.net = nn.Sequential(nn.GroupNorm(32, C), nn.SiLU(), nn.Conv2d(C, self.C_out, 3, padding=1))\n        nn.init.zeros_(self.net[2].weight); nn.init.zeros_(self.net[2].bias)\n    def forward(self, h):\n        out = self.net(h)\n        assert out.shape == (h.shape[0], self.C_out, *h.shape[2:])\n        return out.chunk(2, dim=1)          # (eps_hat, v), each (B, 3, H, W)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet.py:L433–437`, `script_util.py:L115`, `gaussian_diffusion.py:L262–264`"
+   },
+   "nodes": [
+    "head"
+   ],
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": [
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C_out",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "GroupNorm + SiLU",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "H"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "zero-init conv 3×3, C → 6",
+     "shape": [
+      "B",
+      "C_out",
+      "H",
+      "H"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "split ε̂ | v",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "2 × (B, 3, H, H)",
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Learned reverse-process variance and mean (Eqs. 3, 13, 15)",
+   "purpose": "`p_mean_variance` with `LEARNED_RANGE`: turn the network output into the Gaussian reverse step `p_θ(x_{t−1} | x_t)`, i.e. a mean `μ_θ` from the noise guess and a variance `Σ_θ` interpolated between `β̃_t` and `β_t` [Stated, §2.1–2.2, §3.1; Assumed, `gaussian_diffusion.py:L232–333`].",
+   "input": {
+    "md": "`ε̂`, `v`: each `(128, 3, 64, 64)`; `x_t`: `(128, 3, 64, 64)`; `t`: `(128,)`; the constants of 3.1.",
+    "shape": [
+     "B",
+     "C_out",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "x_t",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "operations": "Variance: `frac = (v + 1)/2`, `log Σ = frac·log β_t + (1 − frac)·log β̃_t` (with the clipped `log β̃`). Mean: `x̂_0 = √(1/ᾱ_t)·x_t − √(1/ᾱ_t − 1)·ε̂`, clipped to [−1, 1] when sampling (not when computing the loss), then `μ_θ = μ̃_t(x_t, x̂_0)` with the posterior coefficients (Eq. 11), which equals Eq. 13 when no clipping is applied [Assumed, `gaussian_diffusion.py:L268–276, L293–314, L328–333`].",
+   "output": {
+    "md": "`μ_θ`, `log Σ_θ`, `x̂_0`: each `(128, 3, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "log Σ_θ",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     },
+     {
+      "name": "x̂₀",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.10 and 3.1; into the VLB term of 3.12 (training) and the sampling step of 3.13.",
+   "plain": "A reverse step needs to know where to go (the mean) and how much randomness to keep (the variance). Where to go is computed from the noise guess: estimate the clean image, then take the ideal small step toward it. How much randomness is chosen by the network, but only between two known safe values: the amount of noise that was added at this step (largest) and the amount that would remain if the clean image were known exactly (smallest). Working with logarithms makes \"halfway\" mean \"geometric middle\", which suits quantities that can differ by a factor of two.",
+   "why": "DDPM fixed the variance to `β_t` or `β̃_t` and found both gave similar samples; learning it directly was unstable [Stated, §2.2, §3.1]. The paper explains why fixing is fine for quality: the two bounds are almost equal except near t = 0 and more so for longer chains (paper Fig. 1), so the mean dominates the sample [Stated, §3.1]. But the first few steps dominate the likelihood bound (paper Fig. 2), so a better variance there should improve likelihood [Stated, §3.1]. The admissible range is too narrow for a network to hit directly, even in the log domain, so the paper predicts an interpolation weight; it applies no constraint to `v`, and the network was not observed to leave the range [Stated, §3.1]. Evidence: with the linear schedule at 200K iterations, adding learned variances with `L_hybrid` improves NLL from 3.77 to 3.66 (FID 31.3 → 32.2); with the cosine schedule from 3.68 to 3.62 (FID 27.0 → 28.0) [Stated, Table 1]; on CIFAR-10, 3.37 → 3.26 and 3.26 → 3.17 [Stated, Table 2]. The bigger payoff is in sampling speed (3.13). Trade-off: three more output channels and a small extra loss; the variance only helps if it is trained by the likelihood term (3.12).",
+   "example": "At t = 2 (code index 1), `β̃/β = 0.49`, so `log Σ` ranges over `log 2 ≈ 0.69` nats; at t = 2,000 the ratio is 0.9992 and the range is ~0.0008 nats, so `v` barely matters there [Derived]. Mean at t = 2,000: `x̂_0 = 1.423·x_t − 1.012·ε̂` (√(1/0.494), √(1/0.494 − 1)) [Derived].",
+   "pitfalls": [
+    "Use the clipped `log β̃` (step 1 borrows step 2's value), otherwise `log 0` appears at t = 1.",
+    "Clip `x̂_0` to [−1, 1] only when sampling; the training loss uses `clip_denoised=False` [Assumed, `gaussian_diffusion.py:L704, L727`].",
+    "The paper's Eq. 15 uses `v` directly; the code uses `(v + 1)/2`. The two are reparameterizations of the same family, but they differ at initialization (zero output gives the log-midpoint in the code and `β̃_t` under the paper's form)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&p_\\theta(x_{t-1}\\mid x_t)=\\mathcal N\\big(x_{t-1};\\,\\mu_\\theta(x_t,t),\\,\\Sigma_\\theta(x_t,t)\\big) \\qquad \\text{(Eq. 3)}\\\\\n&\\mu_\\theta(x_t,t)=\\frac{1}{\\sqrt{\\alpha_t}}\\Big(x_t-\\frac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\,\\epsilon_\\theta(x_t,t)\\Big) \\qquad \\text{(Eq. 13)}\\\\\n&\\Sigma_\\theta(x_t,t)=\\exp\\big(v\\log\\beta_t+(1-v)\\log\\tilde\\beta_t\\big) \\qquad \\text{(Eq. 15)}\n\\end{aligned}",
+     "eq_ref": "Eq. 3",
+     "where": "Eq. 3 says each reverse step is Gaussian with a mean and a diagonal variance produced by the network. Eq. 13 converts the predicted noise `ε_θ` into the mean: remove the noise's share from `x_t` and rescale. Eq. 15 sets the log-variance as a weighted average of `log β_t` (the upper bound, the forward noise variance) and `log β̃_t` (the lower bound, the true posterior variance), with weight `v` per pixel channel; `v = 1` gives `β_t`, `v = 0` gives `β̃_t`. In the code the network's raw output is mapped as `v = (output + 1)/2`, so an output of −1 … 1 spans the range."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, numpy as np\n\ndef p_mean_logvar(S, eps_hat, v, x_t, t, clip=True):\n    g = lambda a: torch.as_tensor(a, dtype=torch.float32)[t].view(-1, 1, 1, 1)\n    frac = (v + 1) / 2\n    logvar = frac * g(np.log(S.betas)) + (1 - frac) * g(S.post_logvar)              # Eq. 15 (code form)\n    x0 = g(np.sqrt(1 / S.abar)) * x_t - g(np.sqrt(1 / S.abar - 1)) * eps_hat\n    if clip:\n        x0 = x0.clamp(-1, 1)\n    mean = g(S.coef_x0) * x0 + g(S.coef_xt) * x_t                                     # = Eq. 13 without clipping\n    assert mean.shape == logvar.shape == x_t.shape\n    return mean, logvar, x0",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1–2.2, §3.1; Assumed, `gaussian_diffusion.py:L232–333`"
+   },
+   "nodes": [
+    "var"
+   ],
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-1"
+    ],
+    "to": [
+     "s3-12",
+     "s3-13"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C_in",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "frac = (v + 1)/2",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "log Σ = frac log β_t + (1−frac) log β̃_t",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eq. 15",
+     "type": "diffusion"
+    },
+    {
+     "label": "x̂₀ from ε̂ (clip when sampling)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eq. 9 inverted",
+     "type": "diffusion"
+    },
+    {
+     "label": "μ = μ̃_t(x_t, x̂₀)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eqs. 11, 13",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Hybrid objective with stop-gradient (Eqs. 4–7, 14, 16)",
+   "purpose": "`training_losses` with learned variances: combine the simple noise-prediction loss `L_simple` with the variational-bound term `L_vlb`, which is the only signal that trains the variance [Stated, §2.2, §3.1; Assumed, `gaussian_diffusion.py:L642–750`, `losses.py:L12–77`].",
+   "input": {
+    "md": "`x_0`, `ε`, `x_t`: `(128, 3, 64, 64)`; `t` and importance weights `(128,)`; the U-Net output `(128, 6, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "ε̂ and v",
+      "shape": [
+       "B",
+       "C_out",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "operations": "(a) `L_simple` = mean over pixels and channels of `(ε − ε̂)²`. (b) Detach `ε̂`, rebuild the output `[ε̂.detach(); v]`, and compute `μ_θ`, `log Σ_θ` (3.11, no clipping). (c) For t > 1 (code index > 0), `L_{t−1}` = KL between the true posterior `N(μ̃_t, β̃_t)` and `N(μ_θ, Σ_θ)`, averaged over dimensions and converted to bits; for t = 1, `L_0` = negative log-probability of the true 8-bit pixel bin under `N(μ_θ, Σ_θ)` using the Gaussian CDF over bins of width 2/255. (d) Multiply the VLB term by `T/1000` (this is `λ·T` with `λ = 0.001`; `T·L_t` is the single-sample estimate of the full sum), add `L_simple`, multiply by the sampler weights and average [Assumed, `gaussian_diffusion.py:L709–746`, `train_util.py:L218`]. For pure `L_vlb` training (`use_kl`), the loss is `T·L_t` with importance sampling (3.2) and no MSE term [Assumed, `gaussian_diffusion.py:L698–708`].",
+   "output": {
+    "md": "A scalar loss per batch; per-image `L_t` values for the importance sampler.",
+    "shape": [
+     "1"
+    ],
+    "extra": [
+     {
+      "name": "per-image L_t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.2, 3.3, 3.10 and 3.11; gradients flow into the whole U-Net. The `L_vlb` gradient reaches only the `v` channels because of the stop-gradient.",
+   "plain": "Two goals are trained at once. The main one, `L_simple`, is \"guess the noise\": simple, low-variance and what gives good-looking samples. The second, `L_vlb`, is the exact likelihood score of one denoising step, which also depends on the chosen variance; it is the only part that can teach the variance. Because the likelihood term is large and noisy, it is given a small weight, and the noise guess is frozen inside it, so the likelihood term can only adjust how much randomness each step keeps and cannot pull the noise guess toward details the eye does not see.",
+   "why": "`L_simple` gives no learning signal to `Σ_θ` [Stated, §2.2]. Optimizing `L_vlb` alone gives the best likelihood but is noisy and hurts sample quality: at 200K iterations on ImageNet 64 × 64, `L_vlb` reaches NLL 3.57 but FID 56.7, versus 3.62 / 28.0 for `L_hybrid` and 3.68 / 27.0 for `L_simple` (cosine) [Stated, Table 1]; at 1.5M iterations 3.53 / 40.1 vs 3.57 / 19.2 [Stated, Table 1]. `L_hybrid` is the compromise: better likelihood than `L_simple`, similar FID [Stated, §3.4]. With the same training time, `L_hybrid` even beats uniformly sampled `L_vlb` on training NLL, because the latter's gradients are much noisier [Stated, §3.3, Fig. 6, Fig. 7]. A per-step comparison shows `θ_vlb` is better only at the very start and end of the chain, and an ensemble using it there reaches NLL 3.52 at FID 19.9 [Stated, App. D, Fig. 13]. Trade-off: one extra Gaussian KL and CDF evaluation per pixel (no extra network pass); `λ` must be small or the VLB term dominates the MSE.",
+   "example": "B = 128: `L_simple` per image is the mean of 12,288 squared errors; at initialization (`ε̂ = 0`) it is ≈ 1 [Derived]. The VLB term per image is in bits per dimension; with T = 4,000 the code multiplies it by 4 (= T/1000 = λ·T). For pure `L_vlb`, the per-image loss is `4000·L_t` times the importance weight [Derived].",
+   "pitfalls": [
+    "Detach only `ε̂` in the VLB branch, not `v`; detaching both means the variance never learns, detaching neither lets the noisy VLB gradient leak into the mean.",
+    "`L_0` needs the discretized Gaussian likelihood with the edge cases x = −1 and x = +1 integrated to −∞ and +∞; using a continuous density gives wrong (even negative) bits.",
+    "In the class-conditional README run (`rescale_learned_sigmas False`) the VLB term is not multiplied by T/1000, i.e. the effective `λ` is 1/T = 0.00025 instead of 0.001 [Assumed, `README.md:L104`, `script_util.py:L243–248`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&L_{vlb}=L_0+L_1+\\dots+L_{T-1}+L_T \\qquad \\text{(Eq. 4)}\\\\\n&L_0=-\\log p_\\theta(x_0\\mid x_1),\\quad L_{t-1}=D_{KL}\\big(q(x_{t-1}\\mid x_t,x_0)\\,\\Vert\\,p_\\theta(x_{t-1}\\mid x_t)\\big),\\quad L_T=D_{KL}\\big(q(x_T\\mid x_0)\\,\\Vert\\,p(x_T)\\big) \\qquad \\text{(Eqs. 5–7)}\\\\\n&L_{simple}=E_{t,x_0,\\epsilon}\\big[\\lVert\\epsilon-\\epsilon_\\theta(x_t,t)\\rVert^2\\big] \\qquad \\text{(Eq. 14)}\\\\\n&L_{hybrid}=L_{simple}+\\lambda\\,L_{vlb},\\qquad \\lambda=0.001 \\qquad \\text{(Eq. 16)}\n\\end{aligned}",
+     "eq_ref": "Eq. 4",
+     "where": "`L_vlb` is the variational upper bound on the negative log-likelihood of `x_0` (in bits per dimension when divided by the number of dimensions and log 2). `L_0` scores how well the last reverse step reproduces the actual pixel values; each `L_{t−1}` is the KL divergence (a closed-form distance between two Gaussians) between the true posterior step and the model's step; `L_T` compares the final noisy distribution with the standard Gaussian prior and has no parameters. `L_simple` is the squared error of the noise prediction, which DDPM showed to be a reweighted version of `L_vlb` that ignores the variance. `λ` keeps `L_vlb` from dominating."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import math, torch\n\ndef normal_kl(m1, lv1, m2, lv2):\n    return 0.5 * (-1.0 + lv2 - lv1 + torch.exp(lv1 - lv2) + (m1 - m2) ** 2 * torch.exp(-lv2))\n\ndef decoder_nll(x0, mean, logvar):\n    cdf = lambda z: 0.5 * (1 + torch.tanh(math.sqrt(2 / math.pi) * (z + 0.044715 * z ** 3)))\n    inv = torch.exp(-0.5 * logvar)\n    hi, lo = cdf(inv * (x0 - mean + 1 / 255)), cdf(inv * (x0 - mean - 1 / 255))\n    lp = torch.where(x0 < -0.999, hi.clamp(min=1e-12).log(),\n         torch.where(x0 > 0.999, (1 - lo).clamp(min=1e-12).log(), (hi - lo).clamp(min=1e-12).log()))\n    return -lp\n\ndef hybrid_loss(model, S, x0, t, p_mean_logvar, q_sample, lam=0.001):\n    B = x0.shape[0]\n    eps = torch.randn_like(x0)\n    x_t = q_sample(S, x0, t, eps)\n    eps_hat, v = model(x_t, t.float() * 1000.0 / S.T).chunk(2, dim=1)\n    l_simple = ((eps - eps_hat) ** 2).mean(dim=(1, 2, 3))                      # Eq. 14\n    mean, logvar, _ = p_mean_logvar(S, eps_hat.detach(), v, x_t, t, clip=False)  # stop-gradient on the mean\n    g = lambda a: torch.as_tensor(a, dtype=torch.float32)[t].view(-1, 1, 1, 1)\n    true_mean = g(S.coef_x0) * x0 + g(S.coef_xt) * x_t\n    kl = normal_kl(true_mean, g(S.post_logvar), mean, logvar).mean(dim=(1, 2, 3)) / math.log(2)\n    nll = decoder_nll(x0, mean, logvar).mean(dim=(1, 2, 3)) / math.log(2)\n    l_t = torch.where(t == 0, nll, kl)                                          # one VLB term, bits/dim\n    loss = l_simple + lam * S.T * l_t                                           # Eq. 16\n    assert loss.shape == (B,)\n    return loss, l_t.detach()",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2, §3.1; Assumed, `gaussian_diffusion.py:L642–750`, `losses.py:L12–77`"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-10",
+     "s3-11"
+    ],
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "B",
+    "width": "1",
+    "length_label": "images"
+   },
+   "steps": [
+    {
+     "label": "L_simple = mean (ε − ε̂)²",
+     "shape": [
+      "B"
+     ],
+     "op": "Eq. 14",
+     "type": "loss"
+    },
+    {
+     "label": "detach ε̂, rebuild μ, Σ",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "stop-gradient",
+     "type": "diffusion"
+    },
+    {
+     "label": "KL(q ‖ p_θ) or decoder NLL at t = 1",
+     "shape": [
+      "B"
+     ],
+     "op": "Eqs. 5–6, bits/dim",
+     "type": "loss"
+    },
+    {
+     "label": "L_simple + λ·T·L_t",
+     "shape": [
+      "B"
+     ],
+     "op": "Eq. 16",
+     "type": "loss"
+    },
+    {
+     "label": "× importance weight, mean",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-13",
+   "number": "3.13",
+   "title": "Strided fast sampling (Eq. 19)",
+   "purpose": "`space_timesteps` + `SpacedDiffusion` + `p_sample_loop`: generate images by running the reverse process on K of the T training steps, with step variances recomputed for the shorter chain [Stated, §4; Assumed, `respace.py:L7–122`, `gaussian_diffusion.py:L356–477`].",
+   "input": {
+    "md": "Noise `x_T ~ N(0, I)`: `(B, 3, 64, 64)`; the trained U-Net; K (e.g. 100); optionally class labels.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "Pick K evenly spaced real numbers over the T steps and round them (code: indices `round(i·(T−1)/(K−1))`, i = 0 … K−1); keep `ᾱ` at those steps and rebuild `β` from consecutive kept values; build the posterior constants of 3.1 for this K-step chain. For i = K−1 … 0: run the U-Net with the original step number of kept step i (rescaled to 0 … 1000), form `μ_θ` and `Σ_θ` with the new constants (3.11, `x̂_0` clipped), and sample `x_{i−1} = μ_θ + exp(½ log Σ_θ)·z` with `z ~ N(0, I)`, no noise at the last step. Map the result from [−1, 1] to uint8 [Stated, §4; Assumed, `respace.py:L29–60, L72–86, L117–122`, `image_sample.py:L58`].",
+   "output": {
+    "md": "Samples `(B, 3, 64, 64)` in [−1, 1] (then uint8 `(B, 64, 64, 3)`).",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "Uses 3.1 (respaced), 3.4–3.10 (one U-Net pass per kept step) and 3.11; inference only.",
+   "plain": "A model trained on 4,000 small steps would normally need 4,000 network calls to make one image. Here the reverse process simply jumps: it visits, say, 100 evenly spaced noise levels and treats each jump as one step of a shorter diffusion with the same overall noise curve. The step sizes are recomputed from the schedule, and since the network chooses its variance as a fraction of the step's two bounds, it gives sensible randomness for long jumps even though it was trained only on short ones. No retraining is needed.",
+   "why": "DDPM sampled with all T steps [Stated, §1]. With fixed variances, reducing the steps hurts FID much more than with the learned variances of `L_hybrid`; with the learned variance, 100 steps already give near-optimal FID for fully trained models, turning minutes into seconds per sample [Stated, §4, Fig. 8]. Compared with DDIM (a deterministic sampler from parallel work), IDDPM's sampler is worse below 50 steps and better at 50 or more; DDIM is evaluated with its own constant stride because the paper's striding hurt DDIM, and DDIM's quadratic stride hurt the cosine-schedule models [Stated, §4, footnote 1]. On LSUN bedroom 256 × 256 the same crossover at about 50 steps holds [Stated, App. B, Fig. 11]. For likelihood with fewer steps, the evaluation must also include every step from 1 to T/K, because uniform striding alone \"drastically reduced log-likelihood\" [Stated, App. E]. Trade-off: K network passes per image; quality drops below ~50 steps.",
+   "example": "T = 4,000, K = 100: stride (4000 − 1)/99 = 40.39, kept indices 0, 40, 81, …, 3,959, 3,999 [Derived from `respace.py:L52–58`]; 100 U-Net passes of 39 GFLOPs each ≈ 3.9 TFLOPs per image versus 156 TFLOPs for 4,000 steps [Derived; 39 GFLOPs Stated, App. A]. With K = 5 the code keeps steps 0, 1000, 2000, 2999, 3999 (skeleton run).",
+   "pitfalls": [
+    "The model must receive the original step value `S_i` (mapped through `timestep_map`), not the short-chain index i; `SpacedDiffusion` wraps the model to do this.",
+    "`ᾱ` must be taken from the full schedule at the kept steps and `β` recomputed from ratios; re-running the cosine formula with T = K gives a different chain.",
+    "Do not add noise at the final step (`nonzero_mask`), and clip `x̂_0` during sampling.",
+    "`ddimN` respacing uses a constant integer stride from step 0 instead of rounded real-valued spacing [Assumed, `respace.py:L29–37`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\beta_{S_t}=1-\\frac{\\bar\\alpha_{S_t}}{\\bar\\alpha_{S_{t-1}}},\\qquad \\tilde\\beta_{S_t}=\\frac{1-\\bar\\alpha_{S_{t-1}}}{1-\\bar\\alpha_{S_t}}\\,\\beta_{S_t} \\qquad \\text{(Eq. 19)}",
+     "eq_ref": "Eq. 19",
+     "where": "`S` is the chosen increasing subsequence of training steps (`S_1 < … < S_K`), `ᾱ_{S_t}` the training schedule's remaining-signal fraction at the t-th kept step, `β_{S_t}` the noise variance of the equivalent single jump from `S_{t−1}` to `S_t`, and `β̃_{S_t}` the matching posterior variance. Because `Σ_θ` interpolates between these two, it rescales automatically to the bigger jumps [Stated, §4]."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import numpy as np, torch\n\ndef respace(T, K):\n    stride = (T - 1) / (K - 1) if K > 1 else 1\n    return sorted({round(i * stride) for i in range(K)})\n\n@torch.no_grad()\ndef sample(model, S_full, K, shape, Schedule, p_mean_logvar):\n    keep = respace(S_full.T, K)\n    abar = S_full.abar[keep]\n    S = Schedule(1 - abar / np.append(1.0, abar[:-1]))                        # Eq. 19\n    x = torch.randn(*shape)\n    for i in reversed(range(len(keep))):\n        t = torch.full((shape[0],), i, dtype=torch.long)\n        eps_hat, v = model(x, torch.full((shape[0],), keep[i] * 1000.0 / S_full.T)).chunk(2, dim=1)\n        mean, logvar, _ = p_mean_logvar(S, eps_hat, v, x, t)\n        x = mean + (i > 0) * torch.exp(0.5 * logvar) * torch.randn_like(x)\n    assert x.shape == tuple(shape)\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§4; Assumed, `respace.py:L7–122`, `gaussian_diffusion.py:L356–477`"
+   },
+   "nodes": [
+    "sampler",
+    "out"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-11",
+     "s3-1"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "K",
+    "width": "C_in",
+    "length_label": "sampling steps"
+   },
+   "steps": [
+    {
+     "label": "keep round(i (T−1)/(K−1))",
+     "shape": [
+      "K"
+     ],
+     "op": "K of T steps",
+     "type": "sample"
+    },
+    {
+     "label": "β_S, β̃_S from ᾱ at kept steps",
+     "shape": [
+      "K"
+     ],
+     "op": "Eq. 19",
+     "type": "diffusion"
+    },
+    {
+     "label": "x_K ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "U-Net at original step S_i",
+     "shape": [
+      "B",
+      "C_out",
+      "H",
+      "H"
+     ],
+     "op": "K passes",
+     "type": "attention"
+    },
+    {
+     "label": "x ← μ + √Σ z (no noise at the end)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "to uint8",
+     "shape": [
+      "B",
+      "H",
+      "H",
+      "C_in"
+     ],
+     "type": "io"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "dataset",
+   "value": "unconditional ImageNet 64 × 64 (official downsampled set); CIFAR-10; class-conditional ImageNet 64 × 64 (centre crop, area downsample)",
+   "group": "Data",
+   "prov_text": "[Stated, §3, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, App. A"
+   }
+  },
+  {
+   "name": "pixel scaling",
+   "value": "uint8 / 127.5 − 1, range [−1, 1]; no flips",
+   "group": "Data",
+   "prov_text": "[Assumed, `image_datasets.py:L101`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`image_datasets.py:L101`"
+   }
+  },
+  {
+   "name": "steps T",
+   "value": "4,000 (1,000 for the DDPM baseline)",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Table 1"
+   }
+  },
+  {
+   "name": "noise schedule",
+   "value": "cosine, s = 0.008, β clipped at 0.999",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.2, Eq. 17]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 17"
+   }
+  },
+  {
+   "name": "linear baseline",
+   "value": "β from 0.0001/4 to 0.02/4 for T = 4,000",
+   "group": "Diffusion",
+   "prov_text": "[Stated, App. A]; `scale = 1000 / T` [Assumed, `gaussian_diffusion.py:L27–35`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "prediction target",
+   "value": "noise ε",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §2.2]; [Assumed, `script_util.py:L254–256`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   }
+  },
+  {
+   "name": "reverse variance",
+   "value": "learned range between β̃_t and β_t (Eq. 15)",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.1]; [Assumed, `gaussian_diffusion.py:L268–276`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "timestep fed to the network",
+   "value": "t · 1000 / T (0 … 999.75)",
+   "group": "Diffusion",
+   "prov_text": "[Assumed, `gaussian_diffusion.py:L351–354`, `script_util.py:L31`] `rescale_timesteps=True`",
+   "prov": {
+    "label": "assumed",
+    "cite": "`gaussian_diffusion.py:L351–354`, `script_util.py:L31`"
+   }
+  },
+  {
+   "name": "objective",
+   "value": "L_hybrid = L_simple + λ L_vlb",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.1, Eq. 16]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 16"
+   }
+  },
+  {
+   "name": "λ",
+   "value": "0.001",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.1]; implemented as `vb *= T / 1000` [Assumed, `gaussian_diffusion.py:L729–732`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "stop-gradient",
+   "value": "on the mean (ε̂) inside L_vlb",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.1]; [Assumed, `gaussian_diffusion.py:L719–728`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "L_vlb runs",
+   "value": "importance sampling, p_t ∝ √E[L_t²], 10-value history per t, uniform until warm",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.3, Eq. 18]; 0.1% uniform mix [Assumed, `resample.py:L125, L134–141`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 18"
+   }
+  },
+  {
+   "name": "U-Net levels",
+   "value": "4 resolutions (64, 32, 16, 8), widths [C, 2C, 3C, 4C]",
+   "group": "Network",
+   "prov_text": "[Stated, App. A]; `channel_mult=(1, 2, 3, 4)` [Assumed, `script_util.py:L101–102`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "residual blocks",
+   "value": "3 per encoder level, 4 per decoder level",
+   "group": "Network",
+   "prov_text": "[Stated, App. A] mirror image; R + 1 in decoder [Assumed, `unet.py:L406–431`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "attention",
+   "value": "4 heads at 16 × 16 and 8 × 8",
+   "group": "Network",
+   "prov_text": "[Stated, App. A]; `attention_resolutions=\"16,8\"` [Assumed, `script_util.py:L21`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "timestep conditioning",
+   "value": "GroupNorm(h)(w + 1) + b",
+   "group": "Network",
+   "prov_text": "[Stated, App. A]; `use_scale_shift_norm=True` [Assumed, `script_util.py:L34`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "resampling",
+   "value": "strided 3 × 3 conv down, nearest ×2 + 3 × 3 conv up",
+   "group": "Network",
+   "prov_text": "[Assumed, `unet.py:L50–104`] `conv_resample=True`",
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet.py:L50–104`"
+   }
+  },
+  {
+   "name": "dropout",
+   "value": "0 (ImageNet 64), 0.3 (CIFAR-10 cosine), 0.1 (CIFAR-10 linear)",
+   "group": "Network",
+   "prov_text": "[Stated, App. A]; ImageNet default [Assumed, `script_util.py:L22`, `README.md:L87`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "Adam, learning rate",
+   "value": "1 × 10⁻⁴ (C = 128), scaled by √(1 / channel multiplier) in §6",
+   "group": "Optimizer",
+   "prov_text": "[Stated, App. A, §6]; AdamW with weight decay 0 [Assumed, `train_util.py:L82`, `image_train.py:L64–65`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A, §6"
+   }
+  },
+  {
+   "name": "EMA of weights",
+   "value": "0.9999",
+   "group": "Optimizer",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "batch, iterations",
+   "value": "128; 200K for ablations, 1.5M for best ImageNet 64 models, 500K for CIFAR-10",
+   "group": "Optimizer",
+   "prov_text": "[Stated, App. A, Tables 1–2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A, Tables 1–2"
+   }
+  },
+  {
+   "name": "model, batch, lr",
+   "value": "C = 192 (270M), batch 2,048, lr 3 × 10⁻⁴, 250K iterations, 250 sampling steps",
+   "group": "Class-conditional",
+   "prov_text": "[Stated, §5, App. A]; lr [Assumed, `README.md:L100–106`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5, App. A"
+   }
+  },
+  {
+   "name": "FID samples",
+   "value": "50K (10K for unconditional ImageNet 64 × 64 ablations)",
+   "group": "Evaluation",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  }
+ ],
+ "config_note": "Images are channels first, `(B, C, H, W)`, as in the code. The paper indexes diffusion steps 1 … T; the code indexes them 0 … T−1 (code index i is paper step i + 1) [Assumed, `gaussian_diffusion.py:L176, L194`]. The main configuration is the unconditional ImageNet 64 × 64 model with base width C = 128, learned variances, the cosine schedule and `L_hybrid` (paper Table 1, 1.5M-iteration row; README flags at `README.md:L84–90`). The scaling study changes only C (64, 96, 128, 192) [Stated, §6]; these are the four configurations of this page. CIFAR-10 uses the same block types with widths `[C, 2C, 2C, 2C]` at 32 × 32 [Stated, App. A].",
+ "stages_intro": "Improved DDPM runs in 13 stages. Stages 3.1–3.3 are the fixed diffusion maths that turn a clean image into a training input; 3.4–3.10 are the U-Net (one forward pass); 3.11 turns the network output into a Gaussian reverse step; 3.12 is the training loss and 3.13 the sampler. Worked examples use the main configuration: B = 128, 64 × 64 RGB images, C = 128, T = 4,000, fp32.",
+ "interactions": {
+  "intro": "Improved DDPM has one trained network, the U-Net, surrounded by fixed diffusion maths. The schedule (3.1) defines the noise levels; the sampler of steps (3.2) and the forward noising (3.3) create training inputs; the U-Net (3.4–3.10) maps a noisy image and its step to a noise guess and a variance weight; 3.11 turns those into a Gaussian reverse step; 3.12 scores that step during training and 3.13 chains it during generation. The paper's three algorithmic changes act at different points: the cosine schedule changes the inputs (3.1), the learned variance changes the output head and the reverse step (3.10–3.11), and the hybrid / importance-sampled objectives change the loss (3.2, 3.12). The architectural changes (multi-head attention at two resolutions, scale-shift conditioning) are inside the U-Net (3.6–3.7).",
+  "roles": [
+   {
+    "component": "Cosine schedule (3.1)",
+    "text": "decides how much signal survives at each step and provides every constant of the forward process and its posterior."
+   },
+   {
+    "component": "Timestep sampler (3.2)",
+    "text": "draws which noise level each image is trained on; importance sampling reduces the variance of `L_vlb`."
+   },
+   {
+    "component": "Forward noising (3.3)",
+    "text": "makes the training input `x_t` and the regression target `ε` in one shot."
+   },
+   {
+    "component": "Timestep (and class) embedding (3.4)",
+    "text": "tells every residual block which noise level (and class) it is working on."
+   },
+   {
+    "component": "Stem, encoder and middle block (3.5, 3.6, 3.8)",
+    "text": "extract features at 64, 32, 16 and 8 pixels resolution."
+   },
+   {
+    "component": "Multi-head attention (3.7)",
+    "text": "global interactions at 16 × 16 and 8 × 8."
+   },
+   {
+    "component": "Decoder with skips (3.9)",
+    "text": "rebuilds full resolution, holding over half of the parameters."
+   },
+   {
+    "component": "Output head (3.10)",
+    "text": "six channels, the noise guess and the variance weight."
+   },
+   {
+    "component": "Learned variance and mean (3.11)",
+    "text": "the Gaussian reverse step, with the variance bounded between `β̃_t` and `β_t`."
+   },
+   {
+    "component": "Hybrid objective (3.12)",
+    "text": "`L_simple` for the mean, `λ·L_vlb` for the variance, with a stop-gradient between them."
+   },
+   {
+    "component": "Strided sampler (3.13)",
+    "text": "K-step generation that reuses the learned variance."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Precompute the cosine schedule and posterior constants for T = 4,000 (3.1)."
+     },
+     {
+      "md": "Load a batch of B = 128 images scaled to [−1, 1] (3.3) [Stated, App. A; Assumed, `image_datasets.py:L101`]."
+     },
+     {
+      "md": "Draw `t` for each image: uniform for `L_hybrid` and `L_simple`; importance-sampled with weights `1/(T·p_t)` for `L_vlb` (3.2, Eq. 18)."
+     },
+     {
+      "md": "Draw `ε ~ N(0, I)` and set `x_t = √ᾱ_t x_0 + √(1 − ᾱ_t) ε` (3.3, Eq. 9)."
+     },
+     {
+      "md": "Run the U-Net on `(x_t, t·1000/T)` to get `[ε̂; v]` of shape `(128, 6, 64, 64)` (3.4–3.10)."
+     },
+     {
+      "md": "Compute `L_simple = ‖ε − ε̂‖²` and, with `ε̂` detached, the VLB term `L_t` from `μ_θ`, `Σ_θ` (3.11–3.12); loss `= L_simple + λ·T·L_t` (Eq. 16), times the sampler weight, averaged over the batch."
+     },
+     {
+      "md": "Backpropagate, step Adam (lr 1 × 10⁻⁴), update the EMA copy (rate 0.9999) and, for the importance sampler, record each `L_t` in its history [Stated, App. A; Assumed, `train_util.py:L188–220, L239–250`]."
+     },
+     {
+      "md": "Repeat for 200K (ablations) to 1.5M iterations; evaluate NLL with the full bound (`calc_bpd_loop`, T + 1 terms) and FID with samples from the EMA weights [Stated, §3.4, App. A; Assumed, `gaussian_diffusion.py:L770–825`]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose K (e.g. 100, or 250 for the class-conditional results) and compute the kept steps and respaced constants (3.13, Eq. 19)."
+     },
+     {
+      "md": "Draw `x ~ N(0, I)` of shape `(B, 3, 64, 64)`; for class-conditional models also pick labels `y`."
+     },
+     {
+      "md": "For each kept step from the noisiest: run the U-Net with the original step value, form `x̂_0` (clipped), `μ_θ` and `Σ_θ` (3.11), and sample the next `x`; no noise at the final step."
+     },
+     {
+      "md": "Convert `x` from [−1, 1] to 8-bit pixels. For 256 × 256 class-conditional results, a second, upsampling diffusion model conditioned on the 64 × 64 sample (concatenated after bilinear upsampling) repeats the procedure [Stated, App. C; Assumed, `unet.py:L526–540`]."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-8"
+  ]
+ },
+ "params": [
+  {
+   "name": "Timestep embedding MLP (3.4)",
+   "value": 328704,
+   "how": "C·4C + 4C + 4C·4C + 4C = 20·C² + 8·C",
+   "expr": "20*C^2 + 8*C",
+   "nodes": [
+    "temb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "C·4C + 4C + 4C·4C + 4C = 20·C² + 8·C"
+   }
+  },
+  {
+   "name": "Stem conv (3.5)",
+   "value": 3584,
+   "how": "3·9·C + C = 28·C",
+   "expr": "9*C_in*C + C",
+   "nodes": [
+    "stem"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·9·C + C = 28·C"
+   }
+  },
+  {
+   "name": "Encoder residual blocks and downsamplers (3.6)",
+   "value": 31571072,
+   "how": "3·RB(C,C) + RB(C,2C) + 2·RB(2C,2C) + RB(2C,3C) + 2·RB(3C,3C) + RB(3C,4C) + 2·RB(4C,4C) + downsamplers 9·(C² + 4C² + 9C²) + 6C = 1925·C² + 249·C",
+   "expr": "1925*C^2 + 249*C",
+   "nodes": [
+    "enc_lo",
+    "enc_hi"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·RB(C,C) + RB(C,2C) + 2·RB(2C,2C) + RB(2C,3C) + 2·RB(3C,3C) + RB(3C,4C) + 2·RB(4C,4C) + downsamplers 9·(C² + 4C² + 9C²) + 6C = 1925·C² + 249·C"
+   }
+  },
+  {
+   "name": "Attention blocks, 15 in total (3.7)",
+   "value": 12558080,
+   "how": "7 at 3C and 8 at 4C, each 4c² + 6c: 7·(36·C² + 18·C) + 8·(64·C² + 24·C) = 764·C² + 318·C",
+   "expr": "764*C^2 + 318*C",
+   "nodes": [
+    "enc_hi",
+    "mid",
+    "dec_hi"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "7 at 3C and 8 at 4C, each 4c² + 6c: 7·(36·C² + 18·C) + 8·(64·C² + 24·C) = 764·C² + 318·C"
+   }
+  },
+  {
+   "name": "Middle residual blocks (3.8)",
+   "value": 10493952,
+   "how": "2·RB(4C,4C) = 2·(320·C² + 32·C) = 640·C² + 64·C",
+   "expr": "640*C^2 + 64*C",
+   "nodes": [
+    "mid"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·RB(4C,4C) = 2·(320·C² + 32·C) = 640·C² + 64·C"
+   }
+  },
+  {
+   "name": "Decoder residual blocks and upsamplers (3.9)",
+   "value": 66101376,
+   "how": "3·RB(8C,4C) + RB(7C,4C) + RB(7C,3C) + 2·RB(6C,3C) + RB(5C,3C) + RB(5C,2C) + 2·RB(4C,2C) + RB(3C,2C) + RB(3C,C) + 3·RB(2C,C) + upsamplers 9·(16C² + 9C² + 4C²) + 9C = 4031·C² + 449·C",
+   "expr": "4031*C^2 + 449*C",
+   "nodes": [
+    "dec_hi",
+    "dec_lo"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·RB(8C,4C) + RB(7C,4C) + RB(7C,3C) + 2·RB(6C,3C) + RB(5C,3C) + RB(5C,2C) + 2·RB(4C,2C) + RB(3C,2C) + RB(3C,C) + 3·RB(2C,C) + upsamplers 9·(16C² + 9C² + 4C²) + 9C = 4031·C² + 449·C"
+   }
+  },
+  {
+   "name": "Output head (3.10)",
+   "value": 7174,
+   "how": "GroupNorm 2·C + conv C·6·9 + 6 = 56·C + 6",
+   "expr": "2*C + 9*C*C_out + C_out",
+   "nodes": [
+    "head"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "GroupNorm 2·C + conv C·6·9 + 6 = 56·C + 6"
+   }
+  }
+ ],
+ "params_note": "Counts are for the main configuration (ImageNet 64 × 64, C = 128, three residual blocks per level, learned variances, unconditional). All counts are [Derived] from the layer sizes and equal the official `UNetModel` instantiated without weights at commit `1bc7bbb` (121,063,942; `official_check.py`). The paper states \"120M parameters\" for C = 128 [Stated, App. A] and 30M / 68M / 120M / 270M for C = 64 / 96 / 128 / 192 [Stated, Fig. 10]; the code gives 30,303,494 / 68,126,598 / 121,063,942 / 272,281,350. Each row is a quadratic in C because every layer's width is a multiple of C; `RB(a, b)` below is a residual block from a to b channels with E = 4C, whose parameters are 9ab + 9b² + 8Cb + 2a + 6b, plus ab + b for the 1 × 1 skip when a ≠ b.\n\nTotal = 7,380·C² + 1,172·C + 6 = 121,063,942 at C = 128 [Derived]. Over 80% of the weights are in residual convolutions; the decoder is twice the size of the encoder because concatenated skips widen its inputs. Class-conditional models add a 1,000 × 4C label table (768,000 at C = 192; total 273,049,350) [Derived]. The CIFAR-10 model (widths [C, 2C, 2C, 2C] at 32 × 32, C = 128) has 52,546,438 parameters [Derived, official module]. Compute: the paper estimates 39 GFLOPs per forward pass at C = 128 [Stated, App. A].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Cosine noise schedule",
+    "input": "T = 4000, s = 0.008",
+    "ops": "ᾱ_t = f(t)/f(0) (Eq. 17), β clipped 0.999, β̃_t and μ̃ coefficients (Eqs. 10–11)",
+    "output": "arrays `(4000,)`",
+    "prov": "[Stated, §3.2]; [Assumed, `gaussian_diffusion.py:L18–169`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Timestep sampler",
+    "input": "B",
+    "ops": "uniform, or p_t ∝ √E[L_t²] with 10-value history and weights 1/(T p_t) (Eq. 18)",
+    "output": "t `(128,)`, weights `(128,)`",
+    "prov": "[Stated, §3.3]; [Assumed, `resample.py`]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Forward noising",
+    "input": "`(128, 3, 64, 64)`",
+    "ops": "x_t = √ᾱ_t x_0 + √(1 − ᾱ_t) ε (Eq. 9)",
+    "output": "`(128, 3, 64, 64)`",
+    "prov": "[Stated, §2.1]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Timestep embedding",
+    "input": "t `(128,)`",
+    "ops": "t·1000/T, sinusoid width C, Linear C→4C, SiLU, Linear 4C→4C (+ class)",
+    "output": "`(128, 512)`",
+    "prov": "[Stated, App. A, §5]; widths [Assumed, `unet.py:L336–344`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Stem conv",
+    "input": "`(128, 3, 64, 64)`",
+    "ops": "Conv 3×3, 3 → C",
+    "output": "`(128, 128, 64, 64)`",
+    "prov": "[Assumed, `unet.py:L346–353`]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Encoder",
+    "input": "`(128, 128, 64, 64)`",
+    "ops": "4 levels × 3 ResBlocks (GN(h)(w+1)+b), 3 strided convs, widths C, 2C, 3C, 4C",
+    "output": "`(128, 512, 8, 8)` + 16 skips",
+    "prov": "[Stated, App. A]; [Assumed, `unet.py:L107–197, L356–383`]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Multi-head attention",
+    "input": "`(128, 384, 16, 16)` / `(128, 512, 8, 8)`",
+    "ops": "GN, 1×1 qkv, 4 heads, softmax, zero-init proj, residual",
+    "output": "same as input",
+    "prov": "[Stated, App. A]; [Assumed, `unet.py:L200–252`]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Middle block",
+    "input": "`(128, 512, 8, 8)`",
+    "ops": "ResBlock, attention, ResBlock",
+    "output": "`(128, 512, 8, 8)`",
+    "prov": "[Assumed, `unet.py:L385–403`]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Decoder",
+    "input": "`(128, 512, 8, 8)` + skips",
+    "ops": "16 ResBlocks on concat(h, skip), attention at 8 and 16, 3 × (nearest ×2 + conv)",
+    "output": "`(128, 128, 64, 64)`",
+    "prov": "[Stated, App. A]; [Assumed, `unet.py:L405–431`]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Output head",
+    "input": "`(128, 128, 64, 64)`",
+    "ops": "GN, SiLU, zero-init conv C → 6",
+    "output": "`(128, 6, 64, 64)` = [ε̂; v]",
+    "prov": "[Stated, §3.1]; [Assumed, `unet.py:L433–437`]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Learned Σ and μ",
+    "input": "`(128, 6, 64, 64)`, x_t",
+    "ops": "log Σ = frac log β_t + (1 − frac) log β̃_t (Eq. 15), μ from ε̂ (Eq. 13)",
+    "output": "μ, log Σ `(128, 3, 64, 64)`",
+    "prov": "[Stated, §3.1]; [Assumed, `gaussian_diffusion.py:L232–333`]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Hybrid objective",
+    "input": "ε, ε̂, μ, Σ, x_0",
+    "ops": "MSE + λ·T·(KL or decoder NLL) with ε̂ detached (Eqs. 4–7, 14, 16)",
+    "output": "loss scalar, L_t `(128,)`",
+    "prov": "[Stated, §3.1]; [Assumed, `gaussian_diffusion.py:L642–750`]",
+    "stage": "s3-12"
+   },
+   {
+    "number": "3.13",
+    "module": "Strided sampler",
+    "input": "noise `(B, 3, 64, 64)`",
+    "ops": "K kept steps, β_S and β̃_S from ᾱ (Eq. 19), K U-Net passes",
+    "output": "samples `(B, 3, 64, 64)`",
+    "prov": "[Stated, §4]; [Assumed, `respace.py`]",
+    "stage": "s3-13"
+   }
+  ],
+  "intro": "Shapes for the main configuration, B = 128."
+ },
+ "impl": {
+  "intro": "The official repository (openai/improved-diffusion, commit `1bc7bbb`) contains everything on this page: the U-Net (`unet.py`), the diffusion maths with all variance and loss options (`gaussian_diffusion.py`, `losses.py`), timestep samplers (`resample.py`), respacing (`respace.py`), training and sampling scripts, and the exact flags of every released checkpoint in the README. The page follows the code where the paper is silent (widths of the timestep MLP, GroupNorm groups, resampling layers, the timestep rescaling) and flags the few places where they differ (§6.3). The U-Net was instantiated on CPU from the repository modules without weights; checkpoints were not downloaded.",
+  "full_code": "# Improved DDPM: U-Net + diffusion utilities, wired (main config: ImageNet 64x64, C = 128, learned sigmas).\nimport math\nimport numpy as np\nimport torch, torch.nn as nn, torch.nn.functional as F\n\n\ndef cosine_betas(T, s=0.008, max_beta=0.999):                                     # 3.1, Eq. 17\n    f = lambda u: math.cos((u + s) / (1 + s) * math.pi / 2) ** 2\n    return np.array([min(1 - f((i + 1) / T) / f(i / T), max_beta) for i in range(T)], dtype=np.float64)\n\n\nclass Schedule:                                                                     # 3.1, Eqs. 10-11\n    def __init__(self, betas):\n        self.betas, self.T = betas, len(betas)\n        self.abar = np.cumprod(1.0 - betas)\n        self.abar_prev = np.append(1.0, self.abar[:-1])\n        self.post_var = betas * (1 - self.abar_prev) / (1 - self.abar)\n        self.post_logvar = np.log(np.append(self.post_var[1], self.post_var[1:]))\n        self.coef_x0 = betas * np.sqrt(self.abar_prev) / (1 - self.abar)\n        self.coef_xt = (1 - self.abar_prev) * np.sqrt(1 - betas) / (1 - self.abar)\n\n    def get(self, arr, t, ndim=4):\n        return torch.as_tensor(arr, dtype=torch.float32)[t].view(-1, *([1] * (ndim - 1)))\n\n\ndef timestep_embedding(t, dim, max_period=10000):                                   # 3.4\n    half = dim // 2\n    freqs = torch.exp(-math.log(max_period) * torch.arange(half, dtype=torch.float32) / half)\n    args = t[:, None].float() * freqs[None]\n    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)\n\n\ndef zero(m):\n    for p in m.parameters():\n        nn.init.zeros_(p)\n    return m\n\n\nclass ResBlock(nn.Module):                                                          # 3.6\n    def __init__(self, cin, cout, E, dropout=0.0):\n        super().__init__()\n        self.cout = cout\n        self.in_layers = nn.Sequential(nn.GroupNorm(32, cin), nn.SiLU(), nn.Conv2d(cin, cout, 3, padding=1))\n        self.emb = nn.Sequential(nn.SiLU(), nn.Linear(E, 2 * cout))\n        self.norm2 = nn.GroupNorm(32, cout)\n        self.out_layers = nn.Sequential(nn.SiLU(), nn.Dropout(dropout), zero(nn.Conv2d(cout, cout, 3, padding=1)))\n        self.skip = nn.Identity() if cin == cout else nn.Conv2d(cin, cout, 1)\n\n    def forward(self, x, emb):\n        B, _, H, W = x.shape\n        h = self.in_layers(x)\n        w, b = self.emb(emb)[:, :, None, None].chunk(2, dim=1)\n        out = self.skip(x) + self.out_layers(self.norm2(h) * (1 + w) + b)\n        assert out.shape == (B, self.cout, H, W)\n        return out\n\n\nclass AttnBlock(nn.Module):                                                         # 3.7\n    def __init__(self, c, heads=4):\n        super().__init__()\n        self.heads, self.norm = heads, nn.GroupNorm(32, c)\n        self.qkv = nn.Conv1d(c, 3 * c, 1)\n        self.proj = zero(nn.Conv1d(c, c, 1))\n\n    def forward(self, x):\n        B, c, H, W = x.shape\n        N, nh = H * W, self.heads\n        xf = x.reshape(B, c, N)\n        q, k, v = self.qkv(self.norm(xf)).reshape(B * nh, 3 * c // nh, N).chunk(3, dim=1)\n        s = 1 / math.sqrt(math.sqrt(c // nh))\n        att = torch.softmax(torch.einsum(\"bct,bcs->bts\", q * s, k * s).float(), dim=-1)\n        out = (xf + self.proj(torch.einsum(\"bts,bcs->bct\", att, v).reshape(B, c, N))).reshape(B, c, H, W)\n        assert out.shape == x.shape\n        return out\n\n\nclass Down(nn.Module):\n    def __init__(self, c):\n        super().__init__(); self.op = nn.Conv2d(c, c, 3, stride=2, padding=1)\n    def forward(self, x):\n        return self.op(x)\n\n\nclass Up(nn.Module):                                                                # 3.9\n    def __init__(self, c):\n        super().__init__(); self.conv = nn.Conv2d(c, c, 3, padding=1)\n    def forward(self, x):\n        return self.conv(F.interpolate(x, scale_factor=2, mode=\"nearest\"))\n\n\nclass Seq(nn.ModuleList):\n    def forward(self, x, emb):\n        for m in self:\n            x = m(x, emb) if isinstance(m, ResBlock) else m(x)\n        return x\n\n\nclass UNet(nn.Module):\n    def __init__(self, C=128, mult=(1, 2, 3, 4), R=3, attn_ds=(4, 8), heads=4, C_in=3, learn_sigma=True,\n                 num_classes=None, dropout=0.0):\n        super().__init__()\n        E = 4 * C\n        self.C, self.C_in, self.C_out, self.c_low = C, C_in, (2 * C_in if learn_sigma else C_in), mult[-1] * C\n        self.temb = nn.Sequential(nn.Linear(C, E), nn.SiLU(), nn.Linear(E, E))           # 3.4\n        self.label = nn.Embedding(num_classes, E) if num_classes else None\n        self.stem = nn.Conv2d(C_in, C, 3, padding=1)                                     # 3.5\n        self.down, chans, ch, ds = nn.ModuleList(), [C], C, 1\n        for lvl, m in enumerate(mult):                                                   # 3.6, 3.7\n            for _ in range(R):\n                blk = [ResBlock(ch, m * C, E, dropout)]; ch = m * C\n                if ds in attn_ds: blk.append(AttnBlock(ch, heads))\n                self.down.append(Seq(blk)); chans.append(ch)\n            if lvl != len(mult) - 1:\n                self.down.append(Seq([Down(ch)])); chans.append(ch); ds *= 2\n        self.mid = Seq([ResBlock(ch, ch, E, dropout), AttnBlock(ch, heads), ResBlock(ch, ch, E, dropout)])  # 3.8\n        self.up = nn.ModuleList()\n        for lvl, m in list(enumerate(mult))[::-1]:                                       # 3.9\n            for i in range(R + 1):\n                blk = [ResBlock(ch + chans.pop(), m * C, E, dropout)]; ch = m * C\n                if ds in attn_ds: blk.append(AttnBlock(ch, heads))\n                if lvl and i == R: blk.append(Up(ch)); ds //= 2\n                self.up.append(Seq(blk))\n        self.out = nn.Sequential(nn.GroupNorm(32, ch), nn.SiLU(), zero(nn.Conv2d(C, self.C_out, 3, padding=1)))  # 3.10\n\n    def forward(self, x, t, y=None):\n        B, _, H, W = x.shape\n        assert x.shape == (B, self.C_in, H, W) and H % 8 == 0 and t.shape == (B,)\n        emb = self.temb(timestep_embedding(t, self.C))\n        if self.label is not None:\n            emb = emb + self.label(y)\n        h = self.stem(x); hs = [h]\n        for m in self.down:\n            h = m(h, emb); hs.append(h)\n        assert h.shape == (B, self.c_low, H // 8, W // 8)\n        h = self.mid(h, emb)\n        for m in self.up:\n            h = m(torch.cat([h, hs.pop()], dim=1), emb)\n        out = self.out(h)\n        assert out.shape == (B, self.C_out, H, W) and not hs\n        return out\n\n\ndef q_sample(S, x0, t, eps):                                                           # 3.3, Eq. 9\n    return S.get(np.sqrt(S.abar), t) * x0 + S.get(np.sqrt(1 - S.abar), t) * eps\n\n\ndef p_mean_logvar(S, eps_hat, v, x_t, t, clip=True):                                   # 3.11, Eqs. 13, 15\n    frac = (v + 1) / 2\n    logvar = frac * S.get(np.log(S.betas), t) + (1 - frac) * S.get(S.post_logvar, t)\n    x0 = S.get(np.sqrt(1 / S.abar), t) * x_t - S.get(np.sqrt(1 / S.abar - 1), t) * eps_hat\n    x0 = x0.clamp(-1, 1) if clip else x0\n    return S.get(S.coef_x0, t) * x0 + S.get(S.coef_xt, t) * x_t, logvar\n\n\ndef normal_kl(m1, lv1, m2, lv2):\n    return 0.5 * (-1.0 + lv2 - lv1 + torch.exp(lv1 - lv2) + (m1 - m2) ** 2 * torch.exp(-lv2))\n\n\ndef decoder_nll(x0, mean, logvar):\n    cdf = lambda z: 0.5 * (1 + torch.tanh(math.sqrt(2 / math.pi) * (z + 0.044715 * z ** 3)))\n    inv = torch.exp(-0.5 * logvar)\n    hi, lo = cdf(inv * (x0 - mean + 1 / 255)), cdf(inv * (x0 - mean - 1 / 255))\n    return -torch.where(x0 < -0.999, hi.clamp(min=1e-12).log(),\n                        torch.where(x0 > 0.999, (1 - lo).clamp(min=1e-12).log(), (hi - lo).clamp(min=1e-12).log()))\n\n\ndef hybrid_loss(model, S, x0, t, lam=0.001):                                           # 3.12, Eq. 16\n    eps = torch.randn_like(x0)\n    x_t = q_sample(S, x0, t, eps)\n    eps_hat, v = model(x_t, t.float() * 1000.0 / S.T).chunk(2, dim=1)\n    l_simple = ((eps - eps_hat) ** 2).mean(dim=(1, 2, 3))\n    mean, logvar = p_mean_logvar(S, eps_hat.detach(), v, x_t, t, clip=False)\n    true_mean = S.get(S.coef_x0, t) * x0 + S.get(S.coef_xt, t) * x_t\n    kl = normal_kl(true_mean, S.get(S.post_logvar, t), mean, logvar).mean(dim=(1, 2, 3)) / math.log(2)\n    nll = decoder_nll(x0, mean, logvar).mean(dim=(1, 2, 3)) / math.log(2)\n    l_t = torch.where(t == 0, nll, kl)\n    loss = l_simple + lam * S.T * l_t\n    assert loss.shape == (x0.shape[0],)\n    return loss, l_t.detach()\n\n\n@torch.no_grad()\ndef sample(model, S_full, K, shape):                                                   # 3.13, Eq. 19\n    stride = (S_full.T - 1) / (K - 1)\n    keep = sorted({round(i * stride) for i in range(K)})\n    abar = S_full.abar[keep]\n    S = Schedule(1 - abar / np.append(1.0, abar[:-1]))\n    x = torch.randn(*shape)\n    for i in reversed(range(len(keep))):\n        t = torch.full((shape[0],), i, dtype=torch.long)\n        eps_hat, v = model(x, torch.full((shape[0],), keep[i] * 1000.0 / S_full.T)).chunk(2, dim=1)\n        mean, logvar = p_mean_logvar(S, eps_hat, v, x, t)\n        x = mean + (i > 0) * torch.exp(0.5 * logvar) * torch.randn_like(x)\n    assert x.shape == tuple(shape)\n    return x\n\n\nif __name__ == \"__main__\":\n    model = UNet(C=128)\n    print(sum(p.numel() for p in model.parameters()))          # 121,063,942 (official UNetModel: same)\n    tiny = UNet(C=32, mult=(1, 2, 2, 2), attn_ds=(2, 4))        # CPU smoke test at 32 x 32\n    S = Schedule(cosine_betas(4000))\n    x0 = torch.rand(4, 3, 32, 32) * 2 - 1\n    loss, l_t = hybrid_loss(tiny, S, x0, torch.randint(0, 4000, (4,)))\n    loss.mean().backward()\n    print(sample(tiny, S, 5, (2, 3, 32, 32)).shape)            # torch.Size([2, 3, 32, 32])",
+  "notes": [
+   "GroupNorm with 32 groups everywhere (residual blocks, attention, output head), computed in float32 even in fp16 training [Assumed, `nn.py:L17–19, L93–100`].",
+   "Zero initialization of the last conv of every residual block, the attention output projection and the final output conv, so every block starts as an identity and the network starts by predicting ε̂ = 0 and v = 0 [Assumed, `unet.py:L158–160, L217, L436`, `nn.py:L68–74`]; other layers use PyTorch defaults.",
+   "Timestep conditioning by scale and shift of the second GroupNorm, `GN(h)(1 + w) + b` [Stated, App. A].",
+   "No positional encoding for pixels: convolutions are translation-equivariant and attention relies on the convolutional features for position. The only sinusoidal code is the timestep embedding (cos then sin, max period 10,000, t rescaled to 0 … 1000) [Assumed, `nn.py:L103–121`, `gaussian_diffusion.py:L351–354`].",
+   "SiLU activations; dropout after the second normalization in residual blocks (0 for ImageNet 64 × 64, 0.3 for CIFAR-10) [Stated, App. A for CIFAR-10; Assumed, `unet.py:L154–161`].",
+   "EMA of parameters with rate 0.9999; samples and FIDs use the EMA weights [Stated, App. A; Assumed, `README.md:L71`].",
+   "Mixed precision is optional (`use_fp16`, dynamic loss scaling) [Assumed, `train_util.py`, `fp16_util.py`]; not discussed in the paper."
+  ],
+  "ambiguities": [
+   {
+    "title": "Number of downsampling steps",
+    "md": "Number of downsampling steps. The paper says \"the downsampling stack performs four steps of downsampling\" with stage widths [C, 2C, 3C, 4C] [Stated, App. A]; the code has four resolution levels and three downsampling layers (64 → 32 → 16 → 8) [Assumed, `unet.py:L378–383`]. Consequence: a fifth level would change shapes and parameters. Assumption: the code (four stages, three downsamples), which also matches the stated attention resolutions 16 and 8 and the stated 120M parameters (121,063,942). Test: instantiate both and compare with the paper's 30M / 68M / 120M / 270M."
+   },
+   {
+    "title": "Form of the variance interpolation",
+    "md": "Form of the variance interpolation. Paper Eq. 15 uses the network output `v` directly; the code maps it as `(v + 1)/2` [Assumed, `gaussian_diffusion.py:L273–275`]. Both span the same family, but with zero-initialized outputs the code starts at the log-midpoint and the paper's form at `β̃_t`. The page follows the code. Test: train both from scratch and compare early NLL; the final models should agree."
+   },
+   {
+    "title": "Parameter count of the released model",
+    "md": "Parameter count of the released model. The paper says 120M for C = 128 [Stated, App. A, Fig. 10]; the README names the checkpoint `imagenet64_uncond_100M_1500K.pt` [Assumed, `README.md:L84`]; the code builds 121,063,942. The page follows the code count; reported_params uses 120M with a 2% tolerance."
+   },
+   {
+    "title": "Effective λ in the class-conditional and upsampling runs",
+    "md": "Effective λ in the class-conditional and upsampling runs. With `rescale_learned_sigmas False` (README flags for the 270M and 256 × 256 models) the VLB term is not multiplied by T/1000, so the effective λ is 1/T = 0.00025 rather than 0.001, and `rescale_timesteps False` feeds raw steps 0 … 3,999 to the embedding [Assumed, `README.md:L104, L112`, `script_util.py:L243–248`]. The paper states λ = 0.001 for its experiments [Stated, §3.1]. Test: compare FID of the two settings; the page uses λ = 0.001 for the main configuration."
+   },
+   {
+    "title": "Choice of s",
+    "md": "Choice of s. The paper picks s = 0.008 so that \"β_0 was slightly smaller than the pixel bin size 1/127.5\" [Stated, §3.2]. In the code's discretization the first β is 4.1 × 10⁻⁵ (T = 1,000) or 9.9 × 10⁻⁶ (T = 4,000); the statement holds for the first noise standard deviation √β₁ = 0.0064 at T = 1,000 [Derived]. Assumption: the statement refers to the noise standard deviation; the value s = 0.008 is used either way."
+   },
+   {
+    "title": "Importance-sampling details",
+    "md": "Importance-sampling details. The paper gives p_t ∝ √E[L_t²] with a 10-value history and uniform sampling until warm [Stated, §3.3]; the code also mixes in 0.1% uniform probability so no step is starved [Assumed, `resample.py:L125, L139–140`]. The page follows the code."
+   },
+   {
+    "title": "Optimizer",
+    "md": "Optimizer. The paper uses Adam [Stated, App. A]; the code uses AdamW with weight decay 0, which is identical [Assumed, `train_util.py:L82`]. No learning-rate warm-up or decay is used by default (`lr_anneal_steps=0`) [Assumed, `image_train.py:L66`]; the paper does not mention one."
+   },
+   {
+    "title": "Data pipeline",
+    "md": "Data pipeline. The paper trains unconditional ImageNet 64 × 64 models on the official downsampled ImageNet-64 dataset [Stated, App. A]; the code's loader accepts any image folder and box-downsamples, bicubic-resizes and centre-crops [Assumed, `image_datasets.py:L78–101`]. Feeding pre-downsampled 64 × 64 images makes the two identical."
+   },
+   {
+    "title": "Dropout for ImageNet 64 × 64 is Not specified in the paper for the unconditional runs; the README flags use the default 0 [Assumed, `script_util.py:L22`]; App",
+    "md": "Dropout for ImageNet 64 × 64 is Not specified in the paper for the unconditional runs; the README flags use the default 0 [Assumed, `script_util.py:L22`]; App. G reports dropout 0.1 / 0.3 sweeps for the class-conditional model without fixing the final value."
+   },
+   {
+    "title": "The attention head layout (q, k and v interleaved per head in the channel dimension) is not described in the paper; it matters only for loading official checkpo",
+    "md": "The attention head layout (q, k and v interleaved per head in the channel dimension) is not described in the paper; it matters only for loading official checkpoints [Assumed, `unet.py:L226`]."
+   }
+  ],
+  "checklist": [
+   "Dummy forward pass: `UNet(C=128)` maps `(2, 3, 64, 64)` and `t (2,)` to `(2, 6, 64, 64)`; all asserts pass (checked on CPU).",
+   "Parameter count: 121,063,942 for C = 128, equal to the official `UNetModel` (official_check.py); 30.3M / 68.1M / 121.1M / 272.3M for C = 64 / 96 / 128 / 192 vs the paper's 30M / 68M / 120M / 270M.",
+   "Per-module counts in §4.4 equal the official `time_embed`, `input_blocks`, `middle_block`, `output_blocks` and `out` sums (328,704 / 36,505,984 / 11,545,600 / 72,676,480 / 7,174).",
+   "Cosine schedule: β₁ = 9.87 × 10⁻⁶, ᾱ at t/T = 0.5 is 0.494, only the last β clipped (T = 4,000).",
+   "β̃_t/β_t ≈ 0.49 at t = 2 and > 0.99 after t = 400 (paper Fig. 1).",
+   "Hybrid loss: gradient of the VLB term w.r.t. the ε̂ channels is zero (stop-gradient), w.r.t. the v channels non-zero.",
+   "Importance sampler: weights uniform until each t has 10 entries; the reweighted loss is unbiased (compare the mean of `L_t/(T p_t)` with uniform sampling on a frozen model).",
+   "Respacing: `respace(4000, 100)` starts 0, 40, 81 and ends 3959, 3999; the model receives original step values.",
+   "Full NLL with `calc_bpd_loop` on a trained checkpoint reproduces ≈ 3.57 bits/dim (L_hybrid, 1.5M iterations) on ImageNet 64 × 64 validation (needs the released weights; not run here).",
+   "FID vs sampling steps for the L_hybrid checkpoint is near-flat from 4,000 down to 100 steps (paper Fig. 8; not run here)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

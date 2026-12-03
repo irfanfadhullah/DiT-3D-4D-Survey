@@ -1,0 +1,2777 @@
+{
+ "schema_version": 1,
+ "id": "goku",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper and the released model code. Paper version: the CVPR 2025 Open Access camera-ready (CVF, 12 pages) plus its supplementary (13 pages, Appendices A-D: training details, benchmark configurations, data processing, visualisations); the arXiv v-latest PDF was downloaded for comparison only. Figure and table numbers follow the CVF version (Table 1 sizes, Table 2 ImageNet pilot, Tables 3-8). doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + code/*.py by rebuild.sh.",
+   "Code: Saiyan-World/goku pinned at e29a217. The repository contains model code: goku/model.py (305 lines, GokuModel with PatchEmbed, AdaLayerNorm, RMSNorm, Attention, Block), configs goku_2b.yaml and goku_8b.yaml (Table 1 settings plus in/out channels 16, patch 2, cross_attention_dim 2048) and a Flan-T5 download script. It has no VAE, RoPE construction, sampler, loss, packing or training code; packing and flash-attention are marked todo in the source. The README was not used as evidence for any paper claim. Code facts are tagged Assumed with file:line.",
+   "Parameter check: the page's clean-room skeleton (code/full_skeleton.py, meta-device instantiation, no repo import) gives 2,015,414,080 for D = 1792, L = 28 and 8,085,642,304 for D = 3072, L = 40 and equals the closed-form per-module formulas; the paper states only the nominal sizes 2B and 8B (§1), so reported_params carry those nominal values with a 2% tolerance (the counts are +0.8% and +1.1%). The Table 1 Goku-1B pilot is a class-conditional ImageNet model with no stated count and is not a config here. Flan-T5 and the VAE are not counted.",
+   "Paper vs code (the page follows the code for the block): Q-K RMSNorm is over the full width before the head split; no gate on cross-attention; the FFN branch uses RMSNorm with adaLN scale/shift; 3D RoPE tables are an external input (their layout is in neither source); packing and flash attention are todo in the release. See doc §6.3. Paper inconsistencies quoted as printed: §5.1 'consistently outperforms ... PixArt-alpha, SDXL, DALL-E 2' vs Table 4 (without rewriting, shape below all three and texture below PixArt-alpha); §5.2 'consistently ... lower FVD and higher IS' vs Table 5 (PixelDance/SVD lower FVD, PYOCO higher IS); §5.2 'notable strength in human action, dynamic degree, multiple objects' vs Table 6; App. C.1 DINO threshold wording ('exceeds' vs 'falls below').",
+   "Inputs: B (1), T, H, W (latent frames 24, latent height 90, latent width 160 for 4 s at 24 fps, 720x1280; derived from the paper's sample setting and strides, App. D.2, §2.1); L_txt is left symbolic (not specified); constants C = 16, p = 2 and d_txt = 2048 are code-only values.",
+   "Main graph: the I2V first-frame node sits on the training path between the interpolant and the patch embedding for drawing purposes (it is used only by Goku-I2V); timestep and RoPE enter the first block as conditioning edges; infrastructure (3.11) and the curriculum (3.10) are not graph nodes. Tags reuse the existing vocabulary."
+  ],
+  "paper_url": "https://openaccess.thecvf.com/content/CVPR2025/papers/Chen_Goku_Flow_Based_Video_Generative_Foundation_Models_CVPR_2025_paper.pdf"
+ },
+ "meta": {
+  "title": "Goku — Flow-Based Video Generative Foundation Models",
+  "short_name": "Goku",
+  "byline": "Chen, Ge et al., 2025 · Paper: https://arxiv.org/abs/2502.04896 · Code: https://github.com/Saiyan-World/goku/tree/e29a217bdb9195fa26b2db6add9f1848472a1bf9",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2502.04896",
+   "pdf": "https://openaccess.thecvf.com/content/CVPR2025/papers/Chen_Goku_Flow_Based_Video_Generative_Foundation_Models_CVPR_2025_paper.pdf",
+   "code": "https://github.com/Saiyan-World/goku/tree/e29a217bdb9195fa26b2db6add9f1848472a1bf9",
+   "project": "https://saiyan-world.github.io/goku/"
+  },
+  "year": 2025,
+  "authors": [
+   "Chen, Ge et al."
+  ],
+  "summary": "Goku tackles the problem of building a single generative model that produces both high-quality images and high-quality videos from a text prompt. Earlier video generators usually started from an image model and added separate temporal layers on top, which is cheaper but is a weaker way to capture motion and keeps images and videos apart, so the large supply of good images cannot easily help the scarcer, more expensive video data. Training such models at scale also suffers from loss spikes, extremely long token sequences, cluster failures, and data recipes that are rarely disclosed. Goku's key idea is to treat an image as a one-frame video, compress both with one shared video autoencoder, pack their tokens into the same sequence, and train one plain transformer with full attention using the rectified-flow objective, in which the network learns to move noise to data along straight lines. The paper adds a detailed data pipeline that filters, captions and balances about 160M image-text pairs and 36M video-text pairs, a three-stage training recipe, and infrastructure for very long sequences. Goku scores 84.85 on the VBench video benchmark, ahead of CausVid (84.27) and HunyuanVideo (83.24), and its 2B text-to-image model reaches 83.65 on DPG-Bench against 83.50 for DALL-E 3.",
+  "overview": [
+   {
+    "md": "The task is text-to-image and text-to-video generation, and also image-to-video generation, in a latent space: a pretrained autoencoder compresses pixels, and a generative network learns to turn noise into compressed latents that match a text prompt. Video generation matters for media creation, advertising, games and world simulators [Stated, §1]. The paper names four areas where earlier work fell short.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Separate spatial and temporal attention. Video models built from image models, such as Align your Latents [7], Make-A-Video [69], Tune-A-Video [85] and GenTron [12], typically combine temporal attention with spatial attention to extend text-to-image generation to video. The paper says this lowers compute but is sub-optimal for modelling complex temporal motion [Stated, §2.2]. A page-level reading (not the paper's words): a factorised design also treats a one-frame image differently from a video, whereas Goku wants one network for both modality tokens [Stated, §2.2: \"full attention to model multi-modal tokens (image and video) within a unified network\"]."
+   },
+   {
+    "md": "Training images and videos together. Video data of high quality is generally more resource-intensive to obtain than image data of a similar amount, so a recipe that lets images lift the visual quality of video frames is valuable, but optimising spatial semantics and temporal dynamics at the same time is difficult [Stated, App. A]. Existing 3D autoencoders explored in the open-source community (Open-Sora-Plan [50], Open-Sora [95], CogVideoX [89]) compress video but the paper only adopts the joint image-video design of [89] for a shared latent space [Stated, §2.1]."
+   },
+   {
+    "md": "Data pipelines. Movie Gen [62] describes a captioning pipeline in which camera motion is predicted by a separate model; the paper says its video captioner Tarsier2 describes camera motion by itself, which simplifies the pipeline [Stated, §4.3]. Datasets like LAION, Panda-70M, InternVid, OpenVid-1M and Pexels are public but, in the paper's words, need rigorous filtering before use [Stated, §4.1]."
+   },
+   {
+    "md": "Scale and stability. Training large transformers can show loss spikes that corrupt the model and produce severe artifacts or pure noise [Stated, §2.2]; sequences of over 220K tokens for the longest video need parallelism strategies [Stated, §3.1]; and large GPU clusters fail often enough that fault tolerance is required [Stated, §3.3]."
+   },
+   {
+    "md": "On the objective side, diffusion models trained with the denoising diffusion probabilistic model (DDPM) loss were the common choice, while rectified flow (RF) [2, 52, 53] had been shown to converge faster on images; the paper's claim to novelty is using RF for joint image-and-video generation [Stated, §2.3]. The gap the paper sets out to close is therefore a complete, reproducible recipe: a data pipeline, one architecture that handles both modalities with full attention, an objective with fast convergence, and an infrastructure that makes the training stable."
+   },
+   {
+    "md": "Core idea: put images and videos in one shared latent space and one packed token sequence, and train a single full-attention transformer with rectified flow, so that images enrich video quality and nothing in the network distinguishes the two modalities except sequence length.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A data curation pipeline (collection, clipping, filtering by aesthetics, text coverage and motion, captioning with multimodal LLMs, balancing) that produces about 160M image-text pairs and 36M video-text pairs. It addresses the scarcity of clean, well-captioned video data from 1.1; the ablation evidence is limited to the paper's final results, since it gives no ablation that removes one filtering step [Stated, §4, App. C]."
+   },
+   {
+    "md": "2. A joint image-video transformer with plain full attention, 3D rotary position embedding, Patch n' Pack and Q-K normalisation, in three sizes, 1B (pilot only), 2B and 8B (Table 1). It addresses the separate spatial and temporal attention limitation and the loss-spike problem; Q-K norm is justified by stability but has no ablation in the paper, and the benefit of joint training is shown only qualitatively (Fig. 3b)."
+   },
+   {
+    "md": "3. Rectified flow applied to joint image-and-video generation. It addresses slow convergence: in the class-conditional ImageNet pilot with Goku-1B, RF reaches FID 2.1572 at 400k steps, lower than DDPM's 2.2568 at 1000k steps [Stated, Table 2]."
+   },
+   {
+    "md": "4. A multi-stage recipe, text-semantic pairing then joint learning with cascaded resolution then modality-specific fine-tuning, which addresses the difficulty of learning spatial semantics and motion at once [Stated, App. A]; there is no stage-by-stage ablation."
+   },
+   {
+    "md": "5. An infrastructure stack (Ulysses sequence parallelism, FSDP HYBRID_SHARD, selective activation checkpointing, MegaScale fault tolerance, ByteCheckpoint) that addresses the long-sequence, large-cluster problem; the paper reports that checkpointing an 8B model on thousands of GPUs blocks training for less than 4 seconds [Stated, §3.4]."
+   },
+   {
+    "md": "6. State-of-the-art numbers on the paper's benchmarks: 0.76 GenEval (with prompt rewriting), 83.65 DPG-Bench, 84.85 VBench and FVD 217.24 on zero-shot UCF-101 at 128x128 [Stated, Tables 4, 5, 6]."
+   },
+   {
+    "md": "Think of Goku as a factory that turns noisy pictures into clean ones, with a text-reading assistant steering it.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, the data. Raw images and videos are collected, videos are cut into single-shot clips of at most 10 seconds, low-quality clips are removed (too little detail, too much text overlaid, too static or too shaky), and each remaining sample receives a dense caption written by a multimodal language model. Rare kinds of content are over-sampled and common ones down-sampled so that people-centred content is well covered."
+   },
+   {
+    "md": "Step 2, one compressed space. A 3D autoencoder compresses each video by 8 in height, 8 in width and 4 in time, and each image by 8 in height and width. An image is simply a video with one frame. All later computation happens on these compact latent arrays, never on pixels."
+   },
+   {
+    "md": "Step 3, tokens. Each latent array is cut into small patches and every patch becomes one token (a vector). Samples of different sizes, lengths and aspect ratios are laid end to end in one long sequence per batch (\"Patch n' Pack\"), so no bucketing by shape is needed. Every token also receives a three-dimensional rotary position code (time, height, width) that tells attention where it sits."
+   },
+   {
+    "md": "Step 4, the transformer. Each block lets every token attend to every other token of its own sample at once (full attention, not separate spatial and temporal layers), then lets the tokens read the text through cross-attention to the Flan-T5 language model's features, then applies a feed-forward network. A small network turns the current noise level into modulation values that scale and shift the activations in every block. Queries and keys are RMS-normalised before attention for stable training."
+   },
+   {
+    "md": "Step 5, rectified flow. During training a clean latent is blended with random noise along a straight line using a random mixing coefficient; the transformer must predict the direction from noise to data (the velocity). Because the path is a straight line, the target is simple and training converges quickly. At generation time the model is run from pure noise and its predicted velocities are followed until a clean latent emerges, which the autoencoder decodes into pixels."
+   },
+   {
+    "md": "Step 6, three training stages. The model first learns text-to-image alone to link words to visual concepts, then trains on images and videos together at growing resolution (288x512, then 480x864, then 720x1280), and finally is fine-tuned separately for images and for video quality and motion."
+   },
+   {
+    "md": "Step 7, scale. Long sequences are cut across GPUs by sequence parallelism (Ulysses), parameters are sharded with FSDP, memory is traded for recomputation by selective activation checkpointing, and failures and checkpoints are handled by MegaScale and ByteCheckpoint."
+   },
+   {
+    "md": "Step 8, other tasks. For image-to-video the first frame is encoded, copied along time and concatenated to the noisy video along channels, with one MLP layer to align channels; the rest of the model is unchanged."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Text-to-video, VBench (16 dimensions) | Overall score (higher is better) | CausVid 84.27; Luma 83.61; HunyuanVideo 83.24; Gen-3 82.32; CogVideoX-5B 81.61 | Goku 84.85 | [Stated, Table 6] |\n| Text-to-video, VBench | Quality score / Semantic score | best prior Quality: CausVid 85.65; best prior Semantic: Luma 84.17 | Goku 85.60 / 81.87 (lower than both) | [Stated, Table 6] |\n| Text-to-video, VBench | Human action / dynamic degree / multiple objects | best prior: CausVid 99.80 / 92.69; Luma 82.63 | Goku 97.60 / 76.11 / 79.48 (not the best on these) | [Stated, Table 6] |\n| Zero-shot text-to-video, UCF-101 (Goku-2B) | FVD at 128x128 (lower is better) | PixelDance 242.82 (resolution not listed); SVD 242.02 at 240x360 | Goku 217.24 at 128x128 | [Stated, Table 5] |\n| Zero-shot text-to-video, UCF-101 | FVD at 256x256 / 240x360 | Emu-Video 317.10 at 256x256; SVD 242.02 at 240x360 | Goku 246.17 at 256x256; 254.47 at 240x360 (worse than SVD) | [Stated, Table 5] |\n| Text-to-image, GenEval overall | Score (higher is better) | SD3 0.74; DALL-E 3 0.67 (with rewriting); SDXL 0.55 | Goku-T2I 0.70 (original prompts); 0.76 (with prompt rewriting) | [Stated, Table 4] |\n| Text-to-image, DPG-Bench | Average (higher is better) | SDXL 74.65; PixArt-alpha 71.11; Emu3 80.60; DALL-E 3 83.50 | Goku-T2I 83.65 | [Stated, Table 4] |\n| Text-to-image, T2I-CompBench | Color / Shape / Texture | PixArt-alpha 0.6886 / 0.5582 / 0.7044; SDXL 0.6369 / 0.5408 / 0.5637; DALL-E 3† 0.8110 / 0.6750 / 0.8070 | Goku-T2I 0.7521 / 0.4832 / 0.6691 without rewriting (shape below PixArt-alpha and SDXL, texture below PixArt-alpha); 0.7561 / 0.5759 / 0.7071 with rewriting (still below DALL-E 3†) | [Stated, Table 4] |\n| ImageNet 256x256 pilot (Goku-1B) | FID at 400k steps (lower is better) | DDPM 2.5231 at 400k; 2.2568 at 1000k | Rectified flow 2.1572 at 400k | [Stated, Table 2] |\n| ImageNet pilot | FID at 200k steps | DDPM 3.0795 | Rectified flow 2.7472 | [Stated, Table 2] |\n| Ablation: joint image-and-video training (Goku-T2V 8B) | Qualitative frames | without joint training: low-quality frames | with joint training: more consistently photorealistic frames | [Stated, §5.5, Fig. 3b] |\n| Ablation: model size | Qualitative | Goku-T2V 2B: distorted structures (arm, wheel) | Goku-T2V 8B: fewer distortions | [Stated, §5.5, Fig. 3a] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The numbers show that Goku leads the compared models on the overall VBench score and on the dense-prompt DPG-Bench average, and that its video fidelity on zero-shot UCF-101 is best at the smallest resolution, 128x128. They also show where it does not lead: its Quality score (85.60) and Semantic score (81.87) are below CausVid and Luma, it is not the best on human action, dynamic degree or multiple objects even though the paper calls them notable strengths, its GenEval score without prompt rewriting (0.70) is below SD3 (0.74), and on UCF-101 at 256x256 and 240x360 it does not beat SVD or PixelDance. The two component ablations, joint training and scaling, are qualitative only; no ablation removes Q-K norm, 3D RoPE, full attention or any data-filter step. The paper reports no training compute, GPU count or training steps for the main models; the stated costs are the infrastructure measures (checkpointing an 8B model blocks training under 4 seconds) and the more than 220K-token sequences that need sequence parallelism. The benchmark comparisons mix rows with and without prompt rewriting (marked with a dagger) and VBench compares against leaderboard entries rather than re-trained models; the released repository is a model definition only (no training, sampler or data code), so these numbers cannot be reproduced from it."
+   }
+  ],
+  "catalog_no": "272",
+  "focus": "DiT survey: Video II: foundation models",
+  "venue": "CVPR 2025",
+  "tags": {
+   "task": [
+    "text-to-video",
+    "text-to-image",
+    "image-to-video"
+   ],
+   "family": [
+    "diffusion",
+    "rectified flow",
+    "flow matching",
+    "latent diffusion",
+    "DiT",
+    "transformer"
+   ],
+   "modality": [
+    "text → video",
+    "text → image",
+    "image → video"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens"
+   ]
+  },
+  "takeaways": [
+   "**One model for images and videos**: images are one-frame videos in a shared 8x8x4 (video) / 8x8 (image) VAE latent, packed with videos into one token sequence (Patch n' Pack) and processed by a plain full-attention transformer, no separate temporal layers; Goku-2B / 8B have 28 layers / width 1792 and 40 layers / width 3072 [Stated, §2.1, §2.2, Table 1].",
+   "**Rectified flow converges faster than DDPM in the paper's pilot**: x_t = t·x1 + (1−t)·x0, regress the velocity; on ImageNet 256x256 with Goku-1B, FID 2.1572 at 400k steps vs 2.5231 for DDPM (2.2568 only at 1000k) [Stated, §2.3, Table 2].",
+   "**Data and recipe**: ~160M image-text and ~36M video-text pairs from filtering (aesthetics, OCR, motion), captioning (InternVL2.0, Tarsier2, Qwen2) and balancing; three stages (text-semantic pairing, joint learning at 288x512 → 480x864 → 720x1280, modality finetuning) [Stated, §4, App. A].",
+   "**Results and caveats**: VBench 84.85 (CausVid 84.27, HunyuanVideo 83.24), DPG-Bench 83.65, GenEval 0.70 / 0.76 with prompt rewriting, UCF-101 FVD 217.24 at 128x128; but it trails SVD at 240x360 and SD3 on plain-prompt GenEval, and the release contains only the transformer definition [Stated, Tables 4–6]; [Assumed, repo]."
+  ],
+  "bibtex": "@inproceedings{chen2025goku,\n  title = {Goku: Flow Based Video Generative Foundation Models},\n  author = {Chen, Shoufa and Ge, Chongjian and others},\n  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 600\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Goku end to end: curated data, one joint latent space, one rectified-flow transformer</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Images are treated as one-frame videos. Shapes use B = batch, C = latent channels, N = packed token count, D = model width.</text>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"30\" y=\"70\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"125.0\" y=\"95.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Curated image / video-text pairs</text>\n    <text x=\"125.0\" y=\"110.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.1] 160M image, 36M video</text>\n  </g>\n  <g data-claude-anchor=\"vae\">\n    <rect x=\"30\" y=\"170\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"125.0\" y=\"195.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Joint image-video VAE</text>\n    <text x=\"125.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.2] stride 8x8x4 / 8x8</text>\n  </g>\n  <g data-claude-anchor=\"patch\">\n    <rect x=\"30\" y=\"270\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"125.0\" y=\"295.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Patchify + Patch n' Pack</text>\n    <text x=\"125.0\" y=\"310.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.3] 2x2 patches, one sequence</text>\n  </g>\n  <path d=\"M125,130 L125,170\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <text x=\"135\" y=\"145.0\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">pixels (B,3,T,H,W)</text>\n  <path d=\"M125,230 L125,270\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <text x=\"135\" y=\"245.0\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">latent (B,C,T/4,H/8,W/8)</text>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"270\" y=\"70\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"365.0\" y=\"95.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Text + timestep conditioning</text>\n    <text x=\"365.0\" y=\"110.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.4] Flan-T5 states, t embedding</text>\n  </g>\n  <g data-claude-anchor=\"rope\">\n    <rect x=\"270\" y=\"170\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"365.0\" y=\"195.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">3D RoPE</text>\n    <text x=\"365.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.5] (t, h, w) positions</text>\n  </g>\n  <rect x=\"500\" y=\"60\" width=\"300\" height=\"300\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"6 4\"/>\n  <text x=\"510\" y=\"76\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Goku block x L  (L = 28 for 2B, 40 for 8B)</text>\n  <g data-claude-anchor=\"selfattn\">\n    <rect x=\"520\" y=\"90\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"650.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">adaLN + full self-attention</text>\n    <text x=\"650.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.6] Q-K RMSNorm, all tokens</text>\n  </g>\n  <g data-claude-anchor=\"crossattn\">\n    <rect x=\"520\" y=\"185\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"650.0\" y=\"210.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Cross-attention to text</text>\n    <text x=\"650.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.7] queries video, keys Flan-T5</text>\n  </g>\n  <g data-claude-anchor=\"ffn\">\n    <rect x=\"520\" y=\"280\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-6)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-6)\"/>\n    <text x=\"650.0\" y=\"305.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Modulated FFN (4D, GELU)</text>\n    <text x=\"650.0\" y=\"320.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.7] gated residual</text>\n  </g>\n  <path d=\"M650,150 L650,185\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <path d=\"M650,245 L650,280\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <g data-claude-anchor=\"head\">\n    <rect x=\"520\" y=\"400\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"650.0\" y=\"425.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Output head + unpatchify</text>\n    <text x=\"650.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.8] velocity (B,C,T/4,H/8,W/8)</text>\n  </g>\n  <path d=\"M650,340 L650,400\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <text x=\"660\" y=\"385\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">tokens (B,N,D)</text>\n  <path d=\"M220,300 L510,300 L510,120 L520,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <text x=\"230\" y=\"292\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B,N,D)</text>\n  <path d=\"M460,100 L520,100\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g1)\"/>\n  <text x=\"462\" y=\"94\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">t, text</text>\n  <path d=\"M460,215 L520,215\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g1)\"/>\n  <text x=\"462\" y=\"209\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">cos/sin</text>\n  <g data-claude-anchor=\"rf\">\n    <rect x=\"840\" y=\"400\" width=\"140\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"910.0\" y=\"425.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Rectified-flow loss</text>\n    <text x=\"910.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.9] ||v_pred - (x1 - x0)||</text>\n  </g>\n  <path d=\"M780,430 L840,430\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g1)\"/>\n  <g data-claude-anchor=\"curriculum\">\n    <rect x=\"840\" y=\"170\" width=\"140\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"910.0\" y=\"200.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Multi-stage training</text>\n    <text x=\"910.0\" y=\"215.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.10] T2I -&gt; joint -&gt; finetune</text>\n  </g>\n  <g data-claude-anchor=\"infra\">\n    <rect x=\"840\" y=\"270\" width=\"140\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"910.0\" y=\"300.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Infrastructure</text>\n    <text x=\"910.0\" y=\"315.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.11] SP, FSDP, AC, ckpt</text>\n  </g>\n  <g data-claude-anchor=\"i2v\">\n    <rect x=\"270\" y=\"400\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"365.0\" y=\"425.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Image-to-video variant</text>\n    <text x=\"365.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[3.12] first frame, channel concat</text>\n  </g>\n  <path d=\"M270,430 L125,430 L125,330\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g1)\"/>\n  <text x=\"130\" y=\"420\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">first frame</text>\n  <path d=\"M910,240 L910,270\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g1)\"/>\n  <text x=\"30\" y=\"505\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Training: x_t = t*x1 + (1-t)*x0 on VAE latents of mixed images and videos, regress the velocity v = x1 - x0 [Stated, Eq. 1].</text>\n  <text x=\"30\" y=\"524\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Inference: start from noise, integrate the learned velocity field toward data, decode with the VAE (sampler settings: not specified).</text>\n  <rect x=\"30\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"50\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">data</text>\n  <rect x=\"180\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"200\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">embedding / packing</text>\n  <rect x=\"330\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"350\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention</text>\n  <rect x=\"480\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-6)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-6)\"/>\n  <text x=\"500\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">FFN</text>\n  <rect x=\"630\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"650\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">loss / training</text>\n  <rect x=\"780\" y=\"556\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n  <text x=\"800\" y=\"567\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">infrastructure</text>\n</svg>",
+   "caption": "Figure 1. End-to-end view of Goku (cf. paper Fig. 1 for samples; the architecture itself is described in text in §2). Boxes carry the stage numbers of §3; dashed arrows are conditioning or side branches. Shapes on edges use the paper's notation where given and the released code's channel and patch settings otherwise.",
+   "number": "1",
+   "anchors": {
+    "data": "s3-1",
+    "vae": "s3-2",
+    "patch": "s3-3",
+    "cond": "s3-4",
+    "rope": "s3-5",
+    "selfattn": "s3-6",
+    "crossattn": "s3-7",
+    "ffn": "s3-7",
+    "head": "s3-8",
+    "rf": "s3-9",
+    "curriculum": "s3-10",
+    "infra": "s3-11",
+    "i2v": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 1 (samples) and §2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Data curation pipeline: collect, clip, filter, caption, balance</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Five stages in execution order (paper Fig. 2, §4); video thresholds from Table 3 and Table 7 of the paper.</text>\n  <g data-claude-anchor=\"collect\">\n    <rect x=\"30\" y=\"80\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"110.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">1 Collect</text>\n    <text x=\"110.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">public + internal + partner data</text>\n  </g>\n  <g data-claude-anchor=\"clip\">\n    <rect x=\"225\" y=\"80\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"305.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">2 Clip</text>\n    <text x=\"305.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">PySceneDetect + DINOv2</text>\n  </g>\n  <g data-claude-anchor=\"filter\">\n    <rect x=\"420\" y=\"80\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"500.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">3 Filter</text>\n    <text x=\"500.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">aesthetic, OCR, motion</text>\n  </g>\n  <g data-claude-anchor=\"caption\">\n    <rect x=\"615\" y=\"80\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"695.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">4 Caption</text>\n    <text x=\"695.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">InternVL2.0, Tarsier2, Qwen2</text>\n  </g>\n  <g data-claude-anchor=\"balance\">\n    <rect x=\"810\" y=\"80\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"890.0\" y=\"115.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">5 Balance</text>\n    <text x=\"890.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 classes, 86 sub-classes</text>\n  </g>\n  <path d=\"M190,120 L225,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g2)\"/>\n  <path d=\"M385,120 L420,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g2)\"/>\n  <path d=\"M580,120 L615,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g2)\"/>\n  <path d=\"M775,120 L810,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g2)\"/>\n  <text x=\"30\" y=\"195\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Clip (pre-checks): raw video &gt;= 4 s, min side &gt;= 480 px, &gt;= 500 kbps, &gt;= 24 fps; re-encoded to H.264 [Stated, Table 7, App. C.1]</text>\n  <text x=\"30\" y=\"215\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Clip: PySceneDetect shots, then 1 frame/s DINOv2 cosine between neighbours; clips &lt;= 10 s; pHash dedup keeps the higher aesthetic score</text>\n  <text x=\"30\" y=\"235\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Filter: keyframe aesthetic &gt;= 4.3 (480p) / 4.5; largest text box / frame &lt;= 0.02 / 0.01; RAFT motion 0.3-20 / 0.5-15 (480p / 720p; 1080p 0.5-8)</text>\n  <text x=\"30\" y=\"255\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Caption: image = InternVL2.0 dense caption; video = keyframe captions + Tarsier2 video caption, merged by Qwen2; motion score appended</text>\n  <text x=\"30\" y=\"275\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Balance: human-related content up-weighted, over-represented sub-classes down-sampled, rare ones over-sampled</text>\n  <text x=\"30\" y=\"320\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Result: ~160M image-text pairs (100M LAION + 60M internal) and ~36M video-text pairs (11M public + 25M in-house) [Stated, §4.1].</text>\n  <text x=\"30\" y=\"339\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Stage table (Table 3): 480p 36M, 720p 24M, 1080p 7M clips with stricter thresholds at higher resolution.</text>\n  <rect x=\"30\" y=\"360\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"50\" y=\"371\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">collect / clip / filter</text>\n  <rect x=\"180\" y=\"360\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"200\" y=\"371\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">caption</text>\n  <rect x=\"330\" y=\"360\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"350\" y=\"371\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">balance</text>\n</svg>",
+   "caption": "Figure 2. The data curation pipeline in execution order (cf. paper Fig. 2): collect, clip, filter, caption, balance, with the thresholds of Table 3 and Table 7 and the corpus sizes of §4.1.",
+   "number": "2",
+   "anchors": {
+    "collect": "s3-1",
+    "clip": "s3-1",
+    "filter": "s3-1",
+    "caption": "s3-1",
+    "balance": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 2, Table 3"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Patch n' Pack: images and videos of any size share one token sequence</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Toy sizes: a 1-frame 4x4 latent image and a 3-frame 4x6 latent video, patch 2 (code), so 4 and 18 tokens.</text>\n  <g data-claude-anchor=\"img\">\n    <rect x=\"40\" y=\"90\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"140.0\" y=\"120.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Image latent (C,1,4,4)</text>\n    <text x=\"140.0\" y=\"135.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">-&gt; 2x2 patches -&gt; 4 tokens</text>\n  </g>\n  <g data-claude-anchor=\"vid\">\n    <rect x=\"40\" y=\"200\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"140.0\" y=\"230.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Video latent (C,3,4,6)</text>\n    <text x=\"140.0\" y=\"245.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">-&gt; 2x2 per frame -&gt; 18 tokens</text>\n  </g>\n  <g data-claude-anchor=\"packseq\">\n    <rect x=\"330\" y=\"120\" width=\"330\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"495.0\" y=\"170.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Packed sequence (1, 22, D)</text>\n    <text x=\"495.0\" y=\"185.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">[img x4 | video x18]  + 3D RoPE ids per token</text>\n  </g>\n  <path d=\"M240,125 L330,150\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g3)\"/>\n  <text x=\"285\" y=\"128\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">N1 = 4</text>\n  <path d=\"M240,235 L330,205\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g3)\"/>\n  <text x=\"285\" y=\"232\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">N2 = 18</text>\n  <g data-claude-anchor=\"mask\">\n    <rect x=\"740\" y=\"120\" width=\"230\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"855.0\" y=\"170.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Attention scope</text>\n    <text x=\"855.0\" y=\"185.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">full attention per sample only</text>\n  </g>\n  <path d=\"M660,175 L740,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g3)\"/>\n  <text x=\"40\" y=\"320\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">No aspect-ratio / length buckets are needed: any mix of lengths fills one batch along the sequence axis [Stated, §2.1, after NaViT].</text>\n  <text x=\"40\" y=\"340\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Per-token timestep rows are expanded with repeat counts per sample (code `seq_len_list`, training path marked todo in the release).</text>\n  <rect x=\"40\" y=\"355\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"60\" y=\"366\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">latent sample</text>\n  <rect x=\"190\" y=\"355\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"210\" y=\"366\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">packed tokens</text>\n  <rect x=\"340\" y=\"355\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"360\" y=\"366\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention</text>\n</svg>",
+   "caption": "Figure 3. Patch n' Pack on a toy batch: one 1-frame image and one 3-frame video give 4 and 18 tokens that share one sequence while attention stays inside each sample (cf. paper §2.1, NaViT).",
+   "number": "3",
+   "anchors": {
+    "img": "s3-3",
+    "vid": "s3-3",
+    "packseq": "s3-3",
+    "mask": "s3-3"
+   },
+   "paper_ref": "cf. paper §2.1 (Patch n' Pack)"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 520\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One Goku transformer block (cf. paper §2.2) as implemented in the released model.py</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Pre-norm block: x is the token stream (B, N, D); c is the timestep embedding (B, D); text states are (B, L_txt, 2048).</text>\n  <g data-claude-anchor=\"adaln\">\n    <rect x=\"40\" y=\"80\" width=\"220\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"150.0\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">adaLN modulation</text>\n    <text x=\"150.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Linear(SiLU(c)) -&gt; 6 x D</text>\n  </g>\n  <g data-claude-anchor=\"qknorm\">\n    <rect x=\"330\" y=\"80\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460.0\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">LayerNorm, q/k/v + Q-K RMSNorm</text>\n    <text x=\"460.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">LN shifted/scaled; RMSNorm over full width</text>\n  </g>\n  <g data-claude-anchor=\"selfattn\">\n    <rect x=\"330\" y=\"170\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460.0\" y=\"195.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Full self-attention</text>\n    <text x=\"460.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">3D RoPE on q, k; SDPA, no mask</text>\n  </g>\n  <g data-claude-anchor=\"crossattn\">\n    <rect x=\"330\" y=\"260\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460.0\" y=\"285.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Cross-attention to text</text>\n    <text x=\"460.0\" y=\"300.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">RoPE on q only; RMSNorm before</text>\n  </g>\n  <g data-claude-anchor=\"ffn\">\n    <rect x=\"330\" y=\"350\" width=\"260\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-6)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-6)\"/>\n    <text x=\"460.0\" y=\"375.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Modulated FFN</text>\n    <text x=\"460.0\" y=\"390.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">RMSNorm, scale/shift, 4D GELU(tanh)</text>\n  </g>\n  <path d=\"M460,140 L460,170\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g4)\"/>\n  <path d=\"M460,230 L460,260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g4)\"/>\n  <path d=\"M460,320 L460,350\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g4)\"/>\n  <path d=\"M260,110 L330,110\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g4)\"/>\n  <text x=\"295.0\" y=\"104\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">shift/scale</text>\n  <path d=\"M150,140 L150,190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g4)\"/>\n  <text x=\"40\" y=\"205\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">gate_msa and gate_mlp scale</text>\n  <text x=\"40\" y=\"220\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">the two residual branches</text>\n  <g data-claude-anchor=\"textstates\">\n    <rect x=\"700\" y=\"260\" width=\"230\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"815.0\" y=\"285.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Flan-T5 states</text>\n    <text x=\"815.0\" y=\"300.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, L_txt, 2048) keys / values</text>\n  </g>\n  <path d=\"M700,290 L590,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g4)\"/>\n  <text x=\"645.0\" y=\"283\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">text</text>\n  <path d=\"M590,380 L690,380\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g4)\"/>\n  <text x=\"700\" y=\"384\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">residual add, back to (B, N, D)</text>\n  <text x=\"40\" y=\"445\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Code differences from the paper's description: the cross-attention branch has no adaLN gate, and the FFN branch uses RMSNorm (not LayerNorm) with adaLN scale/shift.</text>\n  <text x=\"40\" y=\"463\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Output of every block keeps shape (B, N, D); 28 blocks at D = 1792 (2B) or 40 blocks at D = 3072 (8B) [Stated, Table 1].</text>\n  <rect x=\"40\" y=\"485\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"60\" y=\"496\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">conditioning</text>\n  <rect x=\"190\" y=\"485\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"210\" y=\"496\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention</text>\n  <rect x=\"340\" y=\"485\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-6)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-6)\"/>\n  <text x=\"360\" y=\"496\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">FFN</text>\n</svg>",
+   "caption": "Figure 4. One Goku transformer block as implemented in the released `goku/model.py` (cf. paper §2.2): adaLN modulation, Q-K RMSNorm and RoPE self-attention, cross-attention to text, and a modulated FFN. Figure 4 also serves stage 3.7.",
+   "number": "4",
+   "anchors": {
+    "adaln": "s3-4",
+    "qknorm": "s3-6",
+    "selfattn": "s3-6",
+    "crossattn": "s3-7",
+    "textstates": "s3-4",
+    "ffn": "s3-7"
+   },
+   "paper_ref": "cf. paper §2.2"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Multi-stage training: semantics first, then joint image-video at growing resolution, then specialisation</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Resolutions and stage names from Appendix A; the number of steps per stage is not given.</text>\n  <g data-claude-anchor=\"stage1\">\n    <rect x=\"30\" y=\"90\" width=\"270\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"165.0\" y=\"130.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Stage 1: text-semantic pairing</text>\n    <text x=\"165.0\" y=\"145.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">text-to-image pre-training (100M public images)</text>\n  </g>\n  <g data-claude-anchor=\"stage2\">\n    <rect x=\"365\" y=\"90\" width=\"270\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"500.0\" y=\"130.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Stage 2: image-and-video joint</text>\n    <text x=\"500.0\" y=\"145.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">balanced images + videos, one token stream</text>\n  </g>\n  <g data-claude-anchor=\"stage3\">\n    <rect x=\"700\" y=\"90\" width=\"270\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"835.0\" y=\"130.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Stage 3: modality-specific finetune</text>\n    <text x=\"835.0\" y=\"145.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">T2I: image-centric; T2V: temporal smoothness</text>\n  </g>\n  <path d=\"M300,135 L365,135\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g5)\"/>\n  <path d=\"M635,135 L700,135\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g5)\"/>\n  <g data-claude-anchor=\"res1\">\n    <rect x=\"365\" y=\"230\" width=\"80\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"405.0\" y=\"255.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">288x512</text>\n    <text x=\"405.0\" y=\"270.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">low-res</text>\n  </g>\n  <g data-claude-anchor=\"res2\">\n    <rect x=\"470\" y=\"230\" width=\"80\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"510.0\" y=\"255.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">480x864</text>\n    <text x=\"510.0\" y=\"270.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">480p</text>\n  </g>\n  <g data-claude-anchor=\"res3\">\n    <rect x=\"575\" y=\"230\" width=\"80\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"615.0\" y=\"255.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">720x1280</text>\n    <text x=\"615.0\" y=\"270.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">720p</text>\n  </g>\n  <path d=\"M445,260 L470,260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g5)\"/>\n  <path d=\"M550,260 L575,260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g5)\"/>\n  <path d=\"M500,180 L500,230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\" marker-end=\"url(#g5)\"/>\n  <text x=\"365\" y=\"310\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Cascaded resolution inside stage 2 [Stated, App. A].</text>\n  <text x=\"30\" y=\"350\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Branches after stage 3: Goku-T2I (internal 60M images), Goku-T2V (internal + public clips), Goku-I2V (4.5M triplets, 10k steps).</text>\n  <rect x=\"30\" y=\"380\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"50\" y=\"391\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stage</text>\n  <rect x=\"180\" y=\"380\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"200\" y=\"391\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">resolution</text>\n</svg>",
+   "caption": "Figure 5. The three training stages and the cascaded resolutions of stage 2 (cf. paper §2.4 and Appendix A).",
+   "number": "5",
+   "anchors": {
+    "stage1": "s3-10",
+    "stage2": "s3-10",
+    "stage3": "s3-10",
+    "res1": "s3-10",
+    "res2": "s3-10",
+    "res3": "s3-10"
+   },
+   "paper_ref": "cf. paper §2.4, Appendix A"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 440\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"g6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sequence parallelism (Ulysses) with FSDP HYBRID_SHARD for long video sequences</text>\n  <text x=\"20\" y=\"43\" fill=\"var(--cds-text-secondary)\">Toy: 4 ranks, each starting with a sequence shard. Sequences above 220K tokens [Stated, §3.1] call for sequence parallelism.</text>\n  <g data-claude-anchor=\"rank0\">\n    <rect x=\"30\" y=\"80\" width=\"105\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"82.5\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">rank 0</text>\n    <text x=\"82.5\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">q,k,v: N/4 tokens</text>\n  </g>\n  <g data-claude-anchor=\"rank1\">\n    <rect x=\"150\" y=\"80\" width=\"105\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"202.5\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">rank 1</text>\n    <text x=\"202.5\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">q,k,v: N/4 tokens</text>\n  </g>\n  <g data-claude-anchor=\"rank2\">\n    <rect x=\"270\" y=\"80\" width=\"105\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"322.5\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">rank 2</text>\n    <text x=\"322.5\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">q,k,v: N/4 tokens</text>\n  </g>\n  <g data-claude-anchor=\"rank3\">\n    <rect x=\"390\" y=\"80\" width=\"105\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"442.5\" y=\"105.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">rank 3</text>\n    <text x=\"442.5\" y=\"120.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">q,k,v: N/4 tokens</text>\n  </g>\n  <path d=\"M82,140 L82,200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M202,140 L202,200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M322,140 L322,200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M442,140 L442,200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <g data-claude-anchor=\"a2a1\">\n    <rect x=\"30\" y=\"200\" width=\"465\" height=\"40\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"262.5\" y=\"215.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">all-to-all #1</text>\n    <text x=\"262.5\" y=\"230.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">sequence shards -&gt; head shards</text>\n  </g>\n  <path d=\"M82,240 L82,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M202,240 L202,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M322,240 L322,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <path d=\"M442,240 L442,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <g data-claude-anchor=\"heads\">\n    <rect x=\"30\" y=\"290\" width=\"465\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"262.5\" y=\"315.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">attention over all N tokens, n_h/4 heads per rank</text>\n    <text x=\"262.5\" y=\"330.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">FlashAttention inside each rank</text>\n  </g>\n  <g data-claude-anchor=\"a2a2\">\n    <rect x=\"30\" y=\"370\" width=\"465\" height=\"40\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"262.5\" y=\"385.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">all-to-all #2</text>\n    <text x=\"262.5\" y=\"400.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">head shards -&gt; sequence shards</text>\n  </g>\n  <path d=\"M260,350 L260,370\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#g6)\"/>\n  <g data-claude-anchor=\"fsdp\">\n    <rect x=\"560\" y=\"80\" width=\"400\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"760.0\" y=\"130.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">FSDP HYBRID_SHARD</text>\n    <text x=\"760.0\" y=\"145.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">FULL_SHARD inside a shard group, replicas across groups</text>\n  </g>\n  <g data-claude-anchor=\"ac\">\n    <rect x=\"560\" y=\"210\" width=\"400\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"760.0\" y=\"240.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Selective activation checkpointing</text>\n    <text x=\"760.0\" y=\"255.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">fewer layers store activations; overlap compute / comm</text>\n  </g>\n  <g data-claude-anchor=\"ft\">\n    <rect x=\"560\" y=\"300\" width=\"400\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n    <text x=\"760.0\" y=\"350.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"600\">Fault tolerance + ByteCheckpoint</text>\n    <text x=\"760.0\" y=\"365.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">MegaScale diagnostics; 8B ckpt blocks &lt; 4 s</text>\n  </g>\n  <rect x=\"30\" y=\"420\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-5)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-5)\"/>\n  <text x=\"50\" y=\"431\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">infrastructure</text>\n  <rect x=\"180\" y=\"420\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"200\" y=\"431\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention step</text>\n</svg>",
+   "caption": "Figure 6. The Ulysses all-to-all pattern with FSDP HYBRID_SHARD, activation checkpointing and the fault-tolerance and checkpoint stack (cf. paper §3).",
+   "number": "6",
+   "anchors": {
+    "rank0": "s3-11",
+    "rank1": "s3-11",
+    "rank2": "s3-11",
+    "rank3": "s3-11",
+    "a2a1": "s3-11",
+    "heads": "s3-11",
+    "a2a2": "s3-11",
+    "fsdp": "s3-11",
+    "ac": "s3-11",
+    "ft": "s3-11"
+   },
+   "paper_ref": "cf. paper §3"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TD\n  D[\"Curated pairs [3.1]\"] -->|\"pixels (B,3,T,H,W)\"| V[\"Joint VAE [3.2]\"]\n  V -->|\"x1 (B,C,T/4,H/8,W/8)\"| I[\"Interpolant x_t [3.9]\"]\n  I -->|\"x_t\"| P[\"Patchify + pack [3.3]\"]\n  P -->|\"(B,N,D)\"| B[\"L blocks: attention, cross-attention, FFN [3.6, 3.7]\"]\n  T[\"Flan-T5 + timestep [3.4]\"] -->|\"(B,Ltxt,2048), (B,D)\"| B\n  R[\"3D RoPE [3.5]\"] -->|\"cos/sin (N,dh)\"| B\n  B -->|\"(B,N,D)\"| H[\"Head + unpatchify [3.8]\"]\n  H -->|\"v_hat\"| L[\"Velocity loss [3.9]\"]\n  classDef attn fill:#cfe3ff,stroke:#2a6fdb\n  classDef mlp fill:#d5f0d9,stroke:#2a9d4a\n  classDef norm fill:#eee,stroke:#888\n  class B,H attn\n  class I,L mlp\n  class P,V,T,R,D norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "Curated pairs [3.1]",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "V",
+      "label": "Joint VAE [3.2]",
+      "type": "vae",
+      "stage": "s3-2"
+     },
+     {
+      "id": "I",
+      "label": "Interpolant x_t [3.9]",
+      "type": "diffusion",
+      "stage": "s3-9"
+     },
+     {
+      "id": "P",
+      "label": "Patchify + pack [3.3]",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "B",
+      "label": "L blocks: attention, cross-attention, FFN [3.6, 3.7]",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "T",
+      "label": "Flan-T5 + timestep [3.4]",
+      "type": "embed",
+      "stage": "s3-4"
+     },
+     {
+      "id": "R",
+      "label": "3D RoPE [3.5]",
+      "type": "embed",
+      "stage": "s3-5"
+     },
+     {
+      "id": "H",
+      "label": "Head + unpatchify [3.8]",
+      "type": "head",
+      "stage": "s3-8"
+     },
+     {
+      "id": "L",
+      "label": "Velocity loss [3.9]",
+      "type": "loss",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "V",
+      "kind": "main",
+      "label": "pixels (B,3,T,H,W)"
+     },
+     {
+      "from": "V",
+      "to": "I",
+      "kind": "main",
+      "label": "x1 (B,C,T/4,H/8,W/8)"
+     },
+     {
+      "from": "I",
+      "to": "P",
+      "kind": "main",
+      "label": "x_t"
+     },
+     {
+      "from": "P",
+      "to": "B",
+      "kind": "main",
+      "label": "(B,N,D)"
+     },
+     {
+      "from": "T",
+      "to": "B",
+      "kind": "main",
+      "label": "(B,Ltxt,2048), (B,D)"
+     },
+     {
+      "from": "R",
+      "to": "B",
+      "kind": "main",
+      "label": "cos/sin (N,dh)"
+     },
+     {
+      "from": "B",
+      "to": "H",
+      "kind": "main",
+      "label": "(B,N,D)"
+     },
+     {
+      "from": "H",
+      "to": "L",
+      "kind": "main",
+      "label": "v_hat"
+     }
+    ]
+   },
+   "caption": "Figure 7. Information flow during training: data to latent to interpolant, tokens plus text, timestep and position conditions into the block stack, and the velocity loss (cf. paper §2).",
+   "number": "7",
+   "paper_ref": "cf. paper §2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch (sequence-packed: one packed sequence per sample group)",
+   "kind": "input",
+   "display": "1 (worked examples)",
+   "prov_text": "input",
+   "value": 1,
+   "min": 1,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "latent channels of the VAE",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `configs/goku_2b.yaml:L5–6` (in_channels/out_channels); not in the paper]",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/goku_2b.yaml:L5–6` (in_channels/out_channels); not in the paper"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T'",
+   "name": "latent frames (video frames / 4; 1 for an image)",
+   "kind": "input",
+   "display": "24",
+   "prov_text": "[Derived] 96 / 4 with temporal stride 4 [Stated, §2.1]",
+   "value": 24,
+   "prov": {
+    "label": "derived"
+   },
+   "min": 1,
+   "max": 48,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H'",
+   "name": "latent height (pixel height / 8)",
+   "kind": "input",
+   "display": "90",
+   "prov_text": "[Derived] 720 / 8, spatial stride 8 [Stated, §2.1]",
+   "value": 90,
+   "prov": {
+    "label": "derived"
+   },
+   "min": 8,
+   "max": 180,
+   "step": 2
+  },
+  {
+   "id": "W",
+   "latex": "W'",
+   "name": "latent width (pixel width / 8)",
+   "kind": "input",
+   "display": "160",
+   "prov_text": "[Derived] 1280 / 8",
+   "value": 160,
+   "prov": {
+    "label": "derived"
+   },
+   "min": 8,
+   "max": 320,
+   "step": 2
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "patch size (spatial, per frame)",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `configs/goku_2b.yaml:L10`; not in the paper]",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/goku_2b.yaml:L10`; not in the paper"
+   }
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "tokens per video sample, T'·(H'/p)·(W'/p)",
+   "kind": "derived",
+   "display": "86,400",
+   "prov_text": "[Derived] 24 · 45 · 80",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T*(H/p)*(W/p)"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "model width",
+   "kind": "config",
+   "display": "1792 (2B) / 3072 (8B)",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "transformer layers",
+   "kind": "config",
+   "display": "28 (2B) / 40 (8B)",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "config",
+   "display": "28 (2B) / 48 (8B)",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width, D / n_h",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 1792/28 = 3072/48 = 64; code `attention_head_dim: 64` [Assumed, `configs/goku_2b.yaml:L8`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "D_ffn",
+   "latex": "D_{\\text{ffn}}",
+   "name": "feed-forward width",
+   "kind": "derived",
+   "display": "7168 (2B) / 12288 (8B)",
+   "prov_text": "[Stated, Table 1] = 4D [Derived]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   },
+   "expr": "4*D"
+  },
+  {
+   "id": "d_txt",
+   "latex": "d_{\\text{txt}}",
+   "name": "text feature width (Flan-T5)",
+   "kind": "const",
+   "display": "2048",
+   "prov_text": "[Assumed, `configs/goku_2b.yaml:L12` `cross_attention_dim`]; the paper names Flan-T5 [Stated, §2.2] and FLAN-T5 XL in Table 4",
+   "value": 2048,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/goku_2b.yaml:L12` `cross_attention_dim`"
+   }
+  },
+  {
+   "id": "L_txt",
+   "latex": "L_{\\text{txt}}",
+   "name": "text tokens per prompt",
+   "kind": "input",
+   "display": "Not specified",
+   "prov_text": "illustrative dummy in sketches",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "id": "t",
+   "latex": "t",
+   "name": "flow time in [0, 1]",
+   "kind": "input",
+   "display": "sampled per sample",
+   "prov_text": "[Stated, §2.3] (distribution not stated)",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3"
+   }
+  },
+  {
+   "id": "x0_x1",
+   "latex": "x0, x1",
+   "name": "noise sample and clean latent",
+   "kind": "input",
+   "display": "(B, C, T', H', W')",
+   "prov_text": "[Stated, Eq. 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 1"
+   }
+  },
+  {
+   "id": "v",
+   "latex": "v",
+   "name": "velocity target, dx_t/dt = x1 − x0",
+   "kind": "input",
+   "display": "same shape as x1",
+   "prov_text": "[Stated, §2.3] [Derived]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3"
+   }
+  },
+  {
+   "id": "c",
+   "latex": "c",
+   "name": "timestep embedding, width D",
+   "kind": "input",
+   "display": "(B, D)",
+   "prov_text": "[Assumed, `goku/model.py:L250–251`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`goku/model.py:L250–251`"
+   }
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "sequence-parallel group size",
+   "kind": "const",
+   "display": "Not specified",
+   "prov_text": "—",
+   "prov": {
+    "label": "unspecified"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "2b",
+   "name": "Goku-2B: 28 layers, width 1792, 28 heads",
+   "values": {
+    "D": {
+     "value": 1792,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    },
+    "L": {
+     "value": 28,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    },
+    "n_h": {
+     "value": 28,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 2000000000.0,
+    "display": "2B (nominal)",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "§1 (nominal 2B)"
+    }
+   }
+  },
+  {
+   "id": "8b",
+   "name": "Goku-8B: 40 layers, width 3072, 48 heads",
+   "values": {
+    "D": {
+     "value": 3072,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    },
+    "L": {
+     "value": 40,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    },
+    "n_h": {
+     "value": 48,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 1"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 8000000000.0,
+    "display": "8B (nominal)",
+    "tolerance": 0.02,
+    "prov": {
+     "label": "stated",
+     "cite": "§1 (nominal 8B)"
+    }
+   }
+  }
+ ],
+ "default_config": "2b",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "pix",
+    "label": "Images / video frames",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "curated image-text, clip-text pairs"
+   },
+   {
+    "id": "vae",
+    "label": "Joint image-video VAE",
+    "type": "vae",
+    "stage": "s3-2",
+    "sublabel": "stride 8x8x4 / 8x8"
+   },
+   {
+    "id": "interp",
+    "label": "Interpolant x_t",
+    "type": "diffusion",
+    "stage": "s3-9",
+    "sublabel": "t·x1 + (1−t)·x0",
+    "phase": "train"
+   },
+   {
+    "id": "patch",
+    "label": "Patchify + pack",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "conv p x p, concat samples"
+   },
+   {
+    "id": "cond",
+    "label": "Timestep embedding c",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "sinusoid + MLP"
+   },
+   {
+    "id": "txt",
+    "label": "Flan-T5 text features",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "width 2048 (code)"
+   },
+   {
+    "id": "rope",
+    "label": "3D RoPE (t, h, w)",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "rotates q, k"
+   },
+   {
+    "id": "sa",
+    "label": "adaLN + Q-K norm + full self-attention",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "all tokens, no mask"
+   },
+   {
+    "id": "ca",
+    "label": "Cross-attention to text",
+    "type": "attention",
+    "stage": "s3-7",
+    "sublabel": "queries = tokens"
+   },
+   {
+    "id": "ffn",
+    "label": "Modulated FFN (4D, GELU)",
+    "type": "mlp",
+    "stage": "s3-7",
+    "sublabel": "gated residual"
+   },
+   {
+    "id": "head",
+    "label": "adaLN head + unpatchify",
+    "type": "head",
+    "stage": "s3-8",
+    "sublabel": "Linear D → C·p²"
+   },
+   {
+    "id": "loss",
+    "label": "Velocity loss",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "predict x1 − x0",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "Follow velocity from noise + VAE decode",
+    "type": "sample",
+    "stage": "s3-12",
+    "sublabel": "sampler: not specified",
+    "phase": "infer"
+   },
+   {
+    "id": "i2v",
+    "label": "First-frame concat + MLP",
+    "type": "concat",
+    "stage": "s3-12",
+    "sublabel": "image-to-video only"
+   }
+  ],
+  "edges": [
+   {
+    "from": "pix",
+    "to": "vae",
+    "shape": [
+     "B",
+     "3",
+     "4*T",
+     "8*H",
+     "8*W"
+    ]
+   },
+   {
+    "from": "vae",
+    "to": "interp",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "interp",
+    "to": "i2v",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "i2v",
+    "to": "patch",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "patch",
+    "to": "sa",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "sa",
+    "kind": "cross"
+   },
+   {
+    "from": "rope",
+    "to": "sa",
+    "kind": "cross"
+   },
+   {
+    "from": "txt",
+    "to": "ca",
+    "kind": "cross"
+   },
+   {
+    "from": "sa",
+    "to": "ca",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "ca",
+    "to": "ffn",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "ffn",
+    "to": "head",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "head",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "head",
+    "to": "samp",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "blk",
+    "label": "Goku block × L",
+    "nodes": [
+     "sa",
+     "ca",
+     "ffn"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Data curation pipeline: collect, clip, filter, caption, balance",
+   "purpose": "Turns raw internet, public and partner image and video collections into about 160M image-text pairs and 36M video-text pairs with dense captions and a balanced content distribution [Stated, §4.1]. It is the data side of the recipe and is not a network module.",
+   "input": {
+    "md": "Raw videos and images; for videos, files of any codec, duration and resolution. Output type is a clip or image with a caption string.",
+    "shape": [
+     "'raw'"
+    ]
+   },
+   "operations": "Five stages [Stated, §4, Fig. 2]. (1) Collection from public academic datasets, internet resources and proprietary partner data. (2) Video extraction: basic checks (duration, resolution, bitrate, frame rate), re-encoding to H.264, shot detection with PySceneDetect, then refinement by sampling one frame per second, extracting DINOv2 features and splitting where adjacent-frame cosine similarity crosses a threshold; clips are limited to 10 seconds; clips from the same source with similar perceptual hashes are de-duplicated, keeping the higher aesthetic score [Stated, App. C.1]. (3) Filtering by keyframe aesthetic score (average over keyframes), OCR text coverage (largest text box area divided by keyframe area) and RAFT mean optical-flow motion score, with thresholds tightened at higher resolution (Table 3). (4) Captioning: images with InternVL2.0 dense captions; videos with InternVL2.0 keyframe captions plus a Tarsier2 video caption, merged by Qwen2, and the RAFT motion score appended to the caption [Stated, §4.3]. (5) Balancing with an internal video classifier (9 primary classes, 86 subcategories) so that human-related content is emphasised and over-represented subcategories are down-sampled while under-represented ones are over-sampled or augmented [Stated, App. C.2].",
+   "plain": "Before any network sees a sample, the pipeline throws away what would teach it bad habits: clips that cut between shots, are blurry or ugly, are covered in captions, or are either frozen or wildly shaking. Every remaining image and clip is described in rich detail by language models, and the camera motion and the amount of motion are written into the caption so the user can later ask for more or less movement. Finally the pipeline rebalances the data, because people are the hardest thing to generate and animals and landscapes are easier, so the mix is tilted toward people while keeping every subcategory present.",
+   "why": "The paper argues that dense, aligned captions are essential for text-aligned generation, and that the Tarsier2 captioner describes camera motion itself, removing the separate camera-motion predictor used in Movie Gen [62] [Stated, §4.3]. Appending the motion score is described as an empirical finding that improves motion control [Stated, §4.3]. Balancing follows the reasoning that human-centred videos are more diverse and harder to model [Stated, App. C.2]. The paper gives no ablation for any single filter, threshold, captioner or balancing step; the only evidence is the end result (VBench 84.85, DPG-Bench 83.65). The cost is compute for the aesthetic, OCR, RAFT, DINOv2 and captioning models over the whole corpus, which the paper does not quantify.",
+   "example": "A 12-second 1080p clip at 30 fps passes the raw checks (at least 4 s, minimum side at least 480, at least 500 kbps, at least 24 fps [Stated, Table 7]) and is re-encoded to H.264. Sampled at 1 frame/s it gives 12 keyframes; the DINOv2 similarity drops between frames 7 and 8, so it is split into a 7-second and a 5-second clip. Suppose the 7-second clip has mean aesthetic 4.8, largest text box 0.4% of the frame and RAFT motion 3.1: it passes the 720p thresholds. Its caption becomes the merged Qwen2 text followed by the motion score.",
+   "pitfalls": [
+    "The text of App. C.1 says clips are cut \"where the DINO similarity ... exceeds 0.85\" while the same paragraph says a shot change is marked when similarity \"falls below\" the threshold; Table 3 prints the DINO column as a lower bound (at least 0.85 / 0.90). Treat the threshold as the minimum similarity that keeps two frames in the same clip.",
+    "The motion score is written into the caption text; a trained model therefore expects that suffix at inference time, but the exact caption format is not specified.",
+    "The OCR model and the video classifier are internal; public substitutes will change the data distribution and the statistics of Table 3 will not transfer."
+   ],
+   "equations": [
+    {
+     "latex": "\\text{keep}(c)\\iff h_c\\ge h_{\\min},\\; w_c\\ge w_{\\min},\\; a_c\\ge \\tau_{\\mathrm{aes}},\\; \\rho_c\\le \\tau_{\\mathrm{ocr}},\\; m_{\\mathrm{lo}}\\le m_c\\le m_{\\mathrm{hi}}",
+     "where": "Here c is a clip, (h_c, w_c) its height and width, a_c the mean keyframe aesthetic score, ρ_c the largest-text-box area ratio, and m_c the RAFT motion score. The equation is a compact restatement of Table 3, not an equation in the paper; the thresholds are 4.3 / 0.02 / 0.3–20.0 at 480p (at least 480x864) and 4.5 / 0.01 / 0.5–15.0 at 720p (at least 720x1280); the 1080p row uses 4.5 / 0.01 / 0.5–8.0 (at least 1080x1920) [Stated, Table 3]. It keeps clips that are sharp, mostly text-free and neither frozen nor chaotic.\n4. Output. Image-text and clip-text pairs; the three video levels are listed in Table 3 as 36M (480p), 24M (720p), 7M (1080p). Whether the smaller sets are subsets of the first is not stated.\n5. Connections. Feeds the VAE (3.2) during every training stage; the paper says public data is used for pre-training and internal data for fine-tuning [Stated, §4.1] (the 100M public and 60M internal images)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "# Data curation: per-level filter thresholds of Table 3 and the clip filter of App. C.1 (runs on a dummy clip dict).\nLEVELS = {  # level: (min_h, min_w, dino_sim, aesthetic, max_ocr_ratio, (motion_lo, motion_hi))   [Stated, Table 3]\n    \"480p\":  (480, 864, 0.85, 4.3, 0.02, (0.3, 20.0)),\n    \"720p\":  (720, 1280, 0.90, 4.5, 0.01, (0.5, 15.0)),\n    \"1080p\": (1080, 1920, 0.90, 4.5, 0.01, (0.5, 8.0)),\n}\n\ndef keep_clip(c, level):\n    h, w, dino, aes, ocr, (mlo, mhi) = LEVELS[level]\n    ok = (c[\"height\"] >= h and c[\"width\"] >= w          # resolution of the stage\n          and c[\"aesthetic\"] >= aes                      # mean aesthetic score of the keyframes\n          and c[\"ocr_ratio\"] <= ocr                      # largest text box / keyframe area\n          and mlo <= c[\"motion\"] <= mhi                  # RAFT mean optical flow\n          and 4.0 <= c[\"seconds\"] and c[\"kbps\"] >= 500 and c[\"fps\"] >= 23.976)   # [Stated, Table 7]\n    return ok\n\nclip = dict(height=720, width=1280, aesthetic=4.8, ocr_ratio=0.004, motion=3.1, seconds=6.0, kbps=2200, fps=24)\nassert keep_clip(clip, \"720p\") and not keep_clip({**clip, \"motion\": 25.0}, \"720p\")\ncaption = f\"<merged Qwen2 caption> motion score: {clip['motion']:.1f}\"   # motion score appended to the caption [Stated, §4.3]\nassert caption.endswith(\"3.1\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "pix"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "4*T",
+     "8*H",
+     "8*W"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "8*H*8*W*4*T",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "collect: public + internal + partner",
+     "shape": [
+      "'raw'"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "clip: PySceneDetect + DINOv2, ≤ 10 s",
+     "shape": [
+      "B",
+      "3",
+      "4*T",
+      "8*H",
+      "8*W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "filter: aesthetic, OCR, RAFT motion",
+     "shape": [
+      "B",
+      "3",
+      "4*T",
+      "8*H",
+      "8*W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "caption: InternVL2.0 + Tarsier2 + Qwen2",
+     "shape": [
+      "B",
+      "3",
+      "4*T",
+      "8*H",
+      "8*W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "balance by 9 classes / 86 subclasses",
+     "shape": [
+      "B",
+      "3",
+      "4*T",
+      "8*H",
+      "8*W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Image-video joint VAE (shared latent space)",
+   "purpose": "A 3D variational autoencoder that maps pixels to a compact latent for both videos and images, so that one network can model both [Stated, §2.1]. The paper adopts the jointly trained image-video VAE of CogVideoX [89]; its architecture and training are not described in the paper.",
+   "input": {
+    "md": "Video `(B, 3, T, H, W)` with images as T = 1; for the example (B, 3, 96, 720, 1280).",
+    "shape": [
+     "B",
+     "3",
+     "4*T",
+     "8*H",
+     "8*W"
+    ]
+   },
+   "operations": "Encode to the latent with a stride of 8 in height, 8 in width and 4 in time for videos, and 8 and 8 for images [Stated, §2.1]. The number of latent channels is not given in the paper; the released configs have in_channels and out_channels 16 [Assumed, `configs/goku_2b.yaml:L5–6`]. The VAE is applied to every sample before the flow formulation; the paper does not say whether it is frozen or the scaling factor applied to its latents.",
+   "plain": "Working directly on pixels would make video impossibly long, so the VAE first squeezes the picture: eight times in each spatial direction and, for video, four times in time. A one-second 24-frame clip becomes six latent frames. Images go through the same compressor and simply have one latent frame, so after this step images and videos are the same kind of object, just of different lengths, and the later network never needs to know which one it is looking at.",
+   "why": "Earlier work (Sora and the open-source 3D VAEs) explored spatio-temporal compression for video only; Goku adopts a VAE that handles image and video in one framework so that latent-space modelling benefits both [Stated, §2.1]. This is what makes the joint training of stage 2 possible, because one transformer can consume both. The paper gives no ablation of the VAE choice or of the compression ratios. The trade-off is that detail lost in the 8x8x4 compression cannot be restored by the transformer, and the VAE decoder is part of every inference.",
+   "example": "4 s at 24 fps is 96 frames, so (1, 3, 96, 720, 1280) becomes (1, 16, 24, 90, 160) [Derived]: 96/4 = 24, 720/8 = 90, 1280/8 = 160. The latent holds 16·24·90·160 = 5,529,600 numbers, against 3·96·720·1280 = 265,420,800 pixel values, a 48x reduction [Derived]. A 1024x1024 image becomes (1, 16, 1, 128, 128).",
+   "pitfalls": [
+    "Latent channel count (16) and the first-frame handling of the temporal stride are not in the paper; take them from the VAE checkpoint actually used.",
+    "Images and videos must use the same latent normalisation; the paper gives no scaling factor.",
+    "Keep decode in a separate step: the transformer's output channel count must match the VAE's latent channels."
+   ],
+   "equations": [
+    {
+     "latex": "z = \\mathrm{Enc}(x),\\qquad x\\in\\mathbb{R}^{T\\times H\\times W\\times 3}\\;\\to\\; z\\in\\mathbb{R}^{C\\times \\frac{T}{4}\\times \\frac{H}{8}\\times \\frac{W}{8}}\\quad(\\text{image: } T'=1)",
+     "where": "The paper writes a raw video as x of size T×H×W×3 (images are T = 1) and encodes it to a latent with the strides above [Stated, §2]; the symbol z and the explicit latent formula are the page's restatement, with C from the released config. The equation says only how much each axis shrinks: a 720x1280 frame becomes a 90x160 grid.\n4. Output. Latent `(B, C, T', H', W')` = (1, 16, 24, 90, 160) for 96 frames at 720p (frame-to-latent mapping for the first frame of a causal VAE is not specified; T divisible by 4 is assumed).\n5. Connections. Fed by the data pipeline (3.1); its output goes to patchify and pack (3.3) and, during training, to the rectified-flow interpolation (3.9). At inference its decoder turns the final latent back into pixels."
+    }
+   ],
+   "code": "# Image-video joint VAE geometry: strides 8x8x4 (video) and 8x8 (image).  Latent channels = 16 [Assumed, configs/goku_2b.yaml].\ndef latent_shape(T, H, W, c_lat=16):\n    if T == 1:                                  # image = video with one frame, no temporal compression\n        return (c_lat, 1, H // 8, W // 8)\n    assert T % 4 == 0, \"exact frame-to-latent mapping of the causal 3D VAE is not specified in the paper\"\n    return (c_lat, T // 4, H // 8, W // 8)\n\nassert latent_shape(96, 720, 1280) == (16, 24, 90, 160)      # 4 s at 24 fps, 720p\nassert latent_shape(1, 1024, 1024) == (16, 1, 128, 128)",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1"
+   },
+   "nodes": [
+    "vae"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "3D VAE encode, stride 8x8x4",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "image = one-frame video (stride 8x8)",
+     "shape": [
+      "B",
+      "C",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Patchify and Patch n' Pack",
+   "purpose": "Turns each latent into a sequence of tokens (vectors) and lays the token sequences of different samples end to end in one long packed sequence, so images and videos of varying aspect ratio and length share one batch [Stated, §2.1, after NaViT].",
+   "input": {
+    "md": "A list of latents `(C, T'_i, H'_i, W'_i)`; for one video sample (16, 24, 90, 160).",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Each frame is patchified by a Conv2d with kernel and stride p = 2 that projects the C channels to D [Assumed, `goku/model.py:L25–37`; p from `configs/goku_2b.yaml:L10`; the paper does not give the patch size]. Tokens are flattened in (time, height, width) order, giving N_i = T'·(H'/p)·(W'/p). The packed sequence concatenates the token lists of all samples; attention for each sample must stay inside the sample (3.6). The released model contains a `seq_len_list` branch in AdaLayerNorm for repeating the per-sample timestep embedding across packed tokens, marked \"todo: sequence packing, used for training\" [Assumed, `goku/model.py:L52–55`], and a todo for `flash_attn_varlen_func` in Attention [Assumed, `goku/model.py:L149–152`].",
+   "plain": "A transformer wants a list of tokens. Each small square of the latent video, spanning a few pixels in one frame, becomes one token. The packing step then puts the tokens from several differently sized samples into a single row, like putting different-length words on one line, so the GPU is always full and no sample has to be cropped or padded to a standard shape. Each sample only attends to its own tokens.",
+   "why": "Earlier video training used data buckets, grouping samples with the same shape, which complicates the data loader and wastes capacity when buckets are small [Stated, §2.1, referring to [61]]. Packing, following NaViT [23], removes the buckets and lets a mix of lengths and aspect ratios fill each batch, which is what makes it practical to mix one-frame images with long videos. The paper gives no ablation of packing versus bucketing. The cost is that attention masking or variable-length kernels are needed so samples do not interact, and the longest packed sequences are very long (above 220K tokens [Stated, §3.1]), which drives the infrastructure of 3.11.",
+   "example": "A 1024x1024 image latent (16, 1, 128, 128) gives 1 · 64 · 64 = 4,096 tokens; a 4 s 720p video gives 86,400 tokens [Derived]; one packed sequence of these two samples has 90,496 tokens and the image tokens may not attend to the video tokens.",
+   "pitfalls": [
+    "Packed tokens need per-token positions (t, h, w) that restart for every sample; a global arange would leak the packing order into the position code.",
+    "The per-sample timestep embedding has to be repeated over each sample's tokens (the `seq_len_list` branch), and the attention mask must be block diagonal or a variable-length kernel used.",
+    "Loss averaging over a packed batch weights long videos more than images unless the paper's normalisation is matched; the paper does not state it."
+   ],
+   "equations": [
+    {
+     "latex": "N_i = T'_i\\cdot\\frac{H'_i}{p}\\cdot\\frac{W'_i}{p},\\qquad N_{\\text{packed}}=\\sum_i N_i,\\qquad X=\\mathrm{concat}(X_1,\\dots,X_n)\\in\\mathbb{R}^{N_{\\text{packed}}\\times D}",
+     "where": "N_i is the number of tokens of sample i, p the patch size, X_i its token matrix; the page's statement of the packing described in prose by the paper (no equation in the paper). The point of the equation is that nothing in the sequence length depends on a fixed grid, so a 1-frame image and a 24-frame video each contribute whatever token count their shape gives.\n4. Output. Tokens `(B, N, D)`, with N = 86,400 and D = 1792 for the example (B = 1).\n5. Connections. Takes latents from 3.2; the token sequence plus per-token position ids go to 3D RoPE (3.5) and the transformer blocks (3.6–3.7)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass PatchEmbed(nn.Module):                    # mirrors goku/model.py PatchEmbed: per-frame Conv2d, stride = patch\n    def __init__(self, c_in=16, D=1792, p=2):\n        super().__init__(); self.proj = nn.Conv2d(c_in, D, p, p)\n    def forward(self, x):                       # x: (B, C, T, H, W)\n        b, c, t, h, w = x.shape\n        z = self.proj(x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w))      # (B*T, D, H/p, W/p)\n        z = z.reshape(b, t, *z.shape[1:]).permute(0, 2, 1, 3, 4)            # (B, D, T, H/p, W/p)\n        return z.flatten(2).transpose(1, 2)                                  # (B, T*H/p*W/p, D)\n\ndef pack(latents, embed):                       # Patch n' Pack: concat variable-length token lists of one batch (NaViT-style)\n    toks = [embed(l[None])[0] for l in latents]                              # each (N_i, D)\n    lens = [t.shape[0] for t in toks]\n    return torch.cat(toks)[None], lens                                       # (1, sum N_i, D)\n\ndef block_diag_mask(lens):                      # sample i only attends to sample i (one way to realise packing; code uses varlen flash-attn \"todo\")\n    m = torch.zeros(sum(lens), sum(lens), dtype=torch.bool); s = 0\n    for n in lens: m[s:s + n, s:s + n] = True; s += n\n    return m\n\nemb = PatchEmbed(16, 64, 2)\nimg, vid = torch.randn(16, 1, 16, 16), torch.randn(16, 4, 16, 24)           # one image latent, one 4-frame video latent\nx, lens = pack([img, vid], emb)\nassert lens == [64, 4 * 8 * 12] and x.shape == (1, 64 + 384, 64)\nassert block_diag_mask(lens).sum() == 64 ** 2 + 384 ** 2",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, after NaViT"
+   },
+   "nodes": [
+    "patch"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "per-frame conv p x p, stride p",
+     "shape": [
+      "B",
+      "D",
+      "T",
+      "H/p",
+      "W/p"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "flatten (t, h, w)",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "pack samples into one sequence",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Conditioning: text features and timestep modulation",
+   "purpose": "Supplies the two signals that steer every transformer block: the text prompt as a set of language-model feature vectors (consumed by cross-attention in 3.7) and the flow time t as a single vector (consumed as adaLN modulation in 3.6, 3.7 and 3.8) [Stated, §2.2].",
+   "input": {
+    "md": "A prompt string and the scalar t per sample; text features `(B, L_txt, 2048)` and t `(B,)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "text",
+      "shape": [
+       "B",
+       "L_txt",
+       "d_txt"
+      ]
+     }
+    ]
+   },
+   "operations": "Text features come from the Flan-T5 language model [Stated, §2.2]; Table 4 lists FLAN-T5 XL for Goku-T2I, and the released config uses `cross_attention_dim: 2048` [Assumed, `configs/goku_2b.yaml:L12`]. The timestep is embedded by a 256-dimensional sinusoidal projection followed by a two-layer MLP to width D: `Timesteps(256, flip_sin_to_cos=True, downscale_freq_shift=1)` then `TimestepEmbedding(256, D)` [Assumed, `goku/model.py:L250–251`, L270–272]. Inside each block this vector passes SiLU and one linear layer to six D-wide vectors (shift, scale and gate for the attention branch and for the FFN branch) [Assumed, `goku/model.py:L41–61`].",
+   "plain": "The network must know two things besides the image tokens: what the user asked for, and how much noise is currently in the picture. The prompt is read by a language model into a list of vectors, one per word piece. The noise level is turned into a vector that every layer uses to rescale and shift its activations, so the same weights behave differently at the start of generation (mostly noise) and the end (nearly clean).",
+   "why": "The block design builds on GenTron [12], an extension of the class-conditional diffusion transformer to text-to-image and text-to-video, which already uses cross-attention to text and adaLN-Zero for time [Stated, §2.2]. Timestep modulation is the established way for diffusion transformers to inject a scalar condition; the paper gives no ablation of it, nor of the Flan-T5 choice against other text encoders. The cost is one 6D-wide linear layer per block (6D² + 6D = 19,278,336 parameters, about 27% of a block's 71,610,112 at D = 1792 [Derived], see §4.4), and a text encoder that must run for every prompt.",
+   "example": "For D = 1792, c has 1792 entries; each block's adaLN layer maps 1792 → 10,752 (six chunks of 1792). Text for a 77-token prompt (a dummy length) is (1, 77, 2048); each cross-attention maps those 2048-d vectors to 1792-d keys and values.",
+   "pitfalls": [
+    "The scale of t fed to the sinusoid (0–1 versus 0–1000) is not specified; the sinusoid frequencies assume one of them, so follow whichever the checkpoint was trained with.",
+    "Flan-T5 states have a padding mask; the released model converts a 2-D mask to an additive −10000 bias [Assumed, `goku/model.py:L262–264`]; forgetting it lets padding tokens be attended to.",
+    "The text encoder, its sequence length and any prompt rewriting (used for GenEval†) are outside the released code."
+   ],
+   "equations": [
+    {
+     "latex": "c=\\mathrm{MLP}\\big(\\phi(t)\\big),\\qquad [\\beta_a,\\gamma_a,\\alpha_a,\\beta_m,\\gamma_m,\\alpha_m]=W\\,\\mathrm{SiLU}(c)+b",
+     "where": "φ(t) is the 256-dimensional sinusoidal encoding of t, c the D-wide timestep embedding, W and b the per-block linear layer; β are shifts, γ scales and α gates for the attention (a) and MLP (m) branches. The equation is the page's restatement of the code; the paper only says a layer-wise adaLN-Zero block \"incorporates timestep information\" [Stated, §2.2]. Each block is therefore told, at every layer, how noisy its input is.\n4. Output. c `(B, D)` = (1, 1792) and text features `(B, L_txt, 2048)` unchanged.\n5. Connections. c feeds every block's adaLN and the output head (3.8); text features feed the cross-attention of every block (3.7)."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn, torch.nn.functional as F\n\ndef sinusoid(t, dim=256):                       # diffusers Timesteps(256, flip_sin_to_cos=True, shift=1) [Assumed, goku/model.py]\n    half = dim // 2\n    f = torch.exp(-math.log(10000) * torch.arange(half) / (half - 1))\n    a = t[:, None].float() * f[None]\n    return torch.cat([a.cos(), a.sin()], -1)\n\nclass Cond(nn.Module):\n    def __init__(self, D=1792, d_txt=2048):\n        super().__init__()\n        self.t_mlp = nn.Sequential(nn.Linear(256, D), nn.SiLU(), nn.Linear(D, D))   # TimestepEmbedding\n        self.d_txt = d_txt\n    def forward(self, t, txt):                  # t: (B,) in [0,1] scaled by the caller;  txt: (B, L_txt, 2048) Flan-T5 states\n        assert txt.shape[-1] == self.d_txt\n        c = self.t_mlp(sinusoid(t))             # (B, D) -> every block's adaLN and the output layer\n        return c, txt\n\nc, txt = Cond(64)(torch.rand(2) * 1000, torch.randn(2, 77, 2048))\nassert c.shape == (2, 64) and txt.shape == (2, 77, 2048)      # text length 77 is a dummy value, not from the paper",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   },
+   "nodes": [
+    "cond",
+    "txt"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "text features",
+      "shape": [
+       "B",
+       "L_txt",
+       "d_txt"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-6",
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "D",
+    "length_label": "vectors"
+   },
+   "steps": [
+    {
+     "label": "sinusoid of t (256)",
+     "shape": [
+      "B",
+      "256"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear, SiLU, Linear",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "Flan-T5 states",
+     "shape": [
+      "B",
+      "L_txt",
+      "d_txt"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "per block: SiLU, Linear D → 6D",
+     "shape": [
+      "B",
+      "6*D"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "3D rotary position embedding (3D RoPE)",
+   "purpose": "Tells attention where each token lies in time, height and width, using rotary position embeddings extended to three axes and shared by images and videos [Stated, §2.2].",
+   "input": {
+    "md": "Per-token integer positions (t, h, w) for the packed sequence; queries and keys `(B, n_h, N, d_h)`.",
+    "shape": [
+     "B",
+     "n_h",
+     "N",
+     "d_h"
+    ]
+   },
+   "operations": "Rotary embedding rotates each consecutive pair of query or key channels by an angle proportional to the token's position; with three axes, each axis owns a share of the channels. The paper says only that 3D RoPE is applied to image and video tokens and uses RoPE's extrapolation to varied resolutions [Stated, §2.2]; how the head width is divided among t, h and w, and the base frequency, are not specified and not in the released repository, whose `GokuModel.forward` simply takes a precomputed `rope_pos_embed` argument [Assumed, `goku/model.py:L261`]. The released `apply_rotary_emb` pairs adjacent channels, multiplies by cos and adds the rotated pair times sin, in float32, and expects cos and sin tables of shape `(N, d_h)` [Assumed, `goku/model.py:L9–22`]. In self-attention it rotates queries and keys; in cross-attention only the queries are rotated, never the text keys [Assumed, `goku/model.py:L161–164`].",
+   "plain": "Attention by itself does not know which token is where. RoPE gives each token an address made of three numbers, its frame, row and column, and rotates the query and key vectors so that their dot product depends on how far apart two tokens are along each axis. Because the address is relative, the same network can handle a small image and a long 720p video, and the same code path handles both.",
+   "why": "Earlier diffusion transformers added fixed sinusoidal embeddings tied to a training grid. The paper chose RoPE for its sequence-length flexibility, its lower dependency between tokens as relative distance grows and its extrapolation across resolutions, and reports empirically that RoPE converges faster than sinusoidal position embeddings during transitions between training stages [Stated, §2.2]; the paper gives no table for that comparison, so the evidence is a statement only. This matters for the cascaded resolutions of stage 2. The cost is extra rotation work in every attention layer.",
+   "example": "For d_h = 64 and an axis split of, for example, (16, 24, 24) channels (the page's placeholder, not from the paper), a token at frame 5, row 20, column 7 rotates its first 16 channels by angles from t = 5 and the next 24 and 24 by h = 20 and w = 7; a norm-preserving rotation leaves every vector's length unchanged [Derived].",
+   "pitfalls": [
+    "Positions must restart per sample in a packed sequence; the cross-attention queries use the same video positions while the text keys carry no rotation.",
+    "cos/sin are applied in float32 and cast back; mixed-precision rotation in bf16 loses position information at high frequencies.",
+    "The (t, h, w) channel split and base frequency are unspecified; models trained with one split cannot load another."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{RoPE}(x,p)_{(2k,2k+1)}=\\begin{pmatrix}\\cos p\\theta_k&-\\sin p\\theta_k\\\\ \\sin p\\theta_k&\\cos p\\theta_k\\end{pmatrix}\\begin{pmatrix}x_{2k}\\\\x_{2k+1}\\end{pmatrix},\\qquad p\\in\\{t,h,w\\}\\text{ per channel group}",
+     "where": "x is a query or key vector, p the position along the axis that owns that channel pair, θ_k the per-pair frequency; this is the standard RoPE form [72] written for three axes by the page, not an equation of the paper. The relative angle between two tokens then depends only on their offsets along t, h and w, so attention scores encode relative position and can extrapolate to unseen sizes.\n4. Output. Rotated queries and keys, same shape as the input.\n5. Connections. Positions come from the packing step (3.3); the rotated q and k go into the attention of 3.6 (self) and the queries into 3.7 (cross)."
+    }
+   ],
+   "code": "import torch\n\ndef rope_3d(T, H, W, head_dim=64, split=(16, 24, 24), theta=10000.0):\n    \"\"\"cos/sin tables (T*H*W, head_dim//2, 2). The t/h/w split of head_dim is NOT in the paper or repo: (16, 24, 24) is a placeholder.\"\"\"\n    assert sum(split) == head_dim\n    tt, hh, ww = torch.meshgrid(torch.arange(T), torch.arange(H), torch.arange(W), indexing=\"ij\")\n    parts = []\n    for pos, d in zip((tt, hh, ww), split):\n        f = 1.0 / theta ** (torch.arange(0, d, 2).float() / d)               # (d/2,)\n        a = pos.reshape(-1, 1).float() * f[None]                              # (N, d/2)\n        parts.append(torch.stack([a.cos(), a.sin()], -1))\n    return torch.cat(parts, 1)                                                # (N, head_dim/2, 2)\n\ndef apply_rope(x, freqs):                       # same pairing as goku/model.py apply_rotary_emb; x: (B, heads, N, head_dim)\n    cos, sin = freqs.unbind(-1)                 # (N, head_dim/2) each\n    cos, sin = cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)   # (N, head_dim)\n    xr, xi = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)\n    rot = torch.stack([-xi, xr], -1).flatten(-2)\n    return x * cos + rot * sin\n\nfr = rope_3d(4, 8, 12)\nq = torch.randn(2, 28, 4 * 8 * 12, 64)\nassert fr.shape == (384, 32, 2) and apply_rope(q, fr).shape == q.shape\nassert torch.allclose(apply_rope(q, fr).norm(dim=-1), q.norm(dim=-1), atol=1e-4)      # a rotation preserves norms",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   },
+   "nodes": [
+    "rope"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "n_h",
+     "N",
+     "d_h"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d_h",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "(t, h, w) ids per token",
+     "shape": [
+      "N",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "cos/sin per channel pair",
+     "shape": [
+      "N",
+      "d_h"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "rotate q and k",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "d_h"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Transformer block, part 1: adaLN, Q-K norm and full self-attention",
+   "purpose": "The first half of each of the L identical blocks: modulated normalisation of the tokens, then one global self-attention over all tokens of the same sample (space and time together) with RMS-normalised queries and keys [Stated, §2.2]. It is where joint image-video modelling happens.",
+   "input": {
+    "md": "Tokens `(B, N, D)` and the conditioning vector c `(B, D)`; rope tables for N positions.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "In the released code the block applies a LayerNorm without learned affine, scales and shifts it with the first two adaLN chunks, then computes q, k, v by linear layers (with bias in the model, `attention_bias=True`), applies RMSNorm to q and k over the full inner width D before the head split, reshapes to heads, rotates q and k with RoPE, runs scaled dot-product attention with no causal mask, projects out, multiplies by the gate chunk and adds to the residual [Assumed, `goku/model.py:L40–61`, L90–186, L216–222]. Everything runs over all N tokens at once, \"plain full attention\", not factorised into spatial and temporal layers [Stated, §2.2]. For long sequences the paper uses FlashAttention and sequence parallelism [Stated, §2.2]; the repository still uses PyTorch `scaled_dot_product_attention` with a todo for flash attention [Assumed, `goku/model.py:L170–178`].",
+   "plain": "Every token looks at every other token of its sample and mixes in what it finds. Because frames and pixels are in the same sequence, a token on the left of frame 3 can directly use a token on the right of frame 20; motion and appearance are modelled in the same operation. Before the scores are computed, the query and key vectors are rescaled to a controlled length so that no single token can produce a runaway score and blow up training.",
+   "why": "Earlier video transformers interleaved spatial and temporal attention layers, which saves compute; the paper says this is sub-optimal for modelling complex temporal motion, and it wants to model image and video tokens \"within a unified network\", so it uses full attention and pays for it with FlashAttention and sequence parallelism [Stated, §2.2]. Q-K normalisation [22] is added because large transformers can show loss spikes that corrupt the model [Stated, §2.2]. The paper gives no ablation comparing full against factorised attention or with and without Q-K norm. The cost of full attention is quadratic in N: the worked example below has 86,400 tokens, so the score matrix per head has 7.5 billion entries unless a fused kernel avoids materialising it.",
+   "example": "For the 2B model: N = 86,400, D = 1792, 28 heads of 64. q, k, v are `(1, 86400, 1792)`; after splitting `(1, 28, 86400, 64)`. The attention score matrix per head is 86,400² = 7,464,960,000 entries [Derived], which is why FlashAttention is mandatory. The self-attention layers hold 4(D² + D) + 2D = 12,855,808 parameters (q, k, v, o with bias plus two RMSNorm gains) [Derived].",
+   "pitfalls": [
+    "Q-K RMSNorm in the released code is over the full width D (before the head split), not per head; a per-head variant changes the parameter count and, subtly, the behaviour. The paper does not say which.",
+    "Softmax scaling, bias terms and the shape of RoPE tables must match the checkpoint; scaled dot-product attention uses the default 1/√d_h scale.",
+    "For packed batches the attention mask must be block diagonal (or use variable-length flash attention, still a todo in the release)."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat Q=\\mathrm{RMSNorm}(XW_Q),\\;\\hat K=\\mathrm{RMSNorm}(XW_K),\\qquad \\mathrm{Attn}(X)=\\mathrm{softmax}\\!\\Big(\\frac{\\mathrm{RoPE}(\\hat Q)\\,\\mathrm{RoPE}(\\hat K)^{\\top}}{\\sqrt{d_h}}\\Big)XW_V"
+    },
+    {
+     "latex": "\\mathrm{RMSNorm}(y)=\\frac{y}{\\sqrt{\\tfrac1d\\sum_i y_i^2+\\epsilon}}\\odot g,\\qquad X\\leftarrow X+\\alpha_a\\odot\\mathrm{Attn}\\big(\\mathrm{LN}(X)\\odot(1+\\gamma_a)+\\beta_a\\big)",
+     "where": "X is the token matrix, W_Q, W_K, W_V the projections, d_h the per-head width, g a learned RMSNorm gain, ε = 1e-6 [Assumed, `goku/model.py:L79–87`]. The paper says it applies \"RMSNorm to each query-key feature prior to attention computation\" [Stated, §2.2]; the equation is the page's formulation. The first equation limits how large q·k scores can grow, which is what prevents attention logits from exploding; the second adds the gated attention output to the residual stream.\n4. Output. Tokens `(B, N, D)` after the attention residual.\n5. Connections. Follows the previous block's FFN output (or the patch embedding for block 1) and feeds the cross-attention of 3.7. Under sequence parallelism the attention step uses all-to-all communication (3.11)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\nfrom goku_modules import RMSNorm, apply_rope           # clean-room modules from the §6.1 skeleton\n\nclass FullSelfAttention(nn.Module):             # one spatio-temporal attention over ALL tokens (no separate temporal/spatial layers)\n    def __init__(self, D=1792, heads=28):\n        super().__init__(); self.h, self.dh = heads, D // heads\n        self.q, self.k, self.v, self.o = (nn.Linear(D, D) for _ in range(4))\n        self.qn, self.kn = RMSNorm(D), RMSNorm(D)                           # Q-K normalisation\n    def forward(self, x, rope, mask=None):       # x: (B, N, D); mask: (N, N) bool, True = may attend (packing)\n        B, N, D = x.shape\n        q, k, v = self.qn(self.q(x)), self.kn(self.k(x)), self.v(x)\n        q, k, v = (t.view(B, N, self.h, self.dh).transpose(1, 2) for t in (q, k, v))\n        q, k = apply_rope(q, rope), apply_rope(k, rope)\n        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)          # (B, h, N, dh); flash-attn / Ulysses in the real system\n        return self.o(o.transpose(1, 2).reshape(B, N, D))\n\nN = 48; x = torch.randn(1, N, 64)\nrope = torch.stack([torch.rand(N, 4), torch.rand(N, 4)], -1)                 # dummy cos/sin for dh = 8\ny = FullSelfAttention(64, 8)(x, rope)\nassert y.shape == x.shape",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   },
+   "nodes": [
+    "sa"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-4",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 8,
+    "note": "Full self-attention over all N tokens of a sample, space and time together, with Q-K RMSNorm and RoPE on q, k; no mask inside a sample (illustrative)."
+   },
+   "steps": [
+    {
+     "label": "LayerNorm, adaLN scale/shift",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "q, k, v linear",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "RMSNorm on q and k",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "heads + RoPE",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(QK^T/√d_h) V, proj",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "gate, + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Transformer block, part 2: text cross-attention and feed-forward network",
+   "purpose": "The second half of the block: tokens read the Flan-T5 text features through cross-attention, then pass through a position-wise feed-forward network (FFN) with timestep modulation [Stated, §2.2].",
+   "input": {
+    "md": "Tokens `(B, N, D)` after 3.6, text features `(B, L_txt, 2048)`, the shift, scale and gate chunks of c.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "text",
+      "shape": [
+       "B",
+       "L_txt",
+       "d_txt"
+      ]
+     }
+    ]
+   },
+   "operations": "In the released code: RMSNorm, then cross-attention with queries from the tokens and keys/values from the text (k and v projections map 2048 → D), Q-K RMSNorm again, RoPE on queries only, additive padding mask, output projection, plain residual add (no gate); then RMSNorm, scale and shift from adaLN (norm × (1 + scale) + shift), FFN `Linear(D, 4D)`, GELU with tanh approximation, `Linear(4D, D)`, multiplied by the gate and added to the residual [Assumed, `goku/model.py:L64–76`, L196–206, L224–233]. The FFN width is 4D: 7168 for 2B and 12288 for 8B [Stated, Table 1].",
+   "plain": "After the tokens have exchanged information with each other, they consult the prompt: every video token asks \"which words matter for me?\" and receives a weighted summary of the text. A feed-forward network then reworks each token on its own. These two operations repeat in all 28 blocks (2B) or 40 blocks (8B), so the prompt influences the image at every depth.",
+   "why": "Separate cross-attention to text is the design of GenTron, which the Goku block builds on; the paper inherits it [Stated, §2.2] and discusses no alternative. The reason given is not an experiment; the paper gives no ablation of cross-attention against other ways of injecting text, so the choice is an inheritance, not a result. A page-level observation (not the paper's): keeping text out of the main sequence keeps the long video sequence's attention cost independent of prompt length. The released code departs from a textbook adaLN-Zero block in two ways: the cross-attention branch has no gate and the FFN's normalisation is RMSNorm with adaLN scale and shift; the paper describes a \"layer-wise adaLN-Zero block\" without these details [Stated, §2.2] versus [Assumed, `goku/model.py:L196–206`, L228–233].",
+   "example": "For the 2B model one block holds: self-attention 12,855,808 parameters, cross-attention 13,773,312 (plus its norm), FFN 25,699,072 and adaLN 19,278,336, in total 71,610,112 with the two block norms [Derived]. The cross-attention keys and values are (1, 77, 1792) from a 77-token prompt, so the cross score matrix per head is 86,400 × 77.",
+   "pitfalls": [
+    "In the released code the cross-attention branch applies no adaLN gate; and `attention_bias` defaults to False in `Block` and `Attention` but True in `GokuModel`, which passes it down, so check your instantiation.",
+    "The text mask must be passed as an additive bias; with padding tokens unmasked the model attends to T5 padding.",
+    "GELU uses the tanh approximation (`approximate=\"tanh\"`); using the exact erf form changes outputs slightly."
+   ],
+   "equations": [
+    {
+     "latex": "X\\leftarrow X+\\mathrm{CrossAttn}\\big(\\mathrm{RMSNorm}(X),\\,E_{\\mathrm{txt}}\\big),\\qquad X\\leftarrow X+\\alpha_m\\odot W_2\\,\\mathrm{GELU}\\big(W_1\\,[\\mathrm{RMSNorm}(X)\\odot(1+\\gamma_m)+\\beta_m]\\big)",
+     "where": "E_txt are the Flan-T5 features, W_1 and W_2 the FFN matrices (D → 4D → D), α_m, γ_m, β_m the gate, scale and shift from 3.4. Page's formulation of the block described in prose in §2.2 and implemented in code. The first term lets each visual token pull in the words relevant to it; the second transforms each token independently and is modulated by noise level.\n4. Output. Tokens `(B, N, D)`, input to the next block (or to the output head after the last block).\n5. Connections. Receives tokens from 3.6 and text from 3.4; after L repetitions the result goes to the output head (3.8)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\nfrom goku_modules import RMSNorm, Attention\n\nclass CrossAttnFFN(nn.Module):                  # second half of a Goku block: text cross-attention, then the modulated 4x FFN\n    def __init__(self, D=64, heads=8, ctx=2048):\n        super().__init__()\n        self.n2, self.attn2 = RMSNorm(D), Attention(D, ctx, heads, D // heads)\n        self.n3, self.fc1, self.fc2 = RMSNorm(D), nn.Linear(D, 4 * D), nn.Linear(4 * D, D)\n    def forward(self, x, txt, shift, scale, gate, rope):\n        x = x + self.attn2(self.n2(x), txt, None, True, rope)                # queries = video tokens, keys/values = Flan-T5 states\n        h = self.n3(x) * (1 + scale) + shift                                 # adaLN scale/shift (from the timestep) on the FFN branch\n        return x + gate * self.fc2(F.gelu(self.fc1(h), approximate=\"tanh\"))\n\nB, N, D = 2, 48, 64\nrope = torch.stack([torch.rand(N, 4), torch.rand(N, 4)], -1)\nz = torch.zeros(B, 1, D)\ny = CrossAttnFFN(D)(torch.randn(B, N, D), torch.randn(B, 77, 2048), z, z, z + 1, rope)\nassert y.shape == (B, N, D)",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   },
+   "nodes": [
+    "ca",
+    "ffn"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-4"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "L_txt",
+    "toy_tokens": 7,
+    "note": "Cross-attention: queries from the N video/image tokens, keys and values from the L_txt Flan-T5 states (width d_txt → D); RoPE on queries only (illustrative)."
+   },
+   "steps": [
+    {
+     "label": "RMSNorm",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "cross-attention to text, + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "RMSNorm, adaLN scale/shift",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear D → 4D, GELU",
+     "shape": [
+      "B",
+      "N",
+      "D_ffn"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "Linear 4D → D, gate, + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Output head and unpatchify",
+   "purpose": "Converts the last block's tokens back into a velocity prediction with the same shape as the input latent, using a final adaLN-modulated LayerNorm and a linear layer [Assumed, `goku/model.py:L257–259`, L276–286].",
+   "input": {
+    "md": "Tokens `(B, N, D)` and c `(B, D)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "A LayerNorm without affine, modulation by shift and scale computed from c (`Linear(D, 2D)` after SiLU) in float32 \"for stability\", a linear layer D → C·p², then a reshape and permute that put the p×p patch pixels back in place to give `(B, C, T', H', W')` [Assumed, `goku/model.py:L276–286`]. The output has the same 16 channels as the input; no separate variance output is produced.",
+   "plain": "The tokens are converted back from a long list of vectors into a latent video of the original size: each token is expanded into its small p×p patch of values and the patches are put back in place. What comes out is not an image but an arrow: the direction and amount by which each latent value should move to become cleaner.",
+   "why": "A velocity-prediction target has the same shape as the latent, so the output layer is a linear layer to C·p² values per token followed by the inverse of the patchify reshape; the final adaLN lets the output layer be modulated by the noise level. The paper gives no ablation for the head. The head predicts only the velocity, with no extra learned-variance channels: out_channels equals in_channels (16) [Assumed, `configs/goku_2b.yaml:L5–6`].",
+   "example": "For the 2B model the head has proj_out1 1792 → 3584 and proj_out2 1792 → 64 (16 · 2 · 2) [Derived]; the token tensor (1, 86400, 64) is reshaped to (1, 24, 45, 80, 2, 2, 16) and permuted to (1, 16, 24, 90, 160).",
+   "pitfalls": [
+    "The unpatchify permutation `[b, t, h, w, p, p, c] → [b, c, t, h, p, w, p]` must exactly invert the patch embedding's flatten order, otherwise the output is a scrambled latent that still has the right shape.",
+    "Compute the final modulation in float32 as the code does; bf16 here is a source of artifacts.",
+    "The output channel count is 16 in the configs; if the VAE used for training has a different count, the model must be re-instantiated."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat v=\\mathrm{Unpatchify}\\Big(W_o\\big[\\mathrm{LN}(X)\\odot(1+\\gamma)+\\beta\\big]\\Big)\\in\\mathbb{R}^{B\\times C\\times T'\\times H'\\times W'},\\qquad (\\beta,\\gamma)=W_c\\,\\mathrm{SiLU}(c)",
+     "where": "X is the last block's token matrix, W_o: D → C·p², W_c: D → 2D, β and γ the shift and scale. The page's restatement of the code; the paper does not describe the output layer. It says the network predicts the velocity v_t = dx_t/dt [Stated, §2.3].\n4. Output. Predicted velocity `(B, C, T', H', W')` = (1, 16, 24, 90, 160).\n5. Connections. Fed by the last block; its output enters the rectified-flow loss (3.9) in training and the sampler's update at inference."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass OutHead(nn.Module):                       # final adaLN-modulated LayerNorm + Linear, then unpatchify\n    def __init__(self, D=64, c_out=16, p=2):\n        super().__init__(); self.p, self.c = p, c_out\n        self.ln = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.o1, self.o2 = nn.Linear(D, 2 * D), nn.Linear(D, c_out * p * p)\n    def forward(self, z, c, T, H, W):            # z: (B, T*(H/p)*(W/p), D)\n        B = z.shape[0]; p = self.p\n        sh, sc = self.o1(F.silu(c))[:, None].chunk(2, -1)\n        z = self.o2(self.ln(z) * (1 + sc) + sh)                              # (B, N, p*p*c)\n        z = z.reshape(B, T, H // p, W // p, p, p, self.c).permute(0, 6, 1, 2, 4, 3, 5)\n        out = z.reshape(B, self.c, T, H, W)\n        assert out.shape == (B, self.c, T, H, W)\n        return out\n\nT, H, W = 4, 8, 12\nv = OutHead()(torch.randn(2, T * (H // 2) * (W // 2), 64), torch.randn(2, 64), T, H, W)\nassert v.shape == (2, 16, 4, 8, 12)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`goku/model.py:L257–259`, L276–286"
+   },
+   "nodes": [
+    "head"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-4"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "LayerNorm, adaLN shift/scale",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear D → C·p²",
+     "shape": [
+      "B",
+      "N",
+      "C*p*p"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "unpatchify",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Rectified-flow training objective",
+   "purpose": "Defines what the transformer is trained to predict: for a clean latent and a noise sample, the straight-line interpolant between them and its constant velocity [Stated, §2.3, Eq. 1].",
+   "input": {
+    "md": "Clean latents x1 `(B, C, T', H', W')` from 3.2, a noise sample x0 ~ N(0, I) of the same shape, and a time t in [0, 1] per sample.",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Sample x0 and t, build x_t, run the network on (x_t, text, t), and regress its output on the velocity. Per the paper the training example is x_t = t·x1 + (1 − t)·x0, and the model \"is trained to predict the velocity, defined as the time derivative of x_t, v_t = dx_t/dt\" [Stated, §2.3]. The paper does not give the loss as an equation, the distribution of t, a loss weight or a sampler; the squared error below is the page's reading of \"predict the velocity\" and is flagged as such.",
+   "plain": "Picture a straight rope between a pile of noise and a finished picture. Training picks a random point along the rope, shows the network that point and asks which direction leads toward the picture. Because the rope is straight, the right answer is the same at every point and is simply the difference between the picture and the noise. At generation time the model starts from noise and takes steps in the direction it predicts, arriving at a picture.",
+   "why": "The paper picks rectified flow [2, 52, 53] over the denoising diffusion (DDPM) loss because it simplifies the modelling process, with a direct linear path and, it says, faster convergence [Stated, §2.3]. Its evidence is a pilot on class-conditional ImageNet 256x256 with Goku-1B (28 layers, width 1152, 16 heads): rectified flow reaches FID 2.7472 at 200k steps against 3.0795 for DDPM, and FID 2.1572 at 400k steps against 2.5231, and DDPM needs 1000k steps to reach 2.2568 [Stated, Table 2]. The other metrics in Table 2 are mixed: sFID is worse for RF (4.6416 vs 4.3498 at 200k), and precision is lower (0.8239 vs 0.8387) while recall is higher (0.5590 vs 0.5317). The pilot is an image-only, class-conditional model and no flow-versus-diffusion comparison was made for video or text conditioning. The paper does not state the t distribution or loss weighting used for Goku.",
+   "example": "A 4 s latent video at t = 0.3: x_t = 0.3·x1 + 0.7·x0, the target is x1 − x0, and the loss is a mean over the (1, 16, 24, 90, 160) entries. At t = 0 the network input is pure noise; at t = 1 it is the clean latent.",
+   "pitfalls": [
+    "The time convention is t = 1 for data (Eq. 1); libraries that use t = 0 for data need the sign and time of the velocity flipped.",
+    "The paper does not state how t is sampled or whether the loss is weighted; choices here (uniform, logit-normal) change which noise levels dominate training.",
+    "The same t must be fed to the network's timestep embedding (3.4) and used to build x_t."
+   ],
+   "equations": [
+    {
+     "latex": "x_t=t\\,x_1+(1-t)\\,x_0,\\qquad v_t=\\frac{dx_t}{dt}=x_1-x_0,\\qquad \\mathcal{L}=\\mathbb{E}_{x_1,x_0,t}\\,\\big\\lVert f_\\theta(x_t,\\,\\text{text},\\,t)-(x_1-x_0)\\big\\rVert^2",
+     "where": "x1 is a data latent, x0 Gaussian noise, t the interpolation coefficient, f_θ the Goku transformer, and the squared error is the page's assumption for the unstated loss form. The path between noise (t = 0) and data (t = 1) is a straight line, so the velocity is the same at every t: the model learns a single direction field from noise to data.\n4. Output. A scalar loss per batch; at inference, the learned field f_θ is followed from noise toward data.\n5. Connections. Takes the VAE latent (3.2) and the network output (3.8); the loss is minimised by the training stages (3.10)."
+    }
+   ],
+   "code": "import torch\n\ndef rf_training_pair(x1):                       # x1: clean latent (B, C, T, H, W); Eq. 1: x_t = t*x1 + (1-t)*x0\n    B = x1.shape[0]\n    x0 = torch.randn_like(x1)                                               # prior sample N(0, I)\n    t = torch.rand(B)                                                       # t distribution is NOT stated in the paper (uniform here)\n    tt = t.view(B, 1, 1, 1, 1)\n    xt = tt * x1 + (1 - tt) * x0\n    v = x1 - x0                                                             # d x_t / d t, the regression target\n    assert xt.shape == x1.shape and v.shape == x1.shape\n    return xt, t, v\n\ndef loss_fn(model, x1, ctx):\n    xt, t, v = rf_training_pair(x1)\n    return ((model(xt, ctx, t) - v) ** 2).mean()                            # squared error on the velocity (loss form: not spelled out in the paper)\n\ndummy = lambda xt, ctx, t: torch.zeros_like(xt)\nl = loss_fn(dummy, torch.randn(2, 16, 4, 8, 8), None)\nassert l.ndim == 0",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3, Eq. 1"
+   },
+   "nodes": [
+    "interp",
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-8"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "x0 ~ N(0, I)",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "t per sample",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "x_t = t·x1 + (1−t)·x0",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "target v = x1 − x0",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "squared error to prediction",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Multi-stage and cascaded-resolution training",
+   "purpose": "The curriculum that trains the network: first text-to-image alone, then images and videos jointly at increasing resolution, then separate fine-tuning for each modality [Stated, §2.4, App. A].",
+   "input": {
+    "md": "The curated datasets of 3.1 at each stage; text-image and text-video pairs of the stage's resolution.",
+    "shape": [
+     "'datasets'"
+    ]
+   },
+   "operations": "Stage 1, text-semantic pairing: pretrain on text-to-image to associate prompts with visual concepts (object attributes, spatial layout, context). Stage 2, image-and-video joint learning: both modalities go into unified token sequences through the same full-attention network, on a balanced mix; cascaded resolution inside this stage: 288x512, then 480x864, then 720x1280. Stage 3, modality-specific finetuning: text-to-image gets image-centric adjustments for more visually compelling images; text-to-video gets adjustments for temporal smoothness, motion continuity and frame-to-frame stability [Stated, App. A]. Image-to-video is a further fine-tune (3.12). The number of steps, batch size, learning rate and per-stage data mix are not stated.",
+   "plain": "Learning everything at once is hard, so the model is taught in the order a student would learn: first what words mean visually, using the plentiful image data; then how things move, by mixing videos into the same sequences while the pictures are still small and cheap; then a polish pass that fine-tunes images for beauty and videos for smoothness. Resolution is raised only after the basic relationships between text, appearance and motion are in place.",
+   "why": "The paper says that directly optimising joint image-and-video training is difficult, because the network must learn spatial semantics for images and temporal dynamics for videos at the same time, so training is decomposed [Stated, App. A]. Low resolution first lets the model focus on fundamental text-semantic-motion relations at reduced compute [Stated, App. A]. Joint training pays off in video quality: starting from the same Goku-T2I (8B) weights and fine-tuning on 480p video for equal steps, the model without joint image-video training tends to produce low-quality frames and the jointly trained one more consistently photorealistic frames (Fig. 3b, qualitative only) [Stated, §5.5]. There is no numeric ablation of the stages or of the cascade, and no stated schedule; the cost is a long multi-stage training run whose compute is not reported.",
+   "example": "In stage 2 at 288x512 a single image latent is 36x64 → 18x32 = 576 tokens; at 720x1280 one latent frame is 45 x 80 = 3,600 tokens and a 4 s clip has 24 of them, so 86,400 [Derived]; the sequence length per sample grows 150-fold from an image at 288x512 to the video at 720p.",
+   "pitfalls": [
+    "Stage transitions change resolution and sequence length; RoPE (3.5) is what lets weights carry over, and the paper reports it converges faster than sinusoidal embeddings at these transitions.",
+    "Keep the image-to-video mixing ratio balanced; the paper only says the dataset is \"carefully balanced\" and gives no ratio.",
+    "The T2I fine-tune uses internal data, so the public data alone will not reproduce the T2I numbers."
+   ],
+   "equations": [
+    {
+     "latex": "N(\\text{res})=\\frac{T}{4}\\cdot\\frac{H}{8\\,p}\\cdot\\frac{W}{8\\,p}\\;\\Rightarrow\\;N(288{\\times}512)=576\\text{ (one frame)},\\quad N(720{\\times}1280)=3{,}600\\text{ per latent frame}",
+     "where": "T is the frame count, H and W the pixel resolution, p the patch size (2, code); the equation is the page's token-count arithmetic, not the paper's. It shows why the curriculum starts small: tokens per latent frame grow 6.25-fold from 576 (288x512) to 3,600 (720x1280), and attention cost grows faster than the token count.\n4. Output. The Goku-T2I, Goku-T2V (and Goku-I2V) weights.\n5. Connections. Consumes the objective (3.9) and the infrastructure of 3.11 that makes long sequences trainable."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "# Multi-stage curriculum (App. A) as data: what is trained when, on what.\nSTAGES = [\n    dict(name=\"1 text-semantic pairing\", data=\"text-to-image only (100M LAION pre-training)\", note=\"[Stated, App. A, §4.1]\"),\n    dict(name=\"2 joint image+video\", data=\"images and videos in one token stream\", res=[\"288x512\", \"480x864\", \"720x1280\"], note=\"cascaded resolution [Stated, App. A]\"),\n    dict(name=\"3 modality-specific finetune\", data=\"T2I: image-centric (internal 60M); T2V: temporal smoothness\", note=\"[Stated, App. A, §4.1]\"),\n]\nassert [s[\"name\"][0] for s in STAGES] == [\"1\", \"2\", \"3\"] and len(STAGES[1][\"res\"]) == 3\ntokens = lambda T, H, W, p=2, ds=(4, 8, 8): max(1, T // ds[0]) * (H // ds[1] // p) * (W // ds[2] // p)\nassert tokens(96, 720, 1280) == 24 * 45 * 80          # 86,400 tokens for 4 s at 720p [Derived; p = 2 is code-only]\nassert tokens(1, 288, 512) == 18 * 32 == 576          # first-stage 288x512 image: 576 tokens [Derived; ds, p from code]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.4, App. A"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "'weights'"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "stage 1: text-semantic pairing (T2I)",
+     "shape": [
+      "B",
+      "C",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "stage 2: joint, 288x512",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "stage 2: 480x864",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "stage 2: 720x1280",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "stage 3: modality-specific finetune",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Infrastructure: sequence parallelism, FSDP, activation checkpointing, fault tolerance",
+   "purpose": "The system software that makes training with sequences above 220K tokens and 8B parameters on large GPU clusters feasible and stable [Stated, §3].",
+   "input": {
+    "md": "The training job (model, packed batches of up to above 220K tokens, a GPU cluster).",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "Sequence parallelism with Ulysses slices the input along the sequence dimension from the start of the training loop for per-token layers and uses all-to-all communication around attention so that each worker processes the full sequence but only a subset of attention heads [Stated, §3.1]. Fully Sharded Data Parallelism with the HYBRID_SHARD strategy shards parameters, gradients and optimizer states inside a shard group and replicates across groups to limit all-gather and reduce-scatter cost [Stated, §3.1]. Selective activation checkpointing minimises the number of layers storing activations to balance compute and communication [Stated, §3.2]. Fault tolerance from MegaScale: self-check diagnostics, multi-level monitoring and fast restart and recovery [Stated, §3.3]. ByteCheckpoint saves model, EMA parameters, optimizer states and random states in parallel and supports resharding across rank counts; checkpointing an 8B model across over thousands of GPUs blocks training for less than 4 seconds [Stated, §3.4].",
+   "plain": "A single 720p video produces tens of thousands of tokens, and an 8B-parameter model does not fit on one GPU. The system splits the work: the long token row is cut across GPUs, with GPUs swapping data just around the attention step; the model's weights, gradients and optimizer values are sharded; some activations are recomputed instead of stored; and the job is monitored and restarted automatically after a node failure, resuming from a fast, reshardable checkpoint.",
+   "why": "Full attention over very long sequences leaves no cheap fallback, so the paper adopts established systems rather than inventing new ones: Ulysses for long sequences, FSDP for model size, MegaScale for reliability and ByteCheckpoint for fast saves [Stated, §3.1–3.4]. The paper reports one infrastructure measurement, the under-4-second checkpoint stall, and gives no throughput, utilisation, GPU count or ablation of any of these components. The cost is communication overhead among ranks, which selective activation checkpointing is designed to overlap with compute [Stated, §3.2].",
+   "example": "Take P = 4 for illustration: a 86,400-token sequence puts 21,600 tokens on each GPU for the feed-forward layers and attention projections, and during attention each GPU holds all 86,400 tokens for 28/4 = 7 heads of the 2B model [Derived]. The 8B model's 48 heads allow more group sizes (any divisor of 48).",
+   "pitfalls": [
+    "The number of attention heads bounds Ulysses' parallel degree: with 28 heads (2B) the group size must divide 28.",
+    "All-to-all communication is on the critical path; selective checkpointing choices interact with it and need profiling on the target hardware.",
+    "The released repository contains none of this: no training loop, FSDP wrapper, sequence-parallel code or checkpointing."
+   ],
+   "equations": [
+    {
+     "latex": "\\text{per-rank tokens}=\\frac{N}{P},\\qquad \\text{per-rank heads in attention}=\\frac{n_h}{P}",
+     "where": "N is the packed token count, P the sequence-parallel group size and n_h the heads; the equation is the page's statement of what Ulysses does (not given by the paper). Outside attention each GPU stores 1/P of the tokens; inside attention it sees all N tokens but only 1/P of the heads, so P must divide the head count (28 for 2B, 48 for 8B).\n4. Output. A training run that fits in memory and survives hardware failures; reproducible resumes from checkpoints.\n5. Connections. Wraps stages 3.6–3.10: attention (3.6) is where the all-to-all happens; stage 3.10's long sequences are what require it."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef ulysses_attention_sim(x_shards, heads, attn_fn):\n    \"\"\"Simulate DeepSpeed-Ulysses on one process. x_shards: list of (B, N/P, heads, dh) (sequence-sharded q/k/v after projection).\n    all-to-all #1: every rank gets the FULL sequence for heads/P heads; attention; all-to-all #2: back to sequence shards.\"\"\"\n    P = len(x_shards)\n    full = torch.cat(x_shards, 1)                                   # what the first all-to-all assembles: (B, N, heads, dh)\n    per_rank_heads = full.chunk(P, 2)                               # rank r keeps heads r*heads/P ... (r+1)*heads/P\n    out_heads = [attn_fn(h) for h in per_rank_heads]                # full-sequence attention on a head subset\n    out = torch.cat(out_heads, 2)                                   # second all-to-all regroups heads\n    return list(out.chunk(P, 1))                                    # back to sequence shards\n\nattn = lambda h: h                                                  # identity placeholder: checks only the data movement\nB, N, H, dh, P = 1, 32, 8, 4, 4\nx = torch.randn(B, N, H, dh)\nout = ulysses_attention_sim(list(x.chunk(P, 1)), H, attn)\nassert len(out) == P and out[0].shape == (B, N // P, H, dh) and torch.equal(torch.cat(out, 1), x)\n# FSDP HYBRID_SHARD: shard parameters inside a group, replicate across groups (torch: ShardingStrategy.HYBRID_SHARD) [Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "sa"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "N/P",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "shard sequence over P ranks",
+     "shape": [
+      "B",
+      "N/P",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "all-to-all: sequence → heads",
+     "shape": [
+      "B",
+      "N",
+      "n_h/P",
+      "d_h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "attention on n_h/P heads",
+     "shape": [
+      "B",
+      "N",
+      "n_h/P",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "all-to-all: heads → sequence",
+     "shape": [
+      "B",
+      "N/P",
+      "D"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Image-to-video extension and inference",
+   "purpose": "Adapts the pretrained text-to-video model to animate a reference image: the first frame of each clip is the condition, and one small MLP layer aligns the extra channels [Stated, §2.5, §5.3].",
+   "input": {
+    "md": "The noisy video latent `(B, C, T', H', W')`, the reference image latent `(B, C, 1, H', W')` and the text.",
+    "shape": [
+     "B",
+     "C",
+     "T",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "first-frame latent",
+      "shape": [
+       "B",
+       "C",
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "The image tokens are \"broadcasted and concatenated with the paired noised video tokens along the channel dimension\", and \"a single MLP layer for channel alignment\" is introduced; the rest of the model is identical to Goku-T2V [Stated, §2.5]. The paper does not state where the MLP sits or its width; the sketch places a linear layer from 2C to C before patch embedding as one reading. Fine-tuning uses 4.5M text-image-video triplets and 10k steps from the T2V initialisation [Stated, §5.3]. Inference for any Goku variant starts from Gaussian noise, follows the predicted velocity and decodes with the VAE; the paper gives no sampler, step count or guidance scale.",
+   "plain": "To make a picture move, the model is shown the first frame at every step. Its latent is copied along the time axis and stacked next to the noisy video's channels, and a single small layer reduces the doubled channels back to the original number so the pretrained network can be reused almost unchanged. Because the network was already trained on joint images and videos, a short fine-tune of 10k steps suffices.",
+   "why": "Using the first frame as a reference and concatenating it channel-wise is described as a widely used strategy [6, 29, 89] [Stated, §2.5]; adding only one MLP layer preserves the pretrained knowledge. The paper's evidence is qualitative (Fig. 4, Fig. 11): high visual quality and temporal coherence from a small number of fine-tuning steps; there is no numeric I2V benchmark in the paper and no ablation of the MLP or of conditioning alternatives. The trade-off is that conditioning only on the first frame cannot take a last frame or arbitrary keyframes.",
+   "example": "For 2B: x_t (1, 16, 24, 90, 160) and z_ref (1, 16, 1, 90, 160) → repeated to (1, 16, 24, 90, 160), concatenated to (1, 32, 24, 90, 160) and mapped back to 16 channels (the linear layer has 32·16 + 16 = 528 parameters in the sketch's reading) [Derived]; the patch embedding then proceeds as in 3.3.",
+   "pitfalls": [
+    "The MLP's position and width are not in the paper; changing them breaks compatibility with the pretrained T2V weights.",
+    "The reference latent must be encoded by the same VAE and, if the clip's first frame is a causal-VAE special case, with the same convention as training.",
+    "During sampling the reference must be re-concatenated at every step (it is a conditioning input, not part of the state being denoised)."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde x_t=\\mathrm{MLP}\\big([\\,x_t\\,;\\,\\mathrm{repeat}_{T'}(z_{\\text{ref}})\\,]\\big)\\in\\mathbb{R}^{B\\times C\\times T'\\times H'\\times W'},\\qquad [\\cdot;\\cdot]\\text{ = concatenation along channels}",
+     "where": "x_t is the noisy video latent, z_ref the latent of the first frame, repeated across the T' latent positions, and the MLP maps the 2C concatenated channels back to C; the page's formulation of §2.5. The reference frame is thus visible to every token position from the first block.\n4. Output. A video that starts from or follows the reference image, with the same latent shape as T2V.\n5. Connections. Initialised from Goku-T2V (3.10); then uses the same blocks 3.4–3.8 and the VAE decoder of 3.2 at inference."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass I2VInput(nn.Module):                      # first-frame conditioning [Stated, §2.5]; the MLP's exact placement is not given\n    def __init__(self, C=16):\n        super().__init__()\n        self.align = nn.Sequential(nn.Linear(2 * C, C))             # \"a single MLP layer for channel alignment\" (width/depth: not stated)\n    def forward(self, xt, first_latent):         # xt: (B, C, T, H, W) noisy video latent; first_latent: (B, C, 1, H, W)\n        B, C, T, H, W = xt.shape\n        ref = first_latent.expand(-1, -1, T, -1, -1)                 # broadcast the reference over time\n        z = torch.cat([xt, ref], 1)                                  # concat on channels: (B, 2C, T, H, W)\n        z = self.align(z.permute(0, 2, 3, 4, 1)).permute(0, 4, 1, 2, 3)\n        assert z.shape == xt.shape\n        return z\n\ny = I2VInput(16)(torch.randn(2, 16, 4, 8, 8), torch.randn(2, 16, 1, 8, 8))\nassert y.shape == (2, 16, 4, 8, 8)",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.5, §5.3"
+   },
+   "nodes": [
+    "i2v",
+    "samp"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "4*T",
+     "8*H",
+     "8*W"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "4*T*8*H*8*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "repeat reference over time",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "concat on channels",
+     "shape": [
+      "B",
+      "2*C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "one MLP layer 2C → C",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "follow velocity from noise (sampler n/s)",
+     "shape": [
+      "B",
+      "C",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "B",
+      "3",
+      "4*T",
+      "8*H",
+      "8*W"
+     ],
+     "type": "vae"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "layers / width / FFN / heads, Goku-1B",
+   "value": "28 / 1152 / 4608 / 16 (pilot only)",
+   "group": "Architecture",
+   "prov_text": "[Stated, Table 1, §2.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1, §2.3"
+   }
+  },
+  {
+   "name": "layers / width / FFN / heads, Goku-2B",
+   "value": "28 / 1792 / 7168 / 28",
+   "group": "Architecture",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "name": "layers / width / FFN / heads, Goku-8B",
+   "value": "40 / 3072 / 12288 / 48",
+   "group": "Architecture",
+   "prov_text": "[Stated, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   }
+  },
+  {
+   "name": "compression stride video / image",
+   "value": "8x8x4 / 8x8",
+   "group": "VAE",
+   "prov_text": "[Stated, §2.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1"
+   }
+  },
+  {
+   "name": "Flan-T5 (Table 4 lists FLAN-T5 XL for Goku-T2I)",
+   "value": "width 2048",
+   "group": "Text encoder",
+   "prov_text": "[Stated, §2.2, Table 4]; width [Assumed, `configs/goku_2b.yaml:L12`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2, Table 4"
+   }
+  },
+  {
+   "name": "full attention, 3D RoPE, Q-K RMSNorm, FlashAttention",
+   "value": "as listed",
+   "group": "Attention",
+   "prov_text": "[Stated, §2.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2"
+   }
+  },
+  {
+   "name": "RoPE axes split of head width",
+   "value": "Not specified",
+   "group": "Position",
+   "prov_text": "—"
+  },
+  {
+   "name": "rectified flow, x_t = t·x1 + (1−t)·x0, velocity target",
+   "value": "as Eq. 1",
+   "group": "Objective",
+   "prov_text": "[Stated, §2.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.3"
+   }
+  },
+  {
+   "name": "timestep distribution, loss weighting, guidance scale, sampler, step count",
+   "value": "Not specified",
+   "group": "Objective",
+   "prov_text": "the paper gives none"
+  },
+  {
+   "name": "optimizer, learning rate, batch size, steps, EMA decay, precision, GPU count",
+   "value": "Not specified",
+   "group": "Training",
+   "prov_text": "the paper gives none (EMA parameters are checkpointed [Stated, §3.4])",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "stages",
+   "value": "text-semantic pairing, joint image-video, modality-specific finetune",
+   "group": "Training",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "resolutions in stage 2",
+   "value": "288x512, 480x864, 720x1280",
+   "group": "Training",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "image-to-video finetune",
+   "value": "4.5M text-image-video triplets, 10k steps",
+   "group": "Training",
+   "prov_text": "[Stated, §5.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.3"
+   }
+  },
+  {
+   "name": "pairs",
+   "value": "~160M image-text, ~36M video-text",
+   "group": "Data",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "sequence parallel / FSDP / AC",
+   "value": "Ulysses / HYBRID_SHARD / selective",
+   "group": "Infrastructure",
+   "prov_text": "[Stated, §3.1–3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1–3.2"
+   }
+  },
+  {
+   "name": "UCF-101",
+   "value": "13,320 videos, I3D features, FVD",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §5.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.2"
+   }
+  }
+ ],
+ "config_note": "Latents are channel-first, `(B, C, T', H', W')`; token sequences are `(B, N, D)`. The paper's flow convention is t = 0 for noise and t = 1 for data (x_t = t·x1 + (1−t)·x0) [Stated, Eq. 1], the opposite of the convention in which t = 0 is clean data. The default worked example is the 2B model on a 4-second, 24 fps, 720x1280 video; its frame count, fps and resolution are the paper's sample setting [Stated, App. D.2], and the layer, width and head settings are from Table 1.",
+ "notation_extra": [
+  {
+   "heading": "2.2 Hyperparameters",
+   "md": "The page's default configuration is Goku-2B; Goku-8B differs in L, D and n_h. The 1B model of Table 1 is a class-conditional ImageNet pilot and is not the text-to-image model; its parameter count is not given by the paper."
+  }
+ ],
+ "stages_intro": "The walkthrough follows what the paper builds, in execution order: the curated data (3.1), the joint latent (3.2), tokenisation and packing (3.3), conditioning (3.4), positions (3.5), the two halves of a transformer block (3.6, 3.7), the output (3.8), the rectified-flow objective (3.9), the three training stages (3.10), the infrastructure (3.11) and the image-to-video variant (3.12). The architecture sections cite both the paper and the released `goku/model.py` (commit `e29a217`), which contains only the transformer: there is no VAE, text-encoder, RoPE construction, sampler, loss, packing or training code in the repository, and its own comments mark packing and flash-attention as todo.",
+ "interactions": {
+  "intro": "Goku has three interacting layers: a data layer (3.1) that produces captioned image and video samples, a model layer (3.2–3.8) that maps a noisy joint latent plus text to a velocity, and a training and systems layer (3.9–3.11) that defines the loss, the curriculum and the parallel execution. The image-to-video variant (3.12) reuses the model layer with one extra input layer.",
+  "roles": [
+   {
+    "component": "Data pipeline (3.1)",
+    "text": "filters, captions and balances about 160M image-text and 36M video-text pairs."
+   },
+   {
+    "component": "Joint VAE (3.2)",
+    "text": "maps images and videos into one latent space with strides 8x8x4 (video) and 8x8 (image); everything downstream sees only latents."
+   },
+   {
+    "component": "Patch n' Pack (3.3)",
+    "text": "tokenises latents and packs variable-sized samples into one sequence without data buckets."
+   },
+   {
+    "component": "Conditioning (3.4)",
+    "text": "Flan-T5 text features for cross-attention and a timestep embedding for adaLN modulation."
+   },
+   {
+    "component": "3D RoPE (3.5)",
+    "text": "gives each token a relative (time, height, width) position shared across modalities."
+   },
+   {
+    "component": "Self-attention (3.6)",
+    "text": "one full attention over all tokens of a sample, with Q-K RMSNorm for stability."
+   },
+   {
+    "component": "Cross-attention and FFN (3.7)",
+    "text": "inject the prompt at every layer and transform tokens position-wise."
+   },
+   {
+    "component": "Output head (3.8)",
+    "text": "maps tokens back to a velocity latent."
+   },
+   {
+    "component": "Rectified-flow objective (3.9)",
+    "text": "linear interpolation between noise and data; regress the velocity."
+   },
+   {
+    "component": "Curriculum (3.10)",
+    "text": "text-to-image, then joint image-video at 288x512, 480x864, 720x1280, then per-modality finetuning."
+   },
+   {
+    "component": "Infrastructure (3.11)",
+    "text": "Ulysses sequence parallelism, FSDP HYBRID_SHARD, selective activation checkpointing, MegaScale, ByteCheckpoint."
+   },
+   {
+    "component": "I2V adapter (3.12)",
+    "text": "first-frame channel concatenation plus one MLP layer."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Draw a clean image or video clip and its caption from the curated, balanced data (3.1); encode the pixels with the joint VAE to x1 (3.2)."
+     },
+     {
+      "md": "Sample noise x0 ~ N(0, I) and a time t, and build the interpolant x_t = t·x1 + (1 − t)·x0 (3.9, Eq. 1)."
+     },
+     {
+      "md": "Patchify x_t into tokens, pack the samples of the batch into one sequence and compute 3D RoPE positions (3.3, 3.5)."
+     },
+     {
+      "md": "Encode the caption with Flan-T5 and the time t with the sinusoidal timestep MLP (3.4)."
+     },
+     {
+      "md": "Run L blocks of adaLN, Q-K-normalised full self-attention, text cross-attention and FFN (3.6, 3.7)."
+     },
+     {
+      "md": "Project the tokens to C·p² values and unpatchify to a velocity prediction v̂ (3.8)."
+     },
+     {
+      "md": "Minimise the squared error to the target velocity x1 − x0 (loss form assumed, 3.9), under sequence parallelism, FSDP and activation checkpointing (3.11), following the three stages (3.10): L = E‖f_θ(x_t, text, t) − (x1 − x0)‖²."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Encode the prompt with Flan-T5 (3.4); for I2V also encode the reference frame (3.12)."
+     },
+     {
+      "md": "Sample Gaussian noise of the target latent shape (for 720p, 4 s: (1, 16, 24, 90, 160))."
+     },
+     {
+      "md": "At each step, patchify, run the transformer to get the velocity and update the latent along it from noise toward data; the sampler, the number of steps and guidance are not specified by the paper."
+     },
+     {
+      "md": "Decode the final latent with the VAE decoder (3.2) to a video (or an image with one frame)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-7"
+  ]
+ },
+ "params": [
+  {
+   "name": "Patch embedding (Conv2d p x p)",
+   "value": 116480,
+   "how": "C·p²·D + D = 16·4·1792 + 1792",
+   "expr": "C*p^2*D + D",
+   "nodes": [
+    "patch"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "C·p²·D + D = 16·4·1792 + 1792"
+   }
+  },
+  {
+   "name": "Timestep embedder (256 → D → D)",
+   "value": 3673600,
+   "how": "256·D + D + D² + D",
+   "expr": "256*D + D + D^2 + D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "256·D + D + D² + D"
+   }
+  },
+  {
+   "name": "adaLN modulation (28 blocks)",
+   "value": 539793408,
+   "how": "L·(6D² + 6D): Linear(D, 6D) with bias per block",
+   "expr": "L*(6*D^2 + 6*D)",
+   "nodes": [
+    "sa"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(6D² + 6D): Linear(D, 6D) with bias per block"
+   }
+  },
+  {
+   "name": "Self-attention + Q-K RMSNorm (28 blocks)",
+   "value": 359962624,
+   "how": "L·(4D² + 4D + 2D): q, k, v, o with bias plus two RMSNorm gains of width D",
+   "expr": "L*(4*D^2 + 4*D + 2*D)",
+   "nodes": [
+    "sa"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(4D² + 4D + 2D): q, k, v, o with bias plus two RMSNorm gains of width D"
+   }
+  },
+  {
+   "name": "Cross-attention + norms (28 blocks)",
+   "value": 385702912,
+   "how": "L·(2D² + 2D + 2·d_txt·D + 2D + 2D + D): q, o (D → D), k, v (2048 → D), two Q-K gains, one RMSNorm",
+   "expr": "L*(2*D^2 + 2*D + 2*d_txt*D + 2*D + 2*D + D)",
+   "nodes": [
+    "ca"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(2D² + 2D + 2·d_txt·D + 2D + 2D + D): q, o (D → D), k, v (2048 → D), two Q-K gains, one RMSNorm"
+   }
+  },
+  {
+   "name": "FFN + RMSNorm (28 blocks)",
+   "value": 719624192,
+   "how": "L·(8D² + 5D + D): Linear D → 4D → D with bias, plus norm3",
+   "expr": "L*(8*D^2 + 5*D + D)",
+   "nodes": [
+    "ffn"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(8D² + 5D + D): Linear D → 4D → D with bias, plus norm3"
+   }
+  },
+  {
+   "name": "Output head (adaLN + Linear)",
+   "value": 6540864,
+   "how": "2D² + 2D + D·C·p² + C·p² = Linear(D, 2D) + Linear(D, 64)",
+   "expr": "2*D^2 + 2*D + D*C*p^2 + C*p^2",
+   "nodes": [
+    "head"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2D² + 2D + D·C·p² + C·p² = Linear(D, 2D) + Linear(D, 64)"
+   }
+  }
+ ],
+ "params_note": "The paper gives sizes only as nominal \"2B\" and \"8B\" (§1) with Table 1's layer, width, FFN and head counts; it reports no parameter totals. The counts below are for Goku-2B (D = 1792, L = 28) computed from the released `GokuModel` layout (cross-attention width 2048, 16 latent channels, patch 2) by running the page's clean-room skeleton on the meta device and checking it against the closed-form arithmetic. The Flan-T5 text encoder and the VAE are not included.\n\nThe total of 2,015,414,080 parameters (about 2.0B, matching the stated nominal \"2B\" within 1%) excludes the frozen-or-not VAE and Flan-T5 weights, whose sizes the paper does not give. The same formulas give 8,085,642,304 (about 8.1B) for Goku-8B (D = 3072, L = 40, d_txt = 2048) against the nominal \"8B\", and 880,534,720 for D = 1152, L = 28 with a text-conditioned block, which is not the class-conditional Goku-1B pilot (no count stated). The adaLN modulation alone takes 26.8% of the 2B parameters, more than self-attention.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Data curation",
+    "input": "raw images and videos",
+    "ops": "collect, clip, filter, caption, balance",
+    "output": "image-text / clip-text pairs",
+    "prov": "[Stated, §4, Table 3]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Joint image-video VAE",
+    "input": "(B, 3, T, H, W)",
+    "ops": "3D VAE stride 8x8x4 (image 8x8)",
+    "output": "(B, C, T/4, H/8, W/8)",
+    "prov": "[Stated, §2.1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Patchify + Patch n' Pack",
+    "input": "(C, T', H', W') per sample",
+    "ops": "Conv2d p x p, flatten, concatenate samples",
+    "output": "(B, N, D)",
+    "prov": "[Stated, §2.1]; p [Assumed, code]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Conditioning",
+    "input": "t (B,), text",
+    "ops": "Flan-T5 states; sinusoid + MLP",
+    "output": "c (B, D), text (B, L_txt, 2048)",
+    "prov": "[Stated, §2.2]; widths [Assumed, code]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "3D RoPE",
+    "input": "q, k (B, n_h, N, d_h)",
+    "ops": "rotate channel pairs by (t, h, w) angles",
+    "output": "same shape",
+    "prov": "[Stated, §2.2]; split Not specified",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Block part 1",
+    "input": "(B, N, D), c",
+    "ops": "adaLN, Q-K RMSNorm, full self-attention",
+    "output": "(B, N, D)",
+    "prov": "[Stated, §2.2]; [Assumed, code]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Block part 2",
+    "input": "(B, N, D), text",
+    "ops": "text cross-attention, modulated FFN 4D",
+    "output": "(B, N, D)",
+    "prov": "[Stated, §2.2, Table 1]; [Assumed, code]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Output head",
+    "input": "(B, N, D), c",
+    "ops": "adaLN LayerNorm, Linear D → C·p², unpatchify",
+    "output": "(B, C, T', H', W')",
+    "prov": "[Assumed, code]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Rectified-flow objective",
+    "input": "x1, x0, t",
+    "ops": "x_t = t·x1 + (1−t)·x0, velocity regression",
+    "output": "scalar loss",
+    "prov": "[Stated, §2.3, Eq. 1]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Multi-stage training",
+    "input": "datasets",
+    "ops": "text-semantic, joint cascaded, finetune",
+    "output": "T2I / T2V weights",
+    "prov": "[Stated, App. A]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Infrastructure",
+    "input": "packed batches",
+    "ops": "Ulysses SP, FSDP, AC, MegaScale, ByteCheckpoint",
+    "output": "stable large run",
+    "prov": "[Stated, §3]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Image-to-video",
+    "input": "(B, C, T', H', W'), first frame",
+    "ops": "channel concat + one MLP layer",
+    "output": "(B, C, T', H', W')",
+    "prov": "[Stated, §2.5]",
+    "stage": "s3-12"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "\"\"\"Clean-room Goku skeleton (mirrors goku/model.py at commit e29a217; no repo code imported) + 3D RoPE tables + RF loss.\"\"\"\nimport math, torch, torch.nn as nn, torch.nn.functional as F\n\nclass RMSNorm(nn.Module):\n    def __init__(self, dim, eps=1e-6):\n        super().__init__(); self.weight = nn.Parameter(torch.ones(dim)); self.eps = eps\n    def forward(self, x):\n        o = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)\n        return (self.weight * o).to(x.dtype)\n\ndef apply_rope(x, freqs):                       # x: (B, h, N, d_h); freqs: (N, d_h/2, 2) cos/sin per rotation pair\n    cos, sin = freqs.unbind(-1)\n    cos, sin = cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)\n    xr, xi = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)\n    return (x.float() * cos + torch.stack([-xi, xr], -1).flatten(-2).float() * sin).to(x.dtype)\n\nclass Attention(nn.Module):\n    def __init__(self, q_dim, kv_dim=None, heads=8, dim_head=64, bias=True):\n        super().__init__()\n        kv_dim = kv_dim or q_dim; inner = heads * dim_head\n        self.h, self.dh, self.inner = heads, dim_head, inner\n        self.q_proj, self.k_proj = nn.Linear(q_dim, inner, bias=bias), nn.Linear(kv_dim, inner, bias=bias)\n        self.v_proj, self.o_proj = nn.Linear(kv_dim, inner, bias=bias), nn.Linear(inner, q_dim, bias=bias)\n        self.q_norm, self.k_norm = RMSNorm(inner), RMSNorm(inner)      # Q-K norm: RMSNorm over the full inner width, before the head split\n    def forward(self, x, kv=None, mask=None, cross=False, rope=None):\n        kv = x if kv is None else kv\n        B, N, _ = x.shape\n        q, k, v = self.q_norm(self.q_proj(x)), self.k_norm(self.k_proj(kv)), self.v_proj(kv)\n        q, k, v = (t.view(B, -1, self.h, self.dh).transpose(1, 2) for t in (q, k, v))\n        if rope is not None:\n            q = apply_rope(q, rope)\n            if not cross: k = apply_rope(k, rope)                       # text keys are never rotated\n        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)\n        return self.o_proj(o.transpose(1, 2).reshape(B, N, self.inner))\n\nclass Block(nn.Module):\n    def __init__(self, D, heads, dh, ctx_dim=2048):\n        super().__init__()\n        self.ada = nn.Linear(D, 6 * D); self.ln = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.attn1 = Attention(D, None, heads, dh)\n        self.norm2, self.attn2 = RMSNorm(D), Attention(D, ctx_dim, heads, dh)\n        self.norm3 = RMSNorm(D)\n        self.fc1, self.fc2 = nn.Linear(D, 4 * D), nn.Linear(4 * D, D)\n    def forward(self, x, ctx, c, rope, ctx_mask=None):\n        sh_a, sc_a, g_a, sh_m, sc_m, g_m = self.ada(F.silu(c))[:, None].chunk(6, -1)\n        h = self.ln(x) * (1 + sc_a) + sh_a\n        x = x + g_a * self.attn1(h, rope=rope)                          # full self-attention over all video/image tokens\n        x = x + self.attn2(self.norm2(x), ctx, ctx_mask, True, rope)    # cross-attention to Flan-T5 states (no modulation)\n        h = self.norm3(x) * (1 + sc_m) + sh_m\n        return x + g_m * self.fc2(F.gelu(self.fc1(h), approximate=\"tanh\"))\n\nclass Goku(nn.Module):\n    def __init__(self, c_in=16, c_out=16, heads=28, dh=64, depth=28, p=2, ctx_dim=2048):\n        super().__init__()\n        D = heads * dh; self.p, self.c_out, self.D = p, c_out, D\n        self.proj = nn.Conv2d(c_in, D, p, p)\n        self.t1, self.t2 = nn.Linear(256, D), nn.Linear(D, D)\n        self.blocks = nn.ModuleList(Block(D, heads, dh, ctx_dim) for _ in range(depth))\n        self.ln_out = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.out1, self.out2 = nn.Linear(D, 2 * D), nn.Linear(D, c_out * p * p)\n    def t_embed(self, t):\n        half = 128; f = torch.exp(-math.log(10000) * torch.arange(half) / (half - 1))\n        a = t[:, None].float() * f[None]; e = torch.cat([a.cos(), a.sin()], -1)\n        return self.t2(F.silu(self.t1(e)))\n    def forward(self, x, ctx, t, rope, ctx_mask=None):\n        B, C, T, H, W = x.shape; p = self.p\n        assert H % p == 0 and W % p == 0\n        z = self.proj(x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W))\n        z = z.reshape(B, T, self.D, H // p, W // p).permute(0, 2, 1, 3, 4).flatten(2).transpose(1, 2)   # (B, N, D)\n        assert z.shape == (B, T * (H // p) * (W // p), self.D)\n        c = self.t_embed(t)\n        for blk in self.blocks: z = blk(z, ctx, c, rope, ctx_mask)\n        sh, sc = self.out1(F.silu(c))[:, None].chunk(2, -1)\n        z = self.out2(self.ln_out(z) * (1 + sc) + sh)                    # (B, N, p*p*c_out)\n        z = z.reshape(B, T, H // p, W // p, p, p, self.c_out).permute(0, 6, 1, 2, 4, 3, 5)\n        return z.reshape(B, self.c_out, T, H, W)\n\n\"\"\"§6.1 full Goku skeleton (clean-room, mirrors goku/model.py at the pinned commit) + 3D RoPE + RF loss.\"\"\"\n\ndef rope_3d(T, H, W, head_dim=64, split=(16, 24, 24), theta=10000.0):\n    \"\"\"PLACEHOLDER: the (t, h, w) split of head_dim and theta are in neither the paper nor the repo (model.py takes rope_pos_embed precomputed).\"\"\"\n    assert sum(split) == head_dim\n    g = torch.meshgrid(torch.arange(T), torch.arange(H), torch.arange(W), indexing=\"ij\")\n    parts = []\n    for pos, d in zip(g, split):\n        f = 1.0 / theta ** (torch.arange(0, d, 2).float() / d)\n        a = pos.reshape(-1, 1).float() * f[None]\n        parts.append(torch.stack([a.cos(), a.sin()], -1))\n    return torch.cat(parts, 1)\n\nCONFIGS = {\"1B\": dict(heads=16, dh=72, depth=28), \"2B\": dict(heads=28, dh=64, depth=28), \"8B\": dict(heads=48, dh=64, depth=40)}\n\ndef count(cfg):\n    with torch.device(\"meta\"):\n        return sum(p.numel() for p in Goku(**CONFIGS[cfg]).parameters())\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    m = Goku(heads=4, dh=16, depth=2)                   # tiny dummy: D = 64\n    B, T, H, W = 2, 4, 8, 12\n    x = torch.randn(B, 16, T, H, W); ctx = torch.randn(B, 7, 2048); t = torch.rand(B)\n    rope = rope_3d(T, H // 2, W // 2, head_dim=16, split=(4, 6, 6))\n    v = m(x, ctx, t, rope)\n    assert v.shape == x.shape\n    for k in CONFIGS: print(k, count(k))",
+  "notes": [
+   "Initialisation: the paper says \"adaLN-Zero\" blocks [Stated, §2.2] but the released repository contains no initialisation code, so zero-init of the gate layers is not verifiable; the standard DiT choice is to zero the modulation linear layers and the output projection.",
+   "Normalisation: adaLN uses LayerNorm without affine parameters (eps 1e-6) on the attention branch; the cross-attention and FFN branches use RMSNorm (eps 1e-6) [Assumed, `goku/model.py:L40–61`, L79–87, L196–206]; Q and K are RMS-normalised over the full width before the head split [Assumed, `goku/model.py:L106–107`, L146–147].",
+   "Precision: modulation arithmetic and the final shift/scale are done in float32; RoPE multiplication is in float32 [Assumed, `goku/model.py:L16–21`, L59–60, L277–279]; the paper does not state the training precision.",
+   "Position: 3D RoPE on self-attention q and k and on cross-attention q only [Stated, §2.2]; [Assumed, `goku/model.py:L161–164`]; tables supplied by the caller.",
+   "Attention: no causal mask (`is_causal=False`); SDPA in the release, FlashAttention plus Ulysses in the paper.",
+   "Time: the sinusoid is 256 wide with `flip_sin_to_cos=True` and shift 1 [Assumed, `goku/model.py:L250`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "3D RoPE layout",
+    "md": "3D RoPE layout. The paper says 3D RoPE is used [Stated, §2.2] but gives neither the split of head channels among time, height and width nor the base frequency, and the repository takes `rope_pos_embed` as an argument without building it [Assumed, `goku/model.py:L261`]. Consequence: positions cannot be reproduced. Assumption made: a placeholder (16, 24, 24) split. Test: compare video samples under alternative splits and check extrapolation to a new resolution."
+   },
+   {
+    "title": "Q-K normalisation granularity",
+    "md": "Q-K normalisation granularity. The paper says RMSNorm is applied \"to each query-key feature prior to attention\" [Stated, §2.2]; the code normalises over the full inner width D before the head split [Assumed, `goku/model.py:L106–107`, L146–147]. Consequence: per-head vs full-width norm differ in parameters (2D vs 2·d_h per attention) and behaviour. The page follows the code. Test: swap to a per-head RMSNorm and compare loss curves."
+   },
+   {
+    "title": "adaLN-Zero description vs code",
+    "md": "adaLN-Zero description vs code. The paper describes a \"layer-wise adaLN-Zero block\" [Stated, §2.2]; the code gates only self-attention and FFN, none on cross-attention, and the FFN branch uses RMSNorm with adaLN scale/shift [Assumed, `goku/model.py:L40–61`, L196–233]. The page follows the code. Test: add a cross-attention gate and compare."
+   },
+   {
+    "title": "Packing",
+    "md": "Packing. The paper packs images and videos with Patch n' Pack [Stated, §2.1]; the code marks sequence packing and varlen flash attention as todo [Assumed, `goku/model.py:L52–55`, L149–152]. Consequence: packed training cannot be reproduced from the release. Assumed: block-diagonal masking. Test: compare masked packed training against one-sample batches."
+   },
+   {
+    "title": "Full attention kernel",
+    "md": "Full attention kernel. The paper uses FlashAttention and sequence parallelism [Stated, §2.2]; the release uses `F.scaled_dot_product_attention` and notes a todo for flash attention [Assumed, `goku/model.py:L170–178`]. The result is mathematically the same; only memory and speed differ."
+   },
+   {
+    "title": "Text encoder variant",
+    "md": "Text encoder variant. The paper says \"Flan-T5\" [Stated, §2.2] and Table 4 lists FLAN-T5 XL for Goku-T2I; the config's cross_attention_dim 2048 is consistent with T5-XL's width [Assumed, `configs/goku_2b.yaml:L12`]. The variant for T2V and 8B and the maximum prompt length are not stated. Test: check the width of the checkpoint's text projections."
+   },
+   {
+    "title": "VBench ranking",
+    "md": "VBench ranking. The paper says Goku \"secur[ed] the top position on the leaderboard (as of 2025-01-25)\" [Stated, §1]; the repository README says No. 2 as of 2024-10-07. The README is not evidence for the paper's numbers; the two snapshots differ in date. The model size evaluated on VBench is not stated (Fig. 12's comparisons are with the 8B model)."
+   },
+   {
+    "title": "Table 4 layout",
+    "md": "Table 4 layout. Goku's DPG-Bench value 83.65 appears once between two rows (original and rewritten prompts, †) and the paper does not say which row it belongs to; DALL-E 3's DPG value 83.50 carries †, while Emu3's 80.60 does not (its GenEval and T2I-CompBench values do). Consequence: the 83.65 vs 83.50 comparison may be across prompt-rewriting conditions."
+   },
+   {
+    "title": "T2I-CompBench claim",
+    "md": "T2I-CompBench claim. Section 5.1 says Goku-T2I \"consistently outperforms several strong baselines, including PixArt-α, SDXL and DALL-E 2\", but Table 4 without rewriting shows Goku's shape score (0.4832) below all three named baselines (PixArt-α 0.5582, DALL-E 2 0.5464, SDXL 0.5408) and its texture (0.6691) below PixArt-α (0.7044); only the color score (0.7521) beats all three. With rewriting (†) it is above all three on every attribute (0.7561 / 0.5759 / 0.7071), but still below DALL-E 3† (0.8110 / 0.6750 / 0.8070) and below GenTron on color (0.7674). Quoted as printed."
+   },
+   {
+    "title": "VBench strengths claim",
+    "md": "VBench strengths claim. Section 5.2 says Goku-T2V has \"notable strength in human action representation, dynamic degree, and multiple object generation\", but in Table 6 it is below CausVid on human action (97.60 vs 99.80) and dynamic degree (76.11 vs 92.69) and below Luma on multiple objects (79.48 vs 82.63)."
+   },
+   {
+    "title": "DINO threshold wording",
+    "md": "DINO threshold wording. App. C.1 says clips are cut where DINO similarity \"exceeds 0.85\" while also saying a shot change is marked when similarity \"falls below\" a threshold; Table 3 prints \"at least 0.85\". Assumption: 0.85 is the minimum similarity to keep two frames in one clip."
+   },
+   {
+    "title": "UCF-101 claim",
+    "md": "UCF-101 claim. Section 5.2 says the Table 5 results show that Goku \"consistently generates videos with lower FVD and higher IS\", but in Table 5 PixelDance (FVD 242.82) and SVD (242.02 at 240x360) have lower FVD than Goku at 256x256 (246.17) and 240x360 (254.47), and PYOCO's IS (47.76) is higher than every Goku row (45.77, 46.64, 42.30). Goku's best FVD, 217.24, is at 128x128, a resolution no baseline reports, so the state-of-the-art FVD claim compares across resolutions."
+   },
+   {
+    "title": "Data table",
+    "md": "Data table. Table 3 lists 36M, 24M and 7M for 480p, 720p and 1080p, and §4.1 says 36M video-text pairs in total (11M public + 25M in-house). Whether 24M and 7M are subsets, and which data each training stage uses, is not stated; the cascade of App. A (288x512, 480x864, 720x1280) has no 1080p stage."
+   },
+   {
+    "title": "Parameter counts",
+    "md": "Parameter counts. The paper gives only the nominal 2B and 8B; the page's totals (2,015,414,080 and 8,085,642,304) depend on code-only choices (patch 2, 16 channels, text width 2048, bias on). Table 1's 1B entry is a class-conditional ImageNet pilot with no stated count and cannot use the same cross-attention block."
+   },
+   {
+    "title": "Missing training details",
+    "md": "Missing training details. Optimizer, learning rate, batch size, number of steps, EMA decay, precision, timestep distribution, loss weighting, classifier-free guidance and sampler are not stated; the sketch uses uniform t and a plain squared error as placeholders."
+   },
+   {
+    "title": "Time convention",
+    "md": "Time convention. Eq. 1 uses t = 1 for data and t = 0 for noise; implementations that use the opposite convention must adapt the velocity sign and time embedding."
+   }
+  ],
+  "checklist": [
+   "The §6.1 skeleton runs on a dummy latent `(2, 16, 4, 8, 12)` and returns the same shape.",
+   "Parameter totals: 2,015,414,080 for D = 1792, L = 28 and 8,085,642,304 for D = 3072, L = 40 (meta-device count equals the §4.4 formulas).",
+   "Per-module counts in §4.4 equal the parameters of the corresponding `nn.Module`s in the skeleton.",
+   "Table 1 sizes: 1152/4608/16, 1792/7168/28, 3072/12288/48 and head width 64 (72 for the 1B pilot).",
+   "Token count for 96x720x1280 is 86,400 and for a 288x512 image 576.",
+   "Packed attention never crosses sample boundaries (block-diagonal mask check).",
+   "Rotary tables preserve vector norms (rotation check).",
+   "The VBench / GenEval / DPG / UCF-101 numbers quoted in §1.4 match Tables 4–6."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

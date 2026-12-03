@@ -1,0 +1,282 @@
+\section{From 2D priors to 3D: multi-view, camera-controlled and world-model diffusion transformers}\label{sec:05_transfer}
+
+The first family of the framework (Sec.~\ref{sec:04_framework}) denoises image or video latents and inherits a 2D prior.
+Posed 3D data are scarce, while image and video diffusion models are trained on web-scale collections
+(Sec.~\ref{sec:12_crosscutting}). The 55 papers of this section reuse such priors for 3D and answer one
+design question: \emph{a model that never saw a camera must produce views that agree with one 3D scene; where does the
+camera enter, and where is the agreement enforced?} By primary consistency mechanism (Fig.~\ref{fig:f2}), 16 papers use
+a 3D cache or geometry warping, 13 camera conditioning alone and 12 multi-view or 3D attention; feed-forward 3D
+decoders, consistency losses, native 3D latents, optimized explicit 3D and rendered 3D features account for two papers
+each, frame memory for one, and three papers (Wan, HunyuanVideo and Matrix-Game 2.0) have none. The denoisers follow
+the move from image to video priors: 25 DiTs, 4 MM-DiTs and 2 other transformers against 19 U-Nets and 5 hybrids, with
+the U-Nets concentrated in the Stable Diffusion and Stable Video Diffusion work of 2023--2024. We treat multi-view image
+models (Sec.~\ref{sec:05_transfer-mv}), camera control of video models (Sec.~\ref{sec:05_transfer-cam}), the base video
+models (Sec.~\ref{sec:05_transfer-base}), routes from video to explicit 3D (Sec.~\ref{sec:05_transfer-3d}) and world
+models with memory and control (Sec.~\ref{sec:05_transfer-wm}); Table~\ref{tab:05_transfer-1} summarizes representative
+methods.
+
+\subsection{Image diffusion to novel views and multi-view grids}\label{sec:05_transfer-mv}
+
+\paragraph{One view per call, relative pose.} The simplest transfer keeps a single-image denoiser and adds a pose.
+\citet{zero-1-to-3} fine-tune the Stable Diffusion Image Variations checkpoint on about 10M renders of 800K+ Objaverse
+objects; the relative pose is concatenated with the CLIP image embedding. Each call denoises one 256$\times$256 view, so two
+calls are not tied to each other, and a 3D object is obtained only by Score Jacobian Chaining into a voxel radiance
+field; on Google Scanned Objects the novel views reach PSNR 18.378 against 8.933 for DietNeRF. \citet{zeronvs} carry
+this to scenes with a viewer-centric, scale-normalized pose, again followed by score distillation into a NeRF.
+
+\paragraph{Joint denoising of several views.} The alternative is to denoise several views at once and let attention
+enforce agreement. MVDream \citep{mvdream} inflates the self-attention of Stable Diffusion v2.1 across four views
+(4,096 tokens in joint self-attention) and adds a camera embedding to the timestep embedding; mixing in LAION images
+keeps text generalization (FID 39.04 with 2D data against 40.38 with 3D data only). Zero123++ \citep{zero123pp} drops
+the camera input: six views at fixed poses are tiled into one 960$\times$640 image, so ordinary self-attention does
+the cross-view work. Hunyuan3D-1.0 \citep{hunyuan3d-1} adopts the grid recipe with a feed-forward reconstruction model, and Wonder3D
+\citep{wonder3d} denoises six normal maps and six color images with cross-domain attention before an SDF fit.
+
+\paragraph{Many posed views for scenes.} CAT3D \citep{cat3d} generalizes joint attention to scenes: eight slots hold
+one or three observed views and the remaining targets, each conditioned on a 6-channel relative ray map, with joint
+attention over 8,192 tokens. Its ablation shows why joint generation matters: three observed plus five target views
+give in-domain PSNR 21.66, three observed plus one target 18.85. Stable Virtual Camera (SEVA)
+\citep{stable-virtual-camera} scales the idea to 21 slots (27,216 tokens at the joint-attention site) with a dense
+Pl\"ucker grid and an anchor-then-interpolate sampler for long trajectories; with three input views on Mip-NeRF 360 it
+reaches PSNR 15.78 against 15.15 for CAT3D, and 17.82 against 16.62 after a 3DGS fit to 720 generated views.
+
+\paragraph{What the design choices buy.} Three camera parametrizations coexist. A global pose vector per view
+(Zero-1-to-3, ZeroNVS, Wonder3D, MVDream) is cheap but carries no intrinsics. Dense per-pixel rays (CAT3D, SEVA) encode
+intrinsics, and a fixed layout (Zero123++, Hunyuan3D-1.0) removes the camera input but also the freedom to choose
+views. The joint-attention budget grows with the number of views, from 4,096 to 8,192 to 27,216 tokens \citep{mvdream,cat3d,stable-virtual-camera}.
+Most of these methods obtain 3D by distilling or fitting into voxels, NeRFs, SDFs or Gaussians \citep{zero-1-to-3,zeronvs,mvdream,wonder3d,cat3d,stable-virtual-camera};
+this per-scene stage is the cost that later video-based methods try to remove (Sec.~\ref{sec:05_transfer-3d}).
+
+\subsection{Camera control of video diffusion}\label{sec:05_transfer-cam}
+
+A video model already produces temporally coherent frames with implicit camera motion; camera control asks the frames
+to follow a given trajectory. The records show four answers (embed the camera, constrain attention with epipolar
+structure, render geometry and condition on the renders, or guide a frozen sampler) and a second axis: whether a frozen
+base is given a small adapter or the whole model is trained.
+\paragraph{The geometric interfaces, formally.} We write a camera $\pi = (K, R, t)$ with intrinsics $K$ and a
+camera-to-world rotation $R$ and translation $t$, so that the camera center is $o = t$ and pixel $(u, v)$ looks along
+the world direction $d_{uv} = R K^{-1} [u, v, 1]^\top$ (in the world-to-camera convention, also common, $o = -R^\top t$
+and $d_{uv} = R^\top K^{-1} [u, v, 1]^\top$). Camera embeddings give every pixel its ray in Pl\"ucker coordinates,
+\begin{equation}
+  r_{uv} = \big( o \times d_{uv},\; d_{uv} \big) \in \mathbb{R}^{6},
+  \label{eq:05_transfer-plucker}
+\end{equation}
+with $d_{uv}$ usually normalized and the order of the two halves varying between papers. The moment $o \times d_{uv}$
+is the same for every point on the ray, so the six numbers describe the line itself, and the map carries intrinsics and
+extrinsics in a pixel-aligned form that a patch embedding can read. Epipolar attention uses the geometry instead to
+decide which tokens may interact. If $(R_{\mathrm{rel}}, t_{\mathrm{rel}})$ maps camera coordinates of a source frame
+to those of a target frame ($R_{\mathrm{rel}} = R'^\top R$, $t_{\mathrm{rel}} = R'^\top (t - t')$ in the convention
+above), every pair of homogeneous pixels $x$ and $x'$ that show the same 3D point satisfies
+\begin{equation}
+  x'^\top F x = 0, \qquad F = K'^{-\top} [t_{\mathrm{rel}}]_\times R_{\mathrm{rel}} K^{-1},
+  \label{eq:05_transfer-epipolar}
+\end{equation}
+where $[\cdot]_\times$ is the cross-product matrix. A target token at $x'$ may then attend only to source tokens near
+the epipolar line $F^\top x'$; this removes impossible correspondences without fixing depth \citep{camco,cami2v}.
+A 3D cache supplies the depth as well: a source pixel $x$ with depth $D(x)$ is lifted and re-projected into the target
+camera,
+\begin{equation}
+  x' \sim K' \big( R_{\mathrm{rel}}\, D(x)\, K^{-1} x + t_{\mathrm{rel}} \big),
+  \label{eq:05_transfer-warp}
+\end{equation}
+with $\sim$ denoting equality up to scale. Splatting cached colors to their $x'$ and marking target pixels that receive
+none gives the render and visibility mask that condition the video model \citep{gen3c,voyager}. The three interfaces
+thus hand the network progressively more geometry: a ray per pixel, a line of candidate matches, and a single
+re-projected pixel that is correct where $D$ is.
+
+
+\paragraph{Camera embeddings in frozen U-Nets.} MotionCtrl \citep{motionctrl} maps each frame's $[R|t]$ into the
+temporal transformers of a frozen VideoCrafter1. CameraCtrl \citep{cameractrl} replaces the pose vector by a per-pixel
+6-channel Pl\"ucker map, encoded by an adapter and merged into the temporal attention of AnimateDiff V3 (and SVD),
+trained on about 65K RealEstate10K clips; its ablation favors rays over raw pose values (TransErr/RotErr 12.98/1.29
+against 13.88/1.51). Two image-to-video models add epipolar structure: CamCo \citep{camco} adds epipolar constraint
+attention to SVD, and CamI2V \citep{cami2v} applies epipolar attention across all noised frames on a frozen
+DynamiCrafter; in CamI2V's ablation, full 3D attention instead of the epipolar mask worsens RotErr from 0.4758 to
+0.6299. Cavia \citep{cavia} generates several synchronized videos with cross-view attention, and RealCam-I2V
+\citep{realcam-i2v} aligns translations to metric depth.
+
+\paragraph{Camera control in video DiTs.} VD3D \citep{vd3d} reports that recipes written for U-Net temporal layers
+transfer poorly to a joint spatio-temporal transformer, and injects Pl\"ucker tokens through a zero-initialized
+ControlNet-like branch in a frozen 4B model (230M trainable); on RealEstate10K, TransError/RotError is 0.409/0.043
+against 0.532/0.165 for CameraCtrl adapted to the same transformer. AC3D \citep{ac3d} probes an 11.5B video DiT, finds
+that camera information is set early, and conditions only the first 8 of 32 blocks and the first 40\% of denoising; on
+the same backbone it reaches TransErr 0.358 and RotErr 0.035 against 0.421 and 0.056 for VD3D. CameraCtrl II
+\citep{cameractrl2} goes the other way on trainability: a single camera patchify layer adds Pl\"ucker features, but all
+weights of an internal 3B DiT are trained on dynamic videos (image-to-video TransErr 0.1527 against 0.2812 for
+CameraCtrl). OmniView \citep{omniview} puts the camera inside attention with a camera RoPE on Wan 2.1, NavCrafter
+\citep{navcrafter} combines a Pl\"ucker adapter with LoRA, and the Cosmos camera post-training concatenates Pl\"ucker
+rays with the latent \citep{cosmos}.
+
+\paragraph{Synchronized and re-rendered videos.} SynCamMaster \citep{syncammaster} adds a per-block camera encoder and
+cross-view attention to a frozen text-to-video DiT to produce $n$ synchronized videos. ReCamMaster \citep{recammaster}
+concatenates the source-video tokens with the noisy target tokens along the frame axis, so the existing 3D attention
+reads the source without new layers, at the cost of a doubled token sequence.
+
+\paragraph{Rendered geometry instead of embeddings.} The largest group (16 papers by primary mechanism) does not ask
+the network to learn projective geometry: a depth or point-cloud estimate is rendered along the target path, and the
+renders, with visibility masks, condition the video model. ViewCrafter \citep{viewcrafter} renders a DUSt3R point cloud
+as a proxy video for DynamiCrafter; in a matched 320$\times$512 ablation point renders give PSNR 20.25 against 17.51
+with Pl\"ucker conditioning. TrajectoryCrafter \citep{trajectorycrafter} extends this to dynamic scenes with DepthCrafter
+point clouds rendered into a CogVideoX-Fun-5B DiT. GEN3C \citep{gen3c} keeps a 3D cache of depth-unprojected point
+clouds from one to four views; on RealEstate10K it reaches PSNR 19.88 and TSED 0.9143 against 18.40 and 0.8033 for
+CameraCtrl. EPiC \citep{epic} shows how little training this route needs: a 26M branch beside a frozen
+CogVideoX-5B-I2V, trained for about 15 GPU hours. Uni3C \citep{uni3c} feeds both point
+renders and Pl\"ucker rays to a 0.95B controller attached to a frozen Wan2.1-I2V 14B, and ConfCtrl \citep{confctrl}
+initializes rectified flow from a confidence-weighted VGGT point-cloud latent for two widely separated views. The
+ablations point both ways: in StreetCrafter \citep{streetcrafter} LiDAR renders beat a Pl\"ucker embedding (PSNR 27.00
+against 22.88 on its random Waymo set), whereas in SpatialCrafter \citep{spatialcrafter} removing the ray embedding
+raises the translation error from 1.014 to 2.683. Renders give pixel-aligned evidence where geometry is visible; rays
+still carry the camera where it is not, which is why Uni3C and SpatialCrafter keep both.
+
+\paragraph{Training-free and pose-free control.} NVS-Solver \citep{nvs-solver} and WorldForge \citep{worldforge}
+warp the input into the target cameras and guide the sampler of a frozen SVD-XT or Wan2.1 with the warped pixels, the
+latter at 40--50\% over the base model's run time. DimensionX \citep{dimensionx} removes pose input altogether: each camera motion is a LoRA ``director'' on
+CogVideoX, so control is a choice among trained trajectories rather than an arbitrary path.
+
+\paragraph{Camera accuracy is not comparable across papers.} Camera accuracy is measured by running a pose estimator on
+the generated frames, and the estimator (COLMAP, GLOMAP, ParticleSfM, VGGSfM, VGGT, MegaSaM or GIM), the scale
+normalization and the aggregation over frames differ from paper to paper. The same CameraCtrl baseline therefore takes
+TransErr values from 0.2812 to 12.98 in different papers \citep{cameractrl,cameractrl2}; Sec.~\ref{sec:11_evaluation}
+lists the protocols and the copied baselines. The camera errors quoted in this section are comparable only within one
+paper.
+
+\subsection{Base video foundation models as 3D priors}\label{sec:05_transfer-base}
+
+Three base models in scope are open text- or image-to-video DiTs that later 3D work builds on. Wan 2.1 \citep{wan} (14B and 1.3B), HunyuanVideo \citep{hunyuanvideo} (13B) and Cosmos-Predict1 \citep{cosmos} (7B and
+14B) spend 75,600, 118,800 and 56,320 tokens on a 720p clip (Table~\ref{tab:12_crosscutting-1}).
+They provide a prior over plausible motion and appearance, a reusable VAE and open weights: in this section Wan or its
+derivatives underlie Uni3C, WorldForge, Matrix-3D, ConfCtrl, NavCrafter, OmniView and Matrix-Game 2.0
+\citep{uni3c,worldforge,matrix-3d,confctrl,navcrafter,omniview,matrix-game-2}, HunyuanVideo underlies Voyager and
+Hunyuan-GameCraft \citep{voyager,hunyuan-gamecraft}, Cosmos underlies Cosmos-Transfer1, Lyra and the GEN3C release
+\citep{cosmos-transfer1,lyra,gen3c}, and CogVideoX \citep{cogvideox} underlies eight further papers.
+
+None of the base models outputs 3D or takes a camera (HunyuanVideo controls camera motion only through caption
+classes, and Cosmos gains a camera input only in a post-trained variant), and their stated limitations concern physical coherence rather than geometry \citep{wan,cosmos,hunyuanvideo}. With
+56K--119K tokens per clip, most camera-control papers here freeze the backbone and train an adapter, a ControlNet
+branch or LoRA (VD3D, AC3D, EPiC, Uni3C, ConfCtrl, SynCamMaster), and only a few retrain the whole model, for example
+Hunyuan-GameCraft on 192 H20 GPUs \citep{hunyuan-gamecraft} or CameraCtrl II on 64 then 128 H100 GPUs \citep{cameractrl2}.
+
+\subsection{From video priors to explicit 3D}\label{sec:05_transfer-3d}
+
+A camera-controlled video is a set of posed views, not a 3D asset. Four routes turn it into one.
+
+\paragraph{Per-scene fitting of generated frames.} The direct route fits 3D Gaussians to the generated frames, as
+DimensionX does \citep{dimensionx}; FlexWorld \citep{flexworld} makes the loop progressive and names the accumulated
+error over iterations as its limitation; NavCrafter \citep{navcrafter} adds next-best-view planning with VGGT fusion (RealEstate10K
+3DGS PSNR 19.08 against 17.15 for Wonderland, 4.79 minutes per scene).
+
+\paragraph{Feed-forward 3D decoders on video latents.} Wonderland \citep{wonderland} replaces the per-scene fit by a
+Latent Large Reconstruction Model that reads the CogVideoX latent of a 49-frame clip and outputs 4,233,600 Gaussians.
+Reading latents rather than frames is the key choice: on RealEstate10K latent-based reconstruction reaches PSNR 26.14
+and 27.10 (fine-tuned and frozen encoder) against 21.39 and 25.06 for RGB inputs. Lyra \citep{lyra} removes real
+multi-view data: a decoder on frozen Cosmos latents is trained only on videos generated by a GEN3C-Cosmos teacher (PSNR
+24.77 on its test set against 19.08 when trained on real data only). SpatialCrafter \citep{spatialcrafter} regresses per-pixel Gaussians from SVD latents (two-view
+RealEstate10K PSNR 28.35). Matrix-3D \citep{matrix-3d} applies the same split to panoramas; its feed-forward
+reconstruction gives PSNR 22.30 in 10 s against 27.62 in 571 s for per-scene optimization, about 57 times faster but
+about 5 dB worse on its benchmark. %NUM-OK: 27.62-22.30=5.32 dB; 571/10=57x
+
+\paragraph{Joint RGB and geometry generation.} A third route makes the video model itself emit geometry, moving the
+consistency mechanism to a native 3D latent. WVD \citep{wvd} fine-tunes a 2B video DiT on RGB and XYZ latents with no
+camera input; tasks become inpainting, and the keypoint-matching score is 95.8 against 72.3 without XYZ. Aether
+\citep{aether} extends CogVideoX-5b-I2V to color, disparity and a folded raymap trained on synthetic game frames;
+zero-shot KITTI depth reaches Abs Rel 0.056 against 0.118 for CUT3R, but the paper reports that pose estimation is less
+accurate, likely because raymaps are foreign to the video prior. Voyager \citep{voyager} fine-tunes HunyuanVideo-I2V to
+generate RGB and depth, conditioned on renders of a world cache into which each output is unprojected; its WorldScore
+average is 77.62 against 72.69 for WonderWorld.
+
+\paragraph{Geometry-alignment losses.} The fourth route changes only training: Geometry Forcing
+\citep{geometry-forcing} aligns intermediate video-model features with frozen VGGT features (FVD 364 to 243 at 256
+frames, no inference cost), and ViCoDR \citep{vicodr} adds a ranking loss over VGGT-matched points; both inherit VGGT's
+static-scene assumption.
+
+\paragraph{Panorama and training-free pipelines.} Older pipelines compose frozen image models around an explicit scene.
+WonderJourney \citep{wonderjourney} outpaints renders of a growing point cloud with Stable Diffusion and lifts it with
+monocular depth, but drops the persistent point cloud because it outgrows GPU memory; WonderWorld \citep{wonderworld}
+replaces it with layered Gaussian surfels (9.5 s per scene against 749.5 s), at the price of front-facing surfaces
+only; HunyuanWorld 1.0 \citep{hunyuanworld} generates a 360-degree panorama with a FLUX-based DiT and lifts semantic
+layers into meshes, relying on Voyager to explore beyond the panorama.
+
+\begin{table*}[!htbp]
+\centering
+\caption{Representative 2D-to-3D transfer methods. ``Consistency mechanism'' is the primary one in the record; frames
+$\times$ resolution are the main generation setting; ``init.''\ means initialized from that model and fine-tuned.
+Values marked $^\dagger$ come from released code. Results follow each paper's own protocol and are not comparable
+across rows (Sec.~\ref{sec:11_evaluation}).}
+\label{tab:05_transfer-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{@{}lYYYYYY@{}}
+\toprule
+Method & Base model (trained part) & Camera / control input & Consistency mechanism & Output & Frames $\times$ res. & Reported result \\
+\midrule
+CAT3D~\cite{cat3d} & T2I LDM U-Net, about 850M (init.) & relative ray map, 6 ch & MV attention & views + Zip-NeRF & 8 $\times$ 512$^2$ & in-domain PSNR 21.66 (3 obs.\ + 5 targets) \\
+SEVA~\cite{stable-virtual-camera} & SD 2.1 U-Net, 1.3B (init.) & Pl\"ucker grid & MV attention & views (3DGS opt.) & 21 $\times$ 576$^2$ & Mip360, 3 views: PSNR 15.78 (CAT3D 15.15) \\
+CameraCtrl~\cite{cameractrl} & AnimateDiff V3 / SVD (frozen + encoder) & Pl\"ucker into temporal attn. & camera cond. & video & 16 $\times$ 256$\times$384 & RE10K TransErr 12.98, RotErr 1.29 (COLMAP) \\
+AC3D~\cite{ac3d} & VDiT 11.5B (frozen + branch) & Pl\"ucker, first 8 of 32 blocks & camera cond. & video & 49$^\dagger$ $\times$ 256$^2$ train & RE10K TransErr 0.358, RotErr 0.035 (ParticleSfM) \\
+CameraCtrl II~\cite{cameractrl2} & internal 3B DiT (full) & Pl\"ucker patchify layer & camera cond. & video & 48 $\times$ 384$\times$640 & TransErr 0.1527, RotErr 1.58 (VGGSfM) \\
+ViewCrafter~\cite{viewcrafter} & DynamiCrafter U-Net (init.) & DUSt3R point render & 3D cache & video (+3DGS) & 25 $\times$ 576$\times$1024 & RE10K hard PSNR 22.04 (MotionCtrl 16.29) \\
+GEN3C~\cite{gen3c} & SVD (paper), Cosmos-7B (release) & 3D-cache render + mask & 3D cache & video & 14 $\times$ 576$\times$1024 & RE10K PSNR 19.88, TSED 0.9143 \\
+Uni3C~\cite{uni3c} & Wan2.1-I2V 14B (frozen + 0.95B) & point render + Pl\"ucker & 3D cache & video & 81 $\times$ 480$\times$768 & OOD ATE 0.102 (SEVA 0.077) \\
+Wonderland~\cite{wonderland} & CogVideoX-5B-I2V (ControlNet + LoRA) & Pl\"ucker, two encoders & FF 3D decoder & video + 3DGS & 49 $\times$ 480$\times$720 & RE10K 3D PSNR 17.15 (ViewCrafter 16.84) \\
+Lyra~\cite{lyra} & GEN3C-Cosmos-7B teacher (frozen) & 6 scripted trajectories & FF 3D decoder & 3DGS / 4DGS & 6$\times$121 $\times$ 704$\times$1280 & RE10K PSNR 21.79 (Bolt3D 21.54) \\
+Voyager~\cite{voyager} & HunyuanVideo-I2V (full, then blocks) & world-cache render & 3D cache & RGB-D video + points & 49 $\times$ 512$\times$768 & WorldScore avg.\ 77.62 (WonderWorld 72.69) \\
+WorldMem~\cite{worldmem} & Oasis DiT (init.) & action + Pl\"ucker of 5D pose & frame memory & video & 8+8 ctx.\ $\times$ 640$\times$360 & Minecraft PSNR 23.98 (DF 17.32) \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\subsection{World models with memory and control}\label{sec:05_transfer-wm}
+
+World models generate long, interactive streams chunk by chunk, so the question shifts from ``does this clip follow the
+camera'' to ``is the scene still the same when the camera returns''. The records show three memory designs: none, a
+memory of frames, and a geometric memory.
+
+\paragraph{No explicit memory.} Matrix-Game 2.0 \citep{matrix-game-2} starts from a 1.3B Wan-architecture model, adds
+keyboard and mouse action modules and distills it into a 3-step causal student that runs at 25 FPS on one H100; the
+mouse steers the view without any camera matrix, and the paper names the lack of explicit memory as its limitation.
+Hunyuan-GameCraft \citep{hunyuan-gamecraft} maps keys and mouse to Pl\"ucker rays on a fully fine-tuned
+HunyuanVideo with history conditioning on earlier chunks.
+
+\paragraph{Frame memory versus geometric memory.} WorldMem \citep{worldmem} stores past frame tokens with poses and
+timestamps and retrieves them by field-of-view overlap; beyond the context window in Minecraft it reaches PSNR 23.98
+against 17.32 for a Diffusion Forcing baseline, but the paper notes that retrieval cannot guarantee finding the needed
+frames when views are blocked. VMem \citep{vmem} keeps geometry only as an index: surfels record which past views saw
+them, and rendering the surfels from the target pose selects the views to pass to SEVA; a LoRA variant with four
+context views takes 4.2 s per frame against 50 s for SEVA with 17 (two of its table rows are duplicated, see
+Sec.~\ref{sec:11_evaluation}). Spatial-memory world models \citep{spatial-memory-wm} keep a filtered static point cloud
+from CUT3R, render it along the path and add recent and reference frames to a CogVideoX-5B model (view-recall PSNR
+19.10 against 12.01 for DaS). Voyager's world cache and GEN3C's 3D cache \citep{voyager,gen3c} are geometric memories of
+the same kind.
+
+\paragraph{Driving: sensors as control.} Driving models replace the free camera by a rig and condition on 3D
+annotations. MagicDrive-V2 \citep{magicdrive-v2} trains a DiT over six cameras with cross-view attention, 3D boxes, a
+BEV map and the ego trajectory, up to 1,939,800 tokens per sample. StreetCrafter \citep{streetcrafter} conditions an SVD-based U-Net on rasterized
+LiDAR and distills the views into dynamic 3D Gaussians that render at 113.16 FPS, against 0.16 FPS for the video model.
+InfiniCube \citep{infinicube} renders a generated sparse voxel world into buffers that guide a video model, and
+Cosmos-Transfer1 \citep{cosmos-transfer1} attaches one ControlNet branch per sensor or map modality to the frozen
+Cosmos-Predict1-7B.
+
+\paragraph{What the released code verifies.} The 55 records of this section carry 656 open-question items, 225 of them
+paper-versus-code differences, the most of any method section (Sec.~\ref{sec:13_audit}). Many concern conventions such
+as $\epsilon$ in the paper against $v$-prediction in the code \citep{aether,dimensionx,flexworld,trajectorycrafter,viewcrafter}.
+The consequential case is the release built on another base model: of the twelve papers in the corpus whose release
+builds on a different base model from the one the paper describes, five are in this section, and in all five
+results obtained on internal or U-Net bases are released as ports to open DiTs
+\citep{syncammaster,recammaster,gen3c,infinicube,realcam-i2v}. Table~\ref{tab:13_audit-2} lists all twelve.
+
+\paragraph{Takeaways.}
+(1) The camera has moved from global pose vectors to per-pixel rays and then, for 16 of the 55 papers, out of the
+network into rendered geometry; matched ablations favor renders over Pl\"ucker rays in ViewCrafter (PSNR 20.25 against
+17.51) and StreetCrafter (27.00 against 22.88), while SpatialCrafter shows that rays still help, and Uni3C combines both
+\citep{viewcrafter,streetcrafter,spatialcrafter,uni3c}.
+(2) Frozen video DiTs with small adapters are the most common recipe here because the base models cost 56K--119K tokens
+per clip, yet full fine-tuning on dynamic data (CameraCtrl II) and early-only injection (AC3D) both improve camera
+accuracy in their own protocols; which is better is unresolved because no two papers share an estimator and
+normalization \citep{cameractrl2,ac3d,wan,hunyuanvideo}.
+(3) Explicit 3D is increasingly read from video latents (Wonderland, Lyra) or generated jointly with color (WVD, Aether,
+Voyager), removing per-scene optimization, but feed-forward decoding still trails optimization where both are measured
+(Matrix-3D PSNR 22.30 against 27.62) and joint geometry can cost camera accuracy (Aether)
+\citep{wonderland,lyra,wvd,aether,voyager,matrix-3d}.
+(4) Long-horizon consistency is unsolved: the fastest interactive model has no memory, geometry-free frame memory
+misses occluded content, and geometric memories inherit the errors of their point-map estimators
+\citep{matrix-game-2,worldmem,vmem,spatial-memory-wm}. Reproducing the numbers is complicated further by releases on
+other base models (Sec.~\ref{sec:13_audit}).

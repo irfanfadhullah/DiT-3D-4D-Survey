@@ -1,0 +1,189 @@
+\section{Pose estimation, localization and SLAM: an emerging use of generative priors}\label{sec:10_pose_slam}
+
+Fig.~\ref{fig:m-poseeval}(a--d) illustrates the designs of this section. Pose estimation, localization and SLAM recover cameras, sensor positions and maps from observations. They sit at the
+reconstruction end of the generation--reconstruction axis (Sec.~\ref{sec:04_framework}, Fig.~\ref{fig:f6}), and here the
+denoised quantity can be the camera itself; most of the 18 core papers of this section are not generative models at all. %NUM-OK: 18 = ids under "Pose, localisation and SLAM" in scope_ids.json
+Generative priors enter the field in a few specific places, and the design question this section answers is
+\emph{where the generative model sits relative to the estimation loop}. The records show four positions: the denoised
+variable is the camera itself (rays, poses or point maps); a frozen novel-view generator produces views offline or scores
+pose hypotheses; a diffusion model completes the map around a SLAM system; or a diffusion head regresses a sensor pose
+against a fixed map. Feed-forward geometry regressors form the backbone that generative methods reuse. Read together, the records support one
+statement about the 18 papers we read, not about the field: \emph{no paper in this corpus runs a denoising loop inside SLAM
+tracking} (Table~\ref{tab:10_pose_slam-1}). %NUM-OK: same count of 18 scope papers
+
+\subsection{Diffusion over cameras, rays and point maps}
+The first design treats the camera as the variable that is denoised. The motivation is ambiguity: with few views,
+symmetric objects or little overlap, several camera configurations explain the images, and a sampler can represent that
+spread where a regressor returns one average. \citet{posediffusion} denoise per-image camera parameters (8 numbers per image) with a
+transformer that sees one token per image. Geometry enters only at sampling time: a Sampson epipolar energy computed from SuperPoint and
+SuperGlue matches guides the last steps, which raises run time from about 1\,s to 60--90\,s for 20 frames. On CO3Dv2
+with 10 frames it reaches mAA(30) 66.5.
+
+In the notation of Sec.~\ref{sec:04_framework-formal}, these methods sample from
+\begin{equation}
+  p_\theta\big( \pi_1, \dots, \pi_V \mid I_1, \dots, I_V \big),
+  \label{eq:10_pose_slam-posterior}
+\end{equation}
+so the clean variable $z_0$ of Eq.~\eqref{eq:encode} is the set of cameras (or a representation of them), the images
+form the observation set $\mathcal{O}$, and the training objective of Eq.~\eqref{eq:objectives} is unchanged. Cameras
+are defined only up to a global similarity transform, so the training cameras are first normalized, for instance by
+fixing the first camera and the scale of its translation \citep{raydiffusion}.
+
+\citet{raydiffusion} replace the 8 numbers by an over-parameterized camera: a bundle of $16\times16$ Pl\"ucker rays per
+image, i.e.\ 256 ray tokens per image for 2--8 images, denoised by a DiT conditioned on frozen DINOv2 patch features.
+The ray tokens are aligned with image patches, so the denoiser can use local features. On CO3Dv2 with 2--8 images, rotation accuracy at
+15$^\circ$ is 91.8--93.3 against 81.8--85.5 for RelPose++. The authors state the limitation plainly: the model does not
+enforce geometric consistency as classical pose estimation does.
+
+Formally, each patch center $(u, v)$ of an image contributes the ray of Eq.~\eqref{eq:05_transfer-plucker}
+with its halves swapped,
+\begin{equation}
+  r_{uv} = ( d_{uv}, \, m_{uv} ), \qquad m_{uv} = o \times d_{uv},
+  \label{eq:10_pose_slam-rays}
+\end{equation}
+and the camera is recovered in closed form. Every point $p$ on a ray satisfies $p \times d_{uv} = m_{uv}$, so the
+center is the least-squares intersection of the bundle; and since $[u, v, 1]^\top \propto K R^\top d_{uv}$ for a
+camera-to-world $R$, the directions determine a homography $H = K R^\top$ by a direct linear transform:
+\begin{equation}
+  o^\star = \arg\min_{p} \sum_{u, v} \big\| p \times d_{uv} - m_{uv} \big\|^2, \qquad
+  H^\star = \arg\min_{\|H\| = 1} \sum_{u, v} \big\| H d_{uv} \times [u, v, 1]^\top \big\|^2 .
+  \label{eq:10_pose_slam-recover}
+\end{equation}
+An RQ decomposition splits $H^\star$ into the upper-triangular $K$ and the rotation, and $t = o^\star$. The fit averages
+many local predictions, which is why the over-parameterization helps, but nothing forces the predicted rays to come
+from one pinhole camera before the fit, which is the limitation stated above \citep{raydiffusion}.
+
+\citet{diffusionsfm} push the same idea to dense geometry. Their DiT denoises pixel-aligned ray origins and endpoints in a global frame, so one sample carries both the
+cameras and a point map. With 8 images inference takes 1.91\,s on one A5000 against 8.73\,s for DUSt3R, and on unseen
+CO3D categories the Chamfer distance is 0.019--0.021 against 0.036--0.039 when both models are trained on CO3D only.
+The released DUSt3R, trained on its larger mixture, reaches 0.023 at 8 views and is ahead of the full DiffusionSfM
+(0.027), so the advantage depends on matched training data.
+\citet{matrix3d-pm} go one step further and treat pose estimation as one masking pattern of a multi-modal DiT that
+jointly denoises SDXL-VAE image latents, Pl\"ucker ray maps and depth maps for up to 8 views. It is initialized from
+Hunyuan-DiT, reports CO3D rotation accuracy
+at 15$^\circ$ of 95.8--96.3 for 2--8 images and names its own weakness: it degrades outdoors for lack of large-scale
+outdoor training data.
+
+The progression is clear: from 1 token per image \citep{posediffusion} to 256 ray tokens \citep{raydiffusion} to dense
+ray maps \citep{diffusionsfm} and a shared token space with images and depth \citep{matrix3d-pm}. The CO3D numbers rise
+along the way, but the protocols are not identical: PoseDiffusion reports mAA(30) on 10 frames, while the three later
+papers report rotation and camera-center accuracy for 2--8 images (Sec.~\ref{sec:11_evaluation}).
+
+A different use keeps a frozen novel-view model and inverts it. \citet{id-pose} use Zero-1-to-3 as a pose scorer: the
+relative pose between two images is found by gradient descent on the noise-prediction error of the target image given
+the reference and a pose hypothesis. Nothing is trained; a run takes about 3 minutes for two images on a V100. The result is
+strong where the trained baseline is out of domain (NAVI, 8 views: rotation accuracy at 15$^\circ$
+62.52 against 36.67 for RelPose++) and weak where it is in domain (CO3D, 8 views: 48.49 against 86.83). Frozen priors help most where task-specific training data is missing.
+
+\subsection{Feed-forward geometry models as reconstruction priors}
+DUSt3R, VGGT and CUT3R contain no diffusion, but they matter to this survey because generative methods reuse them as
+pose and geometry sources. \citet{dust3r} regress per-pixel point maps and confidences for an image pair in a common
+frame with a CroCo-initialized ViT; with the 16-pixel patch of the released code an image of $512\times384$ gives 768
+tokens. A pair takes about 40\,ms on an H100, and more than two images require a per-scene global alignment over all
+pairs. \citet{vggt} remove the pairwise step: a 1.2B transformer with alternating frame-wise
+and global attention predicts cameras, depth, point maps and tracks for all frames at once, with 1,374 tokens per frame
+at $518\times518$. Ten frames take about 0.2\,s on one H100. On RealEstate10K, which VGGT did not train on, AUC@30 is 85.3 feed-forward and 93.5
+with bundle adjustment. \citet{cut3r} make the model stateful: each image updates a persistent state of 768 tokens and
+yields metric point maps and a pose online at about 17\,FPS. Its stated cost is drift over very long sequences and blurry output when
+extrapolating to unseen views.
+
+DUSt3R's training loss shows how such a regressor handles ambiguity without sampling. For every pixel $i$ of view
+$v \in \{1, 2\}$ with ground truth, the network predicts a 3D point $X^v_i$ in the frame of the first camera and a
+confidence $C^v_i > 1$, and minimizes
+\begin{equation}
+  \mathcal{L}_{\mathrm{conf}} = \sum_{v \in \{1, 2\}} \sum_{i} \Big( C^v_i \, \Big\| \frac{X^v_i}{z} - \frac{\bar{X}^v_i}{\bar{z}} \Big\| - \alpha \log C^v_i \Big),
+  \label{eq:10_pose_slam-conf}
+\end{equation}
+where $\bar{X}$ is the ground-truth point map and $z$, $\bar{z}$ are the mean distances of the predicted and true
+points to the origin, which removes the unknown scale. For a pixel with regression error $e$ the loss is minimized at
+$C = \alpha / e$, so the confidence becomes an inverse error estimate: the network down-weights pixels it cannot
+resolve (sky, reflections, occlusions) instead of letting them dominate the loss, and the confidences later weight the
+global alignment \citep{dust3r}. The paper does not give $\alpha$; the released training commands use $\alpha = 0.2$.
+
+
+Compared with the pose-diffusion models above, these regressors \citep{dust3r,vggt,cut3r} spend 768--1,374 tokens on every view instead of 1--256 \citep{posediffusion,raydiffusion},
+and they answer a narrower question than a generator (which geometry explains the observed images), in one pass and
+without noise. Their main role in the corpus is as an inherited prior, mostly as a reconstruction model (Fig.~\ref{fig:f3};
+Sec.~\ref{sec:12_crosscutting}). Generative world models, for instance, read CUT3R or DUSt3R point maps to build their memory
+\citep{vmem}, and object pose pipelines align generated views with VGGT \citep{unpose}.
+
+\subsection{SLAM: foundation models in the loop, diffusion around it}
+The two SLAM systems built on these regressors contain no generative model. \citet{mast3r-slam} use the frozen MASt3R
+two-view prior for matching, tracking and loop-closure edges, and optimize Sim(3) keyframe poses at about 15\,FPS on an
+RTX 4090. On TUM RGB-D the calibrated variant reaches an average ATE of 0.030\,m (DROID-SLAM 0.038), and the
+uncalibrated variant 0.060\,m (DROID-SLAM* 0.158). \citet{vggt-slam} chain VGGT submaps of 16 or 32 keyframes and align
+them with 15-DOF homographies in an SL(4) factor graph, which handles the projective ambiguity of uncalibrated input.
+Their TUM average of 0.053\,m beats uncalibrated MASt3R-SLAM (0.060) but not its calibrated variant (0.030)
+(Sec.~\ref{sec:11_evaluation}).
+
+Diffusion appears in only two SLAM papers, and in both it stays out of tracking. \citet{dpgs-slam} run a LoRA-tuned
+Stable Diffusion inpainter asynchronously on selected keyframes to paint the static background hidden by moving objects;
+the painted pixels are lifted with Metric3D~v2 depth into Gaussians labeled \emph{generated}, which are excluded from
+pose estimation and from optimization of the observed map and are deleted once a real observation of that surface
+arrives. Tracking costs 510\,ms per frame. The effect is on the map, not on the
+trajectory: background PSNR rises by 4.60\,dB over WildGS-SLAM on StaDy4D, while the TUM RGB-D ATE (1.2\,cm) equals
+DROID-W. \citet{dmsaa-slam} generate nothing. They read the
+self-attention maps of a frozen Stable Diffusion U-Net in a single forward pass on keyframes, merge them into
+object masks, and delete feature points on moving objects before tracking.
+This is the closest any paper comes to a diffusion network in the tracking path, but there is no denoising loop. The paper reports an average ATE of 0.011\,m on six dynamic TUM
+sequences and names diffusion inference as the dominant computational cost.
+
+\subsection{Localization and place recognition}
+Localization papers use generative models in two ways. The first denoises the pose itself, against a fixed map.
+\citet{diffusion-lidar-pr} denoise random 3D positions into 25 candidate sensor locations conditioned on one LiDAR scan,
+and pick the best candidate by global registration. Their ablation isolates the value of sampling: on the Hilti floor, accuracy at 2\,m is 0.86 with 25
+candidates, 0.75 for an MSE regressor and 0.70 with a single sample. \citet{bevdiffloc} denoise 3-DoF poses from BEV features at 91\,Hz;
+on one Oxford sequence the success rate is 64.0\% against 48.4\% for DiffLoc. \citet{diffvl} denoise a noisy GPS track into
+trajectories anchored on camera and OpenStreetMap features, reaching 65.95\% lateral
+recall at 1\,m on KITTI against 51.26\% for OrienterNet; its diffusion schedule and sampler are not specified in the
+paper. These models run diffusion per query, but as stateless regressors against a pre-built map, not inside an
+incremental tracking loop.
+
+The second way generates images that the estimator then uses. \citet{diffplace} add a place-ID controller to a frozen
+MagicDrive street-view generator and use its six-camera images only as offline training data: on Pitts30k, MixVPR's
+AR@1 rises from 83.5 to 89.7. \citet{extreme-two-view} let Zero123 hallucinate 128 views of the object in the reference
+image (about 8 minutes per reference on an RTX 3090) and then match the query against them in 0.18\,s; on extreme GSO
+pairs, rotation accuracy at 15$^\circ$ is 40.43 against 15.65 for RelPose++, and symmetric objects remain a failure case.
+\citet{unpose} run Wonder3D once per object to imagine six views with per-pixel uncertainty, align them with VGGT, and
+then track the object over the RGB-D stream without further diffusion; the uncertainty estimate dominates the 13.49\,s
+initialization; with one reference view the LM-O ADD score is 50.11 against 34.00 for FoundationPose.
+
+\begin{table*}[!htbp]
+\centering
+\caption{Where the generative model sits in pose, localization and SLAM papers. Tokens are per image (or per sample)
+of the denoised or processed set; ``none'' means the paper has no generative model. Values marked $^\dagger$ come from
+released code. Results follow each paper's own protocol and are not comparable across rows.}
+\label{tab:10_pose_slam-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{lYYYYYY}
+\toprule
+Method & Position of the generative model & Denoised / generated & Denoiser (base model) & Tokens / image & Inference cost & Reported result \\
+\midrule
+PoseDiffusion \citep{posediffusion} & pose sampler & 8-number camera per image & 8-layer transformer & 1 per image & $\sim$1\,s; 60--90\,s with guidance & CO3Dv2, 10 frames: mAA(30) 66.5 \\
+RayDiffusion \citep{raydiffusion} & pose sampler & Pl\"ucker ray bundle & DiT, 16 blocks & 256 per image & not reported & CO3Dv2, 2--8 images: rot.\ acc.@15 91.8--93.3 \\
+DiffusionSfM \citep{diffusionsfm} & pose and point-map sampler & ray origins and endpoints & DiT + DPT head & 256 per image & 1.91\,s, 8 images & CO3D unseen: CD 0.019--0.021 \\
+Matrix3D \citep{matrix3d-pm} & pose, depth and view sampler & RGB latents, ray maps, depth & DiT (Hunyuan-DiT init.) & not stated & not reported & CO3D, 2--8 images: RRA@15 95.8--96.3 \\
+ID-Pose \citep{id-pose} & frozen model as pose scorer & none (noise-prediction error) & U-Net (Zero-1-to-3) & 4$\times$32$\times$32 latent$^\dagger$ & $\sim$3\,min, 2 images & NAVI, 8 views: rot.\ acc.@15 62.52 \\
+Extreme two-view \citep{extreme-two-view}; DiffPlace \citep{diffplace} & offline view generator & 128 object views; street views & U-Net (Zero123; MagicDrive) & -- & $\sim$8\,min per reference; offline & GSO: rot.\ acc.@15 40.43; Pitts30k AR@1 89.7 \\
+UNPose \citep{unpose} & initializer, once per object & 6 views + uncertainty & U-Net (Wonder3D) & -- & 13.49\,s init. & LM-O, 1 ref.: ADD 50.11 \\
+DUSt3R / VGGT / CUT3R \citep{dust3r,vggt,cut3r} & none (regression prior) & -- & -- & 768$^\dagger$ / 1,374 / 196--1,024 & 40\,ms per pair / 0.2\,s per 10 frames / $\sim$17\,FPS & Re10K AUC@30 85.3 (VGGT) \\
+MASt3R-SLAM / VGGT-SLAM \citep{mast3r-slam,vggt-slam} & none (frozen regressor in the loop) & -- & -- & -- & $\sim$15\,FPS / not reported & TUM ATE 0.030\,m (calib.) / 0.053\,m (uncalib.) \\
+DPGS-SLAM \citep{dpgs-slam} & asynchronous map completer & background RGB in masks & U-Net (SD inpainting, LoRA) & not specified & 510\,ms tracking per frame & TUM ATE 1.2\,cm; StaDy4D +4.60\,dB \\
+DMSAA-SLAM \citep{dmsaa-slam} & frozen feature extractor & none (one forward pass) & U-Net (Stable Diffusion) & -- & 750\,ms tracking per frame & TUM dynamic ATE 0.011\,m \\
+LiDAR-PR / BEVDiffLoc / DiffVL \citep{diffusion-lidar-pr,bevdiffloc,diffvl} & per-query pose regressor & 3D position; 3-DoF pose; GPS track & transformers (DiffVL$^\dagger$) & 1 / 3 per sample / not specified & -- / 91\,Hz / not reported & Hilti acc@2m 0.86; KITTI lat.\ recall@1m 65.95\% \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\paragraph{Takeaways.} (i) In this corpus, generative models are pose samplers, offline view generators or map
+completers; none runs a denoising loop inside SLAM tracking. DPGS-SLAM explicitly excludes generated content from
+tracking, and DMSAA-SLAM uses one forward pass of a frozen network
+\citep{dpgs-slam,dmsaa-slam}. (ii) The measured benefit of sampling is multi-hypothesis reasoning: 25 candidates
+beat a regressor at 2\,m (0.86 against 0.75) \citep{diffusion-lidar-pr}, and pose diffusion improved on CO3D as the
+denoised representation grew from one token to dense ray maps \citep{posediffusion,raydiffusion,diffusionsfm}.
+(iii) Cost separates the families: frozen-prior methods take minutes or seconds per object or image pair
+\citep{id-pose,extreme-two-view,unpose}, while VGGT needs about 0.2\,s for 10 frames and MASt3R-SLAM runs at about
+15\,FPS \citep{vggt,mast3r-slam}.
+(iv) Open questions: whether generated content can be trusted near the tracker at all (DPGS-SLAM's provenance labels
+are one answer), and how to compare pose methods whose CO3D protocols differ in view count, sampling and metric
+(Sec.~\ref{sec:11_evaluation}).

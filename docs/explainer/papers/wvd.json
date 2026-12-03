@@ -1,0 +1,2760 @@
+{
+  "schema_version": 1,
+  "id": "wvd",
+  "source": {
+    "kind": "paper",
+    "converted_at": "2026-11-24",
+    "notes": [
+      "Built from the paper only (arXiv 2412.01821 v1 incl. appendix; arXiv HTML and the CVPR PDF from the project page saved in work/wvd/src). No official code or weights exist (the project page https://zqh0253.github.io/wvd links only the paper). doc.md is generated from doc_src.md + fig*.svg + skeleton.py by rebuild.sh. Completion added: symbol kinds/expressions (h = H/8, C_z = 2c, S = N·(h/p)·(w/p), M_c = N + 1), main graph (14 nodes, DiT-block group × n_blk), stage shapes/steps/attention/track/links, symbolic parameter expressions, figure anchors, Mermaid node types.",
+      "Not specified and left symbolic (inputs without a value): frames N, patch p, width d, heads n_h, MLP width d_ff, blocks n_blk, point count M_pts. §5.1 points to a model card 'in the Supplementary materials'; neither the arXiv version nor the CVPR PDF contains it. Type values into the sidebar to see concrete shapes.",
+      "Base-model sizes: only the VAE is named ('the VAE from SDXL', App. A); its 4 latent channels, 8× downsampling and scaling factor 0.13025 are tagged [Assumed, SDXL VAE config.json] (stabilityai/sdxl-vae, read only). The DiT is initialised from an unnamed in-house text-to-video LDM, so no base-model sizes can be borrowed.",
+      "Parameter check: the paper states only the total, 2 B parameters for the DiT (§5.1). The §4.4 rows are formulas in the Not-specified sizes; each was verified by instantiating the §6.1 skeleton at a test configuration (338,624 parameters, all rows equal). No expr evaluates without the unknown sizes, no reported_params is set and nothing can be checked against the paper; the 2B relation n_blk·(16d² + 16d) ≈ 2×10⁹ (d_ff = 4d) is discussed in §4.4 / §6.3.",
+      "Assumed layout choices (all in §6.3): per-frame RGB/XYZ condition flags m (B, N, 2) as the 'binary mask'; timestep and mask as cross-attention context tokens (no adaLN); pre-RMSNorm self-attn → cross-attn → GELU MLP; ε-prediction with a linear 1000-step DDPM schedule; inpainting writes clean observations into z_t and x̂0; loss excludes the clean half.",
+      "Main graph: the training path (noise → patch/cond) and the inference loop (head → sampler → post-optimisation → re-projection → sampler) share the denoiser; the sampler's calls back into the denoiser (z_t each step) are not drawn as an edge to avoid a cycle through the block group (they are in the stage links and Figure 1). The RGB → VAE edge, the condition-token → cross-attention edge (it enters the block group from the side) and the fan-out edges from noise and post-optimisation carry no shape or a short label to avoid midpoint collisions; their shapes are on the stage cards."
+    ],
+    "paper_url": "https://arxiv.org/pdf/2412.01821"
+  },
+  "meta": {
+    "title": "WVD — World-consistent Video Diffusion with Explicit 3D Modeling",
+    "short_name": "WVD",
+    "byline": "Zhang et al., 2025 · Paper: https://arxiv.org/abs/2412.01821 · Code: none released (project page https://zqh0253.github.io/wvd)",
+    "links": {
+      "arxiv": "https://arxiv.org/abs/2412.01821",
+      "pdf": "https://arxiv.org/pdf/2412.01821",
+      "project": "https://zqh0253.github.io/wvd/"
+    },
+    "year": 2025,
+    "authors": [
+      "Zhang et al."
+    ],
+    "summary": "WVD (World-consistent Video Diffusion) is a latent video diffusion transformer that generates \"6D videos\": N frames, each an RGB image plus an XYZ image that stores, for every pixel, the global 3D coordinate of the surface it sees [Stated, Abstract, §3.2]. The XYZ images come from a point cloud normalised into [−1, 1] and rasterised into each view (Eq. 1); they are encoded by the same frozen SDXL VAE as the RGB frames, and the two latents are concatenated along channels so a standard video DiT can denoise both at once (Eq. 2) [Stated, §3.2, App. A]. Training learns the joint distribution P(RGB, XYZ) without any camera input; at inference the same weights answer conditional questions by inpainting: P(RGB, XYZ | one image) for single-image 3D and monocular depth, P(XYZ | RGB video) for video depth and camera estimation, and P(RGB | projected XYZ) for camera-controlled video generation [Stated, §4]. What is new is the explicit 3D supervision: pixels with the same XYZ value in two frames are the same 3D point, so cross-view consistency is part of the training target instead of something the model has to infer from RGB alone, and no camera embedding (Plücker rays, ray maps) is needed [Stated, §3.2].",
+    "overview": [
+      {
+        "heading": "Problem and prior work",
+        "md": "The task is to generate several views or video frames of a scene that agree with one another in 3D, and to use the same model for other 3D jobs such as depth and camera estimation [Stated, Abstract, §1].\n\n- **Multi-view and video diffusion models** (MVDream, Zero123++, SyncDreamer, ViewDiff, video models, and camera-controlled ones such as CameraCtrl and MotionCtrl) learn cross-frame consistency implicitly through attention. They need large data and compute, have no explicit 3D guarantee, and can still be inconsistent [Stated, §1, §3.1].\n- **Models conditioned on camera rays** (CAT3D-style ray maps) rely on camera inputs whose representations differ between datasets and need non-trivial camera normalisation, which makes scaling to many datasets harder [Stated, §3.1].\n- **Models with built-in 3D structure** (for example volume rendering inside the generator) enforce consistency but put heavy constraints on data and architecture, which makes them hard to scale to diverse data [Stated, §1].\n- **Classical and learned multi-view estimation** (COLMAP, DUSt3R, MASt3R) estimates 3D from images but does not generate content [Stated, §2].\n\nThe gap is a standard, scalable image or video diffusion transformer that gets explicit 3D supervision without camera inputs, and that also covers the estimation tasks [Stated, §1].",
+        "added": true
+      },
+      {
+        "heading": "Key idea and main contributions",
+        "md": "The core insight is to represent 3D geometry as an image-shaped map: for every pixel, the global 3D coordinates of the surface it sees. A standard diffusion transformer can then denoise colour and geometry together, and equal values in two frames directly mark the same 3D point [Stated, §1, §3.2].\n\n1. **XYZ images as the 3D representation.** Unstructured point clouds do not fit a 2D transformer, but XYZ images do, and they keep geometry aligned with the colour frames. This fixes the lack of explicit 3D supervision [Stated, §3.2].\n2. **RGB-XYZ joint diffusion with no camera input.** Colour and XYZ latents are joined along channels, so a pretrained video model can be fine-tuned and the sequence length does not grow. This removes the dependence on camera representations [Stated, §3.2].\n3. **Flexible inference by inpainting.** Giving some frames as known and generating the rest turns one model into a single-image-to-3D model, a multi-view depth and camera estimator, and a camera-controlled video generator [Stated, §1, §4].\n4. **Competitive results** on several benchmarks with one model, pointing toward a world-consistent 3D foundation model [Stated, §1].",
+        "added": true
+      },
+      {
+        "heading": "How the technique works",
+        "md": "**Step 1, build 6D videos.** Each training clip has colour frames and, for each frame, an XYZ image. A 3D point cloud of the scene is first centred and rescaled into the range -1 to 1, then drawn into each camera's view, so each pixel stores the x, y and z of the point it shows. Together a colour frame and its XYZ frame form a six-channel frame; a clip of them is a 6D video [Stated, §3.2]. Point clouds for training come from DUSt3R on some datasets, filled-in depth on ScanNet and rendered ground truth on Habitat [Stated, §5.1].\n\n**Step 2, compress.** Colour frames and XYZ frames are each encoded by the same pretrained autoencoder, without fine-tuning because XYZ is already normalised, and the two latents are glued together along channels [Stated, §3.2].\n\n**Step 3, train with noise.** All frames of the joint latent are noised and a diffusion transformer, started from a pretrained text-to-video model with the text input removed, learns to remove the noise. One frame, either colour or XYZ, is kept clean as a condition [Stated, App. A].\n\n**Step 4, ask questions at test time by inpainting.** Because the model knows how colour and geometry go together, fixing part of the input and generating the rest answers different questions: given one image, it generates the other views and their geometry; given a whole set of unposed images, it fills only the XYZ frames; given geometry reprojected along a new camera path, it fills the colour [Stated, §4].\n\n**Step 5, read out cameras and depth.** From a predicted XYZ image, an optimisation finds the camera and a depth map that explain it, by minimising the difference between the points they imply and the predicted ones [Stated, §3.2, Eq. 3].",
+        "added": true
+      },
+      {
+        "heading": "Effect: before vs after",
+        "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n|---|---|---|---|---|\n| Single image to 3D (RealEstate10K) | KPM / FC (higher is better) | CameraCtrl 88.6 / 94.0 | 95.8 / 95.4 | Table 1 |\n| Single image to 3D | FID (lower is better) | CameraCtrl 12.1 | 15.8 | Table 1 |\n| Ablation: remove XYZ frames | FID / KPM / FC | WVD w/o XYZ 18.3 / 72.3 / 95.0 | 15.8 / 95.8 / 95.4 | Table 1 |\n| Monocular depth, NYU-v2 | Rel / delta1.25 | DUSt3R-224 10.3 / 88.9 | 9.7 / 90.8 | Table 2 |\n| Monocular depth, BONN | Rel / delta1.25 | DUSt3R-512 8.1 / 93.6 | 7.0 / 96.4 | Table 2 |\n| Video depth, ScanNet++ | AbsRel / delta1.03 | Robust MVD 7.4 / 38.4 | 5.0 / 57.2 | Table 3 |\n| Video depth, ScanNet++ | AbsRel / delta1.03 | DUSt3R-512 4.9 / 60.2 | 5.0 / 57.2 | Table 3 |\n\nThe tables show that adding XYZ frames is the source of the consistency gain: without them KPM falls from 95.8 to 72.3 and FID worsens from 15.8 to 18.3 [Stated, Table 1]. Frame appearance (FID) is comparable to CameraCtrl and MotionCtrl, not better, and the paper says so [Stated, §5.2]. For depth, DUSt3R-512, trained at higher resolution, is best on NYU-v2, and on ScanNet++ both DeepV2D (4.4) and DUSt3R-512 (4.9) have a lower AbsRel than WVD (5.0), while WVD at 256 x 256 beats the other baselines [Stated, §5.2, Tables 2-3]. Admitted limits: training on static datasets only, so no dynamic scenes; no confidence maps, so unbounded or outdoor scenes are hard [Stated, §6]. Training took about two weeks on 64 A100 GPUs [Stated, §5.1].",
+        "added": true
+      },
+      {
+        "md": "The problem. Multi-view and video diffusion models learn 3D consistency implicitly through attention across frames; this needs a lot of data and compute and still fails on consistency [Stated, §1]. Camera-conditioned models (CAT3D-style ray maps) add a second problem: camera representations differ across datasets and need non-trivial normalisation, which makes scaling to mixed datasets hard [Stated, §3.1]. 3D-biased generators (volume rendering, NeRF-GANs) guarantee consistency but restrict data and architecture [Stated, §1]."
+      },
+      {
+        "md": "What is new [Stated, §1 contributions]:"
+      },
+      {
+        "md": "- XYZ images as the 3D representation: point clouds become image-shaped, VAE-compatible, texture-free maps that give explicit pixel correspondence across views (§3.2).\n- RGB-XYZ diffusion: one DiT over the channel-concatenated RGB and XYZ latents, fine-tuned from a pre-trained text-to-video model with the text removed and a binary RGB/XYZ mask added as conditioning (§3.2, App. A).\n- One model for many tasks through flexible inpainting and post-optimisation: single-image to 3D, monocular depth, multi-view (video) depth, camera estimation and camera-controlled video generation (§4, App. C–D)."
+      },
+      {
+        "md": "Which model this page describes. No code or weights are released; the project page links only the paper [Stated, project page]. The paper says the DiT has 2 billion parameters, uses rotary position embeddings and RMSNorm, and points to \"a detailed model card ... in the Supplementary materials\" [Stated, §5.1]; neither the arXiv version (16 pages with the appendix) nor the CVPR PDF on the project page contains that model card. So the frame count N, patch size p, width d, number of heads n_h, MLP width d_ff and number of blocks n_blk are Not specified and stay symbolic on this page. The only named component is the VAE: \"the VAE from SDXL\" [Stated, App. A]; its 4 latent channels and 8× downsampling come from the public SDXL-VAE config and are tagged [Assumed, SDXL VAE `config.json`]. Resolution 256 × 256 is stated [Stated, §5.1], so the latent of one frame is 8 × 32 × 32 (4 RGB + 4 XYZ channels)."
+      },
+      {
+        "md": "Results [Stated, Tables 1–3]: single image to 3D on RealEstate10K, FID 15.8 / KPM 95.8% / FC 95.4 vs CameraCtrl 12.1 / 88.6 / 94.0; without XYZ (RGB-only model) 18.3 / 72.3 / 95.0; zero-shot monocular depth Rel 9.7 / δ1.25 90.8 on NYU-v2 and 7.0 / 96.4 on BONN; video depth on ScanNet++ AbsRel 5.0 / δ1.03 57.2 vs DUSt3R-512 4.9 / 60.2."
+      },
+      {
+        "md": "How this page reads. Section 2 fixes notation. Section 3 walks through 10 stages: data and representation (3.1 point cloud → XYZ images, 3.2 VAE latents and channel concatenation, 3.3 noising and the clean conditioning frame), the denoiser (3.4 patch embedding, 3.5 timestep and mask tokens, 3.6 DiT blocks, 3.7 head and loss), and inference (3.8 sampling with two-condition guidance and inpainting, 3.9 decoding and post-optimisation into depth and cameras, 3.10 point re-projection for camera control). Section 4 separates training from inference and gives the parameter formulas; section 6 has a runnable skeleton and the open questions."
+      }
+    ],
+    "catalog_no": "90",
+    "focus": "Video DiTs as 3D scene generators and world models",
+    "venue": "CVPR 2025",
+    "tags": {
+      "task": [
+        "3D scene generation",
+        "novel view synthesis",
+        "image-to-video",
+        "multi-view 3D reconstruction",
+        "depth estimation"
+      ],
+      "family": [
+        "DiT",
+        "latent diffusion",
+        "transformer"
+      ],
+      "modality": [
+        "image → 3D",
+        "image → video"
+      ],
+      "representation": [
+        "VAE latent",
+        "patch tokens",
+        "point cloud",
+        "depth",
+        "camera trajectory"
+      ]
+    },
+    "takeaways": [
+      "**XYZ images make geometry a video channel**: each pixel stores its global 3D coordinate (point cloud normalised to [−1, 1] and rasterised per view, Eq. 1), the frozen SDXL VAE encodes RGB and XYZ alike, and the two latents are concatenated along channels so a standard video DiT denoises 6D videos at the cost of an RGB video [Stated, §3.2, Eq. 2, App. A].",
+      "**No camera input at all**: training learns P(RGB, XYZ) with one clean RGB or XYZ frame (10% dropped for CFG); camera control comes at inference by re-projecting generated points and inpainting with guidance ε = (1 + w)(k ε_RGB + (1 − k) ε_XYZ) − w ε_uncond, k = 0.5 [Stated, §4.3, App. A].",
+      "**One model, many 3D tasks**: inpainting plus the Eq. 3 re-projection fit give single-image 3D (KPM 95.8 vs 88.6 for CameraCtrl; 72.3 without XYZ), zero-shot monocular depth (BONN Rel 7.0) and video depth (ScanNet++ AbsRel 5.0) from the same 2B-parameter DiT [Stated, Tables 1–3]."
+    ],
+    "bibtex": "@inproceedings{zhang2025wvd,\n  title={World-consistent Video Diffusion with Explicit 3D Modeling},\n  author={Zhang, Qihang and Zhai, Shuangfei and Bautista, Miguel Angel and Miao, Kevin and Toshev, Alexander and Susskind, Joshua and Gu, Jiatao},\n  booktitle={Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},\n  year={2025},\n  note={arXiv:2412.01821}\n}",
+    "summary_plain": "Image and video generators can make convincing pictures, but they have no firm sense of 3D, so frames of the same scene often disagree about where things are. Multi-view and video diffusion models learn consistency only implicitly from attention across frames, which needs a lot of data and compute and still fails; methods that build 3D structure into the generator, such as volume rendering, are hard to scale to varied data [Stated, §1]. World-consistent Video Diffusion (WVD) draws the scene's 3D position of every pixel as an extra image (an XYZ image) and trains one diffusion transformer to generate colour frames and these position frames together, so that two pixels with equal position values are known to be the same point in space [Stated, §3.2]. Because one model learns both together, it can be asked different questions at test time (fill in geometry from images, or fill in colour from geometry) without camera inputs in training [Stated, §4]. On single-image generation its multi-view consistency score (key point matching, higher is better) is 95.8 against 88.6 for the best baseline CameraCtrl, while the same model without the position frames scores 72.3 [Stated, Table 1]."
+  },
+  "figures": [
+    {
+      "id": "fig-1",
+      "kind": "svg",
+      "svg": "<svg viewBox=\"0 0 1200 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"a1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">WVD: one latent video DiT over 6D (RGB + XYZ) videos; every task is a choice of which parts are observed</text>\n\n  <!-- data -->\n  <g data-claude-anchor=\"xyz\">\n    <rect x=\"20\" y=\"45\" width=\"250\" height=\"150\" rx=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"145\" y=\"64\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Point cloud → XYZ images [3.1]</text>\n    <text x=\"145\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">X (M, 3), cameras C_n = (P_n, K_n)</text>\n    <text x=\"145\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">N: centre, rescale to [−1, 1]</text>\n    <text x=\"145\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">R: rasterise into each view (Eq. 1)</text>\n    <rect x=\"45\" y=\"136\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"80\" y=\"136\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"115\" y=\"136\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"45\" y=\"162\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.4\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"80\" y=\"162\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.4\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"115\" y=\"162\" width=\"30\" height=\"22\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.4\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"155\" y=\"152\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">RGB × N</text>\n    <text x=\"155\" y=\"178\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">XYZ × N</text>\n  </g>\n  <text x=\"145\" y=\"212\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">6D video (B, N, 3 + 3, 256, 256)</text>\n  <line x1=\"145\" y1=\"218\" x2=\"145\" y2=\"240\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n\n  <g data-claude-anchor=\"vae\">\n    <rect x=\"20\" y=\"242\" width=\"250\" height=\"96\" rx=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"145\" y=\"262\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SDXL VAE ℰ (frozen) [3.2]</text>\n    <text x=\"145\" y=\"282\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ℰ(RGB) ‖ ℰ(XYZ) along channels (Eq. 2)</text>\n    <text x=\"145\" y=\"300\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">4 + 4 = 8 channels, 256 / 8 = 32</text>\n    <text x=\"145\" y=\"322\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">z0 (B, N, 8, 32, 32)</text>\n  </g>\n  <line x1=\"145\" y1=\"338\" x2=\"145\" y2=\"360\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n\n  <g data-claude-anchor=\"noise\">\n    <rect x=\"20\" y=\"362\" width=\"250\" height=\"110\" rx=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"145\" y=\"382\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noise + clean condition [3.3]</text>\n    <text x=\"145\" y=\"402\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">z_t = √ᾱ z0 + √(1−ᾱ) ε</text>\n    <text x=\"145\" y=\"420\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">one RGB or XYZ frame kept clean</text>\n    <text x=\"145\" y=\"438\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">mask m (B, N, 2); dropped p = 0.1</text>\n    <text x=\"145\" y=\"460\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">training; at inference: sampler [3.8]</text>\n  </g>\n\n  <!-- denoiser -->\n  <line x1=\"270\" y1=\"417\" x2=\"318\" y2=\"417\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <text x=\"294\" y=\"408\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z_t</text>\n  <g data-claude-anchor=\"patch\">\n    <rect x=\"320\" y=\"390\" width=\"220\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"430\" y=\"412\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Patch embedding [3.4]</text>\n    <text x=\"430\" y=\"432\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">p × p patches, 8p² → d</text>\n  </g>\n  <line x1=\"430\" y1=\"390\" x2=\"430\" y2=\"342\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <text x=\"436\" y=\"372\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, N·(32/p)², d)</text>\n\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"320\" y=\"490\" width=\"220\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"430\" y=\"512\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition tokens [3.5]</text>\n    <text x=\"430\" y=\"530\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">timestep t + RGB/XYZ mask m</text>\n    <text x=\"430\" y=\"548\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, N + 1, d), text tokens removed</text>\n  </g>\n  <path d=\"M270,450 L300,450 L300,525 L318,525\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#a1)\"/>\n  <text x=\"276\" y=\"500\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">t, m</text>\n\n  <g data-claude-anchor=\"block\">\n    <rect x=\"320\" y=\"45\" width=\"220\" height=\"296\" rx=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"430\" y=\"64\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DiT block × n_blk [3.6]</text>\n    <rect x=\"340\" y=\"290\" width=\"180\" height=\"22\" rx=\"4\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"430\" y=\"305\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"340\" y=\"240\" width=\"180\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"430\" y=\"257\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">3D self-attention + RoPE</text>\n    <text x=\"430\" y=\"272\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">all frames × patches × RGB+XYZ</text>\n    <rect x=\"340\" y=\"206\" width=\"180\" height=\"22\" rx=\"4\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"430\" y=\"221\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"340\" y=\"164\" width=\"180\" height=\"34\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"430\" y=\"185\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">cross-attention to t, m</text>\n    <rect x=\"340\" y=\"132\" width=\"180\" height=\"22\" rx=\"4\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"430\" y=\"147\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"340\" y=\"88\" width=\"180\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"430\" y=\"110\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">MLP d → d_ff → d</text>\n    <line x1=\"430\" y1=\"290\" x2=\"430\" y2=\"282\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n    <line x1=\"430\" y1=\"240\" x2=\"430\" y2=\"230\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n    <line x1=\"430\" y1=\"206\" x2=\"430\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n    <line x1=\"430\" y1=\"164\" x2=\"430\" y2=\"156\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n    <line x1=\"430\" y1=\"132\" x2=\"430\" y2=\"126\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n    <path d=\"M335,320 L328,320 L328,76 L430,76\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"333\" y=\"84\" font-size=\"9\" fill=\"var(--cds-text-secondary)\">residual ×3</text>\n  </g>\n  <path d=\"M540,525 L560,525 L560,181 L522,181\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" marker-end=\"url(#a1)\"/>\n  <text x=\"566\" y=\"360\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">K, V</text>\n\n  <g data-claude-anchor=\"head\">\n    <rect x=\"600\" y=\"45\" width=\"240\" height=\"90\" rx=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"720\" y=\"66\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Head + unpatchify [3.7]</text>\n    <text x=\"720\" y=\"86\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm, Linear d → 8p²</text>\n    <text x=\"720\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ε̂ (B, N, 8, 32, 32)</text>\n    <text x=\"720\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">train: ‖ε̂ − ε‖² on non-condition parts</text>\n  </g>\n  <path d=\"M540,90 L598,90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <text x=\"569\" y=\"82\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, S, d)</text>\n\n  <!-- inference -->\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"600\" y=\"170\" width=\"240\" height=\"140\" rx=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.10\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"720\" y=\"190\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampler [3.8]</text>\n    <text x=\"720\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">CFG (Eq. A1): k ε_RGB + (1−k) ε_XYZ vs ε_∅</text>\n    <text x=\"720\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">inpainting: observed parts replaced</text>\n    <text x=\"720\" y=\"248\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">+ Langevin corrector (MVS)</text>\n    <text x=\"720\" y=\"270\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">k = 1 (RGB) usually; k = 0.5 camera control</text>\n    <text x=\"720\" y=\"290\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">steps, w, Langevin count Not specified</text>\n  </g>\n  <line x1=\"720\" y1=\"135\" x2=\"720\" y2=\"168\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <text x=\"726\" y=\"156\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">ε̂ per call</text>\n\n  <g data-claude-anchor=\"postopt\">\n    <rect x=\"900\" y=\"45\" width=\"280\" height=\"150\" rx=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1040\" y=\"66\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Decode + post-optimisation [3.9]</text>\n    <text x=\"1040\" y=\"86\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">𝒟: RGB and XYZ frames (256 × 256)</text>\n    <text x=\"1040\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Eq. 3: min over P, K, d of</text>\n    <text x=\"1040\" y=\"124\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Σ ‖P⁻¹K⁻¹ d [u, v, 1]ᵀ − x̂_XYZ‖²</text>\n    <text x=\"1040\" y=\"146\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">→ depth maps, camera poses, intrinsics</text>\n    <text x=\"1040\" y=\"166\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">→ point cloud = RGB at XYZ</text>\n    <text x=\"1040\" y=\"184\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">per view, parallel</text>\n  </g>\n  <path d=\"M840,220 L870,220 L870,120 L898,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <text x=\"876\" y=\"212\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z0</text>\n\n  <g data-claude-anchor=\"reproj\">\n    <rect x=\"900\" y=\"240\" width=\"280\" height=\"120\" rx=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.10\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"1040\" y=\"260\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Point re-projection [3.10]</text>\n    <text x=\"1040\" y=\"280\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">points → target cameras (Eq. 1)</text>\n    <text x=\"1040\" y=\"298\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">partial XYZ images + masks</text>\n    <text x=\"1040\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">union of points = spatial memory</text>\n    <text x=\"1040\" y=\"338\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">camera control, long videos</text>\n  </g>\n  <line x1=\"1040\" y1=\"195\" x2=\"1040\" y2=\"238\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a1)\"/>\n  <path d=\"M900,330 L760,330 L760,312\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#a1)\"/>\n  <text x=\"830\" y=\"346\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">observed XYZ (inpaint)</text>\n  <path d=\"M640,310 L640,380 L560,380 L560,420 L542,420\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"4 3\" marker-end=\"url(#a1)\"/>\n  <text x=\"600\" y=\"375\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z_t each step</text>\n\n  <!-- legend -->\n  <g>\n    <rect x=\"600\" y=\"440\" width=\"580\" height=\"180\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"616\" y=\"462\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Legend</text>\n    <rect x=\"616\" y=\"474\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"640\" y=\"485\" fill=\"var(--cds-text-secondary)\">attention</text>\n    <rect x=\"730\" y=\"474\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"754\" y=\"485\" fill=\"var(--cds-text-secondary)\">linear / MLP / conv</text>\n    <rect x=\"890\" y=\"474\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"914\" y=\"485\" fill=\"var(--cds-text-secondary)\">normalisation / data / geometry</text>\n    <rect x=\"616\" y=\"498\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"640\" y=\"509\" fill=\"var(--cds-text-secondary)\">inference only</text>\n    <line x1=\"730\" y1=\"504\" x2=\"760\" y2=\"504\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"766\" y=\"509\" fill=\"var(--cds-text-secondary)\">residual / conditioning / loop</text>\n    <text x=\"616\" y=\"538\" fill=\"var(--cds-text-secondary)\">Shapes: B clips, N frames (Not specified), latent 32 × 32 with 4 RGB + 4 XYZ channels;</text>\n    <text x=\"616\" y=\"556\" fill=\"var(--cds-text-secondary)\">patch p, width d, heads n_h, blocks n_blk Not specified (2B parameters in total, §5.1).</text>\n    <text x=\"616\" y=\"574\" fill=\"var(--cds-text-secondary)\">Tasks differ only in the observed mask: single image → 3D (one RGB frame), video depth /</text>\n    <text x=\"616\" y=\"592\" fill=\"var(--cds-text-secondary)\">camera estimation (all RGB frames), camera-controlled video (RGB frame + projected XYZ).</text>\n  </g>\n</svg>",
+      "caption": "Figure 1. WVD end to end (cf. paper Figs. 2–3). Left: a point cloud and the cameras of N frames give N XYZ images; RGB and XYZ frames are encoded by the frozen SDXL VAE and concatenated along channels into one 8-channel latent per frame. Middle: the DiT patchifies all frames into one sequence, attends over it in 3D with RoPE and cross-attends to timestep and RGB/XYZ-mask tokens; the head predicts the noise for all 8 channels. Right (inference): the sampler mixes RGB- and XYZ-conditioned predictions (Eq. A1) and replaces observed parts at every step; decoded XYZ frames are turned into depth and cameras by post-optimisation (Eq. 3), and re-projected points supply partial XYZ frames for camera-controlled generation.",
+      "number": "1",
+      "anchors": {
+        "xyz": "s3-1",
+        "vae": "s3-2",
+        "noise": "s3-3",
+        "patch": "s3-4",
+        "cond": "s3-5",
+        "block": "s3-6",
+        "head": "s3-7",
+        "sampler": "s3-8",
+        "postopt": "s3-9",
+        "reproj": "s3-10"
+      },
+      "paper_ref": "cf. paper Figs. 2–3"
+    },
+    {
+      "id": "fig-2",
+      "kind": "svg",
+      "svg": "<svg viewBox=\"0 0 1200 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"a2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Inside the denoiser: tokens from the 6D latent, condition tokens from (t, m), and one pre-RMSNorm DiT block</text>\n\n  <g data-claude-anchor=\"patch\">\n    <rect x=\"20\" y=\"50\" width=\"300\" height=\"160\" rx=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.10\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"170\" y=\"70\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Patch embedding [3.4]</text>\n    <text x=\"170\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z_t (B, N, 8, 32, 32)</text>\n    <text x=\"170\" y=\"116\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">cut each frame into p × p patches</text>\n    <text x=\"170\" y=\"136\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, N·(32/p)², 8p²)</text>\n    <text x=\"170\" y=\"158\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Linear 8p² → d</text>\n    <text x=\"170\" y=\"182\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x (B, S, d), S = N·(32/p)²</text>\n    <text x=\"170\" y=\"200\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">one token sees RGB and XYZ of the same pixels</text>\n  </g>\n\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"20\" y=\"240\" width=\"300\" height=\"160\" rx=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.10\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"170\" y=\"260\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition tokens [3.5]</text>\n    <text x=\"170\" y=\"284\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">t → sinusoid 256 → MLP → (B, 1, d)</text>\n    <text x=\"170\" y=\"306\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">m (B, N, 2) → Linear 2 → d</text>\n    <text x=\"170\" y=\"326\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">+ sinusoid(frame index)</text>\n    <text x=\"170\" y=\"350\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ctx = [t-token ; mask tokens]</text>\n    <text x=\"170\" y=\"370\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, N + 1, d)</text>\n    <text x=\"170\" y=\"390\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">layout Assumed; replaces the removed text tokens</text>\n  </g>\n\n  <g data-claude-anchor=\"block\">\n    <rect x=\"380\" y=\"50\" width=\"520\" height=\"350\" rx=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.06\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"640\" y=\"70\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DiT block [3.6] (× n_blk)</text>\n    <rect x=\"410\" y=\"95\" width=\"90\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"455\" y=\"115\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"520\" y=\"88\" width=\"230\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"635\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">3D self-attention, n_h heads</text>\n    <text x=\"635\" y=\"122\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">RoPE over (frame, row, col); S × S scores</text>\n    <circle cx=\"790\" cy=\"110\" r=\"11\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/><text x=\"790\" y=\"115\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">+</text>\n    <rect x=\"410\" y=\"185\" width=\"90\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"455\" y=\"205\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"520\" y=\"178\" width=\"230\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"635\" y=\"196\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">cross-attention, Q from x</text>\n    <text x=\"635\" y=\"212\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">K, V from ctx; S × (N + 1) scores</text>\n    <circle cx=\"790\" cy=\"200\" r=\"11\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/><text x=\"790\" y=\"205\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">+</text>\n    <rect x=\"410\" y=\"275\" width=\"90\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"455\" y=\"295\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm</text>\n    <rect x=\"520\" y=\"268\" width=\"230\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"635\" y=\"286\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">MLP d → d_ff → d</text>\n    <text x=\"635\" y=\"302\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">GELU (Assumed)</text>\n    <circle cx=\"790\" cy=\"290\" r=\"11\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/><text x=\"790\" y=\"295\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">+</text>\n    <line x1=\"500\" y1=\"110\" x2=\"518\" y2=\"110\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <line x1=\"750\" y1=\"110\" x2=\"777\" y2=\"110\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <line x1=\"500\" y1=\"200\" x2=\"518\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <line x1=\"750\" y1=\"200\" x2=\"777\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <line x1=\"500\" y1=\"290\" x2=\"518\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <line x1=\"750\" y1=\"290\" x2=\"777\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <path d=\"M790,121 L790,160 L455,160 L455,183\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <path d=\"M790,211 L790,250 L455,250 L455,273\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n    <path d=\"M395,110 L395,145 L800,145 L800,112\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <path d=\"M790,160 L840,160 L840,200 L803,200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <path d=\"M790,250 L840,250 L840,290 L803,290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <line x1=\"801\" y1=\"290\" x2=\"880\" y2=\"290\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"640\" y=\"345\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x (B, S, d) in and out of every block; no adaLN (timestep enters through cross-attention, Assumed)</text>\n    <text x=\"640\" y=\"365\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">per block: 16d² + 16d parameters when d_ff = 4d (both assumptions)</text>\n  </g>\n  <path d=\"M320,130 L360,130 L360,110 L408,110\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n  <text x=\"340\" y=\"122\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, S, d)</text>\n  <path d=\"M320,320 L360,320 L360,232 L635,232 L635,224\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" marker-end=\"url(#a2)\"/>\n  <text x=\"352\" y=\"345\" font-size=\"10\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">ctx</text>\n\n  <g data-claude-anchor=\"head\">\n    <rect x=\"940\" y=\"200\" width=\"240\" height=\"120\" rx=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.10\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1060\" y=\"222\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Head [3.7]</text>\n    <text x=\"1060\" y=\"244\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RMSNorm, Linear d → 8p²</text>\n    <text x=\"1060\" y=\"266\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">unpatchify</text>\n    <text x=\"1060\" y=\"290\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ε̂ (B, N, 8, 32, 32)</text>\n    <text x=\"1060\" y=\"308\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">channels 0–3 RGB, 4–7 XYZ</text>\n  </g>\n  <line x1=\"880\" y1=\"290\" x2=\"938\" y2=\"260\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#a2)\"/>\n\n  <g>\n    <rect x=\"940\" y=\"50\" width=\"240\" height=\"120\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"956\" y=\"70\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Legend</text>\n    <rect x=\"956\" y=\"82\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"980\" y=\"93\" fill=\"var(--cds-text-secondary)\">attention</text>\n    <rect x=\"956\" y=\"102\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"980\" y=\"113\" fill=\"var(--cds-text-secondary)\">linear / MLP</text>\n    <rect x=\"956\" y=\"122\" width=\"18\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"980\" y=\"133\" fill=\"var(--cds-text-secondary)\">normalisation</text>\n    <line x1=\"956\" y1=\"152\" x2=\"976\" y2=\"152\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"980\" y=\"156\" fill=\"var(--cds-text-secondary)\">residual</text>\n  </g>\n</svg>",
+      "caption": "Figure 2. Patch embedding, condition tokens and one DiT block (cf. paper Fig. 2, App. A). The token sequence (B, S, d) passes through three pre-RMSNorm residual sub-layers; cross-attention reads the N + 1 timestep and mask tokens. Layer sizes are Not specified in the paper; the layout and the d_ff = 4d count are assumptions.",
+      "number": "2",
+      "anchors": {
+        "patch": "s3-4",
+        "cond": "s3-5",
+        "block": "s3-6",
+        "head": "s3-7"
+      },
+      "paper_ref": "cf. paper Fig. 2, App. A"
+    },
+    {
+      "id": "fig-3",
+      "kind": "svg",
+      "svg": "<svg viewBox=\"0 0 1200 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Which parts of the 6D latent are observed (filled) and which are generated (outlined), per task (N = 6 drawn)</text>\n  <defs><pattern id=\"hx\" width=\"6\" height=\"6\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\"><line x1=\"0\" y1=\"0\" x2=\"0\" y2=\"6\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"3\"/></pattern></defs>\n  <g data-claude-anchor=\"train-mask\">\n    <rect x=\"20\" y=\"45\" width=\"280\" height=\"200\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"160\" y=\"65\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training [3.3]</text>\n    <text x=\"30\" y=\"110\" fill=\"var(--cds-text-secondary)\">RGB</text>\n    <rect x=\"65\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"104\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"143\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"182\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"221\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"260\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"30\" y=\"152\" fill=\"var(--cds-text-secondary)\">XYZ</text>\n    <rect x=\"65\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"104\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"143\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"182\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"221\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"260\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"65\" y=\"187\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frame n = 1 … N →</text>\n    <text x=\"160\" y=\"210\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">one random RGB or XYZ frame clean (10%:</text>\n    <text x=\"160\" y=\"225\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">none)</text>\n  </g>\n  <g data-claude-anchor=\"task-joint\">\n    <rect x=\"315\" y=\"45\" width=\"280\" height=\"200\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"455\" y=\"65\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Single image → 3D, mono depth [3.8]</text>\n    <text x=\"325\" y=\"110\" fill=\"var(--cds-text-secondary)\">RGB</text>\n    <rect x=\"360\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"399\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"438\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"477\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"516\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"555\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"325\" y=\"152\" fill=\"var(--cds-text-secondary)\">XYZ</text>\n    <rect x=\"360\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"399\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"438\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"477\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"516\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"555\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"360\" y=\"187\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frame n = 1 … N →</text>\n    <text x=\"455\" y=\"210\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">P(RGB, XYZ | one RGB frame); k = 1</text>\n  </g>\n  <g data-claude-anchor=\"task-mvs\">\n    <rect x=\"610\" y=\"45\" width=\"280\" height=\"200\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"750\" y=\"65\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Video depth, camera estimation [3.8]</text>\n    <text x=\"620\" y=\"110\" fill=\"var(--cds-text-secondary)\">RGB</text>\n    <rect x=\"655\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"694\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"733\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"772\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"811\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"850\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"620\" y=\"152\" fill=\"var(--cds-text-secondary)\">XYZ</text>\n    <rect x=\"655\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"694\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"733\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"772\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"811\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"850\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"655\" y=\"187\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frame n = 1 … N →</text>\n    <text x=\"750\" y=\"210\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">P(XYZ | RGB): all RGB replaced each step</text>\n    <text x=\"750\" y=\"225\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">+ Langevin</text>\n  </g>\n  <g data-claude-anchor=\"task-cam\">\n    <rect x=\"905\" y=\"45\" width=\"280\" height=\"200\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1045\" y=\"65\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Camera-controlled video [3.10]</text>\n    <text x=\"915\" y=\"110\" fill=\"var(--cds-text-secondary)\">RGB</text>\n    <rect x=\"950\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"989\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"1028\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"1067\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"1106\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"1145\" y=\"90\" width=\"34\" height=\"30\" rx=\"3\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"915\" y=\"152\" fill=\"var(--cds-text-secondary)\">XYZ</text>\n    <rect x=\"950\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"989\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"1028\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"1067\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"1106\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"1145\" y=\"132\" width=\"34\" height=\"30\" rx=\"3\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"950\" y=\"187\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frame n = 1 … N →</text>\n    <text x=\"1045\" y=\"210\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">RGB frame + projected partial XYZ;</text>\n    <text x=\"1045\" y=\"225\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">k = 0.5</text>\n  </g>\n  <g>\n    <rect x=\"20\" y=\"265\" width=\"1160\" height=\"140\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"36\" y=\"287\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Legend</text>\n    <rect x=\"36\" y=\"298\" width=\"22\" height=\"14\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"64\" y=\"310\" fill=\"var(--cds-text-secondary)\">observed RGB latent (clean, replaced every step)</text>\n    <rect x=\"400\" y=\"298\" width=\"22\" height=\"14\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.75\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"428\" y=\"310\" fill=\"var(--cds-text-secondary)\">observed XYZ latent</text>\n    <rect x=\"600\" y=\"298\" width=\"22\" height=\"14\" fill=\"url(#hx)\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"628\" y=\"310\" fill=\"var(--cds-text-secondary)\">partially observed XYZ (projection mask, holes generated)</text>\n    <rect x=\"36\" y=\"322\" width=\"22\" height=\"14\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/><text x=\"64\" y=\"334\" fill=\"var(--cds-text-secondary)\">generated by the diffusion model</text>\n    <text x=\"36\" y=\"360\" fill=\"var(--cds-text-secondary)\">Each cell is one frame half of z_n = [ℰ(x_RGB); ℰ(x_XYZ)] with shape (4, 32, 32). The same network weights serve all four columns; only the</text>\n    <text x=\"36\" y=\"378\" fill=\"var(--cds-text-secondary)\">observed mask, the binary mask tokens m (B, N, 2) and the guidance mix k change. After sampling, XYZ frames go to post-optimisation (Eq. 3)</text>\n    <text x=\"36\" y=\"396\" fill=\"var(--cds-text-secondary)\">for depth and cameras. In camera control, frame 1 XYZ comes from a first single-image pass (column 2).</text>\n  </g>\n</svg>",
+      "caption": "Figure 3. One model, four sampling problems (cf. paper Figs. 1, 3 and §4). Each cell is one frame half of the 6D latent; filled cells are observed and replaced at every step, outlined cells are generated, hatched cells are partially observed projected XYZ. The guidance mix k and the mask tokens change with the task; the weights do not.",
+      "number": "3",
+      "anchors": {
+        "train-mask": "s3-3",
+        "task-joint": "s3-8",
+        "task-mvs": "s3-8",
+        "task-cam": "s3-10"
+      },
+      "paper_ref": "cf. paper Figs. 1, 3, §4"
+    },
+    {
+      "id": "fig-4",
+      "kind": "mermaid",
+      "mermaid": "flowchart LR\n  Z[\"sampled latent z0\"] -->|\"(1,N,8,32,32)\"| D[\"SDXL decoder 𝒟 (frozen)\"]\n  D -->|\"(1,N,3,256,256) RGB\"| PC[\"coloured point cloud\"]\n  D -->|\"(1,N,3,256,256) XYZ\"| OPT[\"Eq. 3 re-projection fit per view\"]\n  OPT -->|\"(N,256,256)\"| DEP[\"depth maps d\"]\n  OPT -->|\"(N,4,4), (N,3,3)\"| CAM[\"poses P, intrinsics K\"]\n  OPT -->|\"(1,N,3,256,256)\"| PC\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class D conv\n  class OPT,DEP,CAM,PC,Z norm",
+      "graph": {
+        "direction": "LR",
+        "nodes": [
+          {
+            "id": "Z",
+            "label": "sampled latent z0",
+            "type": "repr",
+            "stage": "s3-8"
+          },
+          {
+            "id": "D",
+            "label": "SDXL decoder 𝒟 (frozen)",
+            "type": "vae",
+            "stage": "s3-9"
+          },
+          {
+            "id": "PC",
+            "label": "coloured point cloud",
+            "type": "repr",
+            "stage": "s3-9"
+          },
+          {
+            "id": "OPT",
+            "label": "Eq. 3 re-projection fit per view",
+            "type": "other",
+            "stage": "s3-9"
+          },
+          {
+            "id": "DEP",
+            "label": "depth maps d",
+            "type": "io",
+            "stage": "s3-9"
+          },
+          {
+            "id": "CAM",
+            "label": "poses P, intrinsics K",
+            "type": "io",
+            "stage": "s3-9"
+          }
+        ],
+        "edges": [
+          {
+            "from": "Z",
+            "to": "D",
+            "kind": "main",
+            "label": "(1,N,8,32,32)"
+          },
+          {
+            "from": "D",
+            "to": "PC",
+            "kind": "main",
+            "label": "(1,N,3,256,256) RGB"
+          },
+          {
+            "from": "D",
+            "to": "OPT",
+            "kind": "main",
+            "label": "(1,N,3,256,256) XYZ"
+          },
+          {
+            "from": "OPT",
+            "to": "DEP",
+            "kind": "main",
+            "label": "(N,256,256)"
+          },
+          {
+            "from": "OPT",
+            "to": "CAM",
+            "kind": "main",
+            "label": "(N,4,4), (N,3,3)"
+          },
+          {
+            "from": "OPT",
+            "to": "PC",
+            "kind": "main",
+            "label": "(1,N,3,256,256)"
+          }
+        ]
+      },
+      "caption": "Figure 4. Decoding and post-optimisation (cf. paper Eq. 3, App. D, Fig. A3). Each view is fitted independently; the cleaned XYZ images and decoded RGB give the coloured point cloud.",
+      "number": "4",
+      "paper_ref": "cf. paper Eq. 3, App. D, Fig. A3"
+    },
+    {
+      "id": "fig-5",
+      "kind": "mermaid",
+      "mermaid": "flowchart TB\n  IMG[\"input image(s)\"] -->|\"(1,N_obs,3,256,256)\"| ENC[\"SDXL encoder ℰ\"]\n  PROJ[\"re-projected XYZ (3.10)\"] -->|\"(1,N,3,256,256)\"| ENC\n  ENC -->|\"observed latents (1,N,8,32,32)\"| SMP[\"sampler: Eq. A1 + inpainting\"]\n  SMP -->|\"z_t (1,N,8,32,32)\"| DIT[\"WVD DiT (3.4–3.7)\"]\n  DIT -->|\"ε̂ (1,N,8,32,32)\"| SMP\n  SMP -->|\"z0 (1,N,8,32,32)\"| DEC[\"SDXL decoder 𝒟\"]\n  DEC -->|\"RGB + XYZ (1,N,6,256,256)\"| PO[\"post-optimisation Eq. 3\"]\n  PO -->|\"depth, P, K\"| OUT[\"depth / cameras / point cloud\"]\n  PO -->|\"points\"| PROJ\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class DIT attn\n  class ENC,DEC conv\n  class SMP,PO,PROJ,IMG,OUT norm",
+      "graph": {
+        "direction": "TB",
+        "nodes": [
+          {
+            "id": "IMG",
+            "label": "input image(s)",
+            "type": "io",
+            "stage": "s3-2"
+          },
+          {
+            "id": "ENC",
+            "label": "SDXL encoder ℰ",
+            "type": "vae",
+            "stage": "s3-2"
+          },
+          {
+            "id": "PROJ",
+            "label": "re-projected XYZ (3.10)",
+            "type": "render",
+            "stage": "s3-10"
+          },
+          {
+            "id": "SMP",
+            "label": "sampler: Eq. A1 + inpainting",
+            "type": "sample",
+            "stage": "s3-8"
+          },
+          {
+            "id": "DIT",
+            "label": "WVD DiT (3.4–3.7)",
+            "type": "attention",
+            "stage": "s3-6"
+          },
+          {
+            "id": "DEC",
+            "label": "SDXL decoder 𝒟",
+            "type": "vae",
+            "stage": "s3-9"
+          },
+          {
+            "id": "PO",
+            "label": "post-optimisation Eq. 3",
+            "type": "other",
+            "stage": "s3-9"
+          },
+          {
+            "id": "OUT",
+            "label": "depth / cameras / point cloud",
+            "type": "io",
+            "stage": "s3-9"
+          }
+        ],
+        "edges": [
+          {
+            "from": "IMG",
+            "to": "ENC",
+            "kind": "main",
+            "label": "(1,N_obs,3,256,256)"
+          },
+          {
+            "from": "PROJ",
+            "to": "ENC",
+            "kind": "main",
+            "label": "(1,N,3,256,256)"
+          },
+          {
+            "from": "ENC",
+            "to": "SMP",
+            "kind": "main",
+            "label": "observed latents (1,N,8,32,32)"
+          },
+          {
+            "from": "SMP",
+            "to": "DIT",
+            "kind": "main",
+            "label": "z_t (1,N,8,32,32)"
+          },
+          {
+            "from": "DIT",
+            "to": "SMP",
+            "kind": "main",
+            "label": "ε̂ (1,N,8,32,32)"
+          },
+          {
+            "from": "SMP",
+            "to": "DEC",
+            "kind": "main",
+            "label": "z0 (1,N,8,32,32)"
+          },
+          {
+            "from": "DEC",
+            "to": "PO",
+            "kind": "main",
+            "label": "RGB + XYZ (1,N,6,256,256)"
+          },
+          {
+            "from": "PO",
+            "to": "OUT",
+            "kind": "main",
+            "label": "depth, P, K"
+          },
+          {
+            "from": "PO",
+            "to": "PROJ",
+            "kind": "main",
+            "label": "points"
+          }
+        ]
+      },
+      "caption": "Figure 5. Information flow at inference (cf. paper Figs. 2–3). The loop through re-projection is used only for camera control and long videos.",
+      "number": "5",
+      "paper_ref": "cf. paper Figs. 2–3"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "B",
+      "latex": "B",
+      "name": "6D videos per batch",
+      "kind": "input",
+      "display": "1",
+      "prov_text": "Not specified at inference; 1 used in worked examples (effective training batch 128 [Stated, §5.1])",
+      "value": 1,
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 1,
+      "max": 16,
+      "step": 1
+    },
+    {
+      "id": "N",
+      "latex": "N",
+      "name": "frames per 6D video",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified; paper Fig. 2 draws 6 frames, Fig. 3 draws 8",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 1,
+      "max": 32,
+      "step": 1
+    },
+    {
+      "id": "H",
+      "latex": "H",
+      "name": "frame height",
+      "kind": "input",
+      "display": "256",
+      "prov_text": "[Stated, §5.1] \"center-cropped and resized to 256 × 256\"",
+      "value": 256,
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      },
+      "min": 64,
+      "max": 512,
+      "step": 64
+    },
+    {
+      "id": "W",
+      "latex": "W",
+      "name": "frame width",
+      "kind": "input",
+      "display": "256",
+      "prov_text": "[Stated, §5.1]",
+      "value": 256,
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      },
+      "min": 64,
+      "max": 512,
+      "step": 64
+    },
+    {
+      "id": "r_s",
+      "latex": "r_{\\text{s}}",
+      "name": "VAE spatial downsampling",
+      "kind": "const",
+      "display": "8",
+      "prov_text": "[Assumed, SDXL VAE `config.json:L6–17`] four encoder blocks, three downsamplings",
+      "value": 8,
+      "prov": {
+        "label": "assumed",
+        "cite": "SDXL VAE `config.json:L6–17`"
+      }
+    },
+    {
+      "id": "h",
+      "latex": "h",
+      "name": "latent height",
+      "kind": "derived",
+      "display": "32",
+      "prov_text": "[Derived] 256/8",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "H/r_s"
+    },
+    {
+      "id": "w",
+      "latex": "w",
+      "name": "latent width",
+      "kind": "derived",
+      "display": "32",
+      "prov_text": "[Derived] 256/8",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "W/r_s"
+    },
+    {
+      "id": "c",
+      "latex": "c",
+      "name": "latent channels per modality (paper's D)",
+      "kind": "const",
+      "display": "4",
+      "prov_text": "[Assumed, SDXL VAE `config.json:L19`] latent_channels = 4",
+      "value": 4,
+      "prov": {
+        "label": "assumed",
+        "cite": "SDXL VAE `config.json:L19`"
+      }
+    },
+    {
+      "id": "C_z",
+      "latex": "C_{\\text{z}}",
+      "name": "channels of the 6D latent (paper's 2D)",
+      "kind": "derived",
+      "display": "8",
+      "prov_text": "[Stated, Eq. 2] 2D; [Derived] 2 × 4",
+      "prov": {
+        "label": "stated",
+        "cite": "Eq. 2"
+      },
+      "expr": "2*c"
+    },
+    {
+      "id": "M_pts",
+      "latex": "M_{\\text{pts}}",
+      "name": "points in a scene's point cloud",
+      "kind": "input",
+      "display": "data-dependent",
+      "prov_text": "[Stated, §3.2] X ∈ ℝ^{N×3} (the paper reuses N for the point count)",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2"
+      },
+      "min": 1,
+      "max": 10000000,
+      "step": 1
+    },
+    {
+      "id": "p",
+      "latex": "p",
+      "name": "spatial patch size",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 1,
+      "max": 8,
+      "step": 1
+    },
+    {
+      "id": "h_p",
+      "latex": "h_{\\text{p}}",
+      "name": "token rows per frame",
+      "kind": "derived",
+      "display": "32/p",
+      "prov_text": "[Derived] h/p",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "h/p"
+    },
+    {
+      "id": "w_p",
+      "latex": "w_{\\text{p}}",
+      "name": "token columns per frame",
+      "kind": "derived",
+      "display": "32/p",
+      "prov_text": "[Derived] w/p",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "w/p"
+    },
+    {
+      "id": "S",
+      "latex": "S",
+      "name": "tokens per 6D video",
+      "kind": "derived",
+      "display": "N · (32/p)²",
+      "prov_text": "[Derived] N · h_p · w_p; frames are flattened into one sequence [Stated, §3.1]",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "N*h_p*w_p"
+    },
+    {
+      "id": "d",
+      "latex": "d",
+      "name": "DiT width",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified (model card not in the paper)",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 64,
+      "max": 8192,
+      "step": 64
+    },
+    {
+      "id": "n_h",
+      "latex": "n_{\\text{h}}",
+      "name": "attention heads",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 1,
+      "max": 64,
+      "step": 1
+    },
+    {
+      "id": "d_h",
+      "latex": "d_{\\text{h}}",
+      "name": "head width",
+      "kind": "derived",
+      "display": "d / n_h",
+      "prov_text": "[Derived]",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "d/n_h"
+    },
+    {
+      "id": "d_ff",
+      "latex": "d_{\\text{ff}}",
+      "name": "MLP hidden width",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified; the 2B estimate in §6.3 uses 4d [Assumed]",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 64,
+      "max": 32768,
+      "step": 64
+    },
+    {
+      "id": "n_blk",
+      "latex": "n_{\\text{blk}}",
+      "name": "DiT blocks",
+      "kind": "input",
+      "display": "Not specified",
+      "prov_text": "Not specified",
+      "prov": {
+        "label": "unspecified"
+      },
+      "min": 1,
+      "max": 96,
+      "step": 1
+    },
+    {
+      "id": "d_t",
+      "latex": "d_{\\text{t}}",
+      "name": "timestep frequency-embedding width",
+      "kind": "const",
+      "display": "256",
+      "prov_text": "[Assumed, DiT [34] frequency embedding; alternatives: d]",
+      "value": 256,
+      "prov": {
+        "label": "assumed",
+        "cite": "DiT [34"
+      }
+    },
+    {
+      "id": "M_c",
+      "latex": "M_{\\text{c}}",
+      "name": "condition tokens (timestep + per-frame mask)",
+      "kind": "derived",
+      "display": "N + 1",
+      "prov_text": "[Assumed] one timestep token + one mask token per frame (§3.5)",
+      "prov": {
+        "label": "assumed"
+      },
+      "expr": "N + 1"
+    },
+    {
+      "id": "T_d",
+      "latex": "T_{\\text{d}}",
+      "name": "training diffusion steps",
+      "kind": "const",
+      "display": "1000",
+      "prov_text": "[Assumed, DDPM [18]]",
+      "value": 1000,
+      "prov": {
+        "label": "assumed",
+        "cite": "DDPM [18"
+      }
+    }
+  ],
+  "configs": [
+    {
+      "id": "main",
+      "name": "WVD, 2B-parameter DiT at 256 × 256 (N, p, d, n_h, d_ff, n_blk Not specified)",
+      "values": {}
+    }
+  ],
+  "default_config": "main",
+  "graph": {
+    "direction": "TB",
+    "nodes": [
+      {
+        "id": "rgb",
+        "label": "RGB frames",
+        "type": "io",
+        "stage": "s3-2",
+        "sublabel": "256 × 256"
+      },
+      {
+        "id": "xyz",
+        "label": "Point cloud → XYZ images",
+        "type": "repr",
+        "stage": "s3-1",
+        "sublabel": "normalise, rasterise (Eq. 1)"
+      },
+      {
+        "id": "vae",
+        "label": "SDXL VAE ℰ + concat",
+        "type": "vae",
+        "stage": "s3-2",
+        "sublabel": "RGB ‖ XYZ, 4 + 4 ch (Eq. 2)"
+      },
+      {
+        "id": "noise",
+        "label": "Noise + clean condition",
+        "type": "diffusion",
+        "stage": "s3-3",
+        "sublabel": "one RGB or XYZ frame clean",
+        "phase": "train"
+      },
+      {
+        "id": "patch",
+        "label": "Patch embedding",
+        "type": "embed",
+        "stage": "s3-4",
+        "sublabel": "8p² → d"
+      },
+      {
+        "id": "cond",
+        "label": "Timestep + mask tokens",
+        "type": "embed",
+        "stage": "s3-5",
+        "sublabel": "cross-attn context"
+      },
+      {
+        "id": "sattn",
+        "label": "3D self-attention + RoPE",
+        "type": "attention",
+        "stage": "s3-6",
+        "sublabel": "RMSNorm, n_h heads"
+      },
+      {
+        "id": "xattn",
+        "label": "Cross-attention",
+        "type": "attention",
+        "stage": "s3-6",
+        "sublabel": "to t, m tokens"
+      },
+      {
+        "id": "mlp",
+        "label": "MLP",
+        "type": "mlp",
+        "stage": "s3-6",
+        "sublabel": "d → d_ff → d"
+      },
+      {
+        "id": "head",
+        "label": "Head + unpatchify",
+        "type": "head",
+        "stage": "s3-7",
+        "sublabel": "Linear d → 8p²"
+      },
+      {
+        "id": "loss",
+        "label": "ε loss",
+        "type": "loss",
+        "stage": "s3-7",
+        "sublabel": "masked MSE",
+        "phase": "train"
+      },
+      {
+        "id": "sampler",
+        "label": "Sampler",
+        "type": "sample",
+        "stage": "s3-8",
+        "sublabel": "Eq. A1, inpainting, Langevin",
+        "phase": "infer"
+      },
+      {
+        "id": "postopt",
+        "label": "Decode + post-optimisation",
+        "type": "other",
+        "stage": "s3-9",
+        "sublabel": "Eq. 3: P, K, depth",
+        "phase": "infer"
+      },
+      {
+        "id": "reproj",
+        "label": "Point re-projection",
+        "type": "render",
+        "stage": "s3-10",
+        "sublabel": "partial XYZ, spatial memory",
+        "phase": "infer"
+      }
+    ],
+    "edges": [
+      {
+        "from": "xyz",
+        "to": "vae",
+        "shape": [
+          "B",
+          "N",
+          "3",
+          "H",
+          "W"
+        ]
+      },
+      {
+        "from": "rgb",
+        "to": "vae"
+      },
+      {
+        "from": "vae",
+        "to": "noise",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "phase": "train"
+      },
+      {
+        "from": "noise",
+        "to": "patch",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "phase": "train"
+      },
+      {
+        "from": "noise",
+        "to": "cond",
+        "label": "t, m",
+        "phase": "train"
+      },
+      {
+        "from": "patch",
+        "to": "sattn",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      {
+        "from": "sattn",
+        "to": "xattn",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      {
+        "from": "cond",
+        "to": "xattn",
+        "kind": "cross"
+      },
+      {
+        "from": "xattn",
+        "to": "mlp",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      {
+        "from": "mlp",
+        "to": "head",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      {
+        "from": "head",
+        "to": "loss",
+        "phase": "train"
+      },
+      {
+        "from": "head",
+        "to": "sampler",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "phase": "infer"
+      },
+      {
+        "from": "sampler",
+        "to": "postopt",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "phase": "infer"
+      },
+      {
+        "from": "postopt",
+        "to": "reproj",
+        "label": "points",
+        "phase": "infer"
+      },
+      {
+        "from": "reproj",
+        "to": "sampler",
+        "kind": "skip",
+        "phase": "infer"
+      }
+    ],
+    "groups": [
+      {
+        "id": "dit",
+        "label": "DiT block",
+        "nodes": [
+          "sattn",
+          "xattn",
+          "mlp"
+        ],
+        "repeat": "n_blk"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "id": "s3-1",
+      "number": "3.1",
+      "title": "Point cloud → XYZ images",
+      "purpose": "Turns the scene geometry into images with the same layout as the RGB frames: \"Each pixel in an XYZ image records its corresponding global 3D coordinates\" [Stated, §1, §3.2, Eq. 1].",
+      "input": {
+        "md": "A point cloud X `(M_pts, 3)` in world coordinates and per-frame cameras C_n = (P_n, K_n) with pose P_n and intrinsics K_n [Stated, §3.2]; for training, the matching RGB frames `(B, N, 3, 256, 256)`.",
+        "shape": [
+          "M_pts",
+          "3"
+        ],
+        "extra": [
+          {
+            "name": "cameras (P_n, K_n)",
+            "shape": [
+              "N",
+              "4",
+              "4"
+            ]
+          }
+        ]
+      },
+      "operations": "Normalise the whole scene once, then rasterise it into every view. The page centres the cloud at its bounding-box centre and divides by the largest half-extent [Assumed, reason: \"centers and rescales the point clouds within the range [−1, 1]\" fixes only the range; alternatives: mean centring, a percentile scale]. The rasteriser writes the normalised coordinate of the nearest point into each pixel (z-buffer) [Assumed; the paper only says it \"maps the normalized 3D point values onto an image plane, using the 3D positions and camera transformations\"]. For the DUSt3R-labelled datasets the point cloud is already a per-pixel point map of each frame, so rasterising into the frame's own camera returns that map.",
+      "output": {
+        "md": "XYZ frames `(B, N, 3, 256, 256)` with values in [−1, 1], one per RGB frame; together they form the 6D video `(B, N, 6, 256, 256)` [Stated, §3.2 \"unified 6D video representation\"].",
+        "shape": [
+          "B",
+          "N",
+          "3",
+          "H",
+          "W"
+        ],
+        "extra": [
+          {
+            "name": "6D video (with RGB)",
+            "shape": [
+              "B",
+              "N",
+              "6",
+              "H",
+              "W"
+            ]
+          }
+        ]
+      },
+      "connections": "Feeds the VAE encoder (3.2). At inference the same operator, applied to generated points and target cameras, produces the partial XYZ frames of camera control (3.10).",
+      "plain": "Every pixel gets a colour that is its position in the scene: x, y and z become the three channels. Two pixels in different frames that see the same surface point get exactly the same value, whatever the lighting or texture.",
+      "why": "Point clouds are unordered sets that do not fit a 2D Transformer; XYZ images do, and they keep the geometry pixel-aligned with the RGB frames [Stated, §3.2]. Because the coordinates are global, the XYZ frames encode the cameras implicitly, which is what lets WVD drop camera conditioning and the dataset-dependent camera normalisation it needs [Stated, §3.2 \"Elimination of Camera Control\"]. Being texture-free, they give a clean consistency signal across views [Stated, §3.2 \"Explicit Consistency Supervision\"].",
+      "example": "One frame: 3 × 256 × 256 = 196,608 XYZ values, the same as its RGB frame; a 6D frame has 393,216 values [Derived]. A DUSt3R point map at 256 × 256 has 65,536 points per frame, so an N-frame scene has at most 65,536 · N points before deduplication [Derived].",
+      "pitfalls": [
+        "Normalise once per scene, not per frame, or the same point gets different values in different frames and the correspondence property is lost.",
+        "Pseudo-GT from DUSt3R is in DUSt3R's own world frame (its first camera); which frame defines the world axes is Not specified, and it changes what the XYZ colours mean (§6.3).",
+        "Pixels with no point (sky, holes) need a fill value; the paper does not say which (zero is used here)."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf x^{\\mathrm{XYZ}}=\\mathcal R\\big(\\mathcal N(X),\\,X,\\,C\\big),\\qquad C=(P,K)",
+          "where": "`X` is the point cloud, `𝒩` the normalisation into [−1, 1] (the values written into pixels), `ℛ` the rasteriser that uses the un-normalised positions X and the camera C to decide which point lands in which pixel, and `x^XYZ` the XYZ image of one view."
+        }
+      ],
+      "code": "import torch\n\ndef normalize_points(X):                                   # N(X): bbox centre, max half-extent (Assumed)\n    lo, hi = X.min(0).values, X.max(0).values\n    return (X - (lo + hi) / 2) / ((hi - lo) / 2).max()\n\nX = torch.randn(10000, 3) * torch.tensor([2.0, 1.0, 0.5]) + 3\nXn = normalize_points(X)\nassert Xn.shape == (10000, 3) and Xn.abs().max() <= 1 + 1e-6",
+      "prov": {
+        "label": "stated",
+        "cite": "§1, §3.2, Eq. 1"
+      },
+      "nodes": [
+        "xyz"
+      ],
+      "links": {
+        "to": [
+          "s3-2",
+          "s3-10"
+        ]
+      },
+      "track": {
+        "length": "N*H*W",
+        "width": "3",
+        "length_label": "pixels"
+      },
+      "steps": [
+        {
+          "label": "N(X): centre, rescale into [−1, 1]",
+          "shape": [
+            "M_pts",
+            "3"
+          ],
+          "op": "bbox centre, max half-extent (assumed)",
+          "type": "preprocess"
+        },
+        {
+          "label": "project with C_n = (P_n, K_n)",
+          "shape": [
+            "N",
+            "M_pts",
+            "2"
+          ],
+          "type": "preprocess"
+        },
+        {
+          "label": "z-buffer: nearest point per pixel",
+          "shape": [
+            "N",
+            "H",
+            "W"
+          ],
+          "type": "render"
+        },
+        {
+          "label": "write normalised XYZ → XYZ image",
+          "shape": [
+            "B",
+            "N",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "repr"
+        },
+        {
+          "label": "stack with RGB → 6D video",
+          "shape": [
+            "B",
+            "N",
+            "6",
+            "H",
+            "W"
+          ],
+          "type": "concat"
+        }
+      ],
+      "plain_add": "This stage answers how to give a diffusion transformer information about 3D. A point cloud is an unordered list of points, which a transformer that expects an image-shaped grid cannot use. Drawing the points into each camera view as an image with three channels (x, y, z) gives geometry the same shape as the colour frames, with each pixel pointing to a position in one shared world frame. Equation 1 is exactly this: normalise the cloud into the range -1 to 1, then rasterise it with the camera [Stated, §3.2, Eq. 1].",
+      "why_add": "Earlier work either left consistency to attention between RGB frames or fed camera rays as a condition; both need big data and camera normalisation [Stated, §3.1]. The paper's argument is that XYZ images are texture-free, so equal values in two views certify the same 3D point, which gives direct supervision of cross-view consistency, and since they live in global coordinates no camera input is needed [Stated, §3.2]. The supporting ablation is Table 1: the RGB-only model has KPM 72.3 against 95.8 with XYZ, and FID 18.3 against 15.8 [Stated, §5.2, Table 1]. The cost is that every training scene needs a point cloud, here pseudo-ground-truth from DUSt3R on three datasets, so errors of that tool become training targets [Stated, §5.1]."
+    },
+    {
+      "id": "s3-2",
+      "number": "3.2",
+      "title": "SDXL VAE latents and RGB ‖ XYZ channel concatenation",
+      "purpose": "Compresses both modalities with one frozen image VAE and stacks them per frame, so the diffusion model sees an ordinary latent video with twice the channels [Stated, §3.2, Eq. 2, App. A].",
+      "input": {
+        "md": "RGB frames and XYZ frames, each `(B, N, 3, 256, 256)` in [−1, 1].",
+        "shape": [
+          "B",
+          "N",
+          "3",
+          "H",
+          "W"
+        ],
+        "extra": [
+          {
+            "name": "XYZ frames",
+            "shape": [
+              "B",
+              "N",
+              "3",
+              "H",
+              "W"
+            ]
+          }
+        ]
+      },
+      "operations": "Encode every frame of each modality independently with the SDXL VAE encoder ℰ (frames folded into the batch), multiply by the scaling factor 0.13025 [Assumed, SDXL VAE `config.json:L24`] and concatenate RGB and XYZ latents along channels. \"Since x^XYZ is pre-normalized, it can be directly processed using pretrained VAEs without requiring additional fine-tuning\" [Stated, §3.2].",
+      "output": {
+        "md": "`z0`: `(B, N, C_z, h, w) = (1, N, 8, 32, 32)`; channels 0–3 are RGB, 4–7 are XYZ.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ]
+      },
+      "connections": "From 3.1. Goes to the noising step (3.3) in training; at inference observed latents enter the sampler (3.8) and the decoder 𝒟 of the same VAE maps samples back to pixels (3.9).",
+      "plain": "Each 8 × 8 block of pixels becomes one latent cell with 4 numbers for colour and 4 for geometry, and the two are glued together so that one latent cell describes both what a patch looks like and where it is in 3D.",
+      "why": "Concatenating along channels instead of along time keeps the sequence length of an RGB-only video model, \"to improve computational efficiency\", and it \"allows us to directly fine-tune pretrained image or video diffusion models\" [Stated, §3.2]. The alternative, RGB and XYZ as separate frames, would double the tokens and quadruple self-attention cost [Derived].",
+      "example": "One frame: 393,216 pixel values → 8 × 32 × 32 = 8,192 latent values, a 48× reduction [Derived]. For N frames the 6D latent holds 8,192 · N values (e.g. 65,536 for the 8 frames drawn in paper Fig. 3) [Derived].",
+      "pitfalls": [
+        "XYZ values are signed and may sit at ±1 at the scene's extremes; clip to [−1, 1] before encoding, as for images.",
+        "The VAE is trained on natural images; its reconstruction error on smooth XYZ ramps sets a floor on geometric accuracy (the post-optimisation of 3.9 partly cleans this up).",
+        "Keep the channel order fixed (RGB first); the mask tokens (3.5) and the inpainting masks (3.8) index the two halves."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf z_n=\\big[\\mathcal E(\\mathbf x^{\\mathrm{RGB}}_n);\\ \\mathcal E(\\mathbf x^{\\mathrm{XYZ}}_n)\\big]\\in\\mathbb R^{L\\times 2D}",
+          "where": "`ℰ` is the SDXL VAE encoder, `n` the frame index, `L` the number of latent positions of a frame (32 × 32 = 1,024 here, before patchify) and `D` the latent channels of one modality (c = 4), so each position carries 2D = 8 channels."
+        }
+      ],
+      "code": "import torch, torch.nn as nn\n\nenc = nn.Conv2d(3, 4, 8, 8)                     # shape stand-in for the frozen SDXL encoder (c = 4, /8)\nB, N = 1, 6\nrgb = torch.rand(B * N, 3, 256, 256) * 2 - 1\nxyz = torch.rand(B * N, 3, 256, 256) * 2 - 1\nwith torch.no_grad():\n    z0 = torch.cat([enc(rgb), enc(xyz)], 1).unflatten(0, (B, N)) * 0.13025\nassert z0.shape == (B, N, 8, 32, 32)",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, Eq. 2, App. A"
+      },
+      "nodes": [
+        "rgb",
+        "vae"
+      ],
+      "links": {
+        "from": [
+          "s3-1"
+        ],
+        "to": [
+          "s3-3",
+          "s3-8",
+          "s3-9"
+        ]
+      },
+      "track": {
+        "length": "N*h*w",
+        "width": "C_z",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "fold frames into batch",
+          "shape": [
+            "B*N",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "ℰ(RGB) × 0.13025",
+          "shape": [
+            "B*N",
+            "c",
+            "h",
+            "w"
+          ],
+          "op": "frozen, ↓8",
+          "type": "vae"
+        },
+        {
+          "label": "ℰ(XYZ) × 0.13025",
+          "shape": [
+            "B*N",
+            "c",
+            "h",
+            "w"
+          ],
+          "op": "same encoder, no fine-tuning",
+          "type": "vae"
+        },
+        {
+          "label": "concat channels (Eq. 2)",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "concat"
+        }
+      ],
+      "plain_add": "This stage moves everything into the compressed space where the diffusion model works, and puts colour and geometry side by side. Colour and XYZ frames are each compressed by the same pretrained autoencoder and the two results are glued along the channel axis, so every latent position describes both what a patch looks like and where it is in 3D [Stated, §3.2, Eq. 2].",
+      "why_add": "The alternative is to treat XYZ frames as extra frames in the sequence, but the paper concatenates along channels to improve computational efficiency, since the sequence length stays the same as for an RGB-only model; it also allows direct fine-tuning of pretrained image or video diffusion models [Stated, §3.2]. XYZ values are already normalised, so the pretrained autoencoder works without fine-tuning [Stated, §3.2]. The paper gives no ablation for channel versus frame concatenation. The cost is that the model input and output layers must be wider, and colour and geometry are tied to the same latent grid."
+    },
+    {
+      "id": "s3-3",
+      "number": "3.3",
+      "title": "Forward noising, clean conditioning frame and the RGB/XYZ mask",
+      "purpose": "Builds the denoiser input for one training step: noise the whole 6D latent, then put back the clean latent of one randomly chosen conditioning frame-half [Stated, §3.2 \"the added noise on the conditional image is simply removed at each iteration during training\", App. A].",
+      "input": {
+        "md": "`z0 (1, N, 8, 32, 32)`.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ]
+      },
+      "operations": "Sample t ∈ {0, …, T_d − 1} and ε ~ 𝒩(0, I); z_t = √ᾱ_t z0 + √(1 − ᾱ_t) ε [Stated, §3.1 DDPM forward process; ε-form Assumed]. \"During training, we randomly select either a single RGB frame or a single XYZ frame for conditioning\", and with probability 0.1 no frame is kept, for classifier-free guidance [Stated, App. A]. The selected frame-half is restored to its clean latent, and the binary mask m `(B, N, 2)` records which (frame, modality) is clean [Assumed: the paper's \"binary mask to specify whether the frames are RGB or XYZ\" is read as per-frame RGB/XYZ condition flags; alternatives in §6.3]. The loss later ignores the clean part [Assumed].",
+      "output": {
+        "md": "`z̃_t (1, N, 8, 32, 32)`, `t (1,)`, `m (1, N, 2)` with at most one 1.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "mask m",
+            "shape": [
+              "B",
+              "N",
+              "2"
+            ]
+          },
+          {
+            "name": "timestep t",
+            "shape": [
+              "B"
+            ]
+          }
+        ]
+      },
+      "connections": "Into patch embedding (3.4) and the condition tokens (3.5); ε and M go to the loss (3.7).",
+      "plain": "The model is shown a whole 6D video buried in noise except for one frame's colour (or one frame's geometry), and must recover everything else.",
+      "why": "Clean conditioning frames at training time match how the model is used later: at inference the observed parts are also given clean (3.8). Picking either an RGB or an XYZ frame teaches both directions, colour → geometry and geometry → colour, which the guidance mix of Eq. A1 exploits [Stated, App. A]. Dropping the condition 10% of the time trains the unconditional branch that classifier-free guidance needs [Stated, App. A].",
+      "example": "With N = 6 frames (as drawn in paper Fig. 2), the 12 frame-halves are each picked with probability 0.9/12 = 7.5%, and 10% of examples are unconditional [Derived]. The kept half is 4 × 32 × 32 = 4,096 latent values out of 49,152 [Derived].",
+      "pitfalls": [
+        "Replace the noisy latent with the clean one at the same positions every time the input is formed; do not just add the clean latent as extra channels (that would change the input width of the pre-trained model).",
+        "Excluding the clean part from the loss avoids a trivial target; the paper does not say whether it does (§6.3).",
+        "The training condition is a single frame-half, but inference observes many (all RGB frames, many partial XYZ frames); the model handles this only through inpainting at sampling time."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf z_t=\\sqrt{\\bar\\alpha_t}\\,\\mathbf z_0+\\sqrt{1-\\bar\\alpha_t}\\,\\boldsymbol\\epsilon,\\qquad \\tilde{\\mathbf z}_t=\\mathbf M\\odot\\mathbf z_0+(1-\\mathbf M)\\odot\\mathbf z_t",
+          "where": "`ᾱ_t` is the cumulative noise schedule, `ε` standard Gaussian noise of the latent's shape, `M` the channel mask obtained by broadcasting m over the 4 channels of the chosen half and the 32 × 32 positions, and `z̃_t` the denoiser input."
+        }
+      ],
+      "code": "import torch\n\nB, N, C, h, w = 1, 6, 8, 32, 32\nz0, eps = torch.randn(B, N, C, h, w), torch.randn(B, N, C, h, w)\nabar = torch.cumprod(1 - torch.linspace(1e-4, 0.02, 1000), 0)\nt = torch.randint(0, 1000, (B,))\nzt = abar[t].sqrt().view(B, 1, 1, 1, 1) * z0 + (1 - abar[t]).sqrt().view(B, 1, 1, 1, 1) * eps\nm = torch.zeros(B, N, 2); m[0, 2, 0] = 1                     # frame 3, RGB half kept clean\nM = m.repeat_interleave(C // 2, -1)[..., None, None].expand(B, N, C, h, w)\nzt = M * z0 + (1 - M) * zt\nassert zt.shape == (B, N, C, h, w) and torch.equal(zt[0, 2, :4], z0[0, 2, :4])",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2 \"the added noise on the conditional image is simply removed at each iteration during training\", App. A"
+      },
+      "nodes": [
+        "noise"
+      ],
+      "phase": "train",
+      "links": {
+        "from": [
+          "s3-2"
+        ],
+        "to": [
+          "s3-4",
+          "s3-5",
+          "s3-7"
+        ]
+      },
+      "track": {
+        "length": "N*h*w",
+        "width": "C_z",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "sample t, ε",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "diffusion"
+        },
+        {
+          "label": "z_t = √ᾱ z0 + √(1−ᾱ) ε",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "diffusion"
+        },
+        {
+          "label": "pick one RGB or XYZ frame-half (10%: none)",
+          "shape": [
+            "B",
+            "N",
+            "2"
+          ],
+          "type": "sample"
+        },
+        {
+          "label": "restore its clean latent",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "op": "M ⊙ z0 + (1 − M) ⊙ z_t",
+          "type": "add"
+        }
+      ],
+      "plain_add": "During training the model is shown a noisy 6D video plus one frame kept clean as a hint, so it practises the exact situation it meets at test time. The hint is either a colour frame or an XYZ frame, so the model learns both directions, colour to geometry and geometry to colour [Stated, App. A].",
+      "why_add": "The paper says that in image-conditioned training the noise on the condition image is simply removed at each iteration [Stated, §3.2]. Choosing a single RGB or XYZ frame as the condition, and dropping the condition with probability 0.1 so that classifier-free guidance has an unconditional branch, is described in the appendix [Stated, App. A]. The paper gives no ablation of the condition choice or the drop rate. The cost is that training only ever sees a single conditioning frame, while test-time tasks give many frames, which is handled by inpainting at inference."
+    },
+    {
+      "id": "s3-4",
+      "number": "3.4",
+      "title": "Patch embedding → one token sequence over all frames",
+      "purpose": "Cuts every frame's 8-channel latent into p × p patches and projects each patch to the DiT width; all frames go into one sequence, as video DiTs do [Stated, §3.1 \"flattening and concatenating each frame into a single long sequence\"].",
+      "input": {
+        "md": "`z̃_t (1, N, 8, 32, 32)`.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ]
+      },
+      "operations": "Reshape to `(B, N, 32/p, 32/p, 8p²)`, flatten (frame, row, column) and apply a linear layer 8p² → d (equivalently a Conv2d with kernel = stride = p) [Assumed, standard DiT patchify [34]; p Not specified]. Positions are not added here; RoPE inside self-attention carries them [Stated, §5.1 RoPE; placement Assumed].",
+      "output": {
+        "md": "`x (1, S, d)`, S = N · (32/p)².",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      "connections": "From 3.3. Into the first DiT block (3.6). Its inverse is the unpatchify of the head (3.7).",
+      "plain": "Each token covers a 8p × 8p pixel square of one frame and carries both the colour and the geometry of that square.",
+      "why": "Because RGB and XYZ share a token, the model does not have to learn which RGB token goes with which XYZ token, and the sequence is as long as for an RGB-only video [Stated, §3.2]. Fine-tuning the pre-trained text-to-video model needs only a wider input projection (4p² → 8p² inputs) and output projection.",
+      "example": "With p = 2 (illustration only) a frame gives 16 × 16 = 256 tokens and the 8-frame video of paper Fig. 3 gives S = 2,048 tokens [Derived, p assumed]; the patch vector has 8 · 4 = 32 entries. With p = 1, S = 8,192 [Derived].",
+      "pitfalls": [
+        "The pre-trained model had a 4p²-input projection; how the extra XYZ inputs were initialised is Not specified (copying the RGB weights or zero-initialising them are the obvious choices, §6.3).",
+        "Flatten in the same (frame, row, column) order that the RoPE position grid of 3.6 and the unpatchify of 3.7 assume."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf x=\\mathrm{Linear}_{8p^2\\to d}\\big(\\mathrm{patchify}_p(\\tilde{\\mathbf z}_t)\\big)\\in\\mathbb R^{B\\times S\\times d},\\qquad S=N\\,\\frac{32}{p}\\,\\frac{32}{p}",
+          "where": "`patchify_p` gathers the 8 channels of each p × p cell into one vector of length 8p², and `S` is the number of tokens of the whole 6D video."
+        }
+      ],
+      "code": "import torch, torch.nn as nn\n\nB, N, C, h, w, p, d = 1, 8, 8, 32, 32, 2, 64            # p, d illustrative (Not specified)\nz = torch.randn(B, N, C, h, w)\nx = z.view(B, N, C, h // p, p, w // p, p).permute(0, 1, 3, 5, 2, 4, 6).reshape(B, N * (h // p) * (w // p), C * p * p)\nx = nn.Linear(C * p * p, d)(x)\nassert x.shape == (B, N * (h // p) * (w // p), d)",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1 \"flattening and concatenating each frame into a single long sequence\""
+      },
+      "nodes": [
+        "patch"
+      ],
+      "links": {
+        "from": [
+          "s3-3",
+          "s3-8"
+        ],
+        "to": [
+          "s3-6"
+        ]
+      },
+      "track": {
+        "length": "S",
+        "width": "d",
+        "length_label": "tokens"
+      },
+      "steps": [
+        {
+          "label": "p × p patches per frame",
+          "shape": [
+            "B",
+            "N",
+            "h_p",
+            "w_p",
+            "C_z*p^2"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "flatten (frame, row, col)",
+          "shape": [
+            "B",
+            "S",
+            "C_z*p^2"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "Linear 8p² → d",
+          "shape": [
+            "B",
+            "S",
+            "d"
+          ],
+          "type": "embed"
+        }
+      ],
+      "plain_add": "Patch embedding cuts each latent frame into small squares and turns each square into one token that carries both colour and geometry. All tokens of all frames form one long sequence, so the transformer can compare any patch with any patch in any frame [Stated, §3.1, §3.2].",
+      "why_add": "Video DiTs flatten and concatenate frames into a single sequence so all frames are denoised jointly [Stated, §3.1]. Because colour and geometry share a token, the model does not have to learn which colour token matches which XYZ token, and the sequence is no longer than an RGB-only model [Stated, §3.2]. The paper gives no ablation of patch size or token layout. It describes a 2 billion parameter transformer with rotary position embeddings and RMSNorm, with details in a model card in the supplementary material [Stated, §5.1]."
+    },
+    {
+      "id": "s3-5",
+      "number": "3.5",
+      "title": "Timestep and RGB/XYZ-mask condition tokens",
+      "purpose": "Builds the context that the DiT cross-attends to. \"In addition to the timestep, we incorporate a binary mask to specify whether the frames are RGB or XYZ. This conditioning information is integrated through cross-attention. We remove the text embedding from the original model\" [Stated, App. A].",
+      "input": {
+        "md": "Timestep `t (B,)` and mask `m (B, N, 2)`.",
+        "shape": [
+          "B"
+        ],
+        "extra": [
+          {
+            "name": "mask m",
+            "shape": [
+              "B",
+              "N",
+              "2"
+            ]
+          }
+        ]
+      },
+      "operations": "The page's layout [Assumed; the paper gives no layer sizes]: t → sinusoidal embedding of width d_t = 256 → MLP (Linear d_t → d, SiLU, Linear d → d) as in DiT [34]; each frame's 2-bit mask → Linear 2 → d plus a fixed sinusoidal embedding of the frame index (so the context token says which frame it describes); concatenate into M_c = N + 1 tokens. These tokens take the place of the text tokens in the cross-attention layers of the pre-trained text-to-video model [Assumed, reason: the text embedding is removed and the new conditioning is \"integrated through cross-attention\"].",
+      "output": {
+        "md": "`ctx (1, N + 1, d)`.",
+        "shape": [
+          "B",
+          "M_c",
+          "d"
+        ]
+      },
+      "connections": "Keys and values of the cross-attention in every DiT block (3.6). At inference the sampler (3.8) calls the model with three different masks (RGB-conditioned, XYZ-conditioned, unconditional).",
+      "plain": "The model is told how noisy the input is and which frame-halves are clean; everything else it must generate. Without text, these few tokens are the only conditioning.",
+      "why": "Re-using the pre-trained cross-attention keeps the architecture of the initial text-to-video model unchanged. Removing text makes WVD a pure geometry-and-appearance model; conditioning comes from inpainting instead (§4) [Stated, §4].",
+      "example": "For N = 8, ctx has 9 tokens; with S = 2,048 video tokens (p = 2 illustration) the cross-attention score matrix per head is 2,048 × 9 = 18,432 entries, against 2,048² = 4,194,304 for self-attention [Derived]. Parameters of the assumed layout: 256d + d + d² + d + 2d + d = d² + 261d [Derived].",
+      "pitfalls": [
+        "With mask tokens carrying the frame identity, a frame-index embedding is needed; without it the mask of frame 3 cannot be told from that of frame 5 (a single global flag would not have this issue, §6.3).",
+        "If the timestep reaches the blocks only through cross-attention, the model has no adaLN modulation; whether the base model also used adaLN is Not specified."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf c=\\big[\\mathrm{MLP}(\\mathrm{PE}_{d_t}(t));\\ \\mathbf W_m\\mathbf m_1+\\mathrm{PE}_d(1);\\ \\dots;\\ \\mathbf W_m\\mathbf m_N+\\mathrm{PE}_d(N)\\big]\\in\\mathbb R^{B\\times(N+1)\\times d}",
+          "where": "`PE_k` is a sinusoidal embedding of width k, `m_n ∈ {0,1}²` the (RGB clean, XYZ clean) flags of frame n and `W_m` a 2 → d projection with bias."
+        }
+      ],
+      "code": "import math, torch, torch.nn as nn\n\ndef pe(dim, x):\n    f = torch.exp(-math.log(10000) * torch.arange(dim // 2) / (dim // 2))\n    a = x.float()[:, None] * f\n    return torch.cat([a.cos(), a.sin()], -1)\n\nB, N, d = 1, 8, 64\nt_mlp, m_proj = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d)), nn.Linear(2, d)\nt, m = torch.tensor([500]), torch.zeros(B, N, 2)\nctx = torch.cat([t_mlp(pe(256, t))[:, None], m_proj(m) + pe(d, torch.arange(N))[None]], 1)\nassert ctx.shape == (B, N + 1, d)",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A"
+      },
+      "nodes": [
+        "cond"
+      ],
+      "links": {
+        "from": [
+          "s3-3",
+          "s3-8"
+        ],
+        "to": [
+          "s3-6"
+        ]
+      },
+      "track": {
+        "length": "M_c",
+        "width": "d",
+        "length_label": "condition tokens"
+      },
+      "steps": [
+        {
+          "label": "sinusoid of t",
+          "shape": [
+            "B",
+            "d_t"
+          ],
+          "type": "embed"
+        },
+        {
+          "label": "MLP → timestep token",
+          "shape": [
+            "B",
+            "1",
+            "d"
+          ],
+          "op": "SiLU",
+          "type": "mlp"
+        },
+        {
+          "label": "Linear 2 → d per frame + frame PE",
+          "shape": [
+            "B",
+            "N",
+            "d"
+          ],
+          "type": "embed"
+        },
+        {
+          "label": "concat → context",
+          "shape": [
+            "B",
+            "M_c",
+            "d"
+          ],
+          "type": "concat"
+        }
+      ],
+      "plain_add": "Besides the noise level, the model has to be told which of its frames are colour and which are geometry, because they share the same network. This stage supplies the noise level and a binary mask that marks each frame as RGB or XYZ. The paper uses no text prompt [Stated, App. A].",
+      "why_add": "The paper starts from a text-to-video latent diffusion model trained on web-scale data, adds the binary mask next to the timestep, feeds it by cross-attention, and removes the text embedding [Stated, App. A]. Reusing a pretrained model is what lets the training stay at 1 million steps and about two weeks on 64 A100 GPUs [Stated, §5.1]. The paper gives no ablation without the initialisation or the mask. Without text, all control comes from the conditioning frames and inpainting at inference [Stated, §4]."
+    },
+    {
+      "id": "s3-6",
+      "number": "3.6",
+      "title": "DiT blocks: 3D self-attention with RoPE, cross-attention, MLP",
+      "purpose": "The n_blk transformer blocks that do the work: joint attention over all patches of all frames, which is where RGB-XYZ and cross-view consistency are learned [Stated, App. A \"3D self-attention to capture the spatial and temporal relationships between image patches\"; §5.1 RoPE, RMSNorm].",
+      "input": {
+        "md": "`x (1, S, d)` and `ctx (1, N + 1, d)`.",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ],
+        "extra": [
+          {
+            "name": "context",
+            "shape": [
+              "B",
+              "M_c",
+              "d"
+            ]
+          }
+        ]
+      },
+      "operations": "Pre-norm residual block [Assumed order, as in PixArt-style T2V DiTs [6]]: RMSNorm → multi-head self-attention over all S tokens with rotary embeddings on queries and keys over the (frame, row, column) grid → residual; RMSNorm → cross-attention (queries from x, keys and values from ctx) → residual; RMSNorm → MLP d → d_ff → d with GELU → residual [RMSNorm, RoPE, 3D self-attention and cross-attention Stated; order, activation, 3D split of RoPE and biases Assumed]. No attention mask: every token sees every frame.",
+      "output": {
+        "md": "`x (1, S, d)` after n_blk blocks, same shape as the input.",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      "connections": "From 3.4 and 3.5; output to the head (3.7).",
+      "plain": "Every patch of every frame can look at every other patch. A patch whose XYZ says \"I am point (0.2, −0.1, 0.5)\" can find the patches in other frames that claim the same point and make their colours agree; that is the explicit-correspondence argument of the paper turned into attention.",
+      "why": "A plain video DiT is what the authors had pre-trained, and the paper's point is that no 3D-specific architecture is needed once geometry is in the data [Stated, §1, §6]. RoPE gives relative positions in time and space, so the model can run at frame counts and resolutions other than the training ones [Assumed].",
+      "example": "Self-attention scores per head and block are S²; for N = 8 and p = 2 (illustration), 2,048² ≈ 4.2 M, 8.4 MB per head in bf16 [Derived]. Per-block parameters of the assumed layout: self-attention 4d² + 4d, cross-attention 4d² + 4d, MLP 2·d·d_ff + d_ff + d, three RMSNorm gains 3d; with d_ff = 4d that is 16d² + 16d [Derived]. The stated 2 billion parameters then give n_blk · d² ≈ 1.25 × 10⁸, e.g. 29.8 blocks at d = 2048 or 23.5 at d = 2304 (§6.3) [Derived under the assumed layout].",
+      "pitfalls": [
+        "Split the head dimension into three RoPE parts (frame, row, column); a 1D RoPE over the flattened index would make neighbouring rows far apart.",
+        "The XYZ channels are inside the same tokens, so there is no separate \"geometry stream\"; attention patterns between frames must be learned from the training target.",
+        "Self-attention cost grows with N² (frames squared); long videos are produced by the spatial-memory loop of 3.10, not by a larger N."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf x\\leftarrow\\mathbf x+\\mathrm{SA}_{\\mathrm{RoPE}}(\\mathrm{RMS}(\\mathbf x)),\\quad \\mathbf x\\leftarrow\\mathbf x+\\mathrm{CA}(\\mathrm{RMS}(\\mathbf x),\\mathbf c),\\quad \\mathbf x\\leftarrow\\mathbf x+\\mathrm{MLP}(\\mathrm{RMS}(\\mathbf x))",
+          "where": "`SA_RoPE` is softmax(QKᵀ/√d_h)V with RoPE applied to Q and K by their 3D positions, `CA` the same without RoPE with K, V from the condition tokens c, `RMS` RMSNorm with a learned gain, and `MLP` two linear layers with GELU."
+        }
+      ],
+      "figures": [
+        "fig-2"
+      ],
+      "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass Block(nn.Module):\n    def __init__(s, d, n_h, d_ff):\n        super().__init__()\n        s.n_h, s.n1, s.n2, s.n3 = n_h, nn.RMSNorm(d), nn.RMSNorm(d), nn.RMSNorm(d)\n        s.qkv, s.o1 = nn.Linear(d, 3 * d), nn.Linear(d, d)\n        s.q2, s.kv2, s.o2 = nn.Linear(d, d), nn.Linear(d, 2 * d), nn.Linear(d, d)\n        s.mlp = nn.Sequential(nn.Linear(d, d_ff), nn.GELU(approximate=\"tanh\"), nn.Linear(d_ff, d))\n\n    def heads(s, x):\n        return x.view(x.shape[0], x.shape[1], s.n_h, -1).transpose(1, 2)\n\n    def forward(s, x, ctx):                                # RoPE omitted here; see skeleton\n        B, S, d = x.shape\n        q, k, v = s.qkv(s.n1(x)).chunk(3, -1)\n        x = x + s.o1(F.scaled_dot_product_attention(*map(s.heads, (q, k, v))).transpose(1, 2).reshape(B, S, d))\n        k2, v2 = s.kv2(ctx).chunk(2, -1)\n        x = x + s.o2(F.scaled_dot_product_attention(*map(s.heads, (s.q2(s.n2(x)), k2, v2))).transpose(1, 2).reshape(B, S, d))\n        return x + s.mlp(s.n3(x))\n\nx, ctx = torch.randn(1, 2048, 64), torch.randn(1, 9, 64)\nassert Block(64, 4, 256)(x, ctx).shape == (1, 2048, 64)",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A \"3D self-attention to capture the spatial and temporal relationships between image patches\"; §5.1 RoPE, RMSNorm"
+      },
+      "nodes": [
+        "sattn",
+        "xattn",
+        "mlp"
+      ],
+      "repeat": "n_blk",
+      "links": {
+        "from": [
+          "s3-4",
+          "s3-5"
+        ],
+        "to": [
+          "s3-7"
+        ]
+      },
+      "track": {
+        "length": "S",
+        "width": "d",
+        "length_label": "tokens"
+      },
+      "attention": {
+        "heads": "n_h",
+        "queries": "S",
+        "keys": "S",
+        "toy_tokens": 8,
+        "note": "3D self-attention over all patches of all frames, no mask; each token carries RGB and XYZ of the same pixels. Cross-attention then reads M_c = N + 1 condition tokens (S × M_c scores). Illustrative."
+      },
+      "steps": [
+        {
+          "label": "RMSNorm",
+          "shape": [
+            "B",
+            "S",
+            "d"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "Q, K, V + 3D RoPE",
+          "shape": [
+            "B",
+            "n_h",
+            "S",
+            "d_h"
+          ],
+          "type": "attention"
+        },
+        {
+          "label": "softmax(QKᵀ/√d_h)V, W_o, residual",
+          "shape": [
+            "B",
+            "S",
+            "d"
+          ],
+          "op": "S × S per head",
+          "type": "attention"
+        },
+        {
+          "label": "RMSNorm, cross-attn to context",
+          "shape": [
+            "B",
+            "S",
+            "d"
+          ],
+          "op": "S × M_c per head",
+          "type": "attention"
+        },
+        {
+          "label": "RMSNorm, MLP d → d_ff",
+          "shape": [
+            "B",
+            "S",
+            "d_ff"
+          ],
+          "op": "GELU (assumed)",
+          "type": "mlp"
+        },
+        {
+          "label": "d_ff → d, residual",
+          "shape": [
+            "B",
+            "S",
+            "d"
+          ],
+          "type": "add"
+        }
+      ],
+      "plain_add": "These are the transformer blocks that do the real work: every token looks at all the others across space and time. Where two tokens in different frames carry the same XYZ value they describe the same point of the scene, so attention can make their colours agree. The mechanism is the usual DiT attention, applied to a joint colour-geometry input [Stated, §3.1, §3.2].",
+      "why_add": "This is a standard video diffusion transformer with 3D self-attention over image patches [Stated, App. A], so the paper's contribution is not in the blocks but in the data they see: the explicit XYZ supervision. Its claim is that no 3D-specific architecture is needed once geometry is in the data, which keeps the model scalable [Stated, §1, §3.2]. The only ablation is the one in Table 1 that removes XYZ (KPM 72.3 against 95.8). Attention across all frames costs memory that grows quickly with the number of frames and the image size, which may be why the paper uses 256 x 256 images [Stated, §5.1]."
+    },
+    {
+      "id": "s3-7",
+      "number": "3.7",
+      "title": "Output head, unpatchify and the ε loss",
+      "purpose": "Maps tokens back to an 8-channel latent video and compares the prediction with the noise [Assumed, standard DiT head; the paper writes the denoiser as p_θ(x_{t−1} | x_t) and the guided score in ε form, Eq. A1].",
+      "input": {
+        "md": "`x (1, S, d)`.",
+        "shape": [
+          "B",
+          "S",
+          "d"
+        ]
+      },
+      "operations": "Final RMSNorm, Linear d → 8p², unpatchify to `(B, N, 8, 32, 32)`. Training loss: mean squared error between ε̂ and ε over the latent entries that were noised (mask 1 − M of 3.3) [ε-prediction and loss mask Assumed].",
+      "output": {
+        "md": "`ε̂ (1, N, 8, 32, 32)` and, in training, a scalar loss.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "loss (training)",
+            "shape": [
+              "1"
+            ]
+          }
+        ]
+      },
+      "connections": "From 3.6. In training the loss drives AdamW (lr 3 × 10⁻⁴, 1 M steps, batch 128) [Stated, §5.1]; at inference ε̂ goes to the sampler (3.8).",
+      "plain": "Each token says how much noise sits on its p × p cell, separately for the 4 colour and 4 geometry channels.",
+      "why": "A single head for both halves means colour and geometry are denoised in lock-step at the same noise level, which is what makes the joint distribution P(RGB, XYZ) and later the conditionals available [Stated, §4].",
+      "example": "Head output per token 8p² = 32 values for p = 2; the full prediction has 8,192 · N values, the same as z0 [Derived]. The head has d + 8p²·d + 8p² parameters [Derived].",
+      "pitfalls": [
+        "If the base model predicted v or used a flow-matching objective, keep it; the paper does not say, and Eq. A1 is valid for any parameterisation that is linear in the score.",
+        "The ablation \"WVD w/o XYZ\" (an RGB-only model) is trained the same way with 4 channels; it loses on FID (18.3 vs 15.8) and KPM (72.3 vs 95.8) [Stated, Table 1]."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathcal L=\\frac{\\big\\lVert(1-\\mathbf M)\\odot\\big(\\boldsymbol\\epsilon_\\theta(\\tilde{\\mathbf z}_t,t,\\mathbf m)-\\boldsymbol\\epsilon\\big)\\big\\rVert_2^2}{\\lVert 1-\\mathbf M\\rVert_1}",
+          "where": "`ε_θ` is the network of 3.4–3.7, `z̃_t` the partly clean input, `m` the mask tokens' input and `M` the channel mask of the clean part."
+        }
+      ],
+      "code": "import torch, torch.nn as nn\n\nB, N, C, h, w, p, d = 1, 8, 8, 32, 32, 2, 64\nx = torch.randn(B, N * (h // p) * (w // p), d)\ny = nn.Linear(d, p * p * C)(nn.RMSNorm(d)(x))\neps_hat = y.view(B, N, h // p, w // p, C, p, p).permute(0, 1, 4, 2, 5, 3, 6).reshape(B, N, C, h, w)\nassert eps_hat.shape == (B, N, C, h, w)",
+      "prov": {
+        "label": "assumed",
+        "cite": "standard DiT head; the paper writes the denoiser as p_θ(x_{t−1} | x_t) and the guided score in ε form, Eq. A1"
+      },
+      "nodes": [
+        "head",
+        "loss"
+      ],
+      "links": {
+        "from": [
+          "s3-6",
+          "s3-3"
+        ],
+        "to": [
+          "s3-8"
+        ]
+      },
+      "track": {
+        "length": "N*h*w",
+        "width": "C_z",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "RMSNorm, Linear d → 8p²",
+          "shape": [
+            "B",
+            "S",
+            "C_z*p^2"
+          ],
+          "type": "head"
+        },
+        {
+          "label": "unpatchify → ε̂",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "upsample"
+        },
+        {
+          "label": "masked MSE to ε (training)",
+          "shape": [
+            "1"
+          ],
+          "op": "clean half excluded (assumed)",
+          "type": "loss"
+        }
+      ],
+      "plain_add": "The output layer turns each token back into an estimate of the noise at its patch, for colour and for geometry channels together. Training minimises how far this estimate is from the noise that was actually added, which is how the model learns the joint distribution of colour and geometry [Stated, §3.1, §4].",
+      "why_add": "A single output for both halves means colour and geometry are denoised together at the same noise level, so the model learns P(RGB, XYZ), from which conditional distributions such as P(XYZ given RGB) can be used at test time [Stated, §4]. The paper does not state the loss formula in the main text beyond the standard diffusion training objective and gives no ablation of separate heads. The trade-off is that the model has one set of weights for everything, so a tuned specialist could still be better on one task, as DUSt3R-512 is on NYU-v2 depth [Stated, Table 2]."
+    },
+    {
+      "id": "s3-8",
+      "number": "3.8",
+      "title": "Sampling: two-condition guidance, inpainting and Langevin correction",
+      "purpose": "Turns the joint model into conditional samplers: the observed parts of the 6D latent are fixed, the rest is generated [Stated, §4, §4.2, App. A].",
+      "input": {
+        "md": "Observed latents (from 3.2, or projected XYZ from 3.10) with their channel mask M `(B, N, 8, 32, 32)`; the mask inputs m_RGB and m_XYZ for the two conditional calls.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "observed mask M",
+            "shape": [
+              "B",
+              "N",
+              "C_z",
+              "h",
+              "w"
+            ]
+          }
+        ]
+      },
+      "operations": "Start from Gaussian noise. At each step: (a) replace the observed parts — \"the model's RGB predictions are replaced with the observed RGB values\" [Stated, §4.2]; the page writes the clean observed latent into both z_t and the predicted x̂0, matching the clean conditioning frames of training [Assumed; alternatives: RePaint-style re-noised observations [28]]; (b) evaluate the guided ε of Eq. A1 with up to three network calls; (c) take a sampler step to the next noise level; (d) for multi-view inpainting, run extra Langevin correction steps at the new level, which \"significantly enhances the quality and stability of the in-painting process\" [Stated, §4.2, cites [48], [14]]. Sampler type, number of steps, w, the number of Langevin steps and their step size are Not specified.",
+      "output": {
+        "md": "A sampled 6D latent `z0 (1, N, 8, 32, 32)` that agrees with the observations.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ]
+      },
+      "connections": "Calls the denoiser (3.4–3.7) at every step; its result is decoded and post-optimised (3.9); in camera control it takes the partial XYZ of 3.10 as observations.",
+      "plain": "Because the model knows how colour and geometry go together, fixing one of them and letting it fill in the other answers a different question each time: give it one photo and it imagines the scene around it in colour and 3D; give it a whole video and it only fills in the geometry; give it geometry along a new camera path and it paints the colours.",
+      "why": "One joint model plus inpainting replaces several task-specific networks; the paper lists single-image 3D, monocular depth, multi-view depth, camera estimation and camera-controlled generation, all zero-shot [Stated, §4, §5.2]. The XYZ term of the guidance lets projected geometry steer generation without camera inputs [Stated, App. A].",
+      "example": "Task masks for N frames (paper Fig. 3 draws 8): single image → 3D observes 4,096 of 8,192 · N latent values (one RGB half); video depth observes 4,096 · N (all RGB halves, half the latent); camera control observes one RGB half plus the covered part of N − 1 XYZ halves [Derived]. With k = 1 the XYZ call is skipped, so each step costs 2 network evaluations (RGB-conditioned + unconditional); with 0 < k < 1 it costs 3 [Derived].",
+      "pitfalls": [
+        "The conditional calls need mask tokens that match the observations: m_RGB flags the observed RGB halves, m_XYZ the observed XYZ halves, the unconditional call uses all zeros (as in the 10% dropout).",
+        "Training only ever saw one clean frame-half; with many observed halves the mask tokens describe an unseen configuration, so inpainting replacement does most of the conditioning work.",
+        "Partial XYZ frames have holes; replace only latent cells that are fully covered (or use a soft mask) or the holes' fill value leaks into the sample (§6.3)."
+      ],
+      "equations": [
+        {
+          "latex": "\\boldsymbol\\epsilon=(1+w)\\big(k\\,\\boldsymbol\\epsilon^{\\mathrm{RGB}}+(1-k)\\,\\boldsymbol\\epsilon^{\\mathrm{XYZ}}\\big)-w\\,\\boldsymbol\\epsilon^{\\mathrm{Uncond}},\\qquad \\mathbf z\\leftarrow\\mathbf z+\\eta\\,\\nabla_{\\mathbf z}\\log p_t(\\mathbf z)+\\sqrt{2\\eta}\\,\\boldsymbol\\xi",
+          "where": "`ε^RGB`, `ε^XYZ`, `ε^Uncond` are the predictions with RGB conditioning, XYZ conditioning and no conditioning; `w` is the guidance strength; `k` balances RGB and XYZ guidance, k = 1 \"in most cases\" and k = 0.5 for camera-controlled generation [Stated, App. A]; the second equation is the Langevin corrector of [48] with step η, score ∇ log p_t = −ε/√(1 − ᾱ_t) and noise ξ ~ 𝒩(0, I) [Assumed form]."
+        }
+      ],
+      "figures": [
+        "fig-3"
+      ],
+      "code": "import torch\n\ndef guided_eps(model, z, t, m_rgb, m_xyz, w=2.0, k=1.0):      # Eq. A1 (w illustrative)\n    m0 = torch.zeros_like(m_rgb)\n    e_u, e_r = model(z, t, m0), model(z, t, m_rgb)\n    e_x = model(z, t, m_xyz) if k < 1 else e_r\n    return (1 + w) * (k * e_r + (1 - k) * e_x) - w * e_u\n\ntoy = lambda z, t, m: 0.1 * z + m.sum()                        # stand-in denoiser\nz, t = torch.randn(1, 8, 8, 32, 32), torch.tensor([500])\nm_rgb = torch.zeros(1, 8, 2); m_rgb[0, 0, 0] = 1\nm_xyz = torch.zeros(1, 8, 2); m_xyz[0, 1:, 1] = 1\nassert guided_eps(toy, z, t, m_rgb, m_xyz, k=0.5).shape == z.shape",
+      "prov": {
+        "label": "stated",
+        "cite": "§4, §4.2, App. A"
+      },
+      "nodes": [
+        "sampler"
+      ],
+      "phase": "infer",
+      "links": {
+        "from": [
+          "s3-2",
+          "s3-7",
+          "s3-10"
+        ],
+        "to": [
+          "s3-4",
+          "s3-5",
+          "s3-9"
+        ]
+      },
+      "track": {
+        "length": "N*h*w",
+        "width": "C_z",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "z ~ 𝒩(0, I)",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "sample"
+        },
+        {
+          "label": "replace observed parts",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "op": "M ⊙ known + (1 − M) ⊙ z",
+          "type": "add"
+        },
+        {
+          "label": "ε_RGB, ε_XYZ, ε_uncond (≤ 3 calls)",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "attention"
+        },
+        {
+          "label": "Eq. A1 mix with k, w",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "op": "k = 1 or 0.5",
+          "type": "add"
+        },
+        {
+          "label": "step to next noise level",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "sample"
+        },
+        {
+          "label": "Langevin corrector (MVS)",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "op": "count Not specified",
+          "type": "sample"
+        }
+      ],
+      "plain_add": "Sampling is where one model becomes many tools. The model removes noise step by step, and parts of the input that are known are held fixed (inpainting). Which parts are fixed decides the task. A guidance formula mixes the model's response to a colour condition, to a geometry condition and to no condition [Stated, §4, App. A, Eq. A1].",
+      "why_add": "For multi-view tasks the colour predictions are replaced at each step with the observed colour, so only geometry is generated; the paper found that extra Langevin correction steps significantly improve the quality and stability of this inpainting [Stated, §4.2]. The guidance weight k balances colour and XYZ conditioning: k is 1 in most cases and 0.5 for camera-controlled generation [Stated, App. A]. Evidence is mostly through results (Tables 1-3 and the figures); the paper reports no ablation of the Langevin steps or of k. The cost is repeated denoising with extra correction steps, and a single image is turned into 3D by generation, so the result is a sample rather than a unique answer [Stated, §4.1]."
+    },
+    {
+      "id": "s3-9",
+      "number": "3.9",
+      "title": "Decoding and post-optimisation into depth and cameras",
+      "purpose": "Converts the generated XYZ frames into depth maps and camera parameters by fitting a pinhole camera and per-pixel depth to them; \"we directly perform gradient optimization over re-projection loss\" instead of PnP with RANSAC [Stated, §3.2 \"Post Optimization\", Eq. 3, App. D].",
+      "input": {
+        "md": "Sampled latent `z0 (1, N, 8, 32, 32)`; the SDXL VAE decoder 𝒟 gives RGB and XYZ frames `(1, N, 3, 256, 256)` each.",
+        "shape": [
+          "B",
+          "N",
+          "C_z",
+          "h",
+          "w"
+        ]
+      },
+      "operations": "Decode both halves. For each view independently, optimise its pose P, intrinsics K and depth map d so that back-projected pixels hit the predicted XYZ values. The page uses a single focal length with the principal point at the image centre, an axis-angle rotation, log-parameterised focal and depth, and Adam [Assumed; the paper says only \"gradient optimization\"]. A coloured point cloud is the set of decoded RGB values placed at their XYZ positions [Stated, §5.2].",
+      "output": {
+        "md": "Per view: depth `(256, 256)`, pose P (6 DoF), intrinsics K; plus the cleaned XYZ image x̃^XYZ, \"a more accurate and physically consistent estimation ... of the original XYZ image\" [Stated, §3.2].",
+        "shape": [
+          "N",
+          "H",
+          "W"
+        ],
+        "extra": [
+          {
+            "name": "poses P",
+            "shape": [
+              "N",
+              "4",
+              "4"
+            ]
+          },
+          {
+            "name": "intrinsics K",
+            "shape": [
+              "N",
+              "3",
+              "3"
+            ]
+          }
+        ]
+      },
+      "connections": "From the sampler (3.8). Gives monocular depth (frame 1 of the single-image task), video depth and camera trajectories (all frames of the multi-view task), and the generated point cloud that 3.10 re-projects.",
+      "plain": "An XYZ image already says where every pixel is in 3D; finding the camera that sees those points at those pixels is a small fitting problem. Once the camera is known, depth is simply the distance along each pixel's ray.",
+      "why": "Predicting global coordinates makes geometry and cameras one output; the post-optimisation is \"efficient and can be easily parallelized across views\" [Stated, §3.2]. It also projects the network's output onto the set of XYZ images a real pinhole camera could produce.",
+      "example": "Per view the unknowns are 6 pose parameters, 1 focal length (page's parameterisation) and 65,536 depths; the residual has 3 × 65,536 = 196,608 terms [Derived]. Depth comes out in the normalised scene units of 3.1, so evaluation needs scale alignment to metric ground truth (not described) [Derived]. Reported: NYU-v2 Rel 9.7 / δ1.25 90.8, BONN 7.0 / 96.4, ScanNet++ video depth AbsRel 5.0 / δ1.03 57.2 [Stated, Tables 2–3].",
+      "pitfalls": [
+        "Eq. 3 is not convex in P and K; initialise the rotation near identity for the conditioning frame and the focal near the image width (the skeleton does), or start from a closed-form PnP.",
+        "Pixels with unreliable XYZ (sky, outdoor far range) bias the fit; the paper notes it has no confidence maps and struggles on unbounded scenes [Stated, §6 Limitations]; a robust loss is a reasonable addition."
+      ],
+      "equations": [
+        {
+          "latex": "\\min_{P,K,\\mathbf d}\\ \\sum_{u,v}\\big\\lVert\\tilde{\\mathbf x}^{\\mathrm{XYZ}}_{u,v}-\\hat{\\mathbf x}^{\\mathrm{XYZ}}_{u,v}\\big\\rVert_2^2,\\qquad \\tilde{\\mathbf x}^{\\mathrm{XYZ}}_{u,v}=P^{-1}K^{-1}\\mathbf d_{u,v}\\,[u,v,1]^{\\mathrm T}",
+          "where": "`x̂^XYZ` is the predicted XYZ image, `(u, v)` pixel coordinates, `d_{u,v}` the depth of pixel (u, v), `K` the intrinsics, `P` the world-to-camera pose (so P⁻¹ maps camera to world), and `x̃^XYZ` the XYZ image the fitted camera and depth would produce."
+        }
+      ],
+      "figures": [
+        "fig-4"
+      ],
+      "code": "import torch\n\nH = W = 32\nv, u = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\nd_true = 0.5 + 0.2 * u / W\ntarget = torch.stack([(u - W / 2) / 30 * d_true, (v - H / 2) / 30 * d_true, d_true], -1)  # identity camera, f = 30\nlogf, logd = torch.tensor(3.0, requires_grad=True), torch.zeros(H, W, requires_grad=True)\nopt = torch.optim.Adam([logf, logd], lr=0.05)\nfor _ in range(300):\n    f, d = logf.exp(), logd.exp()\n    X = torch.stack([(u - W / 2) / f, (v - H / 2) / f, torch.ones_like(u)], -1) * d[..., None]\n    loss = ((X - target) ** 2).sum(); opt.zero_grad(); loss.backward(); opt.step()\nassert logd.shape == (H, W) and loss.item() < 1e-2",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2 \"Post Optimization\", Eq. 3, App. D"
+      },
+      "nodes": [
+        "postopt"
+      ],
+      "phase": "infer",
+      "links": {
+        "from": [
+          "s3-8"
+        ],
+        "to": [
+          "s3-10"
+        ]
+      },
+      "track": {
+        "length": "N*H*W",
+        "width": "1",
+        "length_label": "pixels"
+      },
+      "steps": [
+        {
+          "label": "𝒟: decode RGB and XYZ halves",
+          "shape": [
+            "B",
+            "N",
+            "6",
+            "H",
+            "W"
+          ],
+          "type": "vae"
+        },
+        {
+          "label": "rays K⁻¹ [u, v, 1]ᵀ · d",
+          "shape": [
+            "N",
+            "H",
+            "W",
+            "3"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "P⁻¹ to world, compare with x̂_XYZ",
+          "shape": [
+            "N",
+            "H",
+            "W",
+            "3"
+          ],
+          "op": "Eq. 3",
+          "type": "loss"
+        },
+        {
+          "label": "gradient steps on P, K, d",
+          "shape": [
+            "N",
+            "H",
+            "W"
+          ],
+          "op": "per view, parallel",
+          "type": "other"
+        }
+      ],
+      "plain_add": "The model outputs a position for every pixel but not a camera or a tidy depth map. This stage finds the camera and the depth map whose implied 3D points best match the predicted XYZ image, by gradient descent on the reprojection error [Stated, §3.2, Eq. 3]. Given the camera, the depth at each pixel is the distance along that pixel's ray.",
+      "why_add": "Predicting global coordinates puts geometry and cameras in one output, and the paper notes that a Perspective-n-Point solver could also recover the camera; it chooses gradient optimisation instead, which is efficient and easily parallelised across views [Stated, §3.2]. The optimised depth and camera also give a more accurate and physically consistent version of the predicted XYZ image [Stated, §3.2]. The paper gives no ablation with and without post-optimisation. The video depth numbers in Table 3 (AbsRel 5.0, delta 57.2 on ScanNet++) are produced with it [Stated, §5.2, Table 3]. The extra step is a per-scene optimisation at inference."
+    },
+    {
+      "id": "s3-10",
+      "number": "3.10",
+      "title": "Point re-projection: camera-controlled generation and spatial memory",
+      "purpose": "Gives camera control to a model trained without cameras: points generated from the input image are projected into the target cameras, and the model inpaints RGB together with the missing XYZ [Stated, §4.3, Fig. 3, App. B].",
+      "input": {
+        "md": "The input image, a target camera trajectory of N − 1 poses (intrinsics and poses in the normalised frame of the generated scene), and the point cloud of the first pass.",
+        "shape": [
+          "M_pts",
+          "3"
+        ],
+        "extra": [
+          {
+            "name": "target cameras",
+            "shape": [
+              "N",
+              "4",
+              "4"
+            ]
+          }
+        ]
+      },
+      "operations": "Three steps [Stated, §4.3]: (1) single-image to 3D: run 3.8 with one observed RGB frame and post-optimise (3.9) to get the points of the input view and its camera; (2) point re-projection: rasterise those points into each target camera with the operator of Eq. 1, giving \"partial XYZ images with corresponding projection masks\"; (3) RGB & XYZ inpainting: encode the partial XYZ frames, mark their covered latent cells as observed and sample with k = 0.5 so both RGB and XYZ guidance act [Stated, App. A]. \"Unlike the scenario in Sec. 4.2, the projected XYZ images in this case are typically incomplete, requiring the model to in-paint both the RGB and missing XYZ components\" [Stated, §4.3]. For long videos, the union of all generated points is kept as a \"spatial memory\" and new frames are guided by its projections [Stated, §4.3].",
+      "output": {
+        "md": "A camera-following RGB video with its XYZ frames `(1, N, 6, 256, 256)` after decoding.",
+        "shape": [
+          "B",
+          "N",
+          "6",
+          "H",
+          "W"
+        ]
+      },
+      "connections": "Uses 3.1's rasteriser, the sampler (3.8) and the post-optimisation (3.9); its output points feed the next chunk.",
+      "plain": "First imagine the 3D scene seen in the photo, then move a virtual camera through it, draw where the known points land, and ask the model to paint the frames and fill whatever the camera now sees that was hidden before.",
+      "why": "The model is trained \"in a camera-agnostic manner\"; control comes only at inference through geometry [Stated, §4.3], so cameras from any dataset work as long as they are expressed in the scene's own coordinates. Results reproduce ground-truth RealEstate10K trajectories (Fig. 6, Fig. A1) and beat CameraCtrl and MotionCtrl on KPM 95.8 vs 88.6 / 68.6 [Stated, §5.2, Table 1].",
+      "example": "A 256 × 256 frame has 65,536 points; projected into a camera that moves sideways, part of each target frame is uncovered (34% coverage in the skeleton's toy example, illustrative) and becomes generated content [Derived]. A latent cell is 8 × 8 pixels, so a covered latent cell needs all (or most) of its 64 pixels covered (§6.3).",
+      "pitfalls": [
+        "Target cameras must live in the normalised frame of the generated scene; take the input camera from 3.9 as the reference and express the trajectory relative to it, with translation scaled to the [−1, 1] scene units.",
+        "Encoding a partial XYZ image with holes through the VAE spreads the fill value into neighbouring latent cells; erode the mask at latent resolution.",
+        "The spatial memory grows by up to 65,536 points per generated frame; deduplicate (e.g. voxel grid) to keep projection fast."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf x^{\\mathrm{XYZ}}_n,\\ \\mathbf o_n=\\mathcal R\\big(\\mathcal N(\\hat X),\\,\\hat X,\\,C_n\\big),\\qquad \\hat X\\leftarrow\\hat X\\cup\\{\\hat{\\mathbf x}^{\\mathrm{XYZ}}_{n,u,v}\\}",
+          "where": "`X̂` is the current generated point set (already normalised, so 𝒩 is the identity after the first pass), `C_n` the n-th target camera, `o_n` the binary projection mask and the second update the spatial-memory union after each generated chunk [update form Assumed]."
+        }
+      ],
+      "code": "import torch\n\nH = W = 64\nK = torch.tensor([[64., 0, 32], [0, 64., 32], [0, 0, 1]])\npts = torch.rand(4096, 3) * torch.tensor([2., 2., 1.]) + torch.tensor([-1., -1., 2.])   # generated points\nXc = pts - torch.tensor([0.3, 0., 0.])                                                     # target camera moved right\nuv = (Xc @ K.T)[:, :2] / Xc[:, 2:]\nu, v = uv[:, 0].long(), uv[:, 1].long()\nok = (u >= 0) & (u < W) & (v >= 0) & (v < H)\nxyz, mask = torch.zeros(H * W, 3), torch.zeros(H * W)\nxyz[(v * W + u)[ok]] = pts[ok]; mask[(v * W + u)[ok]] = 1\nassert xyz.view(H, W, 3).shape == (H, W, 3) and 0 < mask.mean() < 1",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.3, Fig. 3, App. B"
+      },
+      "nodes": [
+        "reproj"
+      ],
+      "phase": "infer",
+      "links": {
+        "from": [
+          "s3-9",
+          "s3-1"
+        ],
+        "to": [
+          "s3-8"
+        ]
+      },
+      "track": {
+        "length": "N*H*W",
+        "width": "6",
+        "length_label": "pixels"
+      },
+      "steps": [
+        {
+          "label": "single image → 3D (3.8, 3.9)",
+          "shape": [
+            "M_pts",
+            "3"
+          ],
+          "type": "repr"
+        },
+        {
+          "label": "rasterise into target cameras",
+          "shape": [
+            "B",
+            "N",
+            "3",
+            "H",
+            "W"
+          ],
+          "op": "Eq. 1",
+          "type": "render"
+        },
+        {
+          "label": "projection masks o_n",
+          "shape": [
+            "B",
+            "N",
+            "1",
+            "H",
+            "W"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "inpaint RGB + missing XYZ, k = 0.5",
+          "shape": [
+            "B",
+            "N",
+            "C_z",
+            "h",
+            "w"
+          ],
+          "type": "sample"
+        },
+        {
+          "label": "decode; add points to spatial memory",
+          "shape": [
+            "B",
+            "N",
+            "6",
+            "H",
+            "W"
+          ],
+          "type": "vae"
+        }
+      ],
+      "plain_add": "To control the camera, the model first guesses the 3D scene from one image, then a virtual camera is moved along the desired path and the known points are drawn from each new viewpoint. These partial XYZ images tell the model where things must appear, and it paints the colours and fills the holes [Stated, §4.3, Fig. 3].",
+      "why_add": "Earlier camera-controlled models take camera inputs during training; WVD is trained in a camera-agnostic way and obtains camera control only at test time through point re-projection [Stated, §4.3]. The union of synthesised points can be kept as a spatial memory so that long videos stay consistent [Stated, §4.3]. The evidence is qualitative: Fig. 6 and Fig. A1 show videos reproducing real trajectories, and Table 1 compares single-image generation with CameraCtrl and MotionCtrl, where KPM is 95.8 against 88.6 and 68.6 [Stated, §5.2, Table 1]. The paper reports no quantitative test of the camera-control accuracy itself. The cost is a three-step pipeline (estimate geometry, re-project, inpaint)."
+    }
+  ],
+  "hyperparams": [
+    {
+      "name": "denoiser",
+      "value": "Diffusion Transformer, 2 billion parameters, rotary positional embedding, RMSNorm",
+      "group": "Model",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "attention",
+      "value": "3D self-attention over the spatial and temporal patches of all frames",
+      "group": "Model",
+      "prov_text": "[Stated, App. A]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A"
+      }
+    },
+    {
+      "name": "conditioning",
+      "value": "timestep + binary mask \"whether the frames are RGB or XYZ\", through cross-attention; text embedding removed",
+      "group": "Model",
+      "prov_text": "[Stated, App. A]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A"
+      }
+    },
+    {
+      "name": "initialisation",
+      "value": "a text-to-video latent diffusion model trained by the authors on web-scale data",
+      "group": "Model",
+      "prov_text": "[Stated, App. A]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A"
+      }
+    },
+    {
+      "name": "autoencoder",
+      "value": "SDXL VAE, frozen, used for RGB and XYZ without fine-tuning",
+      "group": "VAE",
+      "prov_text": "[Stated, §3.2, App. A]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, App. A"
+      }
+    },
+    {
+      "name": "latent",
+      "value": "4 channels, 8× down, scaling factor 0.13025",
+      "group": "VAE",
+      "prov_text": "[Assumed, SDXL VAE `config.json:L19`, `L24`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "SDXL VAE `config.json:L19`, `L24`"
+      }
+    },
+    {
+      "name": "datasets",
+      "value": "RealEstate10K, ScanNet, MVImgNet, CO3D, Habitat",
+      "group": "Data",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "XYZ ground truth",
+      "value": "DUSt3R pseudo-GT (RealEstate10K, MVImgNet, CO3D); ScanNet depth with holes filled by depth-regularised NeRF; Habitat rendered points",
+      "group": "Data",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "resolution",
+      "value": "centre crop, 256 × 256",
+      "group": "Data",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "XYZ normalisation",
+      "value": "centre and rescale the point cloud into [−1, 1]",
+      "group": "Data",
+      "prov_text": "[Stated, §3.2]; centre and scale definition [Assumed]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2"
+      }
+    },
+    {
+      "name": "optimiser",
+      "value": "AdamW, lr 3 × 10⁻⁴, β = (0.99, 0.95) as printed",
+      "group": "Training",
+      "prov_text": "[Stated, §5.1] (see §6.3 on β)",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "steps, batch",
+      "value": "1 M steps, effective batch 128",
+      "group": "Training",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "compute",
+      "value": "about two weeks on 64 A100 GPUs",
+      "group": "Training",
+      "prov_text": "[Stated, §5.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5.1"
+      }
+    },
+    {
+      "name": "conditioning",
+      "value": "one random RGB frame or one random XYZ frame kept clean; dropped with probability 0.1 for CFG",
+      "group": "Training",
+      "prov_text": "[Stated, §3.2, App. A]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, App. A"
+      }
+    },
+    {
+      "name": "objective, schedule",
+      "value": "ε-prediction with a 1000-step DDPM schedule",
+      "group": "Diffusion",
+      "prov_text": "[Assumed, §3.1 cites DDPM [18]; Eq. A1 written for ε]",
+      "prov": {
+        "label": "assumed",
+        "cite": "§3.1 cites DDPM [18"
+      }
+    },
+    {
+      "name": "guidance",
+      "value": "ε = (1 + w)(k ε_RGB + (1 − k) ε_XYZ) − w ε_uncond; k = 1 in most cases, k = 0.5 for camera control; w Not specified",
+      "group": "Sampling",
+      "prov_text": "[Stated, App. A, Eq. A1]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A, Eq. A1"
+      }
+    },
+    {
+      "name": "inpainting",
+      "value": "observed parts replaced at every step; extra Langevin correction steps for multi-view inpainting",
+      "group": "Sampling",
+      "prov_text": "[Stated, §4.2]; count and step size Not specified",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2"
+      }
+    },
+    {
+      "name": "steps, sampler",
+      "value": "Not specified",
+      "group": "Sampling",
+      "prov_text": "—"
+    },
+    {
+      "name": "solver",
+      "value": "gradient optimisation of the re-projection loss over P, K, d (Eq. 3)",
+      "group": "Post-optimisation",
+      "prov_text": "[Stated, §3.2]; optimiser and iterations Not specified",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2"
+      }
+    }
+  ],
+  "config_note": "Videos are written `(B, N, C, H, W)` (frames first, channels second); token sequences `(B, S, d)`. The paper writes D for the latent dimension and L for the sequence length in Eq. 2; this page uses c for the latent channels of one modality (so the paper's 2D is C_z = 2c) and S for the number of tokens. One configuration is described, the paper's only model (2B parameters, 256 × 256).",
+  "stages_intro": "WVD runs in 10 stages. 3.1–3.3 prepare one training example, 3.4–3.7 are one call of the denoiser, and 3.8–3.10 are the inference-time procedures that turn the joint model into task solvers. Worked examples use B = 1 and 256 × 256 frames; because N, p and d are Not specified, sizes are given per frame or symbolically, and any number that needs p uses p = 2 only as an illustration.",
+  "interactions": {
+    "intro": "WVD is a single denoiser plus a set of procedures around it. Training touches 3.1–3.7 only: the network learns the joint distribution of colour and geometry over N views, with one random frame-half clean. Every capability in the paper is then an inference procedure: which halves are observed, which mask tokens and guidance mix are used, and how XYZ outputs are post-processed. The frozen SDXL VAE is the contract between pixel space and latent space for both modalities; the XYZ normalisation of 3.1 is the contract between generated geometry and cameras.",
+    "roles": [
+      {
+        "component": "XYZ rasteriser (Eq. 1)",
+        "text": "turns point clouds into image-shaped geometry; reused at inference for re-projection."
+      },
+      {
+        "component": "SDXL VAE",
+        "text": "frozen encoder and decoder for both RGB and XYZ."
+      },
+      {
+        "component": "Channel concatenation (Eq. 2)",
+        "text": "one 8-channel latent per frame, same sequence length as RGB-only video."
+      },
+      {
+        "component": "Noising with a clean conditioning frame-half",
+        "text": "makes the model a conditional generator for any single observed half and, with 10% dropout, an unconditional one."
+      },
+      {
+        "component": "Patch embedding",
+        "text": "tokens that carry colour and geometry of the same pixels."
+      },
+      {
+        "component": "Condition tokens",
+        "text": "timestep and RGB/XYZ mask, replacing the text of the base model."
+      },
+      {
+        "component": "DiT blocks",
+        "text": "3D self-attention (RoPE) learns cross-view consistency; cross-attention reads the condition tokens."
+      },
+      {
+        "component": "Head and ε loss",
+        "text": "one prediction for both halves."
+      },
+      {
+        "component": "Sampler",
+        "text": "Eq. A1 guidance, inpainting replacement and Langevin correction."
+      },
+      {
+        "component": "Post-optimisation (Eq. 3)",
+        "text": "depth, poses and intrinsics from XYZ."
+      },
+      {
+        "component": "Point re-projection",
+        "text": "camera control and spatial memory for long videos."
+      }
+    ],
+    "flows": [
+      {
+        "id": "s-4-2-training-flow-step-by-step",
+        "title": "Training flow, step by step",
+        "steps": [
+          {
+            "md": "Initialise from the authors' text-to-video LDM; remove its text embedding; widen the input and output projections for 8 latent channels; add the timestep/mask condition tokens [Stated, App. A; widening and condition layout Assumed]."
+          },
+          {
+            "md": "Sample a scene from the mixture of RealEstate10K, ScanNet, MVImgNet, CO3D and Habitat with N frames, centre-crop and resize to 256 × 256 [Stated, §5.1]; build XYZ frames from DUSt3R pseudo-GT, NeRF-filled ScanNet depth or Habitat points, normalised into [−1, 1] (3.1)."
+          },
+          {
+            "md": "Encode RGB and XYZ with the SDXL VAE and concatenate (3.2)."
+          },
+          {
+            "md": "Sample t, noise the latent, keep one RGB or XYZ frame-half clean (or none with probability 0.1), set m (3.3)."
+          },
+          {
+            "md": "Predict ε (3.4–3.7) and take the masked MSE; AdamW, lr 3 × 10⁻⁴, β = (0.99, 0.95), effective batch 128, 1 M steps, about two weeks on 64 A100 GPUs [Stated, §5.1]."
+          }
+        ]
+      },
+      {
+        "id": "s-4-3-inference-flow-step-by-step",
+        "title": "Inference flow, step by step",
+        "steps": [
+          {
+            "md": "Single image → 3D and monocular depth: observe the RGB half of frame 1; sample with k = 1 (3.8); decode; post-optimise frame 1 for depth (3.9); RGB at XYZ gives the point cloud [Stated, §4.1, §5.2]."
+          },
+          {
+            "md": "Video depth and camera estimation: observe all RGB halves; sample the XYZ halves with replacement and Langevin correction (3.8); post-optimise every view for depth, pose and intrinsics (3.9) [Stated, §4.2, App. C–D]."
+          },
+          {
+            "md": "Camera-controlled video: run task 1, re-project its points into the target cameras, inpaint RGB and missing XYZ with k = 0.5 (3.10, 3.8) [Stated, §4.3, App. A]."
+          },
+          {
+            "md": "Long videos: keep the union of generated points as spatial memory and repeat step 3 chunk by chunk [Stated, §4.3]."
+          }
+        ]
+      }
+    ],
+    "figures": [
+      "fig-5"
+    ],
+    "extra": [
+      {
+        "heading": "4.5 Reported results (context for verification)",
+        "md": "Rows [Stated, Tables 1–3]. KPM is reported as a percentage of the key-point matches found on ground-truth videos [Stated, §5.2]."
+      }
+    ]
+  },
+  "params": [
+    {
+      "name": "Patch embedding",
+      "how": "8p² · d + d",
+      "expr": "C_z*p^2*d + d",
+      "nodes": [
+        "patch"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "8p² · d + d"
+      }
+    },
+    {
+      "name": "Condition tokens (timestep MLP + mask projection)",
+      "how": "256 · d + d + d · d + d + 2 · d + d",
+      "expr": "d_t*d + d + d*d + d + 2*d + d",
+      "nodes": [
+        "cond"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "256 · d + d + d · d + d + 2 · d + d"
+      }
+    },
+    {
+      "name": "Self-attention, n_blk blocks",
+      "how": "n_blk · (4d² + 4d)",
+      "expr": "n_blk*(4*d^2 + 4*d)",
+      "nodes": [
+        "sattn"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "n_blk · (4d² + 4d)"
+      }
+    },
+    {
+      "name": "Cross-attention, n_blk blocks",
+      "how": "n_blk · (4d² + 4d)",
+      "expr": "n_blk*(4*d^2 + 4*d)",
+      "nodes": [
+        "xattn"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "n_blk · (4d² + 4d)"
+      }
+    },
+    {
+      "name": "MLP, n_blk blocks",
+      "how": "n_blk · (2 · d · d_ff + d_ff + d)",
+      "expr": "n_blk*(2*d*d_ff + d_ff + d)",
+      "nodes": [
+        "mlp"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "n_blk · (2 · d · d_ff + d_ff + d)"
+      }
+    },
+    {
+      "name": "RMSNorm gains, n_blk blocks",
+      "how": "n_blk · 3d",
+      "expr": "n_blk*3*d",
+      "nodes": [
+        "sattn",
+        "xattn",
+        "mlp"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "n_blk · 3d"
+      }
+    },
+    {
+      "name": "Output RMSNorm + head",
+      "how": "d + d · 8p² + 8p²",
+      "expr": "d + d*C_z*p^2 + C_z*p^2",
+      "nodes": [
+        "head"
+      ],
+      "prov": {
+        "label": "assumed",
+        "formula": "d + d · 8p² + 8p²"
+      }
+    }
+  ],
+  "params_note": "The paper states one number, 2 billion parameters for the Diffusion Transformer [Stated, §5.1], and no layer sizes; the model card it mentions is not in the available PDFs. The rows below are therefore formulas in the Not-specified sizes p, d, d_ff and n_blk for the layout assumed on this page (§3.4–3.7). Each formula was checked by instantiating the §6.1 skeleton at a test configuration (c = 4, p = 2, d = 96, n_h = 4, d_ff = 384, n_blk = 2: 338,624 parameters, every row equal to its formula). The frozen SDXL VAE is not counted.\n\nTotal 2,000,000,000 parameters, stated (§5.1); ≈ n_blk · (16d² + 16d) when d_ff = 4d. The blocks dominate: with d_ff = 4d each block has 16d² + 16d parameters, so the stated 2 B pins n_blk · d² ≈ 1.25 × 10⁸ (for example d = 2048 with about 30 blocks); the patch embedding, condition tokens and head together stay below 1% for any d up to 4096 with p ≤ 2 [Derived under the assumed layout]. Nothing can be checked against the paper beyond this relation.",
+  "tables": [
+    {
+      "id": "s-4-5-reported-results-context-for-verification",
+      "title": "Reported results (context for verification)",
+      "columns": [
+        "Benchmark",
+        "Metric",
+        "WVD",
+        "Baselines"
+      ],
+      "rows": [
+        [
+          "Single image to 3D (RealEstate10K)",
+          "FID ↓ / KPM ↑ / FC ↑",
+          "15.8 / 95.8 / 95.4",
+          "CameraCtrl 12.1 / 88.6 / 94.0; MotionCtrl 12.9 / 68.6 / 94.6"
+        ],
+        [
+          "Ablation, RGB only",
+          "FID / KPM / FC",
+          "WVD w/o XYZ 18.3 / 72.3 / 95.0",
+          "—"
+        ],
+        [
+          "Monocular depth, NYU-v2",
+          "Rel ↓ / δ1.25 ↑",
+          "9.7 / 90.8",
+          "DUSt3R-224 10.3 / 88.9; DUSt3R-512 6.5 / 94.1"
+        ],
+        [
+          "Monocular depth, BONN",
+          "Rel ↓ / δ1.25 ↑",
+          "7.0 / 96.4",
+          "DUSt3R-224 11.1 / 89.1; DUSt3R-512 8.1 / 93.6"
+        ],
+        [
+          "Video depth, ScanNet++",
+          "AbsRel ↓ / δ1.03 ↑",
+          "5.0 / 57.2",
+          "DeepV2D 4.4 / 54.8; DUSt3R-512 4.9 / 60.2; Robust MVD 7.4 / 38.4"
+        ]
+      ]
+    }
+  ],
+  "summary": {
+    "rows": [
+      {
+        "number": "3.1",
+        "module": "Point cloud → XYZ images",
+        "input": "X `(M_pts, 3)`, cameras C_n",
+        "ops": "normalise to [−1, 1]; rasterise per view (Eq. 1)",
+        "output": "`(1, N, 3, 256, 256)`",
+        "prov": "[Stated, §3.2, Eq. 1]",
+        "stage": "s3-1"
+      },
+      {
+        "number": "3.2",
+        "module": "SDXL VAE + channel concat",
+        "input": "RGB, XYZ `(1, N, 3, 256, 256)`",
+        "ops": "ℰ per frame ↓8, 4 channels each; concat (Eq. 2)",
+        "output": "`(1, N, 8, 32, 32)`",
+        "prov": "[Stated, Eq. 2, App. A]; sizes [Assumed, SDXL VAE]",
+        "stage": "s3-2"
+      },
+      {
+        "number": "3.3",
+        "module": "Noising + clean condition",
+        "input": "`(1, N, 8, 32, 32)`",
+        "ops": "z_t; one RGB or XYZ frame-half clean; mask m; 10% dropped",
+        "output": "`(1, N, 8, 32, 32)`, m `(1, N, 2)`",
+        "prov": "[Stated, §3.2, App. A]",
+        "stage": "s3-3"
+      },
+      {
+        "number": "3.4",
+        "module": "Patch embedding",
+        "input": "`(1, N, 8, 32, 32)`",
+        "ops": "p × p patches, Linear 8p² → d",
+        "output": "`(1, S, d)`",
+        "prov": "[Assumed, DiT]; p, d Not specified",
+        "stage": "s3-4"
+      },
+      {
+        "number": "3.5",
+        "module": "Condition tokens",
+        "input": "t `(1,)`, m `(1, N, 2)`",
+        "ops": "sinusoid + MLP; Linear 2 → d + frame PE",
+        "output": "`(1, N + 1, d)`",
+        "prov": "[Stated, App. A]; layout [Assumed]",
+        "stage": "s3-5"
+      },
+      {
+        "number": "3.6",
+        "module": "DiT blocks × n_blk",
+        "input": "`(1, S, d)`",
+        "ops": "RMSNorm; 3D self-attn + RoPE; cross-attn; MLP",
+        "output": "`(1, S, d)`",
+        "prov": "[Stated, §5.1, App. A]; order [Assumed]",
+        "stage": "s3-6"
+      },
+      {
+        "number": "3.7",
+        "module": "Head + ε loss",
+        "input": "`(1, S, d)`",
+        "ops": "RMSNorm, Linear d → 8p², unpatchify; masked MSE",
+        "output": "`(1, N, 8, 32, 32)`",
+        "prov": "[Assumed]",
+        "stage": "s3-7"
+      },
+      {
+        "number": "3.8",
+        "module": "Sampler",
+        "input": "observed latents + mask",
+        "ops": "Eq. A1 guidance (k, w); inpainting; Langevin",
+        "output": "`(1, N, 8, 32, 32)`",
+        "prov": "[Stated, §4.2, Eq. A1]",
+        "stage": "s3-8"
+      },
+      {
+        "number": "3.9",
+        "module": "Decode + post-optimisation",
+        "input": "`(1, N, 8, 32, 32)`",
+        "ops": "𝒟; per-view fit of P, K, d (Eq. 3)",
+        "output": "depth `(N, 256, 256)`, P, K",
+        "prov": "[Stated, §3.2, Eq. 3]",
+        "stage": "s3-9"
+      },
+      {
+        "number": "3.10",
+        "module": "Point re-projection",
+        "input": "points, target cameras",
+        "ops": "rasterise (Eq. 1); inpaint RGB + XYZ, k = 0.5; spatial memory",
+        "output": "`(1, N, 6, 256, 256)`",
+        "prov": "[Stated, §4.3, Fig. 3]",
+        "stage": "s3-10"
+      }
+    ],
+    "intro": "Shapes for one 6D video at 256 × 256, B = 1; N, p and d stay symbolic (Not specified)."
+  },
+  "impl": {
+    "intro": "There is no released code. The skeleton below reconstructs WVD from the paper: the XYZ rasteriser, a shape-only stand-in for the frozen SDXL VAE, the denoiser with RoPE self-attention, cross-attention to timestep and mask tokens and RMSNorm, a training step with a clean conditioning frame-half and 10% condition dropout, a sampler with Eq. A1 guidance, inpainting replacement and an optional Langevin corrector, the Eq. 3 post-optimisation and point re-projection. It runs on CPU at a test configuration (64 × 64 frames, N = 3, d = 96, 2 blocks) and prints parameter counts per module next to the closed-form formulas of §4.4.",
+    "full_code": "import math, torch, torch.nn as nn, torch.nn.functional as F\n\n# WVD = World-consistent Video Diffusion (Zhang et al., CVPR 2025, arXiv 2412.01821).\n# A latent video DiT that denoises \"6D videos\": N frames of RGB and XYZ (global 3D coordinates per pixel), with the\n# two SDXL-VAE latents concatenated along channels (Eq. 2). No code is released; this is a reconstruction from the paper.\n# Stated: 256 x 256 frames, SDXL VAE, 3D self-attention, RoPE, RMSNorm, timestep + RGB/XYZ binary mask via cross-attention,\n#         text embedding removed, 2B parameters, CFG with RGB/XYZ conditions (Eq. A1), inpainting, post-optimisation (Eq. 3).\n# Assumed: SDXL-VAE sizes (4 latent channels, /8) from its public config; block layout (pre-RMSNorm self-attn, cross-attn,\n#          GELU MLP, biases), the mask/timestep tokens, eps-prediction with a DDPM schedule.\n# Not specified (kept as constructor arguments): frames N, patch p, width d, heads n_h, MLP width d_ff, blocks n_blk.\n\n\n# ------------------------------------------------------------------------------------------------ 3.1 XYZ images (Eq. 1)\ndef normalize_points(X):\n    \"\"\"N(X): centre the scene's points and rescale into [-1, 1] (centre = bbox centre, scale = max half-extent: Assumed).\"\"\"\n    lo, hi = X.min(0).values, X.max(0).values\n    c, s = (lo + hi) / 2, ((hi - lo) / 2).max().clamp_min(1e-8)\n    return (X - c) / s\n\n\ndef rasterize_xyz(Xn, X, c2w, K, H, W):\n    \"\"\"R(N(X), X, C): project the points X (M, 3) with camera C = (P, K) and write their normalised coordinates Xn\n    into the nearest pixel (z-buffer). Returns the XYZ image (3, H, W) and a coverage mask (1, H, W).\"\"\"\n    w2c = torch.linalg.inv(torch.cat([c2w, torch.tensor([[0., 0, 0, 1]])], 0))\n    Xc = X @ w2c[:3, :3].T + w2c[:3, 3]\n    z = Xc[:, 2]\n    uv = (Xc @ K.T)[:, :2] / z.clamp_min(1e-6)[:, None]\n    u, v = uv[:, 0].floor().long(), uv[:, 1].floor().long()\n    ok = (z > 1e-6) & (u >= 0) & (u < W) & (v >= 0) & (v < H)\n    idx, zz, val = (v * W + u)[ok], z[ok], Xn[ok]\n    order = torch.argsort(zz, descending=True)                 # far first, so near points overwrite\n    img = torch.zeros(H * W, 3); msk = torch.zeros(H * W)\n    img[idx[order]] = val[order]; msk[idx[order]] = 1\n    out, m = img.T.reshape(3, H, W), msk.view(1, H, W)\n    assert out.shape == (3, H, W) and m.shape == (1, H, W)\n    return out, m\n\n\n# ------------------------------------------------------------------------------------------------ 3.2 frozen SDXL VAE (stand-in)\nclass VAEStub(nn.Module):\n    \"\"\"Shape-only stand-in for the frozen SDXL VAE (latent channels c = 4, /8, scaling 0.13025, Assumed from its config).\n    The same encoder is used for RGB and for XYZ images (both in [-1, 1]) without fine-tuning [Stated, §3.2].\"\"\"\n    def __init__(self, c=4, f=8):\n        super().__init__()\n        self.enc, self.dec, self.f, self.sf = nn.Conv2d(3, c, f, f), nn.ConvTranspose2d(c, 3, f, f), f, 0.13025\n        for q in self.parameters(): q.requires_grad_(False)\n\n    def encode(self, x):                                       # (B*N, 3, H, W) -> (B*N, c, H/8, W/8)\n        return self.enc(x) * self.sf\n\n    def decode(self, z):\n        return self.dec(z / self.sf)\n\n\ndef to_6d_latent(vae, x_rgb, x_xyz):\n    \"\"\"Eq. 2: z_n = [E(x_rgb_n) ; E(x_xyz_n)] along channels -> (B, N, 2c, h, w).\"\"\"\n    B, N, _, H, W = x_rgb.shape\n    zr = vae.encode(x_rgb.flatten(0, 1)); zx = vae.encode(x_xyz.flatten(0, 1))\n    z = torch.cat([zr, zx], 1).unflatten(0, (B, N))\n    assert z.shape == (B, N, 2 * zr.shape[1], H // vae.f, W // vae.f)\n    return z\n\n\n# ------------------------------------------------------------------------------------------------ helpers\ndef sinusoid(dim, t):\n    half = dim // 2\n    freq = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n    a = t.float()[:, None] * freq[None]\n    return torch.cat([torch.cos(a), torch.sin(a)], -1)\n\n\ndef rope_3d(x, grid):\n    \"\"\"Rotary embedding over (frame, row, column) [Stated: RoPE; 3D split of the head dim Assumed].\n    x (B, n_h, S, d_h) with d_h divisible by 6; grid = (N, h_p, w_p).\"\"\"\n    B, H_, S, dh = x.shape\n    n, hp, wp = grid\n    pos = torch.stack(torch.meshgrid(torch.arange(n), torch.arange(hp), torch.arange(wp), indexing=\"ij\"), -1).view(S, 3)\n    k = dh // 6\n    freq = 1.0 / (10000 ** (torch.arange(k).float() / k))\n    ang = torch.cat([pos[:, i:i + 1].float() * freq for i in range(3)], -1)            # (S, dh/2)\n    cos, sin = ang.cos(), ang.sin()\n    x1, x2 = x[..., 0::2], x[..., 1::2]\n    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)\n\n\n# ------------------------------------------------------------------------------------------------ 3.4 patch embedding\nclass PatchEmbed(nn.Module):\n    \"\"\"Per-frame p x p patches of the 2c-channel latent -> d (Linear on flattened patches = Conv2d k = s = p).\"\"\"\n    def __init__(self, C_z, p, d):\n        super().__init__()\n        self.p, self.proj = p, nn.Linear(C_z * p * p, d)\n\n    def forward(self, z):\n        B, N, C, h, w = z.shape\n        p = self.p\n        x = z.view(B, N, C, h // p, p, w // p, p).permute(0, 1, 3, 5, 2, 4, 6).reshape(B, N * (h // p) * (w // p), C * p * p)\n        x = self.proj(x)\n        assert x.shape == (B, N * (h // p) * (w // p), self.proj.out_features)\n        return x\n\n\n# ------------------------------------------------------------------------------------------------ 3.5 condition tokens\nclass CondTokens(nn.Module):\n    \"\"\"Timestep + per-frame binary RGB/XYZ mask -> context tokens for cross-attention (replaces the text tokens)\n    [Stated, App. A]. Layout Assumed: 1 timestep token + N mask tokens, each frame token = MLP(mask) + sinusoid(frame idx).\"\"\"\n    def __init__(self, d, d_t=256):\n        super().__init__()\n        self.d_t = d_t\n        self.t_mlp = nn.Sequential(nn.Linear(d_t, d), nn.SiLU(), nn.Linear(d, d))\n        self.m_proj = nn.Linear(2, d)\n\n    def forward(self, t, m):                                   # t (B,), m (B, N, 2) in {0, 1}\n        B, N, _ = m.shape\n        tt = self.t_mlp(sinusoid(self.d_t, t))[:, None]                                # (B, 1, d)\n        mt = self.m_proj(m.float()) + sinusoid(tt.shape[-1], torch.arange(N))[None]   # (B, N, d)\n        c = torch.cat([tt, mt], 1)\n        assert c.shape == (B, N + 1, tt.shape[-1])\n        return c\n\n\n# ------------------------------------------------------------------------------------------------ 3.6 DiT block\nclass Attention(nn.Module):\n    def __init__(self, d, n_h, cross=False):\n        super().__init__()\n        self.n_h, self.cross = n_h, cross\n        self.q = nn.Linear(d, d)\n        self.kv = nn.Linear(d, 2 * d)\n        self.o = nn.Linear(d, d)\n\n    def forward(self, x, ctx=None, grid=None):\n        B, S, d = x.shape\n        src = x if ctx is None else ctx\n        q = self.q(x).view(B, S, self.n_h, -1).transpose(1, 2)\n        k, v = self.kv(src).view(B, src.shape[1], 2, self.n_h, -1).permute(2, 0, 3, 1, 4)\n        if grid is not None:                                  # RoPE on self-attention only\n            q, k = rope_3d(q, grid), rope_3d(k, grid)\n        y = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, S, d)\n        return self.o(y)\n\n\nclass WVDBlock(nn.Module):\n    \"\"\"Pre-RMSNorm block: 3D self-attention over all N*h_p*w_p tokens (+RoPE), cross-attention to the condition\n    tokens, GELU MLP; residual around each [RMSNorm, RoPE, 3D self-attn, cross-attn Stated; order and MLP Assumed].\"\"\"\n    def __init__(self, d, n_h, d_ff):\n        super().__init__()\n        self.n1, self.n2, self.n3 = nn.RMSNorm(d), nn.RMSNorm(d), nn.RMSNorm(d)\n        self.attn, self.xattn = Attention(d, n_h), Attention(d, n_h, cross=True)\n        self.mlp = nn.Sequential(nn.Linear(d, d_ff), nn.GELU(approximate=\"tanh\"), nn.Linear(d_ff, d))\n\n    def forward(self, x, ctx, grid):\n        s = x.shape\n        x = x + self.attn(self.n1(x), grid=grid)\n        x = x + self.xattn(self.n2(x), ctx=ctx)\n        x = x + self.mlp(self.n3(x))\n        assert x.shape == s\n        return x\n\n\n# ------------------------------------------------------------------------------------------------ 3.4-3.7 the denoiser\nclass WVD(nn.Module):\n    def __init__(self, c=4, p=2, d=96, n_h=4, d_ff=384, n_blk=2):\n        super().__init__()\n        self.C_z, self.p = 2 * c, p\n        self.patch = PatchEmbed(self.C_z, p, d)\n        self.cond = CondTokens(d)\n        self.blocks = nn.ModuleList(WVDBlock(d, n_h, d_ff) for _ in range(n_blk))\n        self.norm_out = nn.RMSNorm(d)\n        self.head = nn.Linear(d, p * p * self.C_z)\n\n    def forward(self, z_t, t, m):\n        \"\"\"z_t (B, N, 2c, h, w) noisy 6D latent (clean where m = 1), t (B,), m (B, N, 2) -> eps_hat, same shape as z_t.\"\"\"\n        B, N, C, h, w = z_t.shape\n        p = self.p\n        grid = (N, h // p, w // p)\n        x = self.patch(z_t)\n        ctx = self.cond(t, m)\n        for blk in self.blocks:\n            x = blk(x, ctx, grid)\n        y = self.head(self.norm_out(x))                                                  # (B, S, p*p*2c)\n        y = y.view(B, N, h // p, w // p, C, p, p).permute(0, 1, 4, 2, 5, 3, 6).reshape(B, N, C, h, w)\n        assert y.shape == z_t.shape\n        return y\n\n\n# ------------------------------------------------------------------------------------------------ 3.3 + 3.7 training step\ndef ddpm_schedule(T=1000):\n    beta = torch.linspace(1e-4, 0.02, T)                      # schedule Not specified; linear DDPM [18] Assumed\n    return torch.cumprod(1 - beta, 0)\n\n\ndef channel_mask(m, c, h, w):\n    \"\"\"(B, N, 2) frame/modality mask -> (B, N, 2c, h, w): first c channels RGB, last c XYZ.\"\"\"\n    return m.repeat_interleave(c, -1)[..., None, None].expand(*m.shape[:2], 2 * c, h, w).float()\n\n\ndef training_step(model, z0, abar, p_drop=0.1):\n    \"\"\"Pick one RGB or one XYZ frame as condition (dropped with p = 0.1 for CFG) [Stated, App. A]; its noise is removed\n    (clean latent kept) [Stated, §3.2]; eps-MSE on the other parts (loss mask Assumed).\"\"\"\n    B, N, C, h, w = z0.shape\n    c = C // 2\n    t = torch.randint(0, len(abar), (B,))\n    eps = torch.randn_like(z0)\n    a = abar[t].view(B, 1, 1, 1, 1)\n    z_t = a.sqrt() * z0 + (1 - a).sqrt() * eps\n    m = torch.zeros(B, N, 2)\n    keep = torch.rand(B) >= p_drop\n    frame, mod = torch.randint(0, N, (B,)), torch.randint(0, 2, (B,))\n    m[torch.arange(B)[keep], frame[keep], mod[keep]] = 1\n    M = channel_mask(m, c, h, w)\n    z_t = M * z0 + (1 - M) * z_t\n    eps_hat = model(z_t, t, m)\n    loss = (((eps_hat - eps) ** 2) * (1 - M)).sum() / (1 - M).sum().clamp_min(1)\n    return loss\n\n\n# ------------------------------------------------------------------------------------------------ 3.8 sampling: CFG + inpainting\n@torch.no_grad()\ndef sample(model, shape, abar, known=None, M=None, m_rgb=None, m_xyz=None, w=2.0, k=1.0, steps=4, langevin=0, eta=0.05):\n    \"\"\"DDIM-style sampler with inpainting. known/M: observed 6D latent and its channel mask (1 = observed).\n    Eq. A1: eps = (1 + w) (k eps_RGB + (1 - k) eps_XYZ) - w eps_uncond. Langevin corrector [48] after each step.\n    w, steps, langevin count and eta are Not specified (values here are placeholders).\"\"\"\n    B, N, C, h, w_ = shape\n    z = torch.randn(shape)\n    ts = torch.linspace(len(abar) - 1, 0, steps).long()\n    m0 = torch.zeros(B, N, 2)\n\n    def eps_fn(z, t):\n        tt = torch.full((B,), int(t))\n        e_u = model(z, tt, m0)\n        e_r = model(z, tt, m_rgb) if m_rgb is not None else e_u\n        e_x = model(z, tt, m_xyz) if (m_xyz is not None and k < 1) else e_r\n        return (1 + w) * (k * e_r + (1 - k) * e_x) - w * e_u\n\n    for i, t in enumerate(ts):\n        a = abar[t]\n        if known is not None:\n            z = M * known + (1 - M) * z                       # observed parts replaced at every step [Stated, §4.2]\n        e = eps_fn(z, t)\n        x0 = (z - (1 - a).sqrt() * e) / a.sqrt()\n        if known is not None:\n            x0 = M * known + (1 - M) * x0\n        a_prev = abar[ts[i + 1]] if i + 1 < len(ts) else torch.tensor(1.0)\n        z = a_prev.sqrt() * x0 + (1 - a_prev).sqrt() * e\n        for _ in range(langevin if i + 1 < len(ts) else 0):  # corrector at the new level\n            sc = -eps_fn(z, ts[i + 1]) / (1 - a_prev).sqrt()\n            z = z + eta * sc + (2 * eta) ** 0.5 * torch.randn_like(z)\n    if known is not None:\n        z = M * known + (1 - M) * z\n    assert z.shape == shape\n    return z\n\n\n# ------------------------------------------------------------------------------------------------ 3.9 post-optimisation (Eq. 3)\ndef axis_angle_to_R(r):\n    th = r.norm().clamp_min(1e-8); k = r / th\n    Kx = torch.stack([torch.stack([0 * th, -k[2], k[1]]), torch.stack([k[2], 0 * th, -k[0]]), torch.stack([-k[1], k[0], 0 * th])])\n    return torch.eye(3) + th.sin() * Kx + (1 - th.cos()) * Kx @ Kx\n\n\ndef post_optimize(xyz_hat, iters=200, lr=1e-2):\n    \"\"\"xyz_hat (3, H, W) predicted XYZ image of one view -> camera (R, t, f) and depth d (H, W) minimising\n    sum_uv || P^-1 K^-1 d_uv [u, v, 1]^T - xyz_hat_uv ||^2. Pinhole with one focal and centred principal point,\n    Adam, iters and lr Assumed (the paper says only 'gradient optimization').\"\"\"\n    _, H, W = xyz_hat.shape\n    v, u = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    r = torch.full((3,), 1e-3, requires_grad=True); t = torch.zeros(3, requires_grad=True)\n    logf = torch.tensor(math.log(W), requires_grad=True)\n    logd = torch.zeros(H, W, requires_grad=True)\n    opt = torch.optim.Adam([r, t, logf, logd], lr=lr)\n    target = xyz_hat.permute(1, 2, 0)\n    for _ in range(iters):\n        f = logf.exp(); d = logd.exp()\n        ray = torch.stack([(u - W / 2) / f, (v - H / 2) / f, torch.ones_like(u)], -1)   # K^-1 [u, v, 1]^T\n        Xc = ray * d[..., None]\n        Xw = Xc @ axis_angle_to_R(r).T + t                                                # P^-1 (camera-to-world)\n        loss = ((Xw - target) ** 2).sum()\n        opt.zero_grad(); loss.backward(); opt.step()\n    return axis_angle_to_R(r).detach(), t.detach(), logf.exp().detach(), logd.exp().detach(), loss.item()\n\n\n# ------------------------------------------------------------------------------------------------ demo\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    B, N, H, W = 2, 3, 64, 64                                  # paper: 256 x 256; N Not specified\n    vae = VAEStub()\n    # 3.1: a toy scene and three cameras -> XYZ images\n    X = torch.rand(20000, 3) * torch.tensor([2., 2., 1.]) + torch.tensor([-1., -1., 3.])\n    Xn = normalize_points(X)\n    assert Xn.min() >= -1 - 1e-6 and Xn.max() <= 1 + 1e-6\n    K = torch.tensor([[64., 0, 32], [0, 64., 32], [0, 0, 1]])\n    cams = [torch.cat([torch.eye(3), torch.tensor([[0.1 * i], [0.], [0.]])], 1) for i in range(N)]\n    xyz = torch.stack([rasterize_xyz(Xn, X, cm, K, H, W)[0] for cm in cams])[None].repeat(B, 1, 1, 1, 1)\n    rgb = torch.rand(B, N, 3, H, W) * 2 - 1\n    assert xyz.shape == rgb.shape == (B, N, 3, H, W)\n    # 3.2\n    z0 = to_6d_latent(vae, rgb, xyz)\n    print(\"6D latent\", tuple(z0.shape))\n    # 3.3-3.7\n    model = WVD(c=4, p=2, d=96, n_h=4, d_ff=384, n_blk=2)\n    abar = ddpm_schedule()\n    loss = training_step(model, z0, abar)\n    loss.backward()\n    print(\"train loss %.4f\" % loss.item())\n    # 3.8: three task modes as masks on the 6D latent (1 = observed)\n    c, h, w = 4, H // 8, W // 8\n    m_rgb1 = torch.zeros(B, N, 2); m_rgb1[:, 0, 0] = 1                      # single image -> 3D\n    z_a = sample(model, z0.shape, abar, known=z0, M=channel_mask(m_rgb1, c, h, w), m_rgb=m_rgb1)\n    m_all = torch.zeros(B, N, 2); m_all[:, :, 0] = 1                        # unposed RGB video -> XYZ (multi-view stereo)\n    z_b = sample(model, z0.shape, abar, known=z0, M=channel_mask(m_all, c, h, w), m_rgb=m_rgb1, langevin=1)\n    m_xyz = torch.zeros(B, N, 2); m_xyz[:, 1:, 1] = 1                      # camera control: projected XYZ (partial)\n    Mc = channel_mask(m_rgb1, c, h, w) + channel_mask(m_xyz, c, h, w)\n    z_c = sample(model, z0.shape, abar, known=z0, M=Mc.clamp(max=1), m_rgb=m_rgb1, m_xyz=m_xyz, k=0.5)\n    print(\"sampled\", tuple(z_a.shape), tuple(z_b.shape), tuple(z_c.shape))\n    # 3.9: decode XYZ of frame 0 and post-optimise\n    xyz_hat = vae.decode(z_a[:, 0, c:])[0]\n    assert xyz_hat.shape == (3, H, W)\n    vv, uu = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    d_true = 0.5 + 0.2 * uu / W                                 # a slanted plane seen by an identity camera, f = 60\n    target = torch.stack([(uu - W / 2) / 60 * d_true, (vv - H / 2) / 60 * d_true, d_true])\n    R, t, f, dmap, l = post_optimize(target, iters=300)\n    print(\"post-opt depth\", tuple(dmap.shape), \"focal %.1f\" % f.item(), \"final loss %.4f\" % l)\n    # 3.10: re-project frame-0 points to frame 2 -> partial XYZ + mask\n    pts = (xyz[0, 0].permute(1, 2, 0).reshape(-1, 3))\n    keep = pts.abs().sum(-1) > 0\n    part, msk = rasterize_xyz(pts[keep], pts[keep] + torch.tensor([0., 0., 3.]), cams[2], K, H, W)  # points live in the normalised frame; shifted in front of the toy camera\n    print(\"re-projected XYZ\", tuple(part.shape), \"coverage %.2f\" % msk.mean().item())\n\n    # parameter counts per module (test configuration) vs the closed-form expressions of §4.4\n    cfg = dict(c=4, p=2, d=96, n_h=4, d_ff=384, n_blk=2)\n    mdl = WVD(**cfg)\n    cnt = lambda m: sum(q.numel() for q in m.parameters())\n    c_, p_, d_, f_, L_ = 4, 2, 96, 384, 2\n    rows = [\n        (\"patch embedding\", cnt(mdl.patch), 2 * c_ * p_ * p_ * d_ + d_),\n        (\"condition tokens\", cnt(mdl.cond), 256 * d_ + d_ + d_ * d_ + d_ + 2 * d_ + d_),\n        (\"self-attention\", sum(cnt(b.attn) for b in mdl.blocks), L_ * (4 * d_ * d_ + 4 * d_)),\n        (\"cross-attention\", sum(cnt(b.xattn) for b in mdl.blocks), L_ * (4 * d_ * d_ + 4 * d_)),\n        (\"MLP\", sum(cnt(b.mlp) for b in mdl.blocks), L_ * (2 * d_ * f_ + f_ + d_)),\n        (\"RMSNorms in blocks\", sum(cnt(b.n1) + cnt(b.n2) + cnt(b.n3) for b in mdl.blocks), L_ * 3 * d_),\n        (\"output norm + head\", cnt(mdl.norm_out) + cnt(mdl.head), d_ + d_ * p_ * p_ * 2 * c_ + p_ * p_ * 2 * c_),\n    ]\n    for n, a, b in rows:\n        print(f\"  {n:24s} {a:>10,} formula {b:>10,} {'ok' if a == b else 'MISMATCH'}\")\n    print(\"total\", cnt(mdl), \"formula\", sum(r[2] for r in rows))\n    # what the stated 2B implies for this block layout with d_ff = 4d: n_blk * (16 d^2 + 16 d) ~ 2e9\n    for dd in (1536, 2048, 2304, 3072):\n        print(f\"  d = {dd}: blocks for 2.0B ~ {2e9 / (16 * dd * dd + 16 * dd):.1f}\")",
+    "notes": [
+      "Initialisation: from a text-to-video LDM pre-trained by the authors on web-scale data, with the SDXL VAE [Stated, App. A]. The patch embedding and head must grow from 4 to 8 latent channels; how the new weights are initialised is Not specified. The skeleton initialises everything randomly; for fine-tuning, copying the RGB weights into the XYZ half (or zero-initialising the XYZ input half) is the natural choice [Assumed].",
+      "Condition tokens: new layers (the text embedding is removed) [Stated, App. A]; randomly initialised in the skeleton.",
+      "Normalisation: RMSNorm [Stated, §5.1]; pre-norm placement before each of the three sub-layers and a final RMSNorm before the head [Assumed]. No adaLN in the page's layout (timestep through cross-attention, §6.3).",
+      "Positional encoding: rotary positional embedding [Stated, §5.1], applied as 3D RoPE over (frame, row, column) by splitting the head dimension in three [Assumed]; condition tokens get a fixed sinusoidal frame-index embedding [Assumed].",
+      "XYZ normalisation: per scene into [−1, 1] before rasterisation [Stated, §3.2]; definition of centre and scale [Assumed].",
+      "VAE scaling: latents multiplied by 0.13025 [Assumed, SDXL VAE `config.json:L24`]; the same factor for XYZ (the paper fine-tunes nothing in the VAE)."
+    ],
+    "ambiguities": [
+      {
+        "title": "Model sizes",
+        "md": "Model sizes. The 2B-parameter DiT's patch size, width, heads, MLP width and depth are in a \"model card ... in the Supplementary materials\" that neither the arXiv version nor the CVPR PDF on the project page contains. Consequence: every token count and parameter row stays symbolic. Assumption: none; the page keeps p, d, n_h, d_ff, n_blk symbolic and derives the relation n_blk · d² ≈ 1.25 × 10⁸ (with d_ff = 4d). Test: the model card if published; for re-implementation, d = 2048 with 30 blocks (≈ 2.01 B with the skeleton's layout) is one consistent choice."
+      },
+      {
+        "title": "Frames per video N",
+        "md": "Frames per video N. Not stated anywhere; paper Fig. 2 draws 6 frames and Fig. 3 draws 8. Consequence: sequence length S and attention cost. Assumption: N symbolic; illustrations use 6 or 8. Test: none from the paper."
+      },
+      {
+        "title": "The binary mask",
+        "md": "The binary mask. \"A binary mask to specify whether the frames are RGB or XYZ\" can mean (a) per-frame flags saying which halves are clean conditions (page), (b) a single flag saying whether the condition is an RGB or an XYZ frame, or (c) a flag per token half. Consequence: the condition-token layout (3.5) and how inference with many observed halves is signalled. Assumption: (a), m `(B, N, 2)`. Test: (a) and (b) give the same training signal for single-frame conditions; they differ when several frames are observed at inference."
+      },
+      {
+        "title": "How the timestep enters",
+        "md": "How the timestep enters. The paper lists the timestep with the mask as conditioning \"integrated through cross-attention\". Consequence: whether blocks have adaLN modulation. Assumption: timestep token in the cross-attention context, no adaLN. Alternative: adaLN for the timestep (as in DiT) and cross-attention only for the mask. Test: parameter count against the model card."
+      },
+      {
+        "title": "Diffusion objective, schedule and sampler",
+        "md": "Diffusion objective, schedule and sampler. §3.1 describes DDPM; Eq. A1 is written for ε. Steps, sampler, w and the schedule are Not specified; a base model could also use v-prediction or flow matching. Assumption: ε-prediction, linear 1000-step schedule, DDIM-style sampler, w = 2 in the skeleton only as a placeholder."
+      },
+      {
+        "title": "Inpainting replacement",
+        "md": "Inpainting replacement. \"The model's RGB predictions are replaced with the observed RGB values\" can mean replacing the x̂0 prediction or the noisy z_t (with clean or re-noised observations, cf. RePaint [28], SDEdit [29]). Assumption: clean observations written into both z_t and x̂0, consistent with training (clean conditioning frames). Test: compare video-depth AbsRel on ScanNet++ for both variants."
+      },
+      {
+        "title": "Langevin correction",
+        "md": "Langevin correction. Number of corrector steps, step size η and whether it is also used for single-image and camera-control sampling are Not specified; the paper mentions it for multi-view inpainting [Stated, §4.2]. Assumption: optional, skeleton default 0 (1 for the MVS demo)."
+      },
+      {
+        "title": "Loss on the conditioning half",
+        "md": "Loss on the conditioning half. Whether the clean frame-half contributes to the loss is Not specified. Assumption: excluded (its target would be trivially recoverable). Test: none needed for inference."
+      },
+      {
+        "title": "XYZ normalisation and world frame",
+        "md": "XYZ normalisation and world frame. \"Centers and rescales ... within [−1, 1]\" fixes neither the centre (mean, bounding-box centre) nor the scale (max, percentile), nor which camera defines the world axes. Consequence: what XYZ colours mean and how target cameras must be expressed in 3.10. Assumption: bounding-box centre, max half-extent, the dataset's (DUSt3R: first camera) world frame. Test: XYZ statistics across datasets."
+      },
+      {
+        "title": "Partial XYZ in latent space",
+        "md": "Partial XYZ in latent space. Holes in projected XYZ images must be filled before VAE encoding and the pixel mask mapped to the 32 × 32 latent grid. Not specified. Assumption: zero fill, a latent cell is observed only if all its 64 pixels are covered. Alternative: soft masks. Test: camera-control KPM with both rules."
+      },
+      {
+        "title": "Post-optimisation details",
+        "md": "Post-optimisation details. Camera parameterisation, optimiser, iterations and initialisation are Not specified; depth comes out in normalised scene units, so evaluation needs scale (and shift) alignment that is not described. Assumption: axis-angle + translation, one focal with centred principal point, Adam."
+      },
+      {
+        "title": "AdamW β = (0.99, 0.95)",
+        "md": "AdamW β = (0.99, 0.95). β1 > β2 is unusual (the common choice is (0.9, 0.95) or (0.9, 0.999)); it may be a typo. The page reports the printed value. Test: none from the paper."
+      },
+      {
+        "title": "Input/output projection widening",
+        "md": "Input/output projection widening. Fine-tuning a 4-channel model with 8-channel latents changes the patch embedding and head; their initialisation is Not specified (§6.2)."
+      }
+    ],
+    "checklist": [
+      "Dummy forward: `WVD(c=4, p=2, d=96, n_h=4, d_ff=384, n_blk=2)` on a 3-frame 64 × 64 6D video runs a training step and three task samplers (single image, multi-view with Langevin, camera control with k = 0.5) with all shape asserts passing.",
+      "Parameter formulas: every §4.4 row equals the module count of the instantiated skeleton (338,624 at the test configuration).",
+      "2B relation: for the chosen (d, n_blk, d_ff), the total is within a few percent of 2 × 10⁹ (stated).",
+      "XYZ correspondence: rasterising the same normalised cloud into two cameras gives identical values at pixels that see the same point.",
+      "Latent shapes: 256 × 256 RGB and XYZ frames give (N, 8, 32, 32) after Eq. 2 with the SDXL VAE.",
+      "Inpainting: after sampling, observed latent halves equal their inputs exactly.",
+      "Post-optimisation: on a synthetic XYZ image from a known pinhole camera, Eq. 3 recovers depth and focal (the skeleton's slanted-plane test).",
+      "Guidance: with k = 1, Eq. A1 reduces to standard CFG with two network calls per step.",
+      "When a model card appears: p, d, n_h, d_ff, n_blk, N (items 1–2), timestep conditioning (item 4), objective and sampler (item 5)."
+    ]
+  },
+  "overview_figure": "fig-1"
+}

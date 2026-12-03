@@ -1,0 +1,3220 @@
+{
+ "schema_version": 1,
+ "id": "vidsplat",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Completion added: symbol kinds/expressions (n_ext = 1.25 n_v, F = n_ext + 1, F_l = (F − 1)/4 + 1, h = H_v/8, w = W_v/8, n_tok = F_l (h/2)(w/2)), helper symbols D_freq, d_head, P_px, n_gs, configs for Replica / TNT / DL3DV (N = 10 / 5 / 6), main graph, stage shapes/steps/attention/track/links, parameter expressions for the DiT rows (match the §6.1 skeleton: 16,394,878,784), anchors for Figures 1, 2, 4, 6.",
+   "Built from the paper only (arXiv 2605.11424 v1, PDF + HTML). The official repository tangjm24/VidSplat @ 8ba8f58 (found via the project page; the tracker has no code link) contains only a README ('Code coming soon!'), figures and the project page, so no code facts are used; links.code points to it for when code appears. The supplementary material with hyperparameters is not on arXiv. Written directly from the paper, no Claude Doc.",
+   "Wan2.1 facts (DiT layout, VAE strides, I2V condition channels, sampler defaults) are [Assumed] from the Wan2.1 repository @ 9737cba (the catalog's Wan page source), read but not run. DiT parameter counts come from the page's own skeleton (work/vidsplat/skeleton.py, meta device) and equal the i2v-14B count of the official WanModel on the Wan page; VAE, umT5 and CLIP rows are copied from that page without expressions.",
+   "Assumptions: generation at Wan2.1-I2V-14B-480P size 480 × 832 and 21 frames (input frame + 16 viewpoints + 25 % extension) — neither is stated; H_v and W_v are sidebar inputs. Eq. 9 stage 2 implemented with the 'gradually relaxed' reading ((t − T₂)/(T₁ − T₂))^ρ, not the printed ((T₁ − t)/(T₁ − T₂))^ρ (§6.3).",
+   "Graph: the per-step loop from the blend back to the DiT is not drawn (stated in the node sublabel and stage 3.8); the regeneration from training completion back to the renders is described in stages 3.12 / 3.3 rather than drawn. Fan-out edges from the decoder carry short labels only.",
+   "Tags: none new ('sparse-view reconstruction', 'sparse views → 3D', 'mesh', 'flow matching' are existing vocabulary)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2605.11424"
+ },
+ "meta": {
+  "title": "#128 VidSplat — Gaussian Splatting Reconstruction with Geometry-Guided Video Diffusion Priors",
+  "short_name": "VidSplat",
+  "byline": "Tang et al., SIGGRAPH 2026 · Paper: https://arxiv.org/abs/2605.11424 · Code: https://github.com/tangjm24/VidSplat (README only, \"code coming soon\") · Project: https://tangjm24.github.io/VidSplat",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2605.11424",
+   "pdf": "https://arxiv.org/pdf/2605.11424",
+   "code": "https://github.com/tangjm24/VidSplat/tree/8ba8f5846c11c93882e3d52aa8811b7c26d1f6f5",
+   "project": "https://tangjm24.github.io/VidSplat"
+  },
+  "authors": [
+   "Tang et al."
+  ],
+  "summary": "When a scene is photographed from only a handful of viewpoints, Gaussian splatting methods that rebuild its surfaces leave holes and broken geometry wherever no photo looked, because they can only fit what the photos show. Earlier sparse-view methods add depth, normal or matching priors, which tidy the visible parts but cannot invent the unseen ones, and methods that borrow a diffusion model to fix renderings either need large fine-tuned repair networks or only clean up views close to the inputs. VidSplat keeps a general pre-trained video generator frozen and lets the current reconstruction steer it: the generator is asked to film the scene along new camera paths, and during its denoising the parts the reconstruction already knows are pinned to rendered images early on and released later so that the generator can repair them, while the unknown parts are filled freely. The generated frames become extra training views, first to complete the initial point cloud and then, in repeated rounds, to grow the Gaussian model. On Tanks and Temples with five input views the surface F-score rises to 12.80 from 6.47 for the strongest previous method, MAtCha, and on Replica with ten views to 80.79 from 71.77.",
+  "overview": [
+   {
+    "md": "The task is sparse-view surface reconstruction: given a few posed photographs of a scene (5 per scene on Tanks and Temples, 10 on Replica, 6 on DL3DV in the experiments), recover a complete, accurate mesh of the scene and render realistic novel views [Stated, §1, §4.1.2]. Neural radiance fields (NeRF) and 3D Gaussian splatting (3DGS), and the surface-oriented variant 2D Gaussian splatting (2DGS), which flattens each Gaussian into a small disk so that the primitives line up with surfaces, reconstruct well from dense captures, but their optimization relies on multi-view photometric consistency, which becomes ill-posed when only a few views overlap [Stated, §1, §2.1, §3.1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier answers fall into three families, each with a concrete limit [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Generalizable reconstructors (UFORecon, SparseCraft, MeshSplat, ReTR) are pre-trained on large datasets to predict geometry from few views. They struggle to generalize to large, complex scenes.\n- Per-scene (\"overfitting\") methods add priors: point clouds from multi-view stereo or DUSt3R (Sparse2DGS), monocular depth or normals, feature consistency (FatesGS), or chart atlases (MAtCha). They make the visible part plausible but remain limited to regions the inputs saw, so surfaces stay incomplete and fragmented outside the views (Table 1, Fig. 5–7).\n- Generative novel-view methods (DIFIX3D+, 3DGS-Enhancer, GenFusion, GSFixer, the scene-grounding guidance method GuidedVD) use image or video diffusion models to repair renderings. The paper names three limits: most require pre-training large image-to-image or video-to-video repair models, which is costly; they fix artifacts at interpolated viewpoints but leave voids at extrapolated ones; and, being tuned for rendering, they produce plausible images without consistent underlying geometry."
+   },
+   {
+    "md": "Camera-controlled video generators (CameraCtrl, ViewCrafter, TrajectoryCrafter, the training-free CamTrol) could film new views of a scene, but their outputs contain motion and camera shake that break 3D consistency (Table 3, Fig. 8). The gap is a way to make a general video model generate frames that agree with the scene's real geometry, without training it, and a reconstruction loop that decides where to generate and how to absorb the frames into a surface model."
+   },
+   {
+    "md": "Core idea: the current reconstruction, however incomplete, is the best available description of the scene's geometry. Rendering it along a new camera path gives a video that is correct where the scene is known and empty elsewhere. If that rendered video is used as a moving target inside the denoising of a frozen video model, strictly at first and loosely later, the model produces frames that keep the known geometry, fill the unknown parts plausibly, and repair rendering artifacts. Repeating render, generate and retrain lets the reconstruction grow outward from the inputs [Stated, §1, §3].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A generative surface-reconstruction framework that inserts video generation into reconstruction twice: once to complete the initial point cloud (initialization completion) and then iteratively during Gaussian training to enlarge the training view set (training completion), with the generated frames weighted by confidence [Stated, §1, §3.2]. It addresses the limit of per-scene methods that cannot infer geometry beyond the input views, and the limit of generative methods that only fix interpolated views."
+   },
+   {
+    "md": "2. A training-free, stage-wise denoising strategy: the noisy latent is blended at every step with a re-noised copy of the rendered video inside the visible mask; the blend is full in an early stage, gradually reduced in a middle stage, and switched off in the last stage (Eq. 8–9) [Stated, §3.4]. It addresses the content drift and camera shake of camera-controlled generators and avoids training a repair network."
+   },
+   {
+    "md": "3. A visibility-based camera pose sampling strategy: trajectories orbit the surface point each input camera looks at, and a trajectory is kept only if its views see a moderate amount of unseen area and are not blocked by nearby geometry (Eq. 5); trajectories are lengthened by 25% before generation and the tail is discarded, and only sharp, well-spread keyframes are kept [Stated, §3.3]. It addresses the fixed interpolated or circular paths of earlier methods, which do not adapt to the scene layout."
+   },
+   {
+    "md": "4. State-of-the-art results on Tanks and Temples and Replica for surfaces and on DL3DV for novel views, plus single-image scene completion [Stated, §4.2, §4.3]."
+   },
+   {
+    "md": "Step 1, a first point cloud. The few input photos, called the input view set, go to DUSt3R, a network that predicts a 3D point for every pixel of every photo and aligns them in one coordinate frame; the result is a coloured point cloud of what the photos saw [Stated, §3.2].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, where to look next. For each input camera, the method finds where its central viewing ray hits the scene and builds several camera paths that orbit this point on a sphere, like a photographer walking around an object while keeping it in frame. Each candidate path is tested on its keyframes with two rules (Eq. 5): the fraction of the image that is still unseen must be between a lower bound S_low and an upper bound S_high (enough new content, but not a view of nothing), and the nearest visible depth must exceed a threshold d₀ (the camera must not have walked through a wall). Kept paths have 16 viewpoints; they are lengthened by a quarter before generation because the last frames of a generated video tend to drift [Stated, §3.3, §4.1.1]."
+   },
+   {
+    "md": "Step 3, the reference video. Along a kept path the current geometry is rendered twice: an RGB image, the reference x₀ʳᵉᶠ (\"x-zero reference\", the clean rendered video), and a binary mask Mʳᵉᶠ that marks the pixels where the geometry is actually visible. In the first round these come from the point cloud; later they come from the 2D Gaussians (colour) and from ray tracing a mesh extracted from them (mask), because Gaussian opacity maps show false coverage where oversized Gaussians smear into unseen space [Stated, §3.2, §3.4]."
+   },
+   {
+    "md": "Step 4, the video model. The frozen generator is Wan2.1 image-to-video (I2V), a diffusion transformer that works in a compressed latent space and is trained with flow matching: a clean latent x₀ and pure noise ε are mixed linearly, x_t = (1 − t)·x₀ + t·ε for a noise level t between 0 and 1, and the network v_θ learns the velocity ε − x₀ that points from data to noise (Eq. 2–3) [Stated, §3.1, §4.1.1]. Generating means walking from noise back to data in small steps against that velocity (Eq. 7)."
+   },
+   {
+    "md": "Step 5, inversion as camera control. Instead of starting from pure noise, the method encodes the reference video and mixes it with noise up to a level T₀ (Eq. 6). This noisy start already contains the layout of the scene as seen along the path, so the generator follows the camera motion without any camera-control layers or fine-tuning, the idea of CamTrol [Stated, §3.4]."
+   },
+   {
+    "md": "Step 6, stage-wise guidance. Left alone from T₀, the stochastic denoising drifts: objects move or change and the camera shakes (Fig. 10, \"w/o Guiding\" in Table 3). So after every step the method re-noises the reference to the new noise level and blends it in with a mask M(t) (Eq. 8): where M(t) is 1 the latent is replaced by the noised reference, where it is 0 the model's own proposal is kept. M(t) changes over time (Eq. 9). In the early stage (from T₀ to T₁) it equals the visible mask, so the known regions follow the renders exactly and the global structure is anchored, while the unseen regions are generated freely. In the middle stage (T₁ to T₂) the mask is scaled down by a power ρ of the remaining stage time, gradually relaxing the constraint. In the late stage (T₂ to 0) the mask is zero, so the model can repair blurry or wrong rendered pixels and add realistic detail. The reasoning is that diffusion models fix global layout at high noise and fine detail at low noise."
+   },
+   {
+    "md": "Step 7, keeping the good frames. The extra tail frames are dropped, and 4 keyframes per path that are sharp and far apart in pose are kept as generated views [Stated, §3.3, §4.1.1]."
+   },
+   {
+    "md": "Step 8, completing the start. The generated views from the first round are added to the inputs (Eq. 4) and DUSt3R is run again on the union, giving a denser point cloud that initializes the 2D Gaussians (initialization completion) [Stated, §3.2]."
+   },
+   {
+    "md": "Step 9, training and growing. The Gaussians are trained with MAtCha as the reconstruction backbone for 15,000 iterations. Input views use a photometric loss, the 2DGS/MAtCha regularizer and a normal prior from a monocular estimator (Eq. 10). Generated views use a Laplacian-pyramid loss instead of the photometric loss, so that high-frequency artifacts of generation matter less, and every pixel is weighted by a confidence U from point-cloud fusion (Eq. 11). At iterations 7,000 and 11,000 (every 4,000 from 7,000, two rounds) a mesh is extracted, new paths are sampled and generated with the current renders, the view set grows, and new Gaussians are placed by back-projecting the generated views with monocular depth (training completion) [Stated, §3.2, §3.5, §4.1.1]."
+   },
+   {
+    "md": "Step 10, the surface. After training, marching tetrahedra (as in Gaussian Opacity Fields) extracts the final mesh [Stated, §3.2]."
+   },
+   {
+    "md": "Analogy: the reconstruction is a half-finished sketch; the video model is a painter who can film a walk around the scene. VidSplat traces the sketch onto the painter's canvas at the start of every take, lets go of the tracing as the painting firms up, and then adds the best frames of each take to the sketch before the next walk."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Tanks and Temples, 5 views, surfaces | CD ↓ / F-score ↑ | MAtCha 0.84 / 6.47; GuidedVD 0.81 / 2.91; DIFIX3D+ 0.82 / 0.21; FSGS 0.93 / 3.00 | 0.66 / 12.80 | [Stated, Table 1] |\n| Replica, 10 views, surfaces | CD ↓ / NC ↑ / F-score ↑ | MAtCha 0.08 / 83.18 / 71.77; GuidedVD 0.12 / 67.91 / 40.45; FSGS 0.12 / 67.36 / 39.46 | 0.06 / 88.42 / 80.79 | [Stated, Table 1] |\n| DL3DV indoor, 6 views, novel views | PSNR ↑ / SSIM ↑ / LPIPS ↓ | GuidedVD 17.87 / 0.649 / 0.387; MAtCha 16.83 / 0.598 / 0.326; DIFIX3D+ 16.36 / 0.549 / 0.391 | 19.78 / 0.699 / 0.292 | [Stated, Table 2] |\n| DL3DV outdoor, 6 views, novel views | PSNR ↑ / SSIM ↑ / LPIPS ↓ | GuidedVD 17.02 / 0.516 / 0.43; PGSR 15.61 / 0.544 / 0.426; MAtCha 15.23 / 0.453 / 0.384 | 17.49 / 0.561 / 0.376 | [Stated, Table 2] |\n| Generated video vs real sequence | PSNR ↑ / SSIM ↑ / LPIPS ↓ / FID ↓ / FVD ↓ | CamTrol 14.53 / 0.639 / 0.462 / 110.42 / 625.99; ViewCrafter 23.85 / 0.810 / 0.297 / 60.78 / 178.93; TrajectoryCrafter 21.42 / 0.781 / 0.323 / 74.04 / 164.28 | 25.80 / 0.847 / 0.238 / 56.42 / 114.42 | [Stated, Table 3] |\n| Ablation: geometry guiding off (inversion only) | PSNR / FID / FVD | w/o Guiding 15.67 / 89.24 / 261.97 | 25.80 / 56.42 / 114.42 | [Stated, Table 3] |\n| Ablation: no visibility mask (whole render as reference) | PSNR / FID / FVD | w/o Mask 21.02 / 84.48 / 231.20 | 25.80 / 56.42 / 114.42 | [Stated, Table 3] |\n| Ablation: early stage for the whole denoising | PSNR / FID / FVD | Only Stage1 24.30 / 75.40 / 241.04 | 25.80 / 56.42 / 114.42 | [Stated, Table 3] |\n| Ablation: other video backbones, same guidance | PSNR / FVD | SVD 21.80 / 169.52; HunyuanVideo 1.0 24.40 / 119.54 | Wan2.1 25.80 / 114.42 | [Stated, Table 3] |\n| Ablation: completion modules (Replica) | CD ↓ / F-score ↑ | none 0.0784 / 72.100; initialization only 0.0711 / 74.490; training only 0.0674 / 77.923 | both 0.0631 / 80.797 | [Stated, Table 5] |\n| Exposure preprocessing with BracketDiffusion | PSNR / SSIM / LPIPS | without 19.748 / 0.7541 / 0.2623 | with 19.872 / 0.7466 / 0.2548 | [Stated, Table 4] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On surfaces, VidSplat roughly doubles the Tanks and Temples F-score of the best sparse-view method, MAtCha, which is also its own reconstruction backbone, and adds 9.02 F-score points on Replica [Stated, Table 1]; [Derived] 80.79 − 71.77. Generative novel-view methods that are strong on images (GuidedVD, DIFIX3D+) are weak on geometry (Replica F-score 40.45 and 4.77), which supports the paper's claim that rendering-oriented repair does not give consistent surfaces. On DL3DV indoor views the PSNR gain over GuidedVD is 1.91 dB, outdoors only 0.47 dB [Derived] from Table 2. The video ablations isolate the denoising design: inversion alone (the CamTrol-style start, \"w/o Guiding\") reaches 15.67 dB against the real frames; adding the full stage-wise blending gives 25.80 dB and cuts FVD from 261.97 to 114.42; guiding with the whole render instead of the visible part (w/o Mask) or never releasing the constraint (Only Stage1) keep fidelity partly (21.02 and 24.30 dB) but leave artifacts and holes, visible in FID and FVD [Stated, Table 3]. Table 5 shows the two completion modules are complementary: each alone helps, both together raise the Replica F-score from 72.100 to 80.797. The no-completion row is close to the MAtCha baseline of Table 1 (0.08 / 71.77), as expected since MAtCha is the backbone. Costs and limitations: every training-completion round runs a 14-billion-parameter video model (Wan2.1 I2V) on each sampled path, plus mesh extraction and DUSt3R; the paper reports no run time or memory. Tail frames of generated videos hallucinate, which is why trajectories are over-extended and trimmed (§3.3); depth-backprojected Gaussians start misaligned (§3.2); varying exposure across input photos harms photometric consistency, and the BracketDiffusion preprocessing that addresses it gives only a small gain and a slightly lower SSIM (Table 4). Hyperparameters (T₀, T₁, T₂, ρ, S_low, S_high, d₀, the loss weights) are deferred to a supplement that is not in the arXiv version, and no code has been released."
+   }
+  ],
+  "catalog_no": "128",
+  "focus": "Generative reconstruction with diffusion priors",
+  "venue": "SIGGRAPH 2026",
+  "year": 2026,
+  "tags": {
+   "task": [
+    "sparse-view reconstruction",
+    "multi-view 3D reconstruction",
+    "novel view synthesis",
+    "image-to-video"
+   ],
+   "family": [
+    "DiT",
+    "latent diffusion",
+    "flow matching",
+    "diffusion"
+   ],
+   "modality": [
+    "sparse views → 3D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "mesh",
+    "point cloud",
+    "VAE latent",
+    "camera trajectory"
+   ]
+  },
+  "takeaways": [
+   "**Training-free stage-wise guidance**: renders of the current reconstruction are inverted to T₀ (Eq. 6) and, at every flow-matching step of a frozen Wan2.1 I2V model, blended back in inside the visible mask — fully early, relaxed in the middle, not at all late (Eq. 8–9) [Stated, §3.4].",
+   "**Reconstruction loop**: visibility-based orbit trajectories (Eq. 5) → 4 keyframes of 16 viewpoints → second DUSt3R run for initialization, then two training-completion rounds at 7,000 and 11,000 of 15,000 2DGS iterations [Stated, §3.2–3.3, §4.1.1].",
+   "**Main result**: TNT 5-view F-score 6.47 → 12.80 and Replica 10-view 71.77 → 80.79 over MAtCha, its own backbone; generated-video PSNR 25.80 vs 15.67 without guiding [Stated, Table 1, Table 3].",
+   "**Not in the paper**: T₀–T₂, ρ, S_low, S_high, d₀, λ₁, λ₂, frame count and resolution (supplement not public; no code released); the frozen Wan2.1-I2V DiT alone has 16.39 B parameters [Derived, §4.4]."
+  ],
+  "bibtex": "@inproceedings{tang2026vidsplat,\n  title={VidSplat: Gaussian Splatting Reconstruction with Geometry-Guided Video Diffusion Priors},\n  author={Tang, Jimin and Zhang, Wenyuan and Zhou, Junsheng and Huang, Zian and Shi, Kanle and Xu, Shenkun and Liu, Yu-Shen and Han, Zhizhong},\n  booktitle={SIGGRAPH 2026 Conference Papers},\n  year={2026},\n  doi={10.1145/3799902.3811138}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 600\" role=\"img\" aria-label=\"VidSplat pipeline: sparse inputs and DUSt3R point cloud, visibility-based camera sampling, reference RGB and mask renders, latent encoding and I2V conditions, inversion, frozen Wan2.1 DiT, stage-wise mask schedule, latent blending, decoding and keyframe selection, initialisation completion, 2DGS training with confidence-weighted losses, training completion cycles, surface extraction\" font-size=\"12\">\n<defs><marker id=\"f1-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">VidSplat: generation and reconstruction in one loop (cf. paper Fig. 2, Fig. 4)</text>\n<g data-claude-anchor=\"inputs\">\n<rect x=\"20\" y=\"50\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"125.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Sparse inputs + DUSt3R [3.1]</text>\n<text x=\"125.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">N = 5 / 10 / 6 posed views</text>\n<text x=\"125.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">initial point cloud</text>\n</g>\n<g data-claude-anchor=\"sampling\">\n<rect x=\"270\" y=\"50\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"375.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Camera pose sampling [3.2]</text>\n<text x=\"375.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">orbit the ray–surface point</text>\n<text x=\"375.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 5 filter, +25 % length</text>\n</g>\n<g data-claude-anchor=\"renders\">\n<rect x=\"520\" y=\"50\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"625.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Reference RGB + mask [3.3]</text>\n<text x=\"625.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">init: point-cloud render</text>\n<text x=\"625.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">train: 2DGS RGB, mesh mask</text>\n</g>\n<g data-claude-anchor=\"encode\">\n<rect x=\"770\" y=\"50\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"875.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Latent + I2V conditions [3.4]</text>\n<text x=\"875.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Wan-VAE: (16, 6, 60, 104)</text>\n<text x=\"875.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">first frame, CLIP, text</text>\n</g>\n<path d=\"M230 89 L270 89\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M480 89 L520 89\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M730 89 L770 89\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<rect x=\"12\" y=\"160\" width=\"976\" height=\"126\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"></rect>\n<text x=\"24\" y=\"177\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">geometry-guided denoising, repeated for every step from T₀ to 0 (training-free, Wan2.1 frozen)</text>\n<g data-claude-anchor=\"invert\">\n<rect x=\"20\" y=\"190\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"125.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Inversion to T₀ [3.5]</text>\n<text x=\"125.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 6: x_T₀ = (1−T₀) x₀ʳᵉᶠ + T₀ ε</text>\n<text x=\"125.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">layout prior for the camera</text>\n</g>\n<g data-claude-anchor=\"dit\">\n<rect x=\"270\" y=\"190\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"375.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Wan2.1 I2V DiT [3.6]</text>\n<text x=\"375.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 7: x′ = xₜ − Δt v_θ</text>\n<text x=\"375.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">14B, 9,360 tokens</text>\n</g>\n<g data-claude-anchor=\"schedule\">\n<rect x=\"520\" y=\"190\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"625.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Stage-wise schedule M(t) [3.7]</text>\n<text x=\"625.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 9: Mʳᵉᶠ → relax → 0</text>\n<text x=\"625.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">T₀ &gt; T₁ &gt; T₂ &gt; 0</text>\n</g>\n<g data-claude-anchor=\"blend\">\n<rect x=\"770\" y=\"190\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"875.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Latent blending [3.8]</text>\n<text x=\"875.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 8: M(t) xʳᵉᶠ + (1−M(t)) x′</text>\n<text x=\"875.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">re-invert x₀ʳᵉᶠ to t−1</text>\n</g>\n<path d=\"M875 128 L875 150 L125 150 L125 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"500\" y=\"146\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x₀ʳᵉᶠ, Mʳᵉᶠ, y</text>\n<path d=\"M230 230 L270 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"250\" y=\"224\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x_T₀</text>\n<path d=\"M480 230 L520 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M730 230 L770 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M875 270 L875 281 L375 281 L375 270\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"625\" y=\"276\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">xₜ₋₁ → next step</text>\n<g data-claude-anchor=\"decode\">\n<rect x=\"770\" y=\"320\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"875.0\" y=\"338\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Decode, trim, keyframes [3.9]</text>\n<text x=\"875.0\" y=\"355\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">drop the 25 % tail frames</text>\n<text x=\"875.0\" y=\"369\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">4 sharp frames of 16 → V_gen</text>\n</g>\n<g data-claude-anchor=\"initcomp\">\n<rect x=\"520\" y=\"320\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"625.0\" y=\"338\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Initialisation completion [3.10]</text>\n<text x=\"625.0\" y=\"355\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">DUSt3R on V_input ∪ V_gen</text>\n<text x=\"625.0\" y=\"369\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">denser cloud → 2DGS init</text>\n</g>\n<g data-claude-anchor=\"train\">\n<rect x=\"270\" y=\"320\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"375.0\" y=\"338\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">2DGS training [3.11]</text>\n<text x=\"375.0\" y=\"355\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 10 on inputs, Eq. 11 on</text>\n<text x=\"375.0\" y=\"369\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">generated views (U-weighted)</text>\n</g>\n<g data-claude-anchor=\"cycles\">\n<rect x=\"20\" y=\"320\" width=\"210\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"125.0\" y=\"338\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Training completion [3.12]</text>\n<text x=\"125.0\" y=\"355\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">at 7,000 and 11,000 it.</text>\n<text x=\"125.0\" y=\"369\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 4, new Gaussians</text>\n</g>\n<path d=\"M875 286 L875 320\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"905\" y=\"306\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frames</text>\n<path d=\"M770 360 L730 360\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"750\" y=\"354\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">cycle 0</text>\n<path d=\"M520 360 L480 360\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M270 372 L230 372\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M230 348 L270 348\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"250\" y=\"342\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">cycle t</text>\n<path d=\"M20 372 L6 372 L6 40 L625 40 L625 50\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"400\" y=\"36\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">new RGB + mesh masks (cycles 1, 2)</text>\n<path d=\"M875 400 L875 430 L165 430 L165 400\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"520\" y=\"426\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">V_gen (training cycles)</text>\n<g data-claude-anchor=\"mesh\">\n<rect x=\"270\" y=\"480\" width=\"210\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"375.0\" y=\"498\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Surface extraction [3.13]</text>\n<text x=\"375.0\" y=\"515\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">marching tetrahedra (GOF)</text>\n<text x=\"375.0\" y=\"529\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">after 15,000 it.</text>\n</g>\n<path d=\"M375 400 L375 480\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"400\" y=\"470\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">2DGS</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"40\" y=\"585\" fill=\"var(--cds-text-secondary)\">views / output</text>\n<rect x=\"152.39999999999998\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"172.39999999999998\" y=\"585\" fill=\"var(--cds-text-secondary)\">camera / schedule logic</text>\n<rect x=\"344.19999999999993\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"364.19999999999993\" y=\"585\" fill=\"var(--cds-text-secondary)\">3D representation</text>\n<rect x=\"496.3999999999999\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"516.3999999999999\" y=\"585\" fill=\"var(--cds-text-secondary)\">VAE</text>\n<rect x=\"556.1999999999999\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"576.1999999999999\" y=\"585\" fill=\"var(--cds-text-secondary)\">diffusion sampling</text>\n<rect x=\"715.0\" y=\"576\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"735.0\" y=\"585\" fill=\"var(--cds-text-secondary)\">objective</text>\n</g>\n</svg>",
+   "caption": "Figure 1. VidSplat end to end (cf. paper Fig. 2 and Fig. 4). The sparse inputs and their DUSt3R point cloud [3.1] give camera paths [3.2] and reference renders with visibility masks [3.3]; the frozen Wan2.1 I2V model [3.4, 3.6] starts from the inverted renders [3.5] and is blended with them under the stage-wise mask [3.7, 3.8]; keyframes [3.9] first complete the initial point cloud [3.10], then the 2DGS training [3.11] is enlarged in two training-completion cycles [3.12] before surface extraction [3.13].",
+   "number": "1",
+   "anchors": {
+    "inputs": "s3-1",
+    "sampling": "s3-2",
+    "renders": "s3-3",
+    "encode": "s3-4",
+    "invert": "s3-5",
+    "dit": "s3-6",
+    "schedule": "s3-7",
+    "blend": "s3-8",
+    "decode": "s3-9",
+    "initcomp": "s3-10",
+    "train": "s3-11",
+    "cycles": "s3-12",
+    "mesh": "s3-13"
+   },
+   "paper_ref": "cf. paper Fig. 2, Fig. 4"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 430\" role=\"img\" aria-label=\"Visibility-based camera pose sampling: orbit candidates around the surface point hit by the input camera ray, Eq. 5 checks on keyframes, 25 percent extension and trimming\" font-size=\"12\">\n<defs><marker id=\"f2-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Visibility-based camera pose sampling (cf. paper Fig. 3, §3.3, Eq. 5)</text>\n<g data-claude-anchor=\"orbit\">\n<circle cx=\"230\" cy=\"230\" r=\"140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"></circle>\n<circle cx=\"230\" cy=\"230\" r=\"5\" fill=\"var(--cds-chart-status-warn)\"></circle>\n<text x=\"240\" y=\"226\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ray–surface point</text>\n<rect x=\"200\" y=\"365\" width=\"60\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"230\" y=\"396\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">input camera</text>\n<path d=\"M230 365 L230 236\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"20\" y=\"70\" text-anchor=\"start\" font-size=\"12\" fill=\"var(--cds-text-primary)\">Orbit sphere [3.2]</text>\n<text x=\"20\" y=\"86\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">radius = depth of the central ray</text>\n</g>\n<g data-claude-anchor=\"cand-a\">\n<path d=\"M230 370 A140 140 0 0 1 100 282\" fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"3\"></path>\n<path d=\"M100 282 A140 140 0 0 1 92 250\" fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"3\" stroke-dasharray=\"3 3\"></path>\n<text x=\"40\" y=\"300\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(a) valid</text>\n<text x=\"40\" y=\"314\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">kept: Eq. 5 holds</text>\n</g>\n<g data-claude-anchor=\"cand-b\">\n<path d=\"M230 370 A140 140 0 0 0 360 282\" fill=\"none\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"3\"></path>\n<rect x=\"372\" y=\"250\" width=\"10\" height=\"70\" fill=\"var(--cds-chart-axis)\"></rect>\n<text x=\"392\" y=\"280\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(b) wall in front:</text>\n<text x=\"392\" y=\"294\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">min depth ≤ d₀ → drop</text>\n</g>\n<g data-claude-anchor=\"cand-c\">\n<path d=\"M100 178 A140 140 0 0 1 230 90\" fill=\"none\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"3\"></path>\n<text x=\"130\" y=\"165\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(c) mostly unseen:</text>\n<text x=\"130\" y=\"179\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">area(Mᵢ) ≥ S_high → drop</text>\n</g>\n<g data-claude-anchor=\"check\">\n<rect x=\"520\" y=\"60\" width=\"440\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"740.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Eq. 5 check on keyframes of a candidate [3.2]</text>\n<text x=\"740.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">S_low &lt; area(Mᵢ) &lt; S_high: enough new content, not empty</text>\n<text x=\"740.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">min_p Dᵢ(p) &gt; d₀: no near-plane occlusion</text>\n<text x=\"740.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Mᵢ, Dᵢ rendered from the current geometry</text>\n</g>\n<g data-claude-anchor=\"extend\">\n<rect x=\"520\" y=\"182\" width=\"440\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"740.0\" y=\"200\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Extend by 25 %, generate, trim [3.2 → 3.9]</text>\n<text x=\"740.0\" y=\"217\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">16 viewpoints + 4 extra = 20 (+ the input frame)</text>\n<text x=\"740.0\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">tail frames hallucinate → discarded after generation</text>\n</g>\n<g data-claude-anchor=\"render\">\n<rect x=\"520\" y=\"290\" width=\"440\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"740.0\" y=\"308\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Render along the kept path [3.3]</text>\n<text x=\"740.0\" y=\"325\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">RGB x₀ʳᵉᶠ and visibility mask Mʳᵉᶠ per frame</text>\n<text x=\"740.0\" y=\"339\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">feeds the video diffusion model [3.4–3.8]</text>\n</g>\n<path d=\"M740 152 L740 182\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<path d=\"M740 260 L740 290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<path d=\"M470 230 L520 120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"480\" y=\"165\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">candidates</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"40\" y=\"415\" fill=\"var(--cds-text-secondary)\">kept trajectory</text>\n<rect x=\"159.0\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"179.0\" y=\"415\" fill=\"var(--cds-text-secondary)\">rejected</text>\n<rect x=\"251.8\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"271.8\" y=\"415\" fill=\"var(--cds-text-secondary)\">selection logic</text>\n<rect x=\"390.8\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"410.8\" y=\"415\" fill=\"var(--cds-text-secondary)\">rendering</text>\n</g>\n</svg>",
+   "caption": "Figure 2. Visibility-based camera pose sampling (cf. paper Fig. 3, §3.3, Eq. 5). Candidates orbit the point where the input camera's ray meets the surface [3.2]; (a) passes Eq. 5, (b) is blocked by a wall in front of the camera (min depth ≤ d₀), (c) sees too much unseen area. Kept paths are lengthened by 25% and rendered into reference videos [3.3].",
+   "number": "2",
+   "anchors": {
+    "orbit": "s3-2",
+    "cand-a": "s3-2",
+    "cand-b": "s3-2",
+    "cand-c": "s3-2",
+    "check": "s3-2",
+    "extend": "s3-2",
+    "render": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 3, §3.3, Eq. 5"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"x0_ref renders (21,3,480,832)\"] -->|\"VAE encode\"| Z[\"x0_ref latent (16,6,60,104)\"]\n  I[\"input image I0\"] --> Y1[\"[I0, 20 black frames] → VAE\"]\n  Y1 -->|\"(16,6,60,104)\"| Y[\"y = mask (4) ⊕ latent (16)\"]\n  I --> CL[\"CLIP ViT-H/14 (257,1280)\"]\n  P[\"prompt\"] --> T5[\"umT5-XXL (512,4096)\"]\n  M[\"M_ref (21,480,832)\"] -->|\"pool 4×8×8\"| ML[\"latent mask (6,60,104)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class Z,Y1,CL,T5 conv\n  class ML,Y norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "x0_ref renders (21,3,480,832)",
+      "type": "render"
+     },
+     {
+      "id": "Z",
+      "label": "x0_ref latent (16,6,60,104)",
+      "type": "vae"
+     },
+     {
+      "id": "I",
+      "label": "input image I0",
+      "type": "io"
+     },
+     {
+      "id": "Y1",
+      "label": "[I0, 20 black frames] → VAE",
+      "type": "vae"
+     },
+     {
+      "id": "Y",
+      "label": "y = mask (4) ⊕ latent (16)",
+      "type": "concat"
+     },
+     {
+      "id": "CL",
+      "label": "CLIP ViT-H/14 (257,1280)",
+      "type": "embed"
+     },
+     {
+      "id": "P",
+      "label": "prompt",
+      "type": "io"
+     },
+     {
+      "id": "T5",
+      "label": "umT5-XXL (512,4096)",
+      "type": "embed"
+     },
+     {
+      "id": "M",
+      "label": "M_ref (21,480,832)",
+      "type": "render"
+     },
+     {
+      "id": "ML",
+      "label": "latent mask (6,60,104)",
+      "type": "pool"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "Z",
+      "kind": "main",
+      "label": "VAE encode"
+     },
+     {
+      "from": "I",
+      "to": "Y1",
+      "kind": "main"
+     },
+     {
+      "from": "Y1",
+      "to": "Y",
+      "kind": "main",
+      "label": "(16,6,60,104)"
+     },
+     {
+      "from": "I",
+      "to": "CL",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "T5",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "ML",
+      "kind": "main",
+      "label": "pool 4×8×8"
+     }
+    ]
+   },
+   "caption": "Figure 3. Inputs of the frozen Wan2.1 I2V model as VidSplat uses it (cf. paper §3.4, §4.1.1; layout from `wan/image2video.py`). The reference video becomes the latent that is inverted and blended; the input image is the I2V condition.",
+   "number": "3",
+   "paper_ref": "cf. paper §3.4, §4.1.1"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 470\" role=\"img\" aria-label=\"Stage-wise geometry-guided denoising: mask weight over time with three stages, and one denoising step that blends the Wan2.1 Euler proposal with the re-inverted reference latent\" font-size=\"12\">\n<defs><marker id=\"f3-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Stage-wise geometry-guided denoising (cf. paper Fig. 4, Eq. 6–9)</text>\n<g data-claude-anchor=\"sched\">\n<path d=\"M60 230 L460 230\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M60 230 L60 70\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"460\" y=\"260\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">denoising time →  (t from T₀ down to 0)</text>\n<text x=\"52\" y=\"84\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1</text>\n<text x=\"52\" y=\"234\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">0</text>\n<text x=\"60\" y=\"58\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">weight of the reference inside the visible mask, M(t) / Mʳᵉᶠ [3.7]</text>\n<path d=\"M60.0 80.0 L200.0 80.0 L207.0 94.6 L214.0 108.5 L221.0 121.6 L228.0 134.0 L235.0 145.6 L242.0 156.5 L249.0 166.6 L256.0 176.0 L263.0 184.6 L270.0 192.5 L277.0 199.6 L284.0 206.0 L291.0 211.6 L298.0 216.5 L305.0 220.6 L312.0 224.0 L319.0 226.6 L326.0 228.5 L333.0 229.6 L340.0 230.0 L450.0 230.0\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.5\"></path>\n<path d=\"M60 230 L60 236\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"60\" y=\"248\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">T₀</text>\n<path d=\"M200 230 L200 236\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"200\" y=\"248\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">T₁</text>\n<path d=\"M340 230 L340 236\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"340\" y=\"248\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">T₂</text>\n<path d=\"M450 230 L450 236\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"450\" y=\"248\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">0</text>\n<text x=\"130\" y=\"102\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stage 1: follow</text>\n<text x=\"130\" y=\"116\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">renders (anchor)</text>\n<text x=\"270\" y=\"130\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stage 2: relax</text>\n<text x=\"270\" y=\"144\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(·)^ρ</text>\n<text x=\"400\" y=\"200\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stage 3: free</text>\n<text x=\"400\" y=\"214\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(refine details)</text>\n</g>\n<g data-claude-anchor=\"xt\">\n<rect x=\"520\" y=\"60\" width=\"130\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"585.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">xₜ</text>\n<text x=\"585.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">noisy latent</text>\n</g>\n<g data-claude-anchor=\"dit-step\">\n<rect x=\"690\" y=\"60\" width=\"130\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"755.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Wan2.1 DiT [3.6]</text>\n<text x=\"755.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">v_θ(xₜ, t, c)</text>\n</g>\n<g data-claude-anchor=\"euler\">\n<rect x=\"840\" y=\"60\" width=\"140\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"910.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Euler step (Eq. 7)</text>\n<text x=\"910.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">x′ = xₜ − Δt v</text>\n</g>\n<g data-claude-anchor=\"ref\">\n<rect x=\"520\" y=\"170\" width=\"130\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"585.0\" y=\"188\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">x₀ʳᵉᶠ [3.4]</text>\n<text x=\"585.0\" y=\"205\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">encoded renders</text>\n</g>\n<g data-claude-anchor=\"reinv\">\n<rect x=\"690\" y=\"170\" width=\"130\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"755.0\" y=\"188\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Re-invert [3.5]</text>\n<text x=\"755.0\" y=\"205\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 6 at t − 1</text>\n</g>\n<g data-claude-anchor=\"blend-step\">\n<rect x=\"690\" y=\"290\" width=\"290\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"835.0\" y=\"308\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Blend (Eq. 8) [3.8]</text>\n<text x=\"835.0\" y=\"325\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">xₜ₋₁ = M(t) xʳᵉᶠₜ₋₁ + (1 − M(t)) x′ₜ₋₁</text>\n<text x=\"835.0\" y=\"339\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">inside the mask: render; outside: model</text>\n</g>\n<path d=\"M650 90 L690 90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M820 90 L840 90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M650 200 L690 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M910 120 L910 290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"935\" y=\"210\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x′ₜ₋₁</text>\n<path d=\"M755 230 L755 290\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"790\" y=\"262\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">xʳᵉᶠₜ₋₁</text>\n<path d=\"M465 250 L690 330\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"600\" y=\"286\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">M(t)</text>\n<path d=\"M690 350 L500 350 L500 90 L520 90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"560\" y=\"366\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">next step</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"446\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"40\" y=\"455\" fill=\"var(--cds-text-secondary)\">diffusion / inversion</text>\n<rect x=\"198.6\" y=\"446\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"218.6\" y=\"455\" fill=\"var(--cds-text-secondary)\">render latent</text>\n<rect x=\"324.4\" y=\"446\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"344.4\" y=\"455\" fill=\"var(--cds-text-secondary)\">blending</text>\n<rect x=\"417.2\" y=\"446\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"437.2\" y=\"455\" fill=\"var(--cds-text-secondary)\">schedule</text>\n</g>\n</svg>",
+   "caption": "Figure 4. Stage-wise geometry-guided denoising (cf. paper Fig. 4, Eq. 6–9). Left: the weight of the reference inside the visible mask over the denoising time [3.7] (stage 2 drawn with the relaxing reading). Right: one step: the frozen DiT [3.6] proposes x′, the reference latent [3.4] is re-inverted to the next level [3.5], and the two are blended under M(t) [3.8].",
+   "number": "4",
+   "anchors": {
+    "sched": "s3-7",
+    "xt": "s3-6",
+    "dit-step": "s3-6",
+    "euler": "s3-6",
+    "ref": "s3-4",
+    "reinv": "s3-5",
+    "blend-step": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 4, Eq. 6–9"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"render of a real view\"] --> LC[\"L_c (L1 + D-SSIM)\"]\n  G[\"render of a generated view\"] --> LL[\"L_lap (Laplacian pyramid)\"]\n  N[\"rendered normals vs Metric3D v2\"] --> LN[\"L_n = |1 − Nᵀ N̂|\"]\n  REG[\"2DGS / MAtCha L_reg\"] --> LI[\"L_input (Eq. 10)\"]\n  LC --> LI\n  LN --> LI\n  LL --> LG[\"U ⊙ (…) = L_gen (Eq. 11)\"]\n  REG --> LG\n  LN --> LG\n  U[\"confidence U\"] --> LG\n  LI --> T[\"L = L_input + L_gen\"]\n  LG --> T\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class LC,LL,LN,REG conv\n  class U norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "render of a real view",
+      "type": "render"
+     },
+     {
+      "id": "LC",
+      "label": "L_c (L1 + D-SSIM)",
+      "type": "loss"
+     },
+     {
+      "id": "G",
+      "label": "render of a generated view",
+      "type": "render"
+     },
+     {
+      "id": "LL",
+      "label": "L_lap (Laplacian pyramid)",
+      "type": "loss"
+     },
+     {
+      "id": "N",
+      "label": "rendered normals vs Metric3D v2",
+      "type": "other"
+     },
+     {
+      "id": "LN",
+      "label": "L_n = |1 − Nᵀ N̂|",
+      "type": "loss"
+     },
+     {
+      "id": "REG",
+      "label": "2DGS / MAtCha L_reg",
+      "type": "loss"
+     },
+     {
+      "id": "LI",
+      "label": "L_input (Eq. 10)",
+      "type": "loss"
+     },
+     {
+      "id": "LG",
+      "label": "U ⊙ (…) = L_gen (Eq. 11)",
+      "type": "loss"
+     },
+     {
+      "id": "U",
+      "label": "confidence U",
+      "type": "other"
+     },
+     {
+      "id": "T",
+      "label": "L = L_input + L_gen",
+      "type": "loss"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "LC",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "LL",
+      "kind": "main"
+     },
+     {
+      "from": "N",
+      "to": "LN",
+      "kind": "main"
+     },
+     {
+      "from": "REG",
+      "to": "LI",
+      "kind": "main"
+     },
+     {
+      "from": "LC",
+      "to": "LI",
+      "kind": "main"
+     },
+     {
+      "from": "LN",
+      "to": "LI",
+      "kind": "main"
+     },
+     {
+      "from": "LL",
+      "to": "LG",
+      "kind": "main"
+     },
+     {
+      "from": "REG",
+      "to": "LG",
+      "kind": "main"
+     },
+     {
+      "from": "LN",
+      "to": "LG",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "LG",
+      "kind": "main"
+     },
+     {
+      "from": "LI",
+      "to": "T",
+      "kind": "main"
+     },
+     {
+      "from": "LG",
+      "to": "T",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 5. Losses of the 2DGS training (cf. paper §3.5, Eq. 10–11). Real views use the photometric loss; generated views use the Laplacian loss weighted per pixel by the fusion confidence U.",
+   "number": "5",
+   "paper_ref": "cf. paper §3.5, Eq. 10–11"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 330\" role=\"img\" aria-label=\"VidSplat optimisation timeline: initialisation completion before training, 15000 iterations of 2DGS training with two training completion cycles at 7000 and 11000, surface extraction\" font-size=\"12\">\n<defs><marker id=\"f4-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Optimisation timeline (cf. paper §3.2, §4.1.1, Eq. 4)</text>\n<g data-claude-anchor=\"t-init\">\n<rect x=\"20\" y=\"60\" width=\"190\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"115.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cycle 0 [3.10]</text>\n<text x=\"115.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">DUSt3R → renders → VDM</text>\n<text x=\"115.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">V_gen⁰ → rerun DUSt3R</text>\n<text x=\"115.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ 2DGS initialisation</text>\n</g>\n<path d=\"M240 150 L960 150\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"2\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M240.0 145 L240.0 155\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"240.0\" y=\"170\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">0</text>\n<path d=\"M380.0 145 L380.0 155\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"380.0\" y=\"170\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">3,000</text>\n<path d=\"M566.7 145 L566.7 155\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"566.7\" y=\"170\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">7,000</text>\n<path d=\"M753.3 145 L753.3 155\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"753.3\" y=\"170\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">11,000</text>\n<path d=\"M940.0 145 L940.0 155\" stroke=\"var(--cds-chart-axis)\"></path>\n<text x=\"940.0\" y=\"170\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">15,000</text>\n<text x=\"240\" y=\"188\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">2DGS iterations</text>\n<g data-claude-anchor=\"t-train\">\n<rect x=\"240.0\" y=\"110\" width=\"700.0\" height=\"22\" rx=\"4\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"310.0\" y=\"125\" text-anchor=\"start\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 10 on inputs + Eq. 11 on generated views [3.11]</text>\n</g>\n<g data-claude-anchor=\"t-cycle1\">\n<path d=\"M566.7 104 L566.7 210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"></path>\n<rect x=\"481.66666666666674\" y=\"210\" width=\"170\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"566.6666666666667\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cycle 1 [3.12]</text>\n<text x=\"566.6666666666667\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mesh → masks, 2DGS → RGB</text>\n<text x=\"566.6666666666667\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">sample paths, generate</text>\n<text x=\"566.6666666666667\" y=\"273\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">V_input grows (Eq. 4)</text>\n<text x=\"566.6666666666667\" y=\"287\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ new Gaussians</text>\n</g>\n<g data-claude-anchor=\"t-cycle2\">\n<path d=\"M753.3 104 L753.3 210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"></path>\n<rect x=\"668.3333333333334\" y=\"210\" width=\"170\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"753.3333333333334\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cycle 2 [3.12]</text>\n<text x=\"753.3333333333334\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mesh → masks, 2DGS → RGB</text>\n<text x=\"753.3333333333334\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">sample paths, generate</text>\n<text x=\"753.3333333333334\" y=\"273\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">V_input grows (Eq. 4)</text>\n<text x=\"753.3333333333334\" y=\"287\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ new Gaussians</text>\n</g>\n<g data-claude-anchor=\"t-mesh\">\n<rect x=\"850\" y=\"210\" width=\"135\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"917.5\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Surface [3.13]</text>\n<text x=\"917.5\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">marching tetrahedra</text>\n</g>\n<path d=\"M940.0 156 L940.0 210\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M210 105 L240.0 120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"309\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"40\" y=\"318\" fill=\"var(--cds-text-secondary)\">initialisation</text>\n<rect x=\"152.39999999999998\" y=\"309\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"172.39999999999998\" y=\"318\" fill=\"var(--cds-text-secondary)\">2DGS optimisation</text>\n<rect x=\"304.59999999999997\" y=\"309\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"324.59999999999997\" y=\"318\" fill=\"var(--cds-text-secondary)\">video generation cycle</text>\n<rect x=\"489.79999999999995\" y=\"309\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"509.79999999999995\" y=\"318\" fill=\"var(--cds-text-secondary)\">output</text>\n</g>\n</svg>",
+   "caption": "Figure 6. Optimization timeline (cf. paper §3.2, §4.1.1, Eq. 4). Cycle 0 completes the point cloud before training [3.10]; the 2DGS is trained for 15,000 iterations [3.11] with two training-completion cycles at 7,000 and 11,000 [3.12]; the surface is extracted at the end [3.13].",
+   "number": "6",
+   "anchors": {
+    "t-init": "s3-10",
+    "t-train": "s3-11",
+    "t-cycle1": "s3-12",
+    "t-cycle2": "s3-12",
+    "t-mesh": "s3-13"
+   },
+   "paper_ref": "cf. paper §3.2, §4.1.1"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"sparse inputs (N views)\"] --> DU[\"DUSt3R P0 (3.1)\"]\n  DU --> TR[\"trajectories (3.2)\"]\n  TR --> RD[\"renders x0_ref, M_ref (3.3)\"]\n  RD --> GEN[\"guided Wan2.1 sampling (3.4–3.8)\"]\n  GEN --> KF[\"4 keyframes per path (3.9)\"]\n  KF -->|\"cycle 0\"| IC[\"DUSt3R on inputs + V_gen → 2DGS init (3.10)\"]\n  IC --> TRN[\"2DGS training, 15,000 it. (3.11)\"]\n  TRN -->|\"7,000 / 11,000\"| CYC[\"training completion (3.12)\"]\n  CYC -->|\"mesh masks, 2DGS RGB\"| RD\n  KF -->|\"cycles 1, 2\"| CYC\n  CYC --> TRN\n  TRN --> MESH[\"marching tetrahedra (3.13)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class GEN attn\n  class KF conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "sparse inputs (N views)",
+      "type": "io"
+     },
+     {
+      "id": "DU",
+      "label": "DUSt3R P0 (3.1)",
+      "type": "repr"
+     },
+     {
+      "id": "TR",
+      "label": "trajectories (3.2)",
+      "type": "preprocess"
+     },
+     {
+      "id": "RD",
+      "label": "renders x0_ref, M_ref (3.3)",
+      "type": "render"
+     },
+     {
+      "id": "GEN",
+      "label": "guided Wan2.1 sampling (3.4–3.8)",
+      "type": "diffusion"
+     },
+     {
+      "id": "KF",
+      "label": "4 keyframes per path (3.9)",
+      "type": "io"
+     },
+     {
+      "id": "IC",
+      "label": "DUSt3R on inputs + V_gen → 2DGS init (3.10)",
+      "type": "repr"
+     },
+     {
+      "id": "TRN",
+      "label": "2DGS training, 15,000 it. (3.11)",
+      "type": "loss"
+     },
+     {
+      "id": "CYC",
+      "label": "training completion (3.12)",
+      "type": "repr"
+     },
+     {
+      "id": "MESH",
+      "label": "marching tetrahedra (3.13)",
+      "type": "head"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "DU",
+      "kind": "main"
+     },
+     {
+      "from": "DU",
+      "to": "TR",
+      "kind": "main"
+     },
+     {
+      "from": "TR",
+      "to": "RD",
+      "kind": "main"
+     },
+     {
+      "from": "RD",
+      "to": "GEN",
+      "kind": "main"
+     },
+     {
+      "from": "GEN",
+      "to": "KF",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "IC",
+      "kind": "main",
+      "label": "cycle 0"
+     },
+     {
+      "from": "IC",
+      "to": "TRN",
+      "kind": "main"
+     },
+     {
+      "from": "TRN",
+      "to": "CYC",
+      "kind": "main",
+      "label": "7,000 / 11,000"
+     },
+     {
+      "from": "CYC",
+      "to": "RD",
+      "kind": "main",
+      "label": "mesh masks, 2DGS RGB"
+     },
+     {
+      "from": "KF",
+      "to": "CYC",
+      "kind": "main",
+      "label": "cycles 1, 2"
+     },
+     {
+      "from": "CYC",
+      "to": "TRN",
+      "kind": "main"
+     },
+     {
+      "from": "TRN",
+      "to": "MESH",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 7. Information flow between the reconstruction and the frozen video model (cf. paper Fig. 2). The reconstruction chooses the paths and supplies the references; the generated keyframes return as training views, first through DUSt3R, then twice during training.",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "sparse input views",
+   "kind": "config",
+   "display": "5 (TNT), 10 (Replica), 6 (DL3DV)",
+   "prov_text": "[Stated, §4.1.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.2"
+   }
+  },
+  {
+   "id": "n_v",
+   "latex": "n_{\\text{v}}",
+   "name": "viewpoints per trajectory",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Stated, §4.1.1]",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "id": "n_ext",
+   "latex": "n_{\\text{ext}}",
+   "name": "viewpoints after the 25% extension",
+   "kind": "derived",
+   "display": "20",
+   "prov_text": "[Derived] 16 · 1.25",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "n_v*5/4"
+  },
+  {
+   "id": "F",
+   "latex": "F",
+   "name": "frames per generated clip (input frame + n_ext)",
+   "kind": "derived",
+   "display": "21",
+   "prov_text": "[Assumed, 1 + 20 satisfies Wan's 4k + 1 rule; alternatives: 81 frames with interpolated poses]",
+   "prov": {
+    "label": "assumed",
+    "cite": "1 + 20 satisfies Wan's 4k + 1 rule; alternatives: 81 frames with interpolated poses"
+   },
+   "expr": "n_ext + 1"
+  },
+  {
+   "id": "k_key",
+   "latex": "k_{\\text{key}}",
+   "name": "keyframes kept per trajectory",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §4.1.1]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "id": "H_v",
+   "latex": "H_{\\text{v}}",
+   "name": "generation / render height",
+   "kind": "input",
+   "display": "480",
+   "prov_text": "[Assumed, Wan2.1-I2V-14B-480P size; not stated]",
+   "value": 480,
+   "prov": {
+    "label": "assumed",
+    "cite": "Wan2.1-I2V-14B-480P size; not stated"
+   },
+   "min": 240,
+   "max": 720,
+   "step": 16
+  },
+  {
+   "id": "W_v",
+   "latex": "W_{\\text{v}}",
+   "name": "generation / render width",
+   "kind": "input",
+   "display": "832",
+   "prov_text": "[Assumed, as H_v]",
+   "value": 832,
+   "prov": {
+    "label": "assumed",
+    "cite": "as H_v"
+   },
+   "min": 320,
+   "max": 1280,
+   "step": 16
+  },
+  {
+   "id": "f_s",
+   "latex": "f_{\\text{s}}",
+   "name": "VAE spatial stride",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, `wan/configs/wan_i2v_14B.py:L24`]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/wan_i2v_14B.py:L24`"
+   }
+  },
+  {
+   "id": "f_t",
+   "latex": "f_{\\text{t}}",
+   "name": "VAE temporal stride",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `wan/configs/wan_i2v_14B.py:L24`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/wan_i2v_14B.py:L24`"
+   }
+  },
+  {
+   "id": "F_l",
+   "latex": "F_{\\text{l}}",
+   "name": "latent frames (F − 1)/4 + 1",
+   "kind": "derived",
+   "display": "6",
+   "prov_text": "[Derived] 20/4 + 1",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(F - 1)/f_t + 1"
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height H_v/8",
+   "kind": "derived",
+   "display": "60",
+   "prov_text": "[Derived]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_v/f_s"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width W_v/8",
+   "kind": "derived",
+   "display": "104",
+   "prov_text": "[Derived]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W_v/f_s"
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `wan/image2video.py:L203`]",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/image2video.py:L203`"
+   }
+  },
+  {
+   "id": "C_y",
+   "latex": "C_{\\text{y}}",
+   "name": "I2V condition channels (4 mask + 16 latent)",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Assumed, `wan/image2video.py:L210–249`]",
+   "value": 20,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/image2video.py:L210–249`"
+   }
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "spatial patch size",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `wan/configs/wan_i2v_14B.py:L27`]",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/wan_i2v_14B.py:L27`"
+   }
+  },
+  {
+   "id": "n_tok",
+   "latex": "n_{\\text{tok}}",
+   "name": "DiT tokens per clip F_l · (h/2) · (w/2)",
+   "kind": "derived",
+   "display": "9,360",
+   "prov_text": "[Derived] 6 · 30 · 52",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "F_l*(h/p)*(w/p)"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "DiT width",
+   "kind": "const",
+   "display": "5120",
+   "prov_text": "[Assumed, `wan/configs/wan_i2v_14B.py:L28`]",
+   "value": 5120,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/wan_i2v_14B.py:L28`"
+   }
+  },
+  {
+   "id": "D_ff",
+   "latex": "D_{\\text{ff}}",
+   "name": "DiT feed-forward width",
+   "kind": "const",
+   "display": "13824",
+   "prov_text": "[Assumed, L29]",
+   "value": 13824,
+   "prov": {
+    "label": "assumed",
+    "cite": "L29"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads (head width 128)",
+   "kind": "const",
+   "display": "40",
+   "prov_text": "[Assumed, L31]",
+   "value": 40,
+   "prov": {
+    "label": "assumed",
+    "cite": "L31"
+   }
+  },
+  {
+   "id": "L_blk",
+   "latex": "L_{\\text{blk}}",
+   "name": "DiT blocks",
+   "kind": "const",
+   "display": "40",
+   "prov_text": "[Assumed, L32]",
+   "value": 40,
+   "prov": {
+    "label": "assumed",
+    "cite": "L32"
+   }
+  },
+  {
+   "id": "D_txt",
+   "latex": "D_{\\text{txt}}",
+   "name": "umT5-XXL text width",
+   "kind": "const",
+   "display": "4096",
+   "prov_text": "[Assumed, Wan2.1 T5 config]",
+   "value": 4096,
+   "prov": {
+    "label": "assumed",
+    "cite": "Wan2.1 T5 config"
+   }
+  },
+  {
+   "id": "L_txt",
+   "latex": "L_{\\text{txt}}",
+   "name": "text tokens",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `wan/configs/shared_config.py:L11`]",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/shared_config.py:L11`"
+   }
+  },
+  {
+   "id": "L_clip",
+   "latex": "L_{\\text{clip}}",
+   "name": "CLIP image tokens (ViT-H/14, 224 px)",
+   "kind": "const",
+   "display": "257",
+   "prov_text": "[Assumed, 16 · 16 patches + class token]",
+   "value": 257,
+   "prov": {
+    "label": "assumed",
+    "cite": "16 · 16 patches + class token"
+   }
+  },
+  {
+   "id": "D_clip",
+   "latex": "D_{\\text{clip}}",
+   "name": "CLIP width",
+   "kind": "const",
+   "display": "1280",
+   "prov_text": "[Assumed, ViT-H/14]",
+   "value": 1280,
+   "prov": {
+    "label": "assumed",
+    "cite": "ViT-H/14"
+   }
+  },
+  {
+   "id": "N_g",
+   "latex": "N_{\\text{g}}",
+   "name": "Gaussians in the 2DGS model",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "Not specified",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "id": "N_traj",
+   "latex": "N_{\\text{traj}}",
+   "name": "trajectories per generation round",
+   "kind": "input",
+   "display": "Not specified",
+   "prov_text": "Not specified",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "id": "D_freq",
+   "latex": "D_{freq}",
+   "name": "sinusoidal timestep-embedding width",
+   "kind": "const",
+   "value": 256,
+   "display": "256",
+   "prov": {
+    "label": "assumed",
+    "cite": "`wan/configs/wan_i2v_14B.py:L30` (Wan2.1 @ 9737cba)"
+   }
+  },
+  {
+   "id": "d_head",
+   "latex": "d_{head}",
+   "name": "attention head width D / n_h",
+   "kind": "derived",
+   "expr": "D/n_h",
+   "display": "128",
+   "prov": {
+    "label": "derived",
+    "formula": "5120 / 40"
+   }
+  },
+  {
+   "id": "P_px",
+   "latex": "P",
+   "name": "pixels of one frame",
+   "kind": "derived",
+   "expr": "H_v*W_v",
+   "display": "399360",
+   "prov": {
+    "label": "derived",
+    "formula": "480 · 832"
+   }
+  },
+  {
+   "id": "n_gs",
+   "latex": "n_{gs}",
+   "name": "numbers per 2D Gaussian (3 position, 2 scales, 4 rotation, 1 opacity, 48 SH)",
+   "kind": "const",
+   "value": 58,
+   "display": "58",
+   "prov": {
+    "label": "assumed",
+    "cite": "2DGS defaults; the MAtCha backbone uses 2D Gaussians"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "replica",
+   "name": "Replica, 10 input views (assumed generation at 480 × 832, 21 frames)",
+   "values": {
+    "N": {
+     "value": 10,
+     "prov": {
+      "label": "stated",
+      "cite": "§4.1.2"
+     }
+    }
+   }
+  },
+  {
+   "id": "tnt",
+   "name": "Tanks and Temples, 5 input views",
+   "values": {
+    "N": {
+     "value": 5,
+     "prov": {
+      "label": "stated",
+      "cite": "§4.1.2"
+     }
+    }
+   }
+  },
+  {
+   "id": "dl3dv",
+   "name": "DL3DV (novel views), 6 input views",
+   "values": {
+    "N": {
+     "value": 6,
+     "prov": {
+      "label": "stated",
+      "cite": "§4.1.2"
+     }
+    }
+   }
+  }
+ ],
+ "default_config": "replica",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "inputs",
+    "label": "Sparse inputs + DUSt3R",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "N posed views → P⁰"
+   },
+   {
+    "id": "sampling",
+    "label": "Camera pose sampling",
+    "type": "preprocess",
+    "stage": "s3-2",
+    "sublabel": "orbit, Eq. 5, +25 %"
+   },
+   {
+    "id": "renders",
+    "label": "Reference RGB + mask",
+    "type": "render",
+    "stage": "s3-3",
+    "sublabel": "x₀ʳᵉᶠ, Mʳᵉᶠ"
+   },
+   {
+    "id": "encode",
+    "label": "Latent + I2V conditions",
+    "type": "vae",
+    "stage": "s3-4",
+    "sublabel": "Wan-VAE, CLIP, umT5"
+   },
+   {
+    "id": "invert",
+    "label": "Inversion to T₀",
+    "type": "sample",
+    "stage": "s3-5",
+    "sublabel": "Eq. 6"
+   },
+   {
+    "id": "dit",
+    "label": "Wan2.1 I2V DiT (frozen)",
+    "type": "diffusion",
+    "stage": "s3-6",
+    "sublabel": "Eq. 7, 16.4 B, every step"
+   },
+   {
+    "id": "schedule",
+    "label": "Stage-wise schedule M(t)",
+    "type": "norm",
+    "stage": "s3-7",
+    "sublabel": "Eq. 9"
+   },
+   {
+    "id": "blend",
+    "label": "Latent blending",
+    "type": "add",
+    "stage": "s3-8",
+    "sublabel": "Eq. 8, loops to the DiT"
+   },
+   {
+    "id": "decode",
+    "label": "Decode + keyframes",
+    "type": "vae",
+    "stage": "s3-9",
+    "sublabel": "drop tail, keep 4"
+   },
+   {
+    "id": "initcomp",
+    "label": "Initialization completion",
+    "type": "repr",
+    "stage": "s3-10",
+    "sublabel": "DUSt3R on inputs + V_gen⁰"
+   },
+   {
+    "id": "train",
+    "label": "2DGS training",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "Eq. 10 + Eq. 11, 15,000 it."
+   },
+   {
+    "id": "cycles",
+    "label": "Training completion",
+    "type": "repr",
+    "stage": "s3-12",
+    "sublabel": "7,000 / 11,000 it., Eq. 4"
+   },
+   {
+    "id": "mesh",
+    "label": "Surface extraction",
+    "type": "head",
+    "stage": "s3-13",
+    "sublabel": "marching tetrahedra"
+   }
+  ],
+  "edges": [
+   {
+    "from": "inputs",
+    "to": "sampling",
+    "label": "P⁰"
+   },
+   {
+    "from": "sampling",
+    "to": "renders",
+    "shape": [
+     "F",
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "renders",
+    "to": "encode",
+    "shape": [
+     "F",
+     "3",
+     "H_v",
+     "W_v"
+    ]
+   },
+   {
+    "from": "encode",
+    "to": "invert",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "encode",
+    "to": "schedule",
+    "kind": "skip",
+    "label": "Mʳᵉᶠ"
+   },
+   {
+    "from": "invert",
+    "to": "dit",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "dit",
+    "to": "blend",
+    "label": "x′"
+   },
+   {
+    "from": "schedule",
+    "to": "blend",
+    "kind": "gate",
+    "label": "M(t)"
+   },
+   {
+    "from": "blend",
+    "to": "decode",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "decode",
+    "to": "initcomp",
+    "label": "cycle 0"
+   },
+   {
+    "from": "decode",
+    "to": "cycles",
+    "kind": "skip",
+    "label": "cycles 1, 2"
+   },
+   {
+    "from": "initcomp",
+    "to": "train",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   {
+    "from": "train",
+    "to": "cycles"
+   },
+   {
+    "from": "cycles",
+    "to": "mesh",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Sparse inputs and DUSt3R point cloud",
+   "purpose": "Turns the N posed input photos into a coloured point cloud, the first description of the scene's geometry, used to render the first reference videos and, after completion, to initialize the Gaussians [Stated, §3, §3.2].",
+   "input": {
+    "md": "The input view set {V_input}⁰: N images with camera poses, `(N, 3, H, W)`, N = 5, 10 or 6 [Stated, §4.1.2]; image size Not specified.",
+    "shape": [
+     "N",
+     "3",
+     "'H'",
+     "'W'"
+    ]
+   },
+   "operations": "Run DUSt3R on the input images to predict per-pixel 3D point maps and align them into one point cloud. The paper does not say whether poses are fixed during alignment or how confident points are filtered (Not specified).",
+   "output": {
+    "md": "P⁰ `('N_p', 6)` (xyz + rgb), data dependent.",
+    "shape": [
+     "'N_p'",
+     "6"
+    ]
+   },
+   "connections": "P⁰ is rendered along the first trajectories (3.3) and its depth tests the trajectories (3.2); after the first generation round DUSt3R runs again on more views (3.10).",
+   "plain": "Before anything can be generated, the method needs a rough 3D sketch of the scene. DUSt3R looks at the few photos and guesses a 3D position for every pixel, so the photos become a cloud of coloured points floating in space. This cloud is dense where the photos looked and empty everywhere else: the back of objects, areas outside the field of view and occluded corners simply have no points. Those empty regions are what the rest of the method sets out to fill.",
+   "why": "With only 5 to 10 photos, classical structure-from-motion gives too few points to start Gaussian splatting, and per-scene methods that rely on it degrade (Sparse2DGS and FatesGS have the lowest Replica F-scores in Table 1, 2.83 and 3.47). DUSt3R, a pre-trained multi-view network, gives a dense cloud from few images, which is also what the MAtCha backbone and other sparse-view baselines rely on. The paper gives no ablation of this first point cloud alone; its value is measured through the completion that follows (Table 5).",
+   "example": "Ten Replica photos at an illustrative 480 × 832 would give up to 3,993,600 points before filtering [Derived] 10 · 480 · 832; the actual image size and filtering are Not specified.",
+   "pitfalls": [
+    "The point cloud must be in the same coordinate frame and scale as the camera poses used for rendering trajectories; if DUSt3R is run with free poses, align it to the given cameras first.",
+    "The paper's mask rendering in the first round depends on how \"visible\" is defined for points (point splat radius); a too large radius hides holes."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{P}^{0} = \\mathrm{DUSt3R}\\big(\\{V_{input}\\}^{0}\\big)",
+     "where": "P⁰ is the initial point cloud, a set of 3D points with colours, one per kept pixel of the input images; {V_input}⁰ is the set of N sparse input views (images with cameras) at cycle 0. DUSt3R predicts for each image pair a point map (a 3D point per pixel) and a global alignment step merges them."
+    }
+   ],
+   "code": "import torch\n\ndef init_points(pts3d, colors, conf, thr):\n    # pts3d, colors: (N, H, W, 3) DUSt3R point maps after alignment; conf: (N, H, W)\n    keep = conf > thr                       # threshold Not specified in the paper\n    P = torch.cat([pts3d[keep], colors[keep]], 1)\n    assert P.shape[1] == 6\n    return P",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §3.2"
+   },
+   "nodes": [
+    "inputs"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "3",
+    "length_label": "views"
+   },
+   "steps": [
+    {
+     "label": "N posed input photos",
+     "shape": [
+      "N",
+      "3",
+      "'H'",
+      "'W'"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "DUSt3R point maps per pair",
+     "shape": [
+      "N",
+      "'H'",
+      "'W'",
+      "3"
+     ],
+     "op": "ViT encoder + DPT heads",
+     "type": "embed"
+    },
+    {
+     "label": "global alignment → P⁰",
+     "shape": [
+      "'N_p'",
+      "6"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Visibility-based camera pose sampling",
+   "purpose": "Chooses new camera trajectories that explore the under-covered parts of the scene while still seeing enough known geometry to anchor generation [Stated, §3.3, Fig. 3].",
+   "input": {
+    "md": "One input camera (pose and intrinsics) and the current geometry: the point cloud in the initialization round, the mesh and 2D Gaussians in training rounds.",
+    "shape": [
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "geometry",
+      "shape": [
+       "'N_p'",
+       "6"
+      ]
+     }
+    ]
+   },
+   "operations": "Cast the input camera's (central) ray and find its intersection with the scene surface. Build several candidate trajectories in which the camera orbits this point on a sphere (directions and angles Not specified). For each candidate, render depths D_i and masks M_i at its keyframes and keep it only if Eq. 5 holds for all of them. Lengthen each kept trajectory by 25% (16 → 20 viewpoints) before generation [Stated, §3.3, §4.1.1]; [Derived].",
+   "output": {
+    "md": "A set of valid trajectories, each `(n_ext + 1, 4, 4)` = `(21, 4, 4)` camera-to-world matrices including the input pose as frame 0 [Assumed].",
+    "shape": [
+     "F",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "Each trajectory is rendered into a reference video (3.3); the extension is removed after generation (3.9).",
+   "plain": "A generated video is only useful if the camera goes somewhere new, but not so far that it sees nothing it can anchor to. The method behaves like a photographer circling the spot each input photo was aimed at: walking around it keeps the known content in view while revealing its sides and surroundings. Before committing to a walk, it checks the keyframes: if almost all of a view is unknown, the generator would have to invent everything; if a wall is right in front of the lens, the camera has left the room; if nothing is new, the video is wasted. Only walks that pass both checks are filmed. Each walk is also made a quarter longer than needed, because video models are least reliable at the end of a clip, and those extra frames are thrown away.",
+   "why": "Earlier generative pipelines (GuidedVD, ReconFusion, GSFixer) use interpolated paths between inputs or fixed circular paths, which cannot adapt to the scene layout and rarely reach unseen regions [Stated, §3.3]. Orbiting the observed surface point keeps part of every frame anchored, which the guidance of 3.7–3.8 needs. The paper gives no ablation that isolates the sampling rule or the 25% extension; the closest evidence is Table 5 and Fig. 9, where the completion modules that depend on these trajectories raise the Replica F-score from 72.100 to 80.797, and §4.4.1 notes that trajectories from the sparse inputs alone cannot cover the whole scene, which is why sampling is repeated during training.",
+   "example": "With 16 viewpoints and a 25% extension, 20 viewpoints are generated and 16 kept; with the input frame first, a clip has 21 frames, which Wan's VAE compresses to 6 latent frames [Derived] (21 − 1)/4 + 1. If Eq. 5 were checked on the 4 keyframes, each candidate costs 4 depth and mask renders.",
+   "pitfalls": [
+    "Eq. 5 uses M_i for unseen pixels while §3.4 uses M^ref for visible pixels; keep the two masks complementary and consistent (§6.3).",
+    "area(M_i) must be normalized (fraction of the image) for S_low and S_high to transfer across resolutions; the paper does not say which.",
+    "The orbit radius is the ray–surface distance, so the camera keeps its distance to the anchor point; when the ray misses the geometry, the trajectory cannot be built."
+   ],
+   "equations": [
+    {
+     "latex": "S_{low} < \\mathrm{area}(M_i) < S_{high},\\qquad \\min_{p\\in\\Omega} D_i(p) > d_0",
+     "where": "i indexes the keyframes of a candidate trajectory; M_i is the mask of the region of view i that is not yet covered by the geometry (\"coverage of unseen regions\") and area(M_i) its size; D_i is the rendered depth map of view i and Ω its pixel domain, so min D_i(p) is the distance to the nearest visible surface; S_low, S_high and d₀ are predefined thresholds. The first condition demands a moderate amount of new content; the second rejects near-plane occlusion, the case where the orbit leaves the scene and a wall or the ground fills the view."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef trajectory_valid(unseen_masks, depths, S_low, S_high, d0):\n    # Eq. 5 on the K keyframes of a candidate: unseen_masks (K, H, W) in {0, 1}; depths (K, H, W)\n    K = unseen_masks.shape[0]\n    area = unseen_masks.flatten(1).float().mean(1)      # fraction of the image (normalisation assumed)\n    near = depths.flatten(1).amin(1)                     # min over the pixel domain\n    ok = (area > S_low) & (area < S_high) & (near > d0)\n    assert ok.shape == (K,)\n    return bool(ok.all())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 3"
+   },
+   "nodes": [
+    "sampling"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-12"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "F",
+    "width": "16",
+    "length_label": "poses per path"
+   },
+   "steps": [
+    {
+     "label": "central ray ∩ surface → orbit centre",
+     "shape": [
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "candidate orbits on a sphere",
+     "shape": [
+      "n_v",
+      "4",
+      "4"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "render depth + unseen mask at keyframes",
+     "shape": [
+      "k_key",
+      "H_v",
+      "W_v"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "Eq. 5: S_low < area < S_high, min D > d₀",
+     "shape": [
+      "1"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "extend by 25 % (+ input frame)",
+     "shape": [
+      "F",
+      "4",
+      "4"
+     ],
+     "op": "n_ext = 1.25 n_v",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Reference renders: RGB and visibility mask",
+   "purpose": "Renders, along a kept trajectory, the reference video x₀ʳᵉᶠ that guides generation and the mask Mʳᵉᶠ of pixels where that reference is trustworthy [Stated, §3.2, §3.4].",
+   "input": {
+    "md": "The trajectory `(21, 4, 4)` and the current geometry.",
+    "shape": [
+     "F",
+     "4",
+     "4"
+    ]
+   },
+   "operations": "Initialization round: render the point cloud into RGB and mask images. Training rounds: rasterize the 2D Gaussians for RGB (Eq. 1) and ray-trace a mesh, extracted periodically from the Gaussians, for the mask, rather than thresholding the Gaussian alpha map [Stated, §3.2]. Frame 0 is the input view.",
+   "output": {
+    "md": "x₀ʳᵉᶠ `(F, 3, H_v, W_v)` = `(21, 3, 480, 832)` and Mʳᵉᶠ `(F, 1, H_v, W_v)` [Assumed sizes].",
+    "shape": [
+     "F",
+     "3",
+     "H_v",
+     "W_v"
+    ],
+    "extra": [
+     {
+      "name": "Mʳᵉᶠ",
+      "shape": [
+       "F",
+       "1",
+       "H_v",
+       "W_v"
+      ]
+     }
+    ]
+   },
+   "connections": "x₀ʳᵉᶠ is encoded to a latent (3.4) and re-noised for inversion (3.5) and blending (3.8); Mʳᵉᶠ sets the early-stage mask (3.7).",
+   "plain": "The current model of the scene is filmed along the chosen path. Where the model has geometry, the picture is a reasonable but imperfect image of the scene, possibly blurry; where it has none, the picture is empty. A second, black-and-white picture records which pixels actually show geometry. Together they tell the video model \"this is what the scene looks like here, and here you are on your own\". In the first round the point cloud is the model; later the Gaussians provide colours and a mesh provides the mask.",
+   "why": "Earlier methods that use Gaussian renders as references (GuidedVD, RI3D) take the visibility mask from the accumulated Gaussian opacity; the paper observes that oversized Gaussians in unseen regions make that alpha map claim coverage where there is none, so artifacts are passed to the generator as if they were known content [Stated, §3.2]. Ray tracing a mesh gives a hard, geometry-based mask. The mask itself is essential: guiding with the whole render (w/o Mask) drops the video PSNR from 25.80 to 21.02 and raises FVD from 114.42 to 231.20, because holes and smears of the render are copied into the video (Table 3, Fig. 10). There is no separate ablation of mesh versus alpha masks.",
+   "example": "A 21-frame reference at 480 × 832 has 25,159,680 RGB values and a mask of 8,386,560 pixels [Derived] 21 · 3 · 480 · 832 and 21 · 480 · 832.",
+   "pitfalls": [
+    "The background of the RGB render (black or white) is irrelevant inside the mask but leaks into the inversion start (3.5) outside it; the paper does not specify it.",
+    "The mesh used for masks is \"periodically evaluated\" (at each training-completion round); a stale mesh after many iterations gives wrong masks.",
+    "Frame 0 should be the real input image, not its render, so that the I2V first-frame condition (3.4) is exact."
+   ],
+   "equations": [
+    {
+     "latex": "C=\\sum_{i=1}^{K}c_{i}\\,p_{i}\\,o_{i}\\prod_{j=1}^{i-1}(1-p_j o_{j}),\\qquad M^{ref}(u)=\\mathbb{1}\\big[\\text{ray}(u)\\ \\text{hits the mesh}\\big]",
+     "where": "C is the colour of a pixel; the sum runs over the K Gaussians that overlap it, sorted front to back; c_i is the colour of Gaussian i, o_i its opacity and p_i the value of its projected 2D kernel at the pixel, so p_i o_i is how much of the remaining light it absorbs; the product is the transmittance left by the nearer Gaussians. (The paper's Eq. 1 writes o_i inside the product, a typo for the j-th term.) Mʳᵉᶠ(u) is 1 when the ray through pixel u hits the extracted mesh, so the pixel shows known geometry, and 0 otherwise."
+    }
+   ],
+   "code": "import torch\n\ndef splat_composite(colors, opac):\n    # Eq. 1 for P pixels with K front-to-back primitives: colors (P, K, 3), opac = p_i * o_i (P, K)\n    P, K = opac.shape\n    T = torch.cumprod(torch.cat([torch.ones(P, 1), 1 - opac[:, :-1]], 1), 1)\n    C = ((opac * T)[..., None] * colors).sum(1)\n    assert C.shape == (P, 3)\n    return C",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §3.4"
+   },
+   "nodes": [
+    "renders"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2",
+     "s3-12"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "P_px",
+    "width": "3",
+    "length_label": "pixels per frame"
+   },
+   "steps": [
+    {
+     "label": "cycle 0: render point cloud",
+     "shape": [
+      "F",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "cycles 1–2: rasterize 2DGS (Eq. 1)",
+     "shape": [
+      "F",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "ray-trace mesh → visible mask",
+     "shape": [
+      "F",
+      "1",
+      "H_v",
+      "W_v"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "frame 0 := input image",
+     "shape": [
+      "F",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Latent encoding and I2V conditions",
+   "purpose": "Converts the reference video and the input image into the frozen Wan2.1 I2V model's inputs: the clean reference latent, the image condition and the text and image embeddings [Stated, §3.4, §4.1.1]; layout [Assumed, `wan/image2video.py:L186–249`].",
+   "input": {
+    "md": "x₀ʳᵉᶠ `(21, 3, 480, 832)`, the input image (frame 0), a text prompt (Not specified).",
+    "shape": [
+     "F",
+     "3",
+     "H_v",
+     "W_v"
+    ]
+   },
+   "operations": "(a) Encode x₀ʳᵉᶠ with the Wan-VAE (causal 3D VAE, first frame alone then groups of 4 frames, spatial stride 8) to the reference latent `(16, 6, 60, 104)`. (b) Wan I2V condition y: a 4-channel mask that marks the first frame as given, concatenated with the VAE latent of [input image, 20 black frames], `(20, 6, 60, 104)`. (c) CLIP ViT-H/14 features of the input image, 257 tokens of width 1280. (d) umT5-XXL embedding of the prompt, up to 512 tokens of width 4096. (e) Downsample Mʳᵉᶠ to the latent grid (6, 60, 104) [Assumed, method Not specified].",
+   "output": {
+    "md": "x₀ʳᵉᶠ `(C_z, F_l, h, w)` = `(16, 6, 60, 104)`; y `(20, 6, 60, 104)`; text `(512, 4096)`; CLIP `(257, 1280)`; latent mask `(6, 60, 104)`.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "y",
+      "shape": [
+       "C_y",
+       "F_l",
+       "h",
+       "w"
+      ]
+     },
+     {
+      "name": "text",
+      "shape": [
+       "L_txt",
+       "D_txt"
+      ]
+     },
+     {
+      "name": "CLIP",
+      "shape": [
+       "L_clip",
+       "D_clip"
+      ]
+     }
+    ]
+   },
+   "connections": "x₀ʳᵉᶠ feeds inversion (3.5) and blending (3.8); y and c feed every DiT call (3.6); the latent mask feeds the schedule (3.7).",
+   "plain": "The video model does not work on pixels but on a compact code: every 8 × 8 patch of pixels and every 4 frames become one latent cell with 16 numbers. The rendered reference video is translated into this code so that it can be mixed with the model's own noisy guesses. The model is an image-to-video model, so it also receives the real input photo as the given first frame and as a summary from an image encoder (CLIP), plus a text description. Finally, the \"where is it known\" mask is shrunk to the same coarse grid.",
+   "why": "An image-to-video model fits the setting: every trajectory starts at a real input photo, which the model reproduces exactly as frame 0 and propagates forward. Using the model's own VAE and conditions unchanged keeps the approach training-free; the paper stresses that no fine-tuning or extra layers are added [Stated, §3.4]. Table 3 shows that the choice of backbone matters but the strategy transfers: the same guidance with SVD reaches 21.80 dB and with HunyuanVideo 1.0 24.40 dB, against 25.80 dB with Wan2.1 (§4.4.3). The latent mask downsampling is not discussed in the paper.",
+   "example": "21 frames of 480 × 832 → latent `(16, 6, 60, 104)`: 6 latent frames = 1 + 20/4; 60 = 480/8, 104 = 832/8; 599,040 latent values [Derived] 16 · 6 · 60 · 104. The DiT input is 16 + 20 = 36 channels.",
+   "pitfalls": [
+    "Wan's VAE is causal in time: latent frame 0 encodes frame 0 alone, latent frame k encodes frames 4k − 3 … 4k; the mask must be pooled the same way, otherwise blending (3.8) mixes known and unknown frames.",
+    "Whether a latent cell counts as visible when only part of its 8 × 8 × 4 pixels are visible is a design choice (average, min or max pooling) the paper does not state; min pooling is the conservative choice.",
+    "Wan's I2V pipeline resizes the conditioning image to the video size by bicubic interpolation; renders must use the same size and crop."
+   ],
+   "equations": [
+    {
+     "latex": "x_0^{ref}=\\mathcal{E}\\big(\\{\\text{render}_j\\}_{j=0}^{F-1}\\big),\\qquad y=\\big[\\,m\\,;\\ \\mathcal{E}([I_0, 0,\\dots,0])\\,\\big],\\qquad c=\\big(\\mathrm{umT5}(\\text{prompt}),\\ \\mathrm{CLIP}(I_0)\\big)",
+     "where": "E is the frozen Wan-VAE encoder; x₀ʳᵉᶠ in the latent space is what the paper's equations call the reference (Eq. 6, Eq. 8 operate on latents, \"noisy latents\"); I₀ is the input image; m is the 4-channel first-frame mask; y is concatenated channel-wise with the noisy latent at every step; c collects the text tokens and the image tokens that the DiT cross-attends to."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\nimport torch.nn.functional as F\n\ndef latent_mask(M_pix, h, w):\n    # M_pix: (F, H, W) visible mask, F = 4k + 1 -> (F_l, h, w); frame 0 alone, then groups of 4 (causal VAE)\n    Fr = M_pix.shape[0]\n    rest = M_pix[1:].reshape((Fr - 1) // 4, 4, *M_pix.shape[1:]).amin(1)\n    m = torch.cat([M_pix[:1], rest], 0)[:, None]\n    m = F.adaptive_avg_pool2d(m, (h, w))[:, 0]\n    assert m.shape == ((Fr - 1) // 4 + 1, h, w)\n    return m",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, §4.1.1"
+   },
+   "nodes": [
+    "encode"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "F_l*h*w",
+    "width": "C_z",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "Wan-VAE encode renders",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "op": "causal 4 × 8 × 8",
+     "type": "vae"
+    },
+    {
+     "label": "first-frame mask (4 ch.)",
+     "shape": [
+      "4",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "VAE([I₀, zeros]) ⊕ mask = y",
+     "shape": [
+      "C_y",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "CLIP ViT-H/14 of I₀",
+     "shape": [
+      "L_clip",
+      "D_clip"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "umT5-XXL prompt",
+     "shape": [
+      "L_txt",
+      "D_txt"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "pool Mʳᵉᶠ to the latent grid",
+     "shape": [
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "pool"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Inversion to T₀",
+   "purpose": "Builds the starting latent of generation by noising the encoded reference to an intermediate level T₀ instead of starting from pure noise; this gives camera control without any trained camera module [Stated, §3.4, Eq. 6], following CamTrol.",
+   "input": {
+    "md": "x₀ʳᵉᶠ `(16, 6, 60, 104)`; T₀ (Not specified).",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Sample Gaussian noise of the latent's shape and interpolate linearly (Eq. 6). The same operation is reused at every later step to produce x_{t−1}ʳᵉᶠ (3.8).",
+   "output": {
+    "md": "x_{T₀} `(16, 6, 60, 104)`.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Starting point of the denoising loop (3.6–3.8).",
+   "plain": "A diffusion model normally starts from static noise and gradually forms a video. Here it starts from the rendered video with a layer of noise on top. The noise hides the fine detail and the defects of the render but keeps the coarse layout: where the floor, walls and objects are in each frame, and therefore how the camera moves. The model then \"denoises\" this into a clean video that follows the same layout and motion, which is a way of steering the camera without teaching the model anything about cameras.",
+   "why": "Camera-controlled generators either need trained conditioning modules (CameraCtrl, ViewCrafter) or point-cloud-conditioned fine-tuning; CamTrol showed that inverting renders already gives layout control without training [Stated, §2.3, §3.4]. Inversion alone is not enough: in Table 3 CamTrol reaches 14.53 dB and the paper's own inversion without guidance (\"w/o Guiding\") 15.67 dB against the real frames, because the stochastic denoising drifts away from the scene (Fig. 10). Inversion is therefore kept as the start and combined with the blending of 3.8.",
+   "example": "For T₀ = 0.8 (illustrative only; the value is Not specified), the start latent is 20% reference and 80% noise per element; its 599,040 values are the same shape as the reference.",
+   "pitfalls": [
+    "Wan's sampler uses shifted noise levels (a time shift of the sigma schedule); T₀ must be expressed on the same t axis as the sampler's steps, or the start and the step schedule will not match.",
+    "Whether the same noise ε is reused for all later re-inversions (3.8) is Not specified; fresh noise each step is the RePaint convention."
+   ],
+   "equations": [
+    {
+     "latex": "x_{T_{0}}=(1-T_{0})\\,x_{0}^{ref}+T_{0}\\,\\epsilon,\\qquad \\epsilon\\sim\\mathcal{N}(0,I)",
+     "where": "x_{T₀} is the noisy latent at level T₀; x₀ʳᵉᶠ the clean reference latent; ε standard Gaussian noise; T₀ ∈ (0, 1] sets how much of the reference survives: T₀ = 1 would be pure noise and discard the reference, T₀ near 0 would leave nothing to generate. This is exactly the flow-matching forward process of Eq. 2 applied to the render."
+    }
+   ],
+   "code": "import torch\n\ndef invert(x0_ref, t, eps=None):\n    # Eq. 6: flow-matching forward interpolation of the reference latent to level t\n    eps = torch.randn_like(x0_ref) if eps is None else eps\n    x_t = (1 - t) * x0_ref + t * eps\n    assert x_t.shape == x0_ref.shape\n    return x_t",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Eq. 6"
+   },
+   "nodes": [
+    "invert"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "F_l*h*w",
+    "width": "C_z",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "x_T₀ = (1 − T₀) x₀ʳᵉᶠ + T₀ ε",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "op": "Eq. 6",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Frozen Wan2.1 I2V diffusion transformer",
+   "purpose": "Predicts the flow velocity of the current noisy latent; one Euler step along it gives the model's proposal x′_{t−1} (Eq. 7). The model is the pre-trained Wan2.1 I2V, used without fine-tuning [Stated, §3.1, §3.4, §4.1.1].",
+   "input": {
+    "md": "x_t `(16, 6, 60, 104)` concatenated with y `(20, 6, 60, 104)`; noise level t; text tokens `(512, 4096)`; CLIP tokens `(257, 1280)`.",
+    "shape": [
+     "C_z+C_y",
+     "F_l",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "text",
+      "shape": [
+       "L_txt",
+       "D_txt"
+      ]
+     },
+     {
+      "name": "CLIP",
+      "shape": [
+       "L_clip",
+       "D_clip"
+      ]
+     }
+    ]
+   },
+   "operations": "Wan2.1-I2V-14B layout [Assumed, `wan/modules/model.py`, `wan/configs/wan_i2v_14B.py:L24–36`]: 3D patch embedding with patch (1, 2, 2), 36 → 5120 channels, giving 6 · 30 · 52 = 9,360 tokens; sinusoidal time embedding (256) → MLP → 5120, and a shared projection to six modulation vectors; text tokens through an MLP 4096 → 5120; CLIP tokens through an MLP 1280 → 5120; 40 blocks, each with adaLN-modulated full 3D self-attention (40 heads of 128, RMS-normalized queries and keys, 3D rotary positions), cross-attention to the text tokens plus a parallel cross-attention to the image tokens, and a GELU feed-forward 5120 → 13824 → 5120; a modulated output head 5120 → 64 = 16 channels × 2 × 2, unpatchified to the latent shape. Then the Euler step (Eq. 7).",
+   "output": {
+    "md": "v_θ and x′_{t−1} `(16, 6, 60, 104)`.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Receives the blended latent of the previous step (3.8); its proposal is blended with the re-inverted reference (3.8) under the mask M(t) (3.7).",
+   "plain": "This is the painter. Given the current noisy video, the first frame and the text, it estimates in which direction the video should change to become a clean, natural video. Its attention lets every patch of every frame look at every other one, which is what keeps objects consistent across frames and gives smooth camera motion. VidSplat never changes its weights; it only reads its suggestion at each step and then decides, pixel region by pixel region, how much of that suggestion to accept.",
+   "why": "Video models pre-trained on large data \"inherently encode rich geometric priors over diverse scene appearances and viewpoints\" [Stated, §1]; a recent DiT such as Wan2.1 is more scalable than earlier U-Net video models [Stated, §3.1]. Using it frozen removes the large pre-training cost of repair models such as DIFIX3D+ or 3DGS-Enhancer [Stated, §2.2]. Table 3 measures the backbone: SVD 21.80 dB / FVD 169.52, HunyuanVideo 1.0 24.40 / 119.54, Wan2.1 25.80 / 114.42, all with the same guidance; the paper says the method outperforms existing methods even with SVD, which holds for FID (59.96 vs 60.78 for ViewCrafter) but not for PSNR (21.80 vs 23.85) or FVD (169.52 vs 164.28 for TrajectoryCrafter). The cost is size: 16,394,878,784 parameters in the DiT alone (§4.4), evaluated once per step (twice with classifier-free guidance, Not specified).",
+   "example": "9,360 tokens per clip; one self-attention layer computes 40 heads × 9,360² ≈ 3.5 × 10⁹ attention scores [Derived] 40 · 9,360²; cross-attention adds 9,360 × 512 text and 9,360 × 257 image scores per head.",
+   "pitfalls": [
+    "The paper's time t runs from 1 (noise) to 0 (data) as in Eq. 2; Wan's code passes timesteps scaled to 0–1000 with a shift; convert consistently.",
+    "Wan's I2V adds a negative prompt with \"camera shake\" by default for classifier-free guidance [Assumed, `wan/configs/wan_i2v_14B.py:L11`]; whether VidSplat keeps it is Not specified.",
+    "The frame count must be 4k + 1 for the causal VAE and the first-frame mask layout."
+   ],
+   "equations": [
+    {
+     "latex": "x'_{t-1}=x_{t}-\\Delta t\\ v_{\\theta}(x_{t},t,c),\\qquad v^{*}=\\epsilon-x_{0}",
+     "where": "v_θ(x_t, t, c) is the velocity predicted by the frozen network for latent x_t at level t with conditions c (text, image, first-frame latent y); the network was trained (Eq. 3) to output the target velocity v* = ε − x₀, which points from the clean data to the noise; Δt is the step size between two levels; subtracting Δt·v moves the latent a little towards clean data. x′_{t−1} is the model's proposal for the next level, before blending."
+    }
+   ],
+   "code": "import torch\n\ndef euler_step(dit, x_t, y, t, t_next, txt, clip_tok):\n    # Eq. 7: x'_{t-1} = x_t - (t - t_next) * v_theta(x_t, t, c); x_t, y: (C, F_l, h, w)\n    v = dit(x_t, y, t, txt, clip_tok)\n    x_prop = x_t - (t - t_next) * v\n    assert x_prop.shape == x_t.shape\n    return x_prop",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.4, §4.1.1"
+   },
+   "nodes": [
+    "dit"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-8",
+     "s3-4"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "n_tok",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "n_tok",
+    "keys": "n_tok",
+    "toy_tokens": 8,
+    "note": "Full 3D self-attention over all 9,360 latent tokens (6 frames × 30 × 52), 40 heads of 128, in each of the 40 blocks. Not shown: cross-attention to 512 umT5 text tokens and, in parallel, to 257 CLIP image tokens."
+   },
+   "steps": [
+    {
+     "label": "concat x_t ⊕ y, patchify 1 × 2 × 2",
+     "shape": [
+      "n_tok",
+      "D"
+     ],
+     "op": "Conv3d 36 → 5120",
+     "type": "embed"
+    },
+    {
+     "label": "time → 6 modulation vectors",
+     "shape": [
+      "6",
+      "D"
+     ],
+     "op": "sinusoid 256 → MLP",
+     "type": "embed"
+    },
+    {
+     "label": "40 × (self-attn, text + image cross-attn, FFN)",
+     "shape": [
+      "n_tok",
+      "D"
+     ],
+     "op": "adaLN, 3D RoPE",
+     "type": "attention"
+    },
+    {
+     "label": "head 5120 → 64, unpatchify → v_θ",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "Euler: x′ = x_t − Δt v_θ",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "op": "Eq. 7",
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Stage-wise mask schedule M(t)",
+   "purpose": "Decides, for every denoising level, how strongly the known regions are tied to the reference: fully early on, gradually less in the middle, not at all at the end [Stated, §3.4, Eq. 9].",
+   "input": {
+    "md": "The latent visible mask Mʳᵉᶠ `(6, 60, 104)`, the current level t, and T₀ > T₁ > T₂ > 0, ρ (all Not specified).",
+    "shape": [
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Evaluate Eq. 9 at the level of the next latent.",
+   "output": {
+    "md": "M(t) `(6, 60, 104)` with values in [0, 1].",
+    "shape": [
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Used by the blend (3.8) at every step.",
+   "plain": "Diffusion models decide the big picture first, while the image is still very noisy, and the fine details last. VidSplat uses this. At the start it holds the known parts of the scene firmly in place, so the overall layout, object positions and camera motion are taken from the reconstruction and cannot drift. In the middle it loosens its grip step by step. At the end it lets go completely, so the model can sharpen blurry renders, remove smears and add realistic texture, without being able to move things around any more because the layout is already fixed.",
+   "why": "The schedule is motivated by the observation that \"diffusion denoising establishes global semantics at early denoising stages while refines spatial details at later stages\" [Stated, §3.4]. Table 3 tests the alternatives: never constraining (w/o Guiding) gives 15.67 dB and FVD 261.97, drift; constraining all the way (Only Stage1) gives 24.30 dB but FID 75.40 and FVD 241.04, because the render's artifacts and missing regions are copied into the video (Fig. 10); the stage-wise schedule gives 25.80 dB, FID 56.42, FVD 114.42. The paper gives no ablation of T₁, T₂ or ρ.",
+   "example": "With illustrative T₀ = 0.9, T₁ = 0.6, T₂ = 0.3, ρ = 2 (Not specified in the paper), the stage-2 weight under the relaxing reading is 0.93 at t = 0.59, 0.25 at t = 0.45 and 0.001 at t = 0.31 [Derived]; with a 40-step schedule roughly a third of the steps fall in each stage.",
+   "pitfalls": [
+    "Evaluate M at the level of the latent being blended (t − 1), not the current one, so that the last stage-1 step still blends the reference fully.",
+    "A fractional M(t) blends the noised reference and the proposal linearly; both are at the same noise level, so the blend stays on the same noise level.",
+    "Check the stage-2 direction on a toy schedule (the printed formula and the text disagree)."
+   ],
+   "equations": [
+    {
+     "latex": "M(t)=\\begin{cases}M^{ref}&T_{1}<t\\leq T_{0}\\\\ \\big(\\tfrac{T_{1}-t}{T_{1}-T_{2}}\\big)^{\\rho}M^{ref}&T_{2}<t\\leq T_{1}\\\\ 0&0\\leq t\\leq T_{2}\\end{cases}",
+     "where": "Stage 1 (from T₀ down to T₁): M(t) is the visible mask, so known regions follow the reference exactly and unknown regions are free. Stage 2 (T₁ to T₂): the mask is multiplied by a weight between 0 and 1, a power ρ of the normalized position inside the stage. Stage 3 (T₂ to 0): M(t) is zero and the model is unconstrained everywhere. As printed, the stage-2 weight ((T₁ − t)/(T₁ − T₂))^ρ is 0 at t = T₁ and 1 at t = T₂, which would tighten the constraint and then drop it abruptly; the text says the constraint is \"gradually relaxed\". This page implements the relaxing reading ((t − T₂)/(T₁ − T₂))^ρ, which falls from 1 at T₁ to 0 at T₂ (§6.3)."
+    }
+   ],
+   "code": "import torch\n\ndef M_schedule(t, M_ref, T0, T1, T2, rho):\n    # Eq. 9, relaxing reading of stage 2: weight 1 at T1 -> 0 at T2\n    if t > T1:\n        return M_ref\n    if t > T2:\n        return ((t - T2) / (T1 - T2)) ** rho * M_ref\n    return torch.zeros_like(M_ref)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Eq. 9"
+   },
+   "nodes": [
+    "schedule"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "F_l*h*w",
+    "width": "1",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "stage 1 (T₁, T₀]: M = Mʳᵉᶠ",
+     "shape": [
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "stage 2 (T₂, T₁]: weight^ρ · Mʳᵉᶠ",
+     "shape": [
+      "F_l",
+      "h",
+      "w"
+     ],
+     "op": "relaxing reading",
+     "type": "norm"
+    },
+    {
+     "label": "stage 3 [0, T₂]: M = 0",
+     "shape": [
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Latent blending with the re-inverted reference",
+   "purpose": "Combines, at every step, the model's proposal with the reference noised to the same level, inside the mask M(t) (Eq. 8), \"inspired by image inpainting\" (RePaint, BrushNet, RGBD2) [Stated, §3.4].",
+   "input": {
+    "md": "x′_{t−1} from 3.6, x₀ʳᵉᶠ, M(t) from 3.7.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "M(t)",
+      "shape": [
+       "F_l",
+       "h",
+       "w"
+      ]
+     }
+    ]
+   },
+   "operations": "Re-invert x₀ʳᵉᶠ to level t − 1 with Eq. 6, then blend.",
+   "output": {
+    "md": "x_{t−1} `(16, 6, 60, 104)`; after the loop, x₀ `(16, 6, 60, 104)`.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Feeds the next DiT call (3.6); the final x₀ goes to decoding (3.9).",
+   "plain": "After the model proposes its next, slightly cleaner video, the method overwrites the known regions with the reference at the same level of noise, as if the model had guessed them perfectly. Because the model sees these regions at every step, the parts it invents next to them must fit: walls continue, edges line up and colours match. Where the scene is unknown, nothing is overwritten and the model fills the gap consistently with its surroundings. This is how inpainting with diffusion models works, applied to a whole video along a camera path.",
+   "why": "A gradient-based guidance (as in the scene-grounding method GuidedVD) needs back-propagation through the decoder and the denoiser at every step; replacing latents is free and keeps the known content exact. The blend makes the generated video agree with the reconstruction's geometry, which is the point of the method: in Table 3 the full method has the highest fidelity to the real frames (25.80 dB vs 23.85 for ViewCrafter and 21.42 for TrajectoryCrafter) and the lowest FVD (114.42), and Fig. 8 shows the baselines either leave holes or hallucinate content. Without the mask (w/o Mask) the blend imposes the render's holes too: 21.02 dB.",
+   "example": "One step on a `(16, 6, 60, 104)` latent: one DiT call, one re-inversion and one element-wise blend of 599,040 values; the blend itself is negligible next to the 14B-parameter DiT call.",
+   "pitfalls": [
+    "Blend in latent space after the Euler step, not in pixel space; decoding and re-encoding at every step would be slow and lossy.",
+    "The first-frame condition y and the blended latent must agree on frame 0; with the input image as frame 0 and Mʳᵉᶠ = 1 there, they do.",
+    "Fresh versus fixed noise for x_{t−1}ʳᵉᶠ is Not specified; fixed noise makes the reference trajectory deterministic but can imprint the noise pattern."
+   ],
+   "equations": [
+    {
+     "latex": "x_{t-1}=M(t)\\,x_{t-1}^{ref}+(1-M(t))\\,x^{\\prime}_{t-1},\\qquad x_{t-1}^{ref}=(1-t_{-})\\,x_0^{ref}+t_{-}\\,\\epsilon",
+     "where": "x_{t−1}ʳᵉᶠ is the reference latent noised to the next level t₋ (the level written t − 1); x′_{t−1} is the model's proposal; M(t) is the schedule mask. Where M(t) = 1, the next latent is exactly a noisy copy of the reference, so the denoiser is shown the reference's content at the right noise level; where M(t) = 0 it is the model's own proposal; in between it is a mixture. After the last step (t = 0) the latent is decoded (3.9)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef guided_sample(dit, x0_ref, M_lat, y, txt, clip_tok, T0, T1, T2, rho, K):\n    # Eqs. 6-9 on latents (C, F_l, h, w); M_lat: (F_l, h, w)\n    ts = torch.linspace(T0, 0.0, K + 1)\n    x = invert(x0_ref, T0)                                            # Eq. 6\n    for i in range(K):\n        t, t_next = ts[i].item(), ts[i + 1].item()\n        x_prop = x - (t - t_next) * dit(x, y, t, txt, clip_tok)       # Eq. 7\n        Mt = M_schedule(t_next, M_lat, T0, T1, T2, rho)[None]          # Eq. 9\n        x = Mt * invert(x0_ref, t_next) + (1 - Mt) * x_prop           # Eq. 8\n        assert x.shape == x0_ref.shape\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "blend"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7",
+     "s3-5"
+    ],
+    "to": [
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "F_l*h*w",
+    "width": "C_z",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "re-invert x₀ʳᵉᶠ to t − 1 (Eq. 6)",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "M(t) xʳᵉᶠ + (1 − M(t)) x′ (Eq. 8)",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "next step → DiT; after t = 0 → decode",
+     "shape": [
+      "C_z",
+      "F_l",
+      "h",
+      "w"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Decoding, trimming and keyframe selection",
+   "purpose": "Turns the final latent into frames and keeps only reliable, useful ones as generated views V_gen [Stated, §3.3, §4.1.1].",
+   "input": {
+    "md": "x₀ `(16, 6, 60, 104)` and the trajectory poses.",
+    "shape": [
+     "C_z",
+     "F_l",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Decode with the Wan-VAE to 21 frames; discard frame 0 (the input view) and the 4 extension frames at the tail; from the remaining 16, select 4 keyframes that are visually sharp and have large pose variations (criteria Not specified); attach their cameras.",
+   "output": {
+    "md": "4 views per trajectory, `(4, 3, 480, 832)` with poses `(4, 4, 4)`.",
+    "shape": [
+     "k_key",
+     "3",
+     "H_v",
+     "W_v"
+    ],
+    "extra": [
+     {
+      "name": "poses",
+      "shape": [
+       "k_key",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "connections": "Cycle 0: added to the inputs for the second DUSt3R run (3.10). Training cycles: added to the training set and back-projected into new Gaussians (3.12), supervised with Eq. 11 (3.11).",
+   "plain": "Not every generated frame is worth keeping. The frames at the end of the video are the least reliable because errors pile up over the clip, so the extra quarter that was added on purpose is cut off. Of the rest, neighbouring frames are almost identical, so only four are kept: the sharpest ones that also look at the scene from clearly different positions. Fewer, better views mean less hallucinated content enters the reconstruction.",
+   "why": "The paper observes that \"tail frames often exhibit hallucinations caused by error accumulation\" and introduces extension and selection \"to mitigate hallucinations of the video model\" [Stated, §1, §3.3]. Keeping four of sixteen frames also limits the number of training views added per trajectory. The paper gives no ablation for the extension, the number of keyframes or the selection criteria.",
+   "example": "21 decoded frames → drop frame 0 → drop frames 17–20 → 16 candidates → 4 keyframes; with several trajectories per round, V_gen grows by 4 views per trajectory (the number of trajectories per round is Not specified).",
+   "pitfalls": [
+    "Keep the camera of every kept frame from the trajectory, not re-estimated; the generated frames are assumed to follow the trajectory exactly.",
+    "Sharpness can be measured by the variance of the Laplacian; pose variation by the distance between camera centres or view directions (both [Assumed])."
+   ],
+   "equations": [
+    {
+     "latex": "\\{V_{gen}\\}^{t}=\\mathrm{select}_{4}\\big(\\mathcal{D}(x_0)[1{:}16],\\ \\{\\phi_j\\}_{j=1}^{16}\\big)",
+     "where": "D is the Wan-VAE decoder; [1:16] keeps frames 1 to 16, dropping the input frame and the 25% tail; φ_j are their camera poses; select₄ picks four frames by sharpness and pose spread; the result is the set of generated views of cycle t."
+    }
+   ],
+   "code": "import torch\n\ndef select_keyframes(frames, poses, n_keep=16, n_key=4):\n    # frames: (F, 3, H, W) decoded clip, frame 0 = input view; poses: (F, 4, 4)\n    frames, poses = frames[1:n_keep + 1], poses[1:n_keep + 1]          # drop input frame and 25 % tail\n    k = torch.tensor([[0.0, 1, 0], [1, -4, 1], [0, 1, 0]]).view(1, 1, 3, 3)\n    sharp = torch.nn.functional.conv2d(frames.mean(1, keepdim=True), k, padding=1).flatten(1).var(1)\n    chosen = [int(sharp.argmax())]\n    while len(chosen) < n_key:                                         # sharp and far apart in pose\n        d = torch.cdist(poses[:, :3, 3], poses[chosen, :3, 3]).amin(1) * sharp / sharp.max()\n        d[chosen] = -1\n        chosen.append(int(d.argmax()))\n    idx = torch.tensor(sorted(chosen))\n    assert idx.numel() == n_key\n    return frames[idx], poses[idx]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §4.1.1"
+   },
+   "nodes": [
+    "decode"
+   ],
+   "links": {
+    "from": [
+     "s3-8"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "F",
+    "width": "3",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "Wan-VAE decode",
+     "shape": [
+      "F",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "drop frame 0 and the 25 % tail",
+     "shape": [
+      "n_v",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "keep 4 sharp, spread-out frames",
+     "shape": [
+      "k_key",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "pool"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Initialization completion",
+   "purpose": "Uses the first round of generated views to complete the initial point cloud before any Gaussian is trained [Stated, §3.2, §4.4.1].",
+   "input": {
+    "md": "{V_input}⁰ and {V_gen}⁰ (cycle 0 of 3.2–3.9 run on the point-cloud renders).",
+    "shape": [
+     "k_key",
+     "3",
+     "H_v",
+     "W_v"
+    ],
+    "extra": [
+     {
+      "name": "inputs",
+      "shape": [
+       "N",
+       "3",
+       "'H'",
+       "'W'"
+      ]
+     }
+    ]
+   },
+   "operations": "Merge the view sets (Eq. 4), rerun DUSt3R on the union, and initialize the 2D Gaussians of the MAtCha backbone from the denser point cloud.",
+   "output": {
+    "md": "P¹ `('N_p', 6)` and the initial Gaussians `(N_g, 58)`.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "connections": "The Gaussians are trained in 3.11; {V_input}¹ is the training set of the first phase.",
+   "plain": "The first generated views are fed back to the same 3D estimator that built the first point cloud. Because they look at the scene from new angles, DUSt3R can now place points in regions the photos never showed. The Gaussians therefore start from a much more complete skeleton, which matters because Gaussian optimization is good at refining what exists and poor at growing into empty space.",
+   "why": "Table 5 isolates it on Replica: adding initialization completion alone improves Chamfer distance from 0.0784 to 0.0711 and F-score from 72.100 to 74.490; with training completion as well, the full model reaches 0.0631 / 80.797, while training completion without it gives 0.0674 / 77.923. §4.4.1 explains that training completion without a completed start suffers from \"the lack of sufficient geometric priors at the very beginning\" (Fig. 9). Rerunning DUSt3R costs one more multi-view inference on a larger view set.",
+   "example": "With N = 10 Replica inputs and, for illustration, 10 trajectories in cycle 0, {V_input}¹ has 10 + 10 · 4 = 50 views [Derived]; the number of trajectories is Not specified.",
+   "pitfalls": [
+    "DUSt3R's global alignment over the union must keep the given cameras of both real and generated views fixed; otherwise the completed cloud drifts from the input frame.",
+    "Generated views may disagree slightly with the real ones; DUSt3R's confidence (and the confidence U used later, 3.11) should down-weight them."
+   ],
+   "equations": [
+    {
+     "latex": "\\{V_{input}\\}^{t+1}=\\{V_{input}\\}^{t}\\cup\\{V_{gen}\\}^{t},\\qquad \\mathcal{P}^{1}=\\mathrm{DUSt3R}\\big(\\{V_{input}\\}^{1}\\big)",
+     "where": "{V_input}^t is the training view set at cycle t and {V_gen}^t the views generated in that cycle; the first update (t = 0) happens once during initialization; P¹ is the completed point cloud, from which every Gaussian's initial position and colour are taken."
+    }
+   ],
+   "code": "import torch\n\ndef merge_views(V_input, V_gen):\n    # Eq. 4: lists of (image (3, H, W), c2w (4, 4))\n    V = list(V_input) + list(V_gen)\n    assert len(V) == len(V_input) + len(V_gen)\n    return V",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.4.1"
+   },
+   "nodes": [
+    "initcomp"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-9"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "n_gs",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "V_input¹ = V_input⁰ ∪ V_gen⁰ (Eq. 4)",
+     "shape": [
+      "'N_1'",
+      "3",
+      "'H'",
+      "'W'"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "rerun DUSt3R → P¹",
+     "shape": [
+      "'N_p'",
+      "6"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "2D Gaussians from P¹",
+     "shape": [
+      "N_g",
+      "n_gs"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "2DGS training with confidence-weighted losses",
+   "purpose": "Optimizes the 2D Gaussians (MAtCha backbone) on the real inputs and the generated views, with weaker, confidence-weighted supervision on the generated ones [Stated, §3.5, §4.1.1].",
+   "input": {
+    "md": "The Gaussians, {V_input}⁰ (real) and the generated views {V_gen}^t, the monocular normals N̂ of every view, the confidence maps U.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "operations": "For a real view: photometric loss plus regularizer plus normal prior (Eq. 10). For a generated view: Laplacian loss plus the same regularizers, multiplied per pixel by U (Eq. 11). Total L = L_input + L_gen; 15,000 iterations.",
+   "output": {
+    "md": "Updated Gaussians `(N_g, 58)`.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "connections": "Renders RGB for the reference videos of training rounds (3.3); a mesh extracted from it gives the masks (3.3); the final model goes to surface extraction (3.13).",
+   "plain": "The Gaussians learn from two kinds of pictures. The real photos are trusted completely and compared pixel by pixel. The generated views are trusted less: they are compared through a Laplacian pyramid, which emphasizes structure at several scales and is less sensitive to the small high-frequency mistakes typical of generated images, and every pixel's contribution is scaled by how confident the 3D fusion was there. The same geometric regularizers and the monocular normal guidance apply to both, which keeps the surfaces smooth and flat where they should be.",
+   "why": "Generated frames contain artifacts \"in the high-frequency details\", so the photometric loss is replaced by a Laplacian loss for them [Stated, §3.5]; the confidence weighting (\"confidence weighted refinement\", abstract) limits the influence of inconsistent regions. MAtCha is chosen as the backbone because it is the strongest sparse-view surface method in Table 1 (Replica F-score 71.77); the no-completion row of Table 5 (72.100) matches it, so all gains above it come from the generated views. The paper gives no ablation of the Laplacian loss or of U.",
+   "example": "Each iteration renders one view (real or generated) at its resolution; with the illustrative 50 views after cycle 0, each view is visited about 140 times in the first 7,000 iterations [Derived] 7,000 / 50.",
+   "pitfalls": [
+    "U must be aligned with the generated view's pixels; if it comes from DUSt3R or VGGT confidence at a different resolution, resample it.",
+    "The Laplacian loss is applied per pixel so that U can weight it; a scalar loss cannot be confidence-weighted.",
+    "Real views keep the plain photometric loss; using L_lap for them too loses colour accuracy."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{input}=\\mathcal{L}_{c}+\\lambda_{1}\\mathcal{L}_{reg}+\\lambda_{2}\\mathcal{L}_{n},\\qquad \\mathcal{L}_{gen}=U\\odot(\\mathcal{L}_{lap}+\\lambda_{1}\\mathcal{L}_{reg}+\\lambda_{2}\\mathcal{L}_{n}),\\qquad \\mathcal{L}_{n}=|1-N^{T}\\hat{N}|",
+     "where": "L_c is the standard 3DGS photometric loss (L1 and D-SSIM between render and photo); L_reg the 2DGS / MAtCha regularization (depth distortion and normal consistency in 2DGS, MAtCha's chart terms); L_n compares the rendered normal N with the monocular normal N̂ from Metric3D v2 (1 minus their dot product); L_lap is a Laplacian-pyramid loss between render and generated image; U is a per-pixel confidence map from the point-cloud fusion (the paper cites VGGT); ⊙ multiplies per pixel; λ₁, λ₂ are weights (Not specified)."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\nimport torch.nn.functional as F\n\ndef loss_gen(render, gen, n_render, n_mono, L_reg_map, U, lam1, lam2, levels=3):\n    # Eq. 11; render, gen: (1, 3, H, W); n_*: (1, 3, H, W) unit normals; L_reg_map, U: (1, 1, H, W)\n    lap = torch.zeros_like(U)\n    a, b = render, gen\n    for _ in range(levels):                                            # Laplacian pyramid L1, per pixel\n        da, db = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)\n        la = a - F.interpolate(da, size=a.shape[-2:], mode=\"bilinear\", align_corners=False)\n        lb = b - F.interpolate(db, size=b.shape[-2:], mode=\"bilinear\", align_corners=False)\n        lap = lap + F.interpolate((la - lb).abs().mean(1, keepdim=True), size=U.shape[-2:], mode=\"bilinear\", align_corners=False)\n        a, b = da, db\n    L_n = (1 - (n_render * n_mono).sum(1, keepdim=True)).abs()\n    per_px = lap + lam1 * L_reg_map + lam2 * L_n\n    assert per_px.shape == U.shape\n    return (U * per_px).mean()",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5, §4.1.1"
+   },
+   "nodes": [
+    "train"
+   ],
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-12",
+     "s3-9"
+    ],
+    "to": [
+     "s3-12",
+     "s3-13",
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "n_gs",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "render a view (2DGS)",
+     "shape": [
+      "3",
+      "'H'",
+      "'W'"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "real view: L_c + λ₁L_reg + λ₂L_n (Eq. 10)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "generated view: U ⊙ (L_lap + …) (Eq. 11)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "step × 15,000 (MAtCha backbone)",
+     "shape": [
+      "N_g",
+      "n_gs"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Training completion cycles and Gaussian growth",
+   "purpose": "Repeats generation during training to keep enlarging the view coverage and adds Gaussians where the generated views show new content [Stated, §3.2, §4.1.1, §4.4.1].",
+   "input": {
+    "md": "The current Gaussians and mesh at iterations 7,000 and 11,000; {V_input}^t.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "operations": "At each round: evaluate a mesh; sample new trajectories (3.2) from the current geometry; render RGB with the Gaussians and masks by ray tracing the mesh (3.3); generate and select keyframes (3.4–3.9); merge them into the training set (Eq. 4); back-project each new view with monocular depth into 3D points and add Gaussians there, following GenFusion; continue training (3.11) [Stated, §3.2].",
+   "output": {
+    "md": "Grown Gaussians and the enlarged view set {V_input}^{t+1}.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "connections": "Back into training (3.11); the final model goes to 3.13.",
+   "plain": "Once the Gaussians have learned the scene for a while, they are better than the initial point cloud, so the method films the scene again with the improved model as reference. New paths start from what is now known and reach further into the unknown. The new views are added to the training set, but views alone cannot create Gaussians where there are none, so each new view is turned into 3D points using an estimated depth map, and new Gaussians are placed there. They may be slightly off at first; training on all views moves them into place. Two such rounds are run.",
+   "why": "A single generation round from the sparse inputs cannot cover the whole scene; §4.4.1 states that \"it is difficult to expand the trajectories to cover the full scene merely from sparse input views\", and Table 5 shows training completion adds the most: with initialization completion already on, F-score rises from 74.490 to 80.797 and Chamfer distance falls from 0.0711 to 0.0631. Generated views cannot be used to re-initialize the model mid-training, hence the depth back-projection [Stated, §3.2]. Mesh-based masks instead of alpha masks avoid treating oversized Gaussians as coverage (3.3). The paper gives no ablation of the number of rounds or of the growth step; each round costs a mesh extraction and several 14B-model generations.",
+   "example": "With 15,000 iterations, rounds start at 7,000 and repeat every 4,000: 7,000 and 11,000, two rounds, as stated; the next would be at 15,000, the end of training [Derived]. A generated 480 × 832 view back-projected at full resolution gives up to 399,360 candidate points [Derived] 480 · 832.",
+   "pitfalls": [
+    "Monocular depth has an unknown scale; align it to the rendered depth of the current Gaussians in the visible region before back-projecting.",
+    "Back-project only the regions not already covered (outside the mesh-hit mask), or the scene gets duplicate layers of Gaussians.",
+    "Masks in training rounds come from the mesh, RGB from the Gaussians; mixing them up reintroduces the alpha-map artifacts."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{X}(u)=d(u)\\,R\\,K^{-1}[u,1]^{T}+\\mathbf{c},\\qquad \\{G_i\\}\\leftarrow\\{G_i\\}\\cup\\{G(\\mathbf{X}(u))\\}",
+     "where": "d(u) is the monocular depth of pixel u in a generated view (estimator Not specified; Metric3D v2 is the monocular model the paper uses elsewhere); K the intrinsics; R and c the rotation and centre of the view's camera; X(u) the back-projected point, where a new Gaussian G is created. The paper notes these Gaussians are initially misaligned because monocular depth is imperfect, and that optimization pulls them into place."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef backproject(depth, K_int, c2w, stride=4):\n    # new Gaussian centres from a generated view: depth (H, W), K_int (3, 3), c2w (4, 4)\n    H, W = depth.shape\n    v, u = torch.meshgrid(torch.arange(0, H, stride), torch.arange(0, W, stride), indexing=\"ij\")\n    z = depth[v, u]\n    x = (u - K_int[0, 2]) / K_int[0, 0] * z\n    y = (v - K_int[1, 2]) / K_int[1, 1] * z\n    pts = torch.stack([x, y, z, torch.ones_like(z)], -1).view(-1, 4) @ c2w.T\n    assert pts.shape[1] == 4\n    return pts[:, :3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.1.1, §4.4.1"
+   },
+   "nodes": [
+    "cycles"
+   ],
+   "links": {
+    "from": [
+     "s3-11",
+     "s3-9"
+    ],
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-11",
+     "s3-13"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "n_gs",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "mesh at 7,000 / 11,000 it.",
+     "shape": [
+      "'V'",
+      "3"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "sample paths, render, generate (3.2–3.9)",
+     "shape": [
+      "k_key",
+      "3",
+      "H_v",
+      "W_v"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "V_input grows (Eq. 4)",
+     "shape": [
+      "'N_t'",
+      "3",
+      "'H'",
+      "'W'"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "back-project mono depth → new Gaussians",
+     "shape": [
+      "N_g",
+      "n_gs"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-13",
+   "number": "3.13",
+   "title": "Surface extraction",
+   "purpose": "Extracts the final triangle mesh from the trained Gaussians with marching tetrahedra, as introduced by Gaussian Opacity Fields (GOF) [Stated, §3.2].",
+   "input": {
+    "md": "The trained 2D Gaussians.",
+    "shape": [
+     "N_g",
+     "n_gs"
+    ]
+   },
+   "operations": "Build a tetrahedral grid from the Gaussian centres and bounding points, evaluate an opacity (or signed) field at its vertices, and run marching tetrahedra with a binary search on the level set (GOF procedure; details Not specified in the paper).",
+   "output": {
+    "md": "A mesh (vertices, faces), data dependent.",
+    "shape": [
+     "'V'",
+     "3"
+    ]
+   },
+   "connections": "Evaluated against the ground-truth geometry (Table 1).",
+   "plain": "The trained Gaussians are a cloud of small coloured disks; to measure geometry, a watertight surface is needed. Marching tetrahedra fills space with small tetrahedra anchored at the Gaussians, decides for each corner whether it is inside or outside the object, and places triangles where inside meets outside. Because the grid follows the Gaussians, the mesh is detailed where the Gaussians are dense and needs no fixed voxel resolution.",
+   "why": "GOF's marching tetrahedra adapts its resolution to the Gaussians and works for unbounded scenes, unlike a fixed-resolution TSDF fusion of rendered depths, which smooths thin structures and needs a bounding volume [Stated, §3.2] (by citation). Because the tetrahedra follow the Gaussians, regions grown by the completion cycles are meshed at the same density as the rest. The paper gives no ablation of the extraction method; the surface metrics of Table 1 (TNT Chamfer distance 0.66, F-score 12.80) are measured on these meshes.",
+   "example": "With N_g Gaussians, GOF builds the tetrahedra from 9 points per Gaussian (centre and box corners), so about 9 · N_g vertices [Assumed, GOF]; N_g is Not specified.",
+   "pitfalls": [
+    "The meshes used for masks during training (3.12) and the final mesh may be extracted differently; the paper does not say which method is used mid-training.",
+    "Mesh quality on large scenes depends on filtering Gaussians outside the views of interest before extraction."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{S}=\\{\\mathbf{x}\\ |\\ O(\\mathbf{x})=0.5\\}",
+     "where": "O(x) is the opacity field of the Gaussians evaluated at point x (the largest opacity a ray towards x accumulates from the training views, in GOF); S is its level set at 0.5 [Assumed, GOF's default level], extracted as triangles on the tetrahedral grid."
+    }
+   ],
+   "code": "import torch\n\ndef surface_points(opacity_fn, verts, level=0.5):\n    # verts: (V, 3) tetrahedra vertices; returns which vertices are inside the level set\n    o = opacity_fn(verts)\n    inside = o > level\n    assert inside.shape == (verts.shape[0],)\n    return inside",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "mesh"
+   ],
+   "links": {
+    "from": [
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "n_gs",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "tetrahedra from Gaussian centres + boxes",
+     "shape": [
+      "'V'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "opacity field at vertices",
+     "shape": [
+      "'V'"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "marching tetrahedra → mesh",
+     "shape": [
+      "'V'",
+      "3"
+     ],
+     "type": "head"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "base model",
+   "value": "Wan2.1 I2V, frozen, no fine-tuning",
+   "group": "Video model",
+   "prov_text": "[Stated, §4.1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "flow-matching Euler steps (Eq. 7); number of steps Not specified (Wan2.1 I2V default 40)",
+   "group": "Video model",
+   "prov_text": "[Stated, Eq. 7]; [Assumed, `generate.py:L71–74`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 7"
+   }
+  },
+  {
+   "name": "text prompt, classifier-free guidance scale",
+   "value": "Not specified",
+   "group": "Video model",
+   "prov_text": "Not specified",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "name": "inversion level T₀; stage bounds T₁, T₂; relaxation power ρ",
+   "value": "Not specified (supplement)",
+   "group": "Guidance",
+   "prov_text": "[Stated, Eq. 6, Eq. 9]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 6, Eq. 9"
+   }
+  },
+  {
+   "name": "S_low, S_high, d₀ (Eq. 5)",
+   "value": "Not specified (\"predefined\")",
+   "group": "Camera sampling",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "trajectory extension",
+   "value": "25% of the trajectory, discarded after generation",
+   "group": "Camera sampling",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "viewpoints / keyframes per trajectory",
+   "value": "16 / 4",
+   "group": "Camera sampling",
+   "prov_text": "[Stated, §4.1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "name": "point cloud",
+   "value": "DUSt3R on the inputs, then on inputs + V_gen⁰",
+   "group": "Initialization",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "backbone",
+   "value": "MAtCha (2D Gaussians)",
+   "group": "Reconstruction",
+   "prov_text": "[Stated, §4.1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "name": "iterations",
+   "value": "15,000",
+   "group": "Reconstruction",
+   "prov_text": "[Stated, §4.1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "name": "training-completion rounds",
+   "value": "from 7,000 every 4,000 iterations: at 7,000 and 11,000 (two rounds)",
+   "group": "Reconstruction",
+   "prov_text": "[Stated, §4.1.1]; [Derived]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1.1"
+   }
+  },
+  {
+   "name": "λ₁ (regularizer), λ₂ (normal prior)",
+   "value": "Not specified",
+   "group": "Losses",
+   "prov_text": "[Stated, Eq. 10–11]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 10–11"
+   }
+  },
+  {
+   "name": "normal prior",
+   "value": "Metric3D v2 monocular normals",
+   "group": "Losses",
+   "prov_text": "[Stated, §3.5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5"
+   }
+  },
+  {
+   "name": "generated-view photometric term",
+   "value": "Laplacian loss (Niklaus and Liu)",
+   "group": "Losses",
+   "prov_text": "[Stated, §3.5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5"
+   }
+  },
+  {
+   "name": "confidence U",
+   "value": "per-pixel, from the point-cloud fusion",
+   "group": "Losses",
+   "prov_text": "[Stated, §3.5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5"
+   }
+  },
+  {
+   "name": "extraction",
+   "value": "marching tetrahedra (Gaussian Opacity Fields)",
+   "group": "Surface",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  }
+ ],
+ "config_note": "Shapes follow one generated clip under the assumed generation setting: Wan2.1-I2V-14B at its 480P size 480 × 832, 21 frames (the input view plus 16 + 4 trajectory viewpoints). The paper states 16 viewpoints per trajectory and the 25% extension but not the video resolution or the frame count; the 21-frame reading fits Wan's 4k + 1 frame rule and is [Assumed] (§6.3). Wan2.1 layout facts are [Assumed] from the Wan2.1 repository at commit `9737cba` (the base model's code, cited as `wan/...`), which the catalog's Wan page also uses. No VidSplat code exists (github.com/tangjm24/VidSplat @ `8ba8f58` contains a README and the project page only).",
+ "stages_intro": "The walkthrough follows one scene: the inputs and first point cloud (3.1), the choice of a camera path (3.2), the reference video along it (3.3), the frozen video model and its guided denoising (3.4–3.8), the selection of generated keyframes (3.9), and the three ways the reconstruction uses them: initialization (3.10), training (3.11) and the growth cycles (3.12), ending with the mesh (3.13). Stages 3.2–3.9 run once in the initialization round and again in each of the two training-completion rounds; stages 3.6–3.8 repeat at every denoising step.",
+ "interactions": {
+  "intro": "VidSplat couples a frozen video generator with a per-scene Gaussian reconstruction in a loop. The reconstruction (point cloud, then 2D Gaussians with a mesh) is the scene's memory; it decides where to film (3.2) and what the film must agree with (3.3). The generator never sees the reconstruction directly; it sees an inverted copy of its renders as a starting point and the visible part of those renders as a moving constraint whose strength falls with the noise level (3.5–3.8). The generated keyframes flow back as training views with reduced trust (3.11), first into DUSt3R to complete the initialization (3.10) and then twice into the Gaussian training (3.12). Nothing in the generator is trained; the only optimized quantities are the Gaussians.",
+  "roles": [
+   {
+    "component": "Sparse inputs + DUSt3R",
+    "text": "posed photos and the first point cloud."
+   },
+   {
+    "component": "Camera pose sampling",
+    "text": "orbit trajectories that pass the visibility test of Eq. 5, extended by 25%."
+   },
+   {
+    "component": "Reference renders",
+    "text": "RGB from the current geometry and a visibility mask from the point cloud or mesh."
+   },
+   {
+    "component": "Latent encoding and conditions",
+    "text": "Wan-VAE latent of the reference, first-frame condition, CLIP and text tokens, latent mask."
+   },
+   {
+    "component": "Inversion",
+    "text": "noisy start at T₀ that carries the camera motion."
+   },
+   {
+    "component": "Wan2.1 I2V DiT",
+    "text": "frozen velocity predictor; proposes each next latent."
+   },
+   {
+    "component": "Stage-wise schedule",
+    "text": "decides how strongly known regions follow the reference at each level."
+   },
+   {
+    "component": "Latent blending",
+    "text": "replaces known regions by the re-noised reference."
+   },
+   {
+    "component": "Keyframe selection",
+    "text": "drops the hallucination-prone tail, keeps four sharp, distinct views."
+   },
+   {
+    "component": "Initialization completion",
+    "text": "second DUSt3R run with generated views; denser Gaussian start."
+   },
+   {
+    "component": "2DGS training",
+    "text": "photometric, regularization and normal losses on real views; confidence-weighted Laplacian loss on generated views."
+   },
+   {
+    "component": "Training completion",
+    "text": "two more generation rounds with Gaussian growth."
+   },
+   {
+    "component": "Surface extraction",
+    "text": "marching tetrahedra."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "DUSt3R on the N inputs → P⁰ (3.1)."
+     },
+     {
+      "md": "Cycle 0: sample trajectories from P⁰ (3.2); render P⁰ into RGB and masks (3.3); generate with guided denoising (3.4–3.8); select keyframes (3.9) → {V_gen}⁰."
+     },
+     {
+      "md": "{V_input}¹ = {V_input}⁰ ∪ {V_gen}⁰; DUSt3R → P¹; initialize the 2D Gaussians (3.10)."
+     },
+     {
+      "md": "Train for 15,000 iterations with L = L_input + L_gen (3.11)."
+     },
+     {
+      "md": "At iterations 7,000 and 11,000: extract a mesh, sample trajectories, render with the Gaussians (RGB) and the mesh (masks), generate, select, merge (Eq. 4), back-project new Gaussians (3.12)."
+     },
+     {
+      "md": "After 15,000 iterations: marching tetrahedra (3.13).",
+      "equations": [
+       {
+        "latex": "\\min_{\\{G_i\\}}\\ \\sum_{V\\in\\{V_{input}\\}^{0}}\\big(\\mathcal{L}_{c}+\\lambda_{1}\\mathcal{L}_{reg}+\\lambda_{2}\\mathcal{L}_{n}\\big)+\\sum_{V\\in\\{V_{gen}\\}}U\\odot\\big(\\mathcal{L}_{lap}+\\lambda_{1}\\mathcal{L}_{reg}+\\lambda_{2}\\mathcal{L}_{n}\\big)"
+       }
+      ]
+     }
+    ],
+    "intro": "\"Training\" means optimizing the Gaussians of one scene; the video model is frozen."
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Render x₀ʳᵉᶠ and Mʳᵉᶠ along the trajectory (3.3)."
+     },
+     {
+      "md": "Encode to the latent `(16, 6, 60, 104)`, build y, CLIP and text tokens, pool the mask (3.4)."
+     },
+     {
+      "md": "x ← (1 − T₀) x₀ʳᵉᶠ + T₀ ε (3.5)."
+     },
+     {
+      "md": "For each step from T₀ to 0: x′ = x − Δt v_θ(x, t, c) (3.6); M = M(t − 1) by Eq. 9 (3.7); x ← M · invert(x₀ʳᵉᶠ, t − 1) + (1 − M) · x′ (3.8)."
+     },
+     {
+      "md": "Decode, drop frame 0 and the tail, keep 4 keyframes with their poses (3.9).\n\nNovel views at test time are ordinary 2DGS renders of the trained model; the surface is the extracted mesh."
+     }
+    ],
+    "intro": "One guided generation along one trajectory (run in each of the three rounds, for every kept trajectory):"
+   }
+  ],
+  "figures": [
+   "fig-7"
+  ]
+ },
+ "params": [
+  {
+   "name": "DiT patch embedding (36 → 5120)",
+   "value": 742400,
+   "how": "(C_z + C_y)·D·p² + D = 36 · 5120 · 4 + 5120",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "(C_z + C_y)*D*p^2 + D",
+   "prov": {
+    "label": "derived",
+    "formula": "(C_z + C_y)·D·p² + D = 36 · 5120 · 4 + 5120 (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT text MLP",
+   "value": 47196160,
+   "how": "D_txt·D + D + D² + D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "D_txt*D + D + D^2 + D",
+   "prov": {
+    "label": "derived",
+    "formula": "D_txt·D + D + D² + D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT timestep MLP",
+   "value": 27535360,
+   "how": "D_freq·D + D + D² + D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "D_freq*D + D + D^2 + D",
+   "prov": {
+    "label": "derived",
+    "formula": "D_freq·D + D + D² + D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT shared modulation projection",
+   "value": 157317120,
+   "how": "D · 6D + 6D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "D*6*D + 6*D",
+   "prov": {
+    "label": "derived",
+    "formula": "D · 6D + 6D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT self-attention, 40 blocks",
+   "value": 4195532800,
+   "how": "L_blk · (4(D² + D) + 2D) (q, k, v, o + RMSNorm on q, k)",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "L_blk*(4*(D^2 + D) + 2*D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_blk · (4(D² + D) + 2D) (q, k, v, o + RMSNorm on q, k) (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT text cross-attention + norm3, 40 blocks",
+   "value": 4195942400,
+   "how": "L_blk · (4(D² + D) + 2D + 2D)",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "L_blk*(4*(D^2 + D) + 4*D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_blk · (4(D² + D) + 2D + 2D) (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT image key/value branch, 40 blocks",
+   "value": 2097766400,
+   "how": "L_blk · (2(D² + D) + D) (k_img, v_img, RMSNorm)",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "L_blk*(2*(D^2 + D) + D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_blk · (2(D² + D) + D) (k_img, v_img, RMSNorm) (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT feed-forward, 40 blocks",
+   "value": 5663068160,
+   "how": "L_blk · (2·D·D_ff + D_ff + D)",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "L_blk*(2*D*D_ff + D_ff + D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_blk · (2·D·D_ff + D_ff + D) (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT modulation tables, 40 blocks",
+   "value": 1228800,
+   "how": "L_blk · 6D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "L_blk*6*D",
+   "prov": {
+    "label": "derived",
+    "formula": "L_blk · 6D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT output head",
+   "value": 337984,
+   "how": "D · C_z·p² + C_z·p² + 2D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "D*C_z*p^2 + C_z*p^2 + 2*D",
+   "prov": {
+    "label": "derived",
+    "formula": "D · C_z·p² + C_z·p² + 2D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "DiT CLIP projection MLP",
+   "value": 8211200,
+   "how": "2D_clip + D_clip² + D_clip + D_clip·D + D + 2D",
+   "nodes": [
+    "dit"
+   ],
+   "expr": "2*D_clip + D_clip^2 + D_clip + D_clip*D + D + 2*D",
+   "prov": {
+    "label": "derived",
+    "formula": "2D_clip + D_clip² + D_clip + D_clip·D + D + 2D (counted by the §6.1 skeleton on the meta device)"
+   }
+  },
+  {
+   "name": "Wan-VAE (frozen)",
+   "value": 126892531,
+   "how": "encoder 53,595,872 + conv 1,056 + 272 + decoder 73,295,331 (instantiated, catalog Wan page)",
+   "nodes": [
+    "encode",
+    "decode"
+   ],
+   "prov": {
+    "label": "assumed",
+    "cite": "instantiated count on the catalog's Wan page (Wan2.1 @ 9737cba): encoder 53,595,872 + conv 1,056 + 272 + decoder 73,295,331 (instantiated, catalog Wan page)"
+   }
+  },
+  {
+   "name": "umT5-XXL text encoder (frozen)",
+   "value": 5680910336,
+   "how": "256,384 · 4096 + 24 · (4 · 4096² + 3 · 4096 · 10,240 + 2 · 4096 + 32 · 64) + 4096 (catalog Wan page)",
+   "nodes": [
+    "encode"
+   ],
+   "prov": {
+    "label": "assumed",
+    "cite": "instantiated count on the catalog's Wan page (Wan2.1 @ 9737cba): 256,384 · 4096 + 24 · (4 · 4096² + 3 · 4096 · 10,240 + 2 · 4096 + 32 · 64) + 4096 (catalog Wan page)"
+   }
+  },
+  {
+   "name": "CLIP ViT-H/14 visual tower (frozen)",
+   "value": 632076800,
+   "how": "instantiated on the catalog Wan page",
+   "nodes": [
+    "encode"
+   ],
+   "prov": {
+    "label": "assumed",
+    "cite": "instantiated count on the catalog's Wan page (Wan2.1 @ 9737cba): instantiated on the catalog Wan page"
+   }
+  }
+ ],
+ "params_note": "VidSplat adds no network parameters and trains no network; the only optimized quantities are the 2D Gaussians, 58 numbers each (position 3, two tangent scales 2, rotation 4, opacity 1, spherical-harmonic colour 48 [Assumed, 2DGS defaults]), with N_g data dependent and Not specified. The table lists the frozen networks that must be held in memory for generation, to show where the cost lies. The paper reports no parameter counts. The DiT rows are counted by the §6.1 skeleton on the meta device (Wan2.1-I2V-14B layout: D = 5120, D_ff = 13824, L_blk = 40, D_txt = 4096, D_freq = 256, D_clip = 1280, 36 input channels, patch 1 × 2 × 2); their total, 16,394,878,784, equals the instantiated count of the official `WanModel` (i2v-14B) on this catalog's Wan page. The Wan-VAE, umT5-XXL and CLIP rows are copied from that page (instantiated there). DUSt3R and Metric3D v2 (used for points, normals and depth) are not counted.\n\nTotal frozen: 22,834,758,451 parameters (DiT 16,394,878,784 + VAE 126,892,531 + umT5 5,680,910,336 + CLIP 632,076,800), of which the DiT holds 16,394,878,784 (71.8%) and runs at every denoising step of every trajectory; the umT5 encoder (5,680,910,336, 24.9%) and CLIP run once per clip; the VAE encodes the reference and the first-frame condition and decodes the result once per clip. The image branch that makes Wan2.1 an I2V model (image key/value projections, CLIP MLP and 20 extra input channels) adds 2,106,387,200 parameters to the text-to-video DiT [Derived] 2,097,766,400 + 8,211,200 + 409,600. Inside each block the feed-forward layers are the largest part (5,663,068,160 over 40 blocks), followed by self-attention (4,195,532,800) and text cross-attention (4,195,942,400).",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Sparse inputs + DUSt3R",
+    "input": "`(N, 3, H, W)`",
+    "ops": "DUSt3R point maps, global alignment",
+    "output": "P⁰ `(N_p, 6)`",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Camera pose sampling",
+    "input": "input camera, geometry",
+    "ops": "orbit the ray–surface point, Eq. 5, +25%",
+    "output": "`(21, 4, 4)` per path",
+    "prov": "[Stated, §3.3, Eq. 5]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Reference renders",
+    "input": "path, geometry",
+    "ops": "point-cloud render (cycle 0); 2DGS RGB + mesh ray-tracing mask",
+    "output": "`(21, 3, 480, 832)`, `(21, 1, 480, 832)`",
+    "prov": "[Stated, §3.2, §3.4]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Latent + I2V conditions",
+    "input": "renders, I₀, prompt",
+    "ops": "Wan-VAE, first-frame mask, CLIP, umT5, mask pooling",
+    "output": "`(16, 6, 60, 104)`, y `(20, 6, 60, 104)`",
+    "prov": "[Assumed, `wan/image2video.py`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Inversion",
+    "input": "`(16, 6, 60, 104)`",
+    "ops": "Eq. 6 at T₀",
+    "output": "`(16, 6, 60, 104)`",
+    "prov": "[Stated, Eq. 6]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Wan2.1 I2V DiT",
+    "input": "`(36, 6, 60, 104)`",
+    "ops": "patchify → 9,360 tokens, 40 blocks, Euler step (Eq. 7)",
+    "output": "`(16, 6, 60, 104)`",
+    "prov": "[Stated, Eq. 7]; [Assumed, Wan2.1]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Stage-wise schedule",
+    "input": "Mʳᵉᶠ `(6, 60, 104)`, t",
+    "ops": "Eq. 9: M, relaxed M, 0",
+    "output": "`(6, 60, 104)`",
+    "prov": "[Stated, Eq. 9]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Latent blending",
+    "input": "x′, x₀ʳᵉᶠ, M(t)",
+    "ops": "re-invert (Eq. 6), blend (Eq. 8)",
+    "output": "`(16, 6, 60, 104)`",
+    "prov": "[Stated, Eq. 8]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Decode + keyframes",
+    "input": "`(16, 6, 60, 104)`",
+    "ops": "VAE decode, drop frame 0 and tail, select 4",
+    "output": "`(4, 3, 480, 832)` + poses",
+    "prov": "[Stated, §3.3, §4.1.1]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Initialization completion",
+    "input": "V_input⁰ ∪ V_gen⁰",
+    "ops": "Eq. 4, DUSt3R, 2DGS init",
+    "output": "`(N_g, 58)`",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "2DGS training",
+    "input": "Gaussians, views",
+    "ops": "Eq. 10 on inputs, Eq. 11 on generated views",
+    "output": "`(N_g, 58)`",
+    "prov": "[Stated, §3.5]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Training completion",
+    "input": "Gaussians + mesh",
+    "ops": "2 rounds at 7,000 / 11,000, Eq. 4, depth back-projection",
+    "output": "`(N_g, 58)` grown",
+    "prov": "[Stated, §3.2, §4.1.1]",
+    "stage": "s3-12"
+   },
+   {
+    "number": "3.13",
+    "module": "Surface extraction",
+    "input": "Gaussians",
+    "ops": "marching tetrahedra (GOF)",
+    "output": "mesh",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-13"
+   }
+  ],
+  "intro": "Shapes for one clip under the assumed generation setting (480 × 832, 21 frames, latent 6 × 60 × 104)."
+ },
+ "impl": {
+  "intro": "No official code is available: the repository github.com/tangjm24/VidSplat (commit `8ba8f58`, linked from the project page; the tracker has no code link) contains only a README (\"Code coming soon!\"), figures and the project page. The README names the codebases it builds on: 2DGS, MAtCha, DUSt3R and Wan2.1. Everything below is re-implemented from the paper; Wan2.1 layout details come from the Wan2.1 repository (commit `9737cba`). The supplementary material with the hyperparameters is not part of the arXiv version.",
+  "full_code": "\"\"\"VidSplat (Tang et al., SIGGRAPH 2026) - runnable skeleton of the generative reconstruction loop.\n\nNo official code is released (github.com/tangjm24/VidSplat @ 8ba8f58 holds only the README and project page),\nso every function below re-implements what the paper states, with the frozen base video model (Wan2.1 I2V)\nlaid out after the Wan2.1 repository (commit 9737cba). Run: python3 -I skeleton.py\n  - a toy pass through every stage with shape asserts (CPU, tiny sizes);\n  - full-size parameter counts of the frozen Wan2.1-I2V DiT on the meta device (the page's section 4.4).\n\"\"\"\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\n# ---------------------------------------------------------------- 3.2 visibility-based camera pose sampling\ndef look_at(cam_pos, target, up=torch.tensor([0.0, 1.0, 0.0])):\n    \"\"\"camera-to-world (4, 4) looking from cam_pos at target (OpenCV: +z forward).\"\"\"\n    z = F.normalize(target - cam_pos, dim=0)\n    x = F.normalize(torch.linalg.cross(z, up), dim=0)\n    y = torch.linalg.cross(z, x)\n    c2w = torch.eye(4)\n    c2w[:3, :3] = torch.stack([x, y, z], 1)\n    c2w[:3, 3] = cam_pos\n    return c2w\n\n\ndef orbit_trajectory(c2w_in, depth_center, d_azim_deg, d_elev_deg, n_views=16, extend=0.25):\n    \"\"\"Orbit the surface point hit by the input camera's central ray; returns the extended path.\n    n_views viewpoints [Stated, 4.1.1]; extended by 25 % before generation [Stated, 3.3].\"\"\"\n    center = c2w_in[:3, 3] + depth_center * c2w_in[:3, 2]          # intersection of the central ray with the surface\n    r = depth_center\n    n_ext = int(round(n_views * (1 + extend)))                        # 16 * 1.25 = 20\n    offs = c2w_in[:3, 3] - center\n    az0 = math.atan2(offs[0].item(), offs[2].item())\n    el0 = math.asin(max(-1.0, min(1.0, (offs[1] / r).item())))\n    path = []\n    for k in range(1, n_ext + 1):                                     # frame 0 is the input view itself\n        s = k / n_views                                               # s > 1 for the 25 % extension\n        az = az0 + math.radians(d_azim_deg) * s\n        el = el0 + math.radians(d_elev_deg) * s\n        pos = center + r * torch.tensor([math.cos(el) * math.sin(az), math.sin(el), math.cos(el) * math.cos(az)])\n        path.append(look_at(pos, center))\n    path = torch.stack([c2w_in] + path)\n    assert path.shape == (n_ext + 1, 4, 4)\n    return path\n\n\ndef trajectory_valid(unseen_masks, depths, S_low, S_high, d0):\n    \"\"\"Eq. 5 on the keyframes of one candidate: S_low < area(M_i) < S_high and min_p D_i(p) > d0.\n    unseen_masks (K, H, W) in {0, 1} (1 = not covered); depths (K, H, W).\"\"\"\n    K, H, W = unseen_masks.shape\n    area = unseen_masks.flatten(1).float().mean(1)                     # fraction of the image (assumed normalisation)\n    near = depths.flatten(1).amin(1)\n    ok = (area > S_low) & (area < S_high) & (near > d0)\n    assert ok.shape == (K,)\n    return bool(ok.all())\n\n\n# ---------------------------------------------------------------- 3.3 reference renders: RGB + visibility mask\ndef splat_composite(colors, opac):\n    \"\"\"Eq. 1 for P pixels with K depth-sorted primitives: colours (P, K, 3), effective opacities (P, K).\"\"\"\n    P, K = opac.shape\n    T = torch.cumprod(torch.cat([torch.ones(P, 1), 1 - opac[:, :-1]], 1), 1)   # transmittance prod_{j<i}(1 - o_j)\n    C = ((opac * T)[..., None] * colors).sum(1)\n    assert C.shape == (P, 3)\n    return C\n\n\ndef mask_from_mesh_hits(hit, F_):\n    \"\"\"M_ref: 1 where a ray from the camera hits the current mesh (visible, known), 0 elsewhere. hit: (F, H, W) bool.\"\"\"\n    M = hit.float()\n    M[0] = 1.0                                                        # frame 0 is the real input image [Assumed]\n    assert M.shape[0] == F_\n    return M\n\n\n# ---------------------------------------------------------------- 3.4 latent encoding + I2V conditions (Wan2.1 layout)\nclass ToyVAE(nn.Module):\n    \"\"\"Stand-in for the frozen Wan-VAE: temporal stride 4 (first frame alone), spatial stride 8, 16 channels.\"\"\"\n\n    def __init__(self, z=16):\n        super().__init__()\n        self.enc = nn.Conv3d(3, z, (1, 8, 8), (1, 8, 8))\n        self.dec = nn.ConvTranspose3d(z, 3, (1, 8, 8), (1, 8, 8))\n\n    def encode(self, v):                                              # v: (3, F, H, W), F = 4k + 1\n        C, Fr, H, W = v.shape\n        first = v[:, :1]\n        rest = v[:, 1:].reshape(C, (Fr - 1) // 4, 4, H, W).mean(2)    # 4 frames -> 1 latent frame\n        z = self.enc(torch.cat([first, rest], 1)[None])[0]\n        assert z.shape == (16, (Fr - 1) // 4 + 1, H // 8, W // 8)\n        return z\n\n    def decode(self, z):\n        C, Fl, h, w = z.shape\n        x = self.dec(z[None])[0]                                      # (3, F', H, W)\n        x = torch.cat([x[:, :1], x[:, 1:].repeat_interleave(4, 1)], 1)\n        assert x.shape == (3, 4 * (Fl - 1) + 1, 8 * h, 8 * w)\n        return x\n\n\ndef latent_mask(M_pix, h, w):\n    \"\"\"Pixel mask (F, H, W) -> latent mask (F', h, w): frame 0 alone, then groups of 4 frames, area pooling 8x8\n    [Assumed; alternatives: min-pooling (only fully visible cells), nearest].\"\"\"\n    Fr = M_pix.shape[0]\n    first = M_pix[:1]\n    rest = M_pix[1:].reshape((Fr - 1) // 4, 4, *M_pix.shape[1:]).amin(1)   # a latent frame is known only if all 4 frames are\n    m = torch.cat([first, rest], 0)[:, None]\n    m = F.adaptive_avg_pool2d(m, (h, w))[:, 0]\n    assert m.shape == ((Fr - 1) // 4 + 1, h, w)\n    return m\n\n\ndef i2v_condition(vae, first_frame, Fr):\n    \"\"\"Wan2.1 I2V condition y: 4 mask channels (first frame known) + VAE latent of [first frame, zeros]\n    [Assumed, Wan2.1 `wan/image2video.py:L210-249`].\"\"\"\n    C, H, W = first_frame.shape\n    h, w = H // 8, W // 8\n    msk = torch.ones(1, Fr, h, w)\n    msk[:, 1:] = 0\n    msk = torch.cat([msk[:, :1].repeat_interleave(4, 1), msk[:, 1:]], 1)          # (1, F + 3, h, w)\n    msk = msk.view(1, msk.shape[1] // 4, 4, h, w).transpose(1, 2)[0]            # (4, F', h, w)\n    vid = torch.cat([first_frame[:, None], torch.zeros(3, Fr - 1, H, W)], 1)\n    y = torch.cat([msk, vae.encode(vid)], 0)\n    assert y.shape == (20, (Fr - 1) // 4 + 1, h, w)\n    return y\n\n\n# ---------------------------------------------------------------- 3.6 frozen Wan2.1-I2V DiT (layout for counting + toy forward)\nclass RMSNorm(nn.Module):\n    def __init__(self, d, eps=1e-6):\n        super().__init__()\n        self.weight, self.eps = nn.Parameter(torch.ones(d)), eps\n\n    def forward(self, x):\n        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight\n\n\nclass Attn(nn.Module):\n    def __init__(self, D, n_h, i2v=False):\n        super().__init__()\n        self.n_h = n_h\n        self.q, self.k, self.v, self.o = (nn.Linear(D, D) for _ in range(4))\n        self.norm_q, self.norm_k = RMSNorm(D), RMSNorm(D)\n        self.i2v = i2v\n        if i2v:\n            self.k_img, self.v_img, self.norm_k_img = nn.Linear(D, D), nn.Linear(D, D), RMSNorm(D)\n\n    def _sdpa(self, q, k, v):\n        B, Lq, D = q.shape\n        sp = lambda t: t.view(B, t.shape[1], self.n_h, D // self.n_h).transpose(1, 2)\n        return F.scaled_dot_product_attention(sp(q), sp(k), sp(v)).transpose(1, 2).reshape(B, Lq, D)\n\n    def forward(self, x, ctx=None, ctx_img=None):\n        q = self.norm_q(self.q(x))\n        src = x if ctx is None else ctx\n        out = self._sdpa(q, self.norm_k(self.k(src)), self.v(src))\n        if self.i2v and ctx_img is not None:\n            out = out + self._sdpa(q, self.norm_k_img(self.k_img(ctx_img)), self.v_img(ctx_img))\n        return self.o(out)\n\n\nclass Block(nn.Module):\n    def __init__(self, D, D_ff, n_h, i2v):\n        super().__init__()\n        self.norm1 = nn.LayerNorm(D, elementwise_affine=False)\n        self.self_attn = Attn(D, n_h)\n        self.norm3 = nn.LayerNorm(D)                                  # cross_attn_norm = True\n        self.cross_attn = Attn(D, n_h, i2v)\n        self.norm2 = nn.LayerNorm(D, elementwise_affine=False)\n        self.ffn = nn.Sequential(nn.Linear(D, D_ff), nn.GELU(approximate=\"tanh\"), nn.Linear(D_ff, D))\n        self.modulation = nn.Parameter(torch.zeros(1, 6, D))\n\n    def forward(self, x, e, ctx, ctx_img):\n        s1, sc1, g1, s2, sc2, g2 = (self.modulation + e).chunk(6, 1)\n        x = x + g1 * self.self_attn(self.norm1(x) * (1 + sc1) + s1)\n        x = x + self.cross_attn(self.norm3(x), ctx, ctx_img)\n        x = x + g2 * self.ffn(self.norm2(x) * (1 + sc2) + s2)\n        return x\n\n\nclass WanI2VDiT(nn.Module):\n    \"\"\"Wan2.1 I2V DiT: in_dim 36 = 16 noisy + 4 mask + 16 first-frame latent; patch (1, 2, 2).\"\"\"\n\n    def __init__(self, D=5120, D_ff=13824, n_h=40, L=40, in_dim=36, C_out=16, D_txt=4096, D_freq=256, D_clip=1280):\n        super().__init__()\n        self.D, self.D_freq = D, D_freq\n        self.patch_embedding = nn.Conv3d(in_dim, D, (1, 2, 2), (1, 2, 2))\n        self.text_embedding = nn.Sequential(nn.Linear(D_txt, D), nn.GELU(approximate=\"tanh\"), nn.Linear(D, D))\n        self.time_embedding = nn.Sequential(nn.Linear(D_freq, D), nn.SiLU(), nn.Linear(D, D))\n        self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        self.blocks = nn.ModuleList(Block(D, D_ff, n_h, True) for _ in range(L))\n        self.head_norm = nn.LayerNorm(D, elementwise_affine=False)\n        self.head = nn.Linear(D, C_out * 4)\n        self.head_modulation = nn.Parameter(torch.zeros(1, 2, D))\n        self.img_emb = nn.Sequential(nn.LayerNorm(D_clip), nn.Linear(D_clip, D_clip), nn.GELU(), nn.Linear(D_clip, D), nn.LayerNorm(D))\n        self.C_out = C_out\n\n    def forward(self, x_t, y, t, txt, clip_tok):\n        # x_t (16, F', h, w), y (20, F', h, w), t scalar in [0, 1], txt (L_txt, D_txt), clip_tok (257, D_clip)\n        C, Fl, h, w = x_t.shape\n        u = self.patch_embedding(torch.cat([x_t, y], 0)[None])        # (1, D, F', h/2, w/2)\n        tok = u.flatten(2).transpose(1, 2)                            # (1, F' h w / 4, D)\n        n = Fl * (h // 2) * (w // 2)\n        assert tok.shape == (1, n, self.D)\n        half = self.D_freq // 2\n        freq = torch.exp(-math.log(10000) * torch.arange(half) / half) * (t * 1000)\n        e0 = self.time_embedding(torch.cat([freq.cos(), freq.sin()])[None])\n        e = self.time_projection(e0).view(1, 6, self.D)\n        ctx, ctx_img = self.text_embedding(txt[None]), self.img_emb(clip_tok[None])\n        for b in self.blocks:                                         # RoPE (3D) omitted in this toy forward\n            tok = b(tok, e, ctx, ctx_img)\n        sh, sc = (self.head_modulation + e0[:, None]).chunk(2, 1)\n        out = self.head(self.head_norm(tok) * (1 + sc) + sh)          # (1, n, C_out * 4)\n        v = out.view(Fl, h // 2, w // 2, self.C_out, 2, 2).permute(3, 0, 1, 4, 2, 5).reshape(self.C_out, Fl, h, w)\n        assert v.shape == x_t.shape\n        return v\n\n\n# ---------------------------------------------------------------- 3.5, 3.7, 3.8 geometry-guided denoising\ndef invert(x0_ref, t, eps=None):\n    \"\"\"Eq. 6: x_t = (1 - t) x0 + t eps (flow-matching forward interpolation).\"\"\"\n    eps = torch.randn_like(x0_ref) if eps is None else eps\n    return (1 - t) * x0_ref + t * eps\n\n\ndef M_schedule(t, M_ref, T0, T1, T2, rho, follow_text=True):\n    \"\"\"Eq. 9. Early (T1, T0]: M_ref; middle (T2, T1]: relaxed; late [0, T2]: 0.\n    The printed middle weight ((T1 - t)/(T1 - T2))^rho rises from 0 at T1 to 1 at T2; the text says the constraint is\n    'gradually relaxed', i.e. falls from 1 to 0. follow_text=True uses ((t - T2)/(T1 - T2))^rho (page's reading).\"\"\"\n    if t > T1:\n        return M_ref\n    if t > T2:\n        r = (t - T2) / (T1 - T2) if follow_text else (T1 - t) / (T1 - T2)\n        return (r ** rho) * M_ref\n    return torch.zeros_like(M_ref)\n\n\ndef guided_sample(dit, x0_ref, M_lat, y, txt, clip_tok, T0=0.9, T1=0.6, T2=0.3, rho=1.0, K=10, fresh_noise=True):\n    \"\"\"Eqs. 6-9: start from the inverted render latent at T0, Euler flow steps, blend with re-inverted references.\"\"\"\n    ts = torch.linspace(T0, 0.0, K + 1)\n    eps0 = torch.randn_like(x0_ref)\n    x = invert(x0_ref, T0, eps0)\n    for i in range(K):\n        t, t_next = ts[i].item(), ts[i + 1].item()\n        v = dit(x, y, t, txt, clip_tok)                               # v_theta(x_t, t, c)\n        x_prop = x - (t - t_next) * v                                 # Eq. 7: x'_{t-1} = x_t - dt v\n        x_ref = invert(x0_ref, t_next, None if fresh_noise else eps0)  # x^{ref}_{t-1}\n        Mt = M_schedule(t_next, M_lat, T0, T1, T2, rho)[None]          # broadcast over channels\n        x = Mt * x_ref + (1 - Mt) * x_prop                            # Eq. 8\n        assert x.shape == x0_ref.shape\n    return x\n\n\n# ---------------------------------------------------------------- 3.9 trimming + keyframe selection\ndef sharpness(frames):\n    \"\"\"variance of the Laplacian per frame [Assumed criterion].\"\"\"\n    k = torch.tensor([[0.0, 1, 0], [1, -4, 1], [0, 1, 0]]).view(1, 1, 3, 3)\n    g = frames.mean(1, keepdim=True)\n    return F.conv2d(g, k, padding=1).flatten(1).var(1)\n\n\ndef select_keyframes(frames, poses, n_keep_traj=16, n_key=4):\n    \"\"\"Drop the 25 % extension, keep n_key frames: sharp and spread in pose [Stated, 3.3; criterion Assumed].\"\"\"\n    frames, poses = frames[1:n_keep_traj + 1], poses[1:n_keep_traj + 1]   # frame 0 = input view\n    s = sharpness(frames)\n    chosen = [int(s.argmax())]\n    while len(chosen) < n_key:                                        # farthest-point in camera position, weighted by sharpness\n        d = torch.cdist(poses[:, :3, 3], poses[chosen, :3, 3]).amin(1) * (s / s.max())\n        d[chosen] = -1\n        chosen.append(int(d.argmax()))\n    idx = torch.tensor(sorted(chosen))\n    assert idx.numel() == n_key\n    return frames[idx], poses[idx]\n\n\n# ---------------------------------------------------------------- 3.11 losses (Eq. 10-11)\ndef laplacian_pyramid_loss(a, b, levels=3):\n    \"\"\"L_lap (Niklaus and Liu 2018): L1 between Laplacian pyramids; returns a per-pixel map at full resolution.\"\"\"\n    out = torch.zeros_like(a[:, :1])\n    for _ in range(levels):\n        da, db = F.avg_pool2d(a, 2), F.avg_pool2d(b, 2)\n        la = a - F.interpolate(da, size=a.shape[-2:], mode=\"bilinear\", align_corners=False)\n        lb = b - F.interpolate(db, size=b.shape[-2:], mode=\"bilinear\", align_corners=False)\n        out = out + F.interpolate((la - lb).abs().mean(1, keepdim=True), size=out.shape[-2:], mode=\"bilinear\", align_corners=False)\n        a, b = da, db\n    return out\n\n\ndef loss_input(render, gt, n_render, n_mono, L_reg, lam1, lam2, ssim):\n    L_c = 0.8 * (render - gt).abs().mean() + 0.2 * (1 - ssim(render, gt))          # 3DGS photometric loss\n    L_n = (1 - (n_render * n_mono).sum(1)).abs().mean()                             # |1 - N^T N_hat|\n    return L_c + lam1 * L_reg + lam2 * L_n\n\n\ndef loss_gen(render, gen, n_render, n_mono, L_reg_map, U, lam1, lam2):\n    \"\"\"Eq. 11: U (.) (L_lap + lam1 L_reg + lam2 L_n), all per pixel, U = fusion confidence (1, 1, H, W).\"\"\"\n    L_lap = laplacian_pyramid_loss(render, gen)\n    L_n = (1 - (n_render * n_mono).sum(1, keepdim=True)).abs()\n    per_px = L_lap + lam1 * L_reg_map + lam2 * L_n\n    assert per_px.shape == U.shape\n    return (U * per_px).mean()\n\n\n# ---------------------------------------------------------------- 3.12 Gaussian growth from generated views\ndef backproject(depth, K_int, c2w, stride=4):\n    \"\"\"New Gaussian centres from a generated view and its monocular depth (Wu et al. 2025c style).\"\"\"\n    H, W = depth.shape\n    v, u = torch.meshgrid(torch.arange(0, H, stride), torch.arange(0, W, stride), indexing=\"ij\")\n    z = depth[v, u]\n    x = (u - K_int[0, 2]) / K_int[0, 0] * z\n    y = (v - K_int[1, 2]) / K_int[1, 1] * z\n    pts = torch.stack([x, y, z, torch.ones_like(z)], -1).view(-1, 4) @ c2w.T\n    assert pts.shape == ((H + stride - 1) // stride * ((W + stride - 1) // stride), 4)\n    return pts[:, :3]\n\n\ndef cycle_iterations(total=15000, start=7000, every=4000):\n    its = list(range(start, total, every))\n    assert its == [7000, 11000]\n    return its\n\n\n# ---------------------------------------------------------------- toy run\ndef main():\n    torch.manual_seed(0)\n    # 3.2 sampling\n    c2w = look_at(torch.tensor([0.0, 0.0, -3.0]), torch.zeros(3))\n    path = orbit_trajectory(c2w, 3.0, 40.0, 10.0)                     # 21 poses: input + 16 + 4 extension\n    Fr = path.shape[0]\n    assert Fr == 21 and (Fr - 1) % 4 == 0\n    assert trajectory_valid(torch.rand(4, 24, 32).lt(0.3), torch.rand(4, 24, 32) + 0.5, 0.1, 0.6, 0.2)\n    # 3.3 renders\n    P, Kp = 64, 5\n    C = splat_composite(torch.rand(P, Kp, 3), torch.rand(P, Kp) * 0.8)\n    H, W = 32, 48\n    ref = torch.rand(3, Fr, H, W)\n    M_pix = mask_from_mesh_hits(torch.rand(Fr, H, W) > 0.4, Fr)\n    # 3.4 encode + conditions\n    vae = ToyVAE()\n    with torch.no_grad():\n        z_ref = vae.encode(ref)                                       # (16, 6, 4, 6)\n        y = i2v_condition(vae, ref[:, 0], Fr)\n    M_lat = latent_mask(M_pix, H // 8, W // 8)\n    dit = WanI2VDiT(D=64, D_ff=128, n_h=4, L=2, D_txt=32, D_clip=24)\n    txt, clip_tok = torch.randn(8, 32), torch.randn(257, 24)\n    with torch.no_grad():\n        z0 = guided_sample(dit, z_ref, M_lat, y, txt, clip_tok)\n        frames = vae.decode(z0).permute(1, 0, 2, 3)                   # (F, 3, H, W)\n    assert frames.shape == (Fr, 3, H, W)\n    # schedule sanity: early stage follows the reference exactly, late stage free\n    assert torch.equal(M_schedule(0.8, M_lat, 0.9, 0.6, 0.3, 1.0), M_lat)\n    assert M_schedule(0.1, M_lat, 0.9, 0.6, 0.3, 1.0).abs().sum() == 0\n    w_mid = [M_schedule(t, torch.ones(1), 0.9, 0.6, 0.3, 2.0).item() for t in (0.59, 0.45, 0.31)]\n    assert w_mid[0] > w_mid[1] > w_mid[2]\n    # 3.9 keyframes\n    kf, kp = select_keyframes(frames, path)\n    assert kf.shape == (4, 3, H, W) and kp.shape == (4, 4, 4)\n    # 3.11 losses\n    ssim = lambda a, b: torch.tensor(0.5)\n    nr = F.normalize(torch.randn(1, 3, H, W), dim=1)\n    nm = F.normalize(torch.randn(1, 3, H, W), dim=1)\n    li = loss_input(torch.rand(1, 3, H, W), torch.rand(1, 3, H, W), nr, nm, torch.tensor(0.1), 0.1, 0.05, ssim)\n    lg = loss_gen(torch.rand(1, 3, H, W), kf[:1], nr, nm, torch.zeros(1, 1, H, W), torch.rand(1, 1, H, W), 0.1, 0.05)\n    assert li.ndim == 0 and lg.ndim == 0\n    # 3.12 growth + schedule\n    pts = backproject(torch.rand(H, W) + 1, torch.tensor([[40.0, 0, W / 2], [0, 40.0, H / 2], [0, 0, 1]]), kp[0])\n    assert pts.shape[1] == 3\n    print(\"toy pass ok; cycles at\", cycle_iterations())\n\n    # ------------------------------------------------ full-size counts (meta device)\n    n = lambda m: sum(p.numel() for p in m.parameters())\n    with torch.device(\"meta\"):\n        m = WanI2VDiT()\n    B = m.blocks\n    img_kv = sum(n(b.cross_attn.k_img) + n(b.cross_attn.v_img) + n(b.cross_attn.norm_k_img) for b in B)\n    rows = {\n        \"patch embedding (36 -> 5120)\": n(m.patch_embedding),\n        \"text MLP\": n(m.text_embedding),\n        \"timestep MLP\": n(m.time_embedding),\n        \"shared modulation projection\": n(m.time_projection),\n        \"self-attention x40\": sum(n(b.self_attn) for b in B),\n        \"text cross-attention + norm3 x40\": sum(n(b.cross_attn) + n(b.norm3) for b in B) - img_kv,\n        \"image key/value branch x40\": img_kv,\n        \"FFN x40\": sum(n(b.ffn) for b in B),\n        \"modulation tables x40\": sum(b.modulation.numel() for b in B),\n        \"output head\": n(m.head) + m.head_modulation.numel(),\n        \"CLIP projection MLP\": n(m.img_emb),\n    }\n    for k, v in rows.items():\n        print(f\"  {k:36s} {v:>16,d}\")\n    tot = sum(rows.values())\n    print(f\"  {'Wan2.1-I2V-14B DiT total':36s} {tot:>16,d} (model {n(m):,d})\")\n    assert tot == n(m) == 16_394_878_784\n    print(\"  per 2DGS surfel: 3 + 2 + 4 + 1 + 48 =\", 3 + 2 + 4 + 1 + 48)\n\n\nif __name__ == \"__main__\":\n    main()",
+  "notes": [
+   "Gaussians: 2D Gaussians (MAtCha backbone) initialized from the completed DUSt3R point cloud P¹ (positions, colours); new Gaussians in training rounds from depth back-projection of generated views [Stated, §3.2].",
+   "Video model: all weights from the released Wan2.1 I2V checkpoint, frozen; no new parameters [Stated, §3.4, §4.1.1].",
+   "Normalization inside Wan2.1: LayerNorm without affine parameters before self-attention and feed-forward (adaLN modulation), LayerNorm with affine parameters before cross-attention, RMSNorm on queries and keys [Assumed, `wan/modules/model.py:L73–100, L238–316`].",
+   "Positional information: 3D rotary embeddings over (frame, height, width) of the latent tokens in Wan2.1 [Assumed, `wan/modules/model.py`]; camera information enters only through the inverted render latent and the blending, not through any embedding.",
+   "Latents in flow-matching convention x_t = (1 − t) x₀ + t ε (Eq. 2)."
+  ],
+  "ambiguities": [
+   {
+    "title": "Direction of the stage-2 weight (Eq",
+    "md": "Direction of the stage-2 weight (Eq. 9). As printed, ((T₁ − t)/(T₁ − T₂))^ρ is 0 at t = T₁ and 1 at t = T₂, so the constraint would grow during stage 2 and vanish abruptly at T₂; the text says the constraint is \"gradually relaxed\". The page implements ((t − T₂)/(T₁ − T₂))^ρ. Test: plot M(t) for both readings and compare consistency (PSNR, FVD) of generated clips; the printed reading should resemble a shortened \"Only Stage1\"."
+   },
+   {
+    "title": "Mask notation",
+    "md": "Mask notation. Eq. 5 uses area(M_i) for \"coverage of unseen regions\", while §3.4 defines Mʳᵉᶠ as the visible regions. The page treats M_i in Eq. 5 as the unseen-area mask (the complement of Mʳᵉᶠ). If Eq. 5 instead used the visible mask, S_low and S_high would bound the known area; test by checking which reading rejects the paper's example (c) in Fig. 3."
+   },
+   {
+    "title": "Hyperparameters",
+    "md": "Hyperparameters. T₀, T₁, T₂, ρ, S_low, S_high, d₀, λ₁, λ₂, the number of trajectories per input view and per round, the number of denoising steps, the classifier-free guidance scale and the prompt are deferred to the supplement, which is not public. They stay symbolic; the skeleton uses illustrative values only."
+   },
+   {
+    "title": "Frames and resolution of a clip",
+    "md": "Frames and resolution of a clip. \"We sample 16 viewpoints\" does not fix the video length or size. The page assumes 21 frames (input frame + 16 + 4 extension), which satisfies Wan's 4k + 1 rule, at Wan's 480P size 480 × 832. Alternatives: 81 frames (Wan's default) with poses interpolated between viewpoints; 720P size. Test: the latent shapes and run time differ by about 4× in frames."
+   },
+   {
+    "title": "Pixel mask to latent mask",
+    "md": "Pixel mask to latent mask. The blend operates on latents (Eq. 8, \"noisy latents\"), but Mʳᵉᶠ is a pixel mask; the pooling over 8 × 8 pixels and 4 frames (average, min, max, threshold) is not stated. The skeleton uses min over the 4 frames and average over space."
+   },
+   {
+    "title": "Noise in re-inversion",
+    "md": "Noise in re-inversion. Whether x_{t−1}ʳᵉᶠ uses fresh noise at every step (RePaint style) or the same ε as the start is not stated."
+   },
+   {
+    "title": "Eq",
+    "md": "Eq. 1 typo. The product ∏(1 − o_i) should run over j and include the kernel value, ∏(1 − p_j o_j)."
+   },
+   {
+    "title": "Confidence U",
+    "md": "Confidence U. U is \"derived from the point cloud fusion process\" with a citation of VGGT, while the point clouds are built with DUSt3R; for views generated during training (no DUSt3R rerun) its source is unclear. Test: compare DUSt3R confidence and VGGT confidence as U."
+   },
+   {
+    "title": "Monocular depth for Gaussian growth",
+    "md": "Monocular depth for Gaussian growth. The estimator and the scale alignment are not given (\"following GenFusion\"); Metric3D v2 is used for normals and for single-view depth (§4.3), so it is the likely choice."
+   },
+   {
+    "title": "Mid-training mesh",
+    "md": "Mid-training mesh. The method that extracts the meshes used for ray-traced masks at 7,000 and 11,000 iterations is not stated (marching tetrahedra is stated for the final surface)."
+   },
+   {
+    "title": "Keyframe criteria",
+    "md": "Keyframe criteria. \"Visually sharp and have large pose variations\" is not quantified; the skeleton uses the variance of the Laplacian and farthest-point sampling on camera centres."
+   },
+   {
+    "title": "Exposure preprocessing",
+    "md": "Exposure preprocessing. Table 4 evaluates BracketDiffusion preprocessing on an unspecified subset; it is not stated whether the main tables use it. With it, PSNR and LPIPS improve slightly but SSIM drops (0.7541 → 0.7466)."
+   },
+   {
+    "title": "Run time and memory are not reported; with a 14B DiT, each guided clip costs one DiT call per step, and three generation rounds run per scene.",
+    "md": "Run time and memory are not reported; with a 14B DiT, each guided clip costs one DiT call per step, and three generation rounds run per scene."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 -I skeleton.py` runs trajectory construction (21 poses), the Eq. 5 test, Eq. 1 compositing, latent encoding with a causal 4 × 8 × 8 toy VAE, the I2V condition (20 channels), a 10-step guided loop through a 2-block toy Wan DiT with Eq. 6–9, keyframe selection, Eq. 10–11 losses and back-projection, with all asserts passing.",
+   "Parameter count: the Wan2.1-I2V-14B DiT layout counts 16,394,878,784 on the meta device, equal to the official `WanModel` i2v-14B count on the catalog's Wan page.",
+   "Schedule: M(t) equals Mʳᵉᶠ in stage 1, decreases monotonically in stage 2 and is 0 in stage 3 (asserted in the skeleton).",
+   "Shapes: latent `(16, 6, 60, 104)` for 21 frames at 480 × 832; y `(20, 6, 60, 104)`; 9,360 DiT tokens; 4 keyframes per trajectory.",
+   "Consistency: with guidance on, the PSNR of generated frames against held-out real frames should approach Table 3 (25.80); with M(t) = 0 throughout (w/o Guiding) it should drop towards 15.67.",
+   "Main result: Replica 10-view CD ≈ 0.06, NC ≈ 88.42, F-score ≈ 80.79; TNT 5-view CD ≈ 0.66, F-score ≈ 12.80 (Table 1)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

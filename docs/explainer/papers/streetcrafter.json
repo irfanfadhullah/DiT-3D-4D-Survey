@@ -1,0 +1,2750 @@
+{
+ "schema_version": 1,
+ "id": "streetcrafter",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Built from the paper (arXiv v3, 26 Aug 2025, main text plus appendix) and the official code; completion added symbol kinds/expressions, main graph, stage shapes/steps/track/links, parameter expressions and anchors for Figures 1 to 4, 6 and 8.",
+   "Code pinned at zju3dv/street_crafter@9937775 (found via the project page; not in the tracker). The repo was read, not run: no install, no checkpoint download, no repository code imported. The parameter counts are hand arithmetic from waymo_high_res_mix.yaml and the module definitions read as text (work/streetcrafter/param_arith.py): total 1,527,607,402 = SVD U-Net 1,524,623,082 (same count as the mvsplat360 page) + Vista's cond_time_stack_embed 2,050,560 + LiDAR branch 933,760; stage 2 trains 968,665,642.",
+   "Paper vs code (the page follows the paper for losses and the code for tensor layouts): the condition is added after the first convolution in feature space with two convolutions (paper Eq. 6: latent space); the printed lambda_1 = 0.2 and lambda_ssim = 0.8 look swapped relative to the code (0.8 on L1, 0.2 on 1 - SSIM); the novel-view loss in the code adds L1 and SSIM terms and ignores the top 40% of rows; the chunk overlap is 4 with the reference counted in the clip; training-free blending options exist but are commented out; the tracklet translation learning rate ends at 1e-4 in the config (paper: 1e-5). The appendix's LoRA adapters are not a disagreement: add_lora is False because bin_to_st.py merges the adapters into the base weights. See doc §6.3.",
+   "Stage 3.9 (editing) is qualitative in the paper and no editing code is in the repository; its sketch is the page's own illustration. Figures: 6 original SVG and 3 mermaid.",
+   "Related pages for comparison: gen3c (rendered 3D cache injected into the first layer), cameractrl (Plücker rays, the Table 3 row 1 variant), cosmos-transfer1 (LiDAR as one control modality through side networks).",
+   "New tag: modality 'image + LiDAR → video' (nothing in the vocabulary names a LiDAR-render condition)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2412.13188"
+ },
+ "meta": {
+  "title": "StreetCrafter — StreetCrafter: Street View Synthesis with Controllable Video Diffusion Models",
+  "short_name": "StreetCrafter",
+  "byline": "Yan et al., 2025 · Paper: https://arxiv.org/abs/2412.13188 · Code: https://github.com/zju3dv/street_crafter/tree/9937775ba12f069d363c61ad00ff977900660f9c",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2412.13188",
+   "pdf": "https://arxiv.org/pdf/2412.13188",
+   "code": "https://github.com/zju3dv/street_crafter/tree/9937775ba12f069d363c61ad00ff977900660f9c",
+   "project": "https://zju3dv.github.io/street_crafter"
+  },
+  "year": 2025,
+  "authors": [
+   "Yan et al."
+  ],
+  "summary": "A self-driving car records a street scene once, and a simulator then wants to replay it from a slightly different place, for example one lane to the left. Methods that rebuild the scene in 3D look sharp near the recorded path but show blur, holes and stretched objects once the camera leaves it, because those places were hardly observed. Video diffusion models can imagine the missing views, but they are steered by text or camera numbers, which are too vague to place a moving car or a lane marking exactly. StreetCrafter feeds the video diffusion model a picture instead: the car's LiDAR points, colored with the camera images and gathered over a short time window, are drawn from the new camera position, and this pixel-aligned picture tells the model where everything is while the model fills in what the sparse points leave out. Because the guidance is a picture, editing a vehicle only means moving its points. The generated views are then used as extra training images for a dynamic 3D Gaussian scene, which keeps real-time rendering. On Waymo, the distilled scene lowers the lane-shift FID at 3 meters from 93.38 for the best baseline, Street Gaussians, to 71.40, at 113.16 frames per second.",
+  "overview": [
+   {
+    "md": "The task is novel view synthesis for driving logs: given calibrated camera images, LiDAR sweeps and tracked 3D boxes of moving objects for a recorded street scene, render realistic images from camera poses that were never driven, such as a car shifted sideways by 2 or 3 meters [Stated, §1, §5.1]. This matters for autonomous-driving simulation, because a planner that is tested in a replay must see consistent pictures when its own trajectory differs from the recorded one.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches each leave a gap [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Reconstruction methods (NeRF-style and 3D Gaussian Splatting, with extensions for dynamic streets such as Street Gaussians, EmerNeRF, UniSim and NeuRAD) give high-quality real-time rendering near the training trajectory, but \"significant artifacts appear in viewpoints that are far from the training trajectory\", because the training input does not observe those regions and reconstruction has limited ability to extrapolate [Stated, §1]. Methods that use LiDAR to improve geometry \"mainly deal with static scenes only using supervision from the input trajectory\" [Stated, §2].\n- Video diffusion models can generate photorealistic views for new camera paths from a few images, but they \"typically rely on text prompts as control signals, which are high-level instructions and lack fine-grained controllability\" [Stated, §1].\n- Camera-controlled video diffusion (training-free guidance of the denoising process, or fine-tuning with camera parameters, ray maps or similar as extra input) is limited by ambiguity when nothing is trained, and by the weak link between a camera vector and what appears in a complex scene [Stated, §2]. The paper compares against a Plücker-ray condition and a camera-vector condition in Table 3.\n- Geometry-guided video models build a point cloud with a geometry foundation model (DUSt3R) and render it as guidance (ViewCrafter-like approaches), but they \"mainly handle static scenes\" [Stated, §2]; in the appendix the paper adds that such point clouds live in the camera frame and ignore that the geometry of a dynamic scene changes over time [Stated, §8.1].\n- Diffusion priors for street reconstruction use a generative model to produce extra views (for example the concurrent DriveDreamer4D), but their diffusion models lack precise camera control, which limits accuracy and visual quality [Stated, §2, §8.1]."
+   },
+   {
+    "md": "The gap StreetCrafter sets out to close is a generative prior that is precisely steerable by the recorded geometry of a dynamic street, can be used with a real-time 3D representation, and needs no per-scene optimization for editing [Stated, §1]."
+   },
+   {
+    "md": "The key idea: the LiDAR point cloud, \"despite being incomplete and noisy\", is geometrically accurate, so rendering it from the target camera gives a pixel-level pose representation; a video diffusion model that only has to turn this picture into a clean, complete video follows the camera far better than one that must convert camera numbers into pixels [Stated, §1, §3.2].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A controllable video diffusion model, StreetCrafter, conditioned on aggregated, colored and rasterized LiDAR renderings plus a reference image. This addresses the vague control of text or camera-vector conditioning; Table 3 shows the full condition beating the Plücker-ray variant from 22.88 to 27.00 dB PSNR and from 92.75 to 55.53 FID on the random set [Stated, Table 3]."
+   },
+   {
+    "md": "2. A way to distill the video model into a dynamic 3D Gaussian scene: images generated along a novel trajectory become extra supervision, with noisy-render sampling and a progressively reduced noise scale. This addresses the artifacts of pure reconstruction and the 0.2 frames per second latency of the diffusion model; the result is 113.16 FPS with lane-shift FID at 3 meters of 71.40 against 93.38 for Street Gaussians [Stated, §1, Table 1]."
+   },
+   {
+    "md": "3. Pixel-level scene editing without per-scene optimization: object translation, replacement and removal by changing the boxes during point aggregation [Stated, §5.4]. This addresses methods that model each object separately and must be re-optimized after an edit."
+   },
+   {
+    "md": "4. Evaluation on Waymo Open and PandaSet with ablations of the condition design and of the distillation, where the distilled model beats the baselines in view extrapolation and stays comparable in interpolation [Stated, §5.2, Tables 1 to 4]."
+   },
+   {
+    "md": "StreetCrafter has two outputs: a video model that can render a street scene from a new camera path (called Ours-V in the paper), and a dynamic 3D Gaussian scene that has learned from that video model (Ours-G).",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, build a colored point cloud. For the frame you want to render, take LiDAR sweeps from about one second before to one second after, because one sweep contains very few points. Each LiDAR point is colored by projecting it into the camera image and reading the pixel. Using the 3D tracked boxes of vehicles, the points on moving objects are separated from the background; background points are placed in the world frame directly, and each object's points are moved with that object's own pose at the target moment, so a moving car does not smear into a streak."
+   },
+   {
+    "md": "Step 2, draw the point cloud from the target camera. Each point becomes a small disk of fixed size on the screen, so the sparse points cover areas instead of showing up as isolated dots, and a nearer point hides a farther one. The result is the LiDAR condition image: a picture aligned with the future video frame and black where the sensors saw nothing. Think of it as a rough paint-by-numbers sketch: colors and layout are right where LiDAR saw, and empty elsewhere."
+   },
+   {
+    "md": "Step 3, feed the sketch to the video model. A video diffusion model, here Vista (a driving world model fine-tuned from Stable Video Diffusion), generates a clip of 25 frames by removing noise step by step in a compressed latent space. The sketch frames are compressed by the same autoencoder and added to the model's first layer through a convolution whose weights start at zero, so the pretrained model is unchanged at the beginning of training and learns how much to listen to the sketch. The model also gets a reference image, the real camera image closest to the first novel view, as its first frame and as a CLIP image embedding, to know how things look."
+   },
+   {
+    "md": "Step 4, train. StreetCrafter is trained on many real clips: the sketch and reference come from the same recording, and the target is the real video. First all weights are trained at low resolution (320 by 576), then spatial layers are tuned at the full 576 by 1024 resolution. During training the reference and the sketch are each dropped 15% of the time so that classifier-free guidance works at test time."
+   },
+   {
+    "md": "Step 5, generate for a new trajectory. At test time the camera path is shifted; the sketch is rendered along the new path from the same recorded point cloud, and the model denoises 25 frames with 50 steps and guidance scale 2.5. Longer paths are produced in overlapping pieces."
+   },
+   {
+    "md": "Step 6, distill into 3D Gaussians. The diffusion model renders only 0.2 frames per second, so the paper uses it as a teacher. A dynamic 3D Gaussian scene (one Gaussian set for the background, one per moving object, and a sky cubemap) is trained on the real images as usual. At four moments during training (every 5000 iterations from 7000 to 22000) the current Gaussian scene is rendered along a path shifted by 3 meters, the render is encoded and noised only partway (noise scale s from 0.7 down to 0.3) rather than all the way, and StreetCrafter cleans it using the LiDAR sketch of the shifted cameras. The cleaned frames become extra training targets, compared with an LPIPS perceptual loss and weighted 0.1, and are sampled for 40% of the training steps. Starting from the noisy render keeps the 3D structure, and lowering the noise lets the diffusion prior repair coarse errors early and fine texture later."
+   },
+   {
+    "md": "Step 7, edit. Because the guidance is a picture built from boxes and points, translating, replacing or removing a vehicle only changes which points are drawn, and the video model produces a consistent result without optimizing anything."
+   },
+   {
+    "md": "An analogy: the LiDAR picture is a rough pencil sketch made by a surveyor, and the video model is a painter who knows what streets look like; the 3D Gaussians are a student who, after watching the painter work on a few new viewpoints, can draw the whole scene quickly from memory."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Waymo, view interpolation (PSNR / LPIPS) | PSNR up / LPIPS down | Street Gaussians 30.95 / 0.130 | Ours-G 30.05 / 0.054 (PSNR lower, LPIPS better); Ours-V 27.19 / 0.087 | [Stated, Table 1] |\n| Waymo, lane shift | FID down at 2 m / 3 m | Street Gaussians 71.42 / 93.38; EmerNeRF 89.98 / 110.78; 3DGS 100.50 / 122.52 | Ours-G 58.17 / 71.40; Ours-V 62.43 / 73.49 | [Stated, Table 1] |\n| Waymo, rendering speed | FPS | Street Gaussians 92.16; 3DGS 213.37; EmerNeRF 0.20 | Ours-G 113.16; Ours-V 0.16 | [Stated, Table 1] |\n| PandaSet, view interpolation | PSNR up / LPIPS down | NeuRAD 27.00 / 0.098; Street Gaussians 27.54 / 0.109 | Ours-G 26.68 / 0.062; Ours-V 26.10 / 0.090 | [Stated, Table 2] |\n| PandaSet, lane shift | FID down at 2 m / 3 m | NeuRAD 64.65 / 86.44; Street Gaussians 69.87 / 90.41; UniSim 75.26 / 92.65 | Ours-G 62.15 / 78.88; Ours-V 69.68 / 81.99 | [Stated, Table 2] |\n| Condition ablation: camera pose as Plücker rays, random set | PSNR / LPIPS / FID | (1) Plücker embedding 22.88 / 0.233 / 92.75 | (5) full LiDAR condition 27.00 / 0.121 / 55.53 | [Stated, Table 3] |\n| Condition ablation: pose vector plus 3D boxes, hard set | PSNR / LPIPS / FID | (2) pose + 3D box 18.81 / 0.395 / 159.86 | (5) full LiDAR condition 22.23 / 0.218 / 77.03 | [Stated, Table 3] |\n| Condition ablation: single-frame LiDAR, hard set | PSNR / LPIPS / FID | (3) single-frame LiDAR 20.62 / 0.272 / 106.01 | (5) aggregated LiDAR 22.23 / 0.218 / 77.03 | [Stated, Table 3] |\n| Condition ablation: projected LiDAR without radius, random set | PSNR / LPIPS / FID | (4) projected LiDAR 26.15 / 0.135 / 66.29 | (5) rasterized with radius 27.00 / 0.121 / 55.53 | [Stated, Table 3] |\n| Distillation ablation: novel weight | PSNR / LPIPS / FID at 3 m | (2) without novel weight (lambda_novel = 1.0) 29.38 / 0.054 / 82.11 | (4) full 30.88 / 0.043 / 73.45 | [Stated, Table 4] |\n| Distillation ablation: noise scale | FID at 2 m / 3 m | (3) always start from pure noise (s = 1) 65.80 / 77.59 | (4) progressive noise scale 64.70 / 73.45 | [Stated, Table 4] |\n| Distillation ablation: LPIPS loss | LPIPS / FID at 3 m | (1) without LPIPS loss 0.108 / 79.63 | (4) with LPIPS loss 0.043 / 73.45 | [Stated, Table 4] |\n| Novel-view sampling ratio p | FID at 3 m | p = 0.8: 84.78 | p = 0.4: 79.19 | [Stated, Table 6] |\n| Versus ViewCrafter, novel trajectory | FID at 2 m / 3 m | ViewCrafter 135.69 / 137.76 | Ours-V 62.43 / 73.49 | [Stated, Table 5] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On both datasets the distilled Gaussians have the best FID under lane shift, with the gap to the best baseline growing from 2 meters to 3 meters on Waymo (71.42 to 58.17 against 93.38 to 71.40), and the LPIPS in interpolation is also best, but PSNR in interpolation is lower than Street Gaussians on both datasets (30.05 against 30.95 on Waymo; 26.68 against 27.54 on PandaSet), so the paper's own wording is that interpolation is \"comparable\" [Stated, §5.2]. Each design choice helps in the ablations: the LiDAR condition beats pose-based conditions by a wide margin, especially on the hard set of turns and lane changes, aggregating several sweeps and drawing points with a radius each add a clear gain, and every distillation component lowers the metrics when removed. Costs and limitations the paper admits: collecting LiDAR and object tracklets for training is expensive, and StreetCrafter itself runs at only 0.2 frames per second at 576 by 1024 because of the video U-Net, so it needs distillation for real-time use [Stated, §1, §6]. Training takes 2 days on 8 A800 GPUs and distillation about 1.5 hours on one A800 [Stated, §4]. Ours-V is evaluated at 576 by 1024 while the other methods render at 1066 by 1600 on Waymo (Table 1 caption), so its numbers are not at identical resolution."
+   }
+  ],
+  "venue": "CVPR 2025",
+  "focus": "LiDAR-conditioned video diffusion for street views, distilled into 3D Gaussians",
+  "tags": {
+   "task": [
+    "novel view synthesis",
+    "camera-controlled video-to-video",
+    "3D editing"
+   ],
+   "family": [
+    "latent diffusion",
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "image + LiDAR → video"
+   ],
+   "representation": [
+    "VAE latent",
+    "point cloud",
+    "Gaussian splats",
+    "3D bounding boxes",
+    "pixels"
+   ]
+  },
+  "takeaways": [
+   "**A picture instead of camera numbers**: LiDAR points, colored, aggregated over about +/- 1 s and drawn from the target camera with a fixed screen radius, form a pixel-aligned condition; it beats Plücker rays (PSNR 22.88 to 27.00, FID 92.75 to 55.53) [Stated, Table 3].",
+   "**One zero-initialized path into a pretrained video model**: the VAE latent of the condition is added to the U-Net's first layer; the released code uses two convolutions (933,760 new parameters of 1,527,607,402) [Stated, Eq. 6; Derived, §4.4].",
+   "**Distillation with noisy renders**: the Gaussian render is noised only to scale s (0.7 to 0.3 over four rounds) and cleaned by the same model; generated views are weighted 0.1 and sampled with probability 0.4, giving lane-shift FID at 3 m of 71.40 vs 93.38 for Street Gaussians at 113.16 FPS [Stated, §3.3, §4, Table 1].",
+   "**Editing without optimization**: translating, replacing or removing an object only changes the boxes before point aggregation; the paper shows qualitative results only [Stated, §5.4]."
+  ],
+  "bibtex": "@inproceedings{yan2025streetcrafter,\n  title={StreetCrafter: Street View Synthesis with Controllable Video Diffusion Models},\n  author={Yan, Yunzhi and Xu, Zhen and Lin, Haotong and Jin, Haian and Guo, Haoyu and Wang, Yida and Zhan, Kun and Lang, Xianpeng and Bao, Hujun and Zhou, Xiaowei and Peng, Sida},\n  booktitle={Proceedings of the Computer Vision and Pattern Recognition Conference},\n  year={2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 660\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">StreetCrafter: LiDAR renderings steer a video diffusion model, which is then distilled into dynamic 3D Gaussians</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">Top: building the pixel-level condition. Middle: controllable video generation (Ours-V). Bottom: distillation into 3DGS (Ours-G). Shapes for 25 frames at 576 x 1024.</text>\n<g data-claude-anchor=\"drive\"><rect x=\"20\" y=\"70\" width=\"170\" height=\"84\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"105.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Recorded drive [3.1]</text><text x=\"105.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">images, LiDAR sweeps,</text><text x=\"105.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">object tracklets</text></g>\n<g data-claude-anchor=\"pcd\"><rect x=\"220\" y=\"70\" width=\"190\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"315.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Colored LiDAR cloud [3.1]</text><text x=\"315.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">colorize by projection,</text><text x=\"315.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">aggregate +/- 1 s window</text></g>\n<g data-claude-anchor=\"raster\"><rect x=\"440\" y=\"70\" width=\"190\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"535.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Point rasterization [3.2]</text><text x=\"535.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">fixed radius 0.01 (NDC)</text><text x=\"535.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">I^c (3,576,1024) + mask</text></g>\n<g data-claude-anchor=\"inject\"><rect x=\"660\" y=\"70\" width=\"190\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"2\"/><text x=\"755.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">VAE + zero conv [3.3]</text><text x=\"755.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">z^c (25,4,72,128)</text><text x=\"755.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">added after first conv</text></g>\n<g data-claude-anchor=\"edit\"><rect x=\"880\" y=\"70\" width=\"300\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"4 3\"/><text x=\"1030.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Scene editing [3.9]</text><text x=\"1030.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">move / replace / remove boxes before aggregation</text><text x=\"1030.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">no per-scene optimization</text></g>\n<g data-claude-anchor=\"ref\"><rect x=\"20\" y=\"230\" width=\"170\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"105.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Reference frame [3.4]</text><text x=\"105.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">closest input camera</text><text x=\"105.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">CLIP embedding + latent</text></g>\n<g data-claude-anchor=\"unet\"><rect x=\"220\" y=\"230\" width=\"250\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><text x=\"345.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Video U-Net, Vista/SVD [3.4]</text><text x=\"345.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">spatial + temporal layers</text><text x=\"345.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">x-attn on reference CLIP</text></g>\n<g data-claude-anchor=\"sample\"><rect x=\"500\" y=\"230\" width=\"200\" height=\"84\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"600.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Sampling [3.5]</text><text x=\"600.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">50 steps, CFG 2.5</text><text x=\"600.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">25 frames, 5 overlap</text></g>\n<g data-claude-anchor=\"video\"><rect x=\"730\" y=\"230\" width=\"200\" height=\"84\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"830.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Novel-view video [3.5]</text><text x=\"830.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">VAE decode</text><text x=\"830.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(25,3,576,1024) = Ours-V</text></g>\n<g data-claude-anchor=\"gs\"><rect x=\"20\" y=\"430\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"2\"/><text x=\"130.0\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Dynamic 3DGS [3.6]</text><text x=\"130.0\" y=\"468\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">background + object Gaussians</text><text x=\"130.0\" y=\"484\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">+ cubemap sky (Street Gaussians)</text></g>\n<g data-claude-anchor=\"noisy\"><rect x=\"280\" y=\"430\" width=\"230\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><text x=\"395.0\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Noisy render latents [3.7]</text><text x=\"395.0\" y=\"468\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">encode render, add noise s</text><text x=\"395.0\" y=\"484\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s: 0.7 -&gt; 0.3 (Euler EDM)</text></g>\n<g data-claude-anchor=\"gen\"><rect x=\"550\" y=\"430\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"650.0\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Denoise with LiDAR [3.7]</text><text x=\"650.0\" y=\"468\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">LiDAR render of shifted cameras,</text><text x=\"650.0\" y=\"484\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">int(50 s) steps</text></g>\n<g data-claude-anchor=\"loss\"><rect x=\"790\" y=\"430\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"2\"/><text x=\"890.0\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Distillation loss [3.8]</text><text x=\"890.0\" y=\"468\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">L_novel = 0.1 LPIPS</text><text x=\"890.0\" y=\"484\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">L_input on real views</text></g>\n<g data-claude-anchor=\"ours\"><rect x=\"1020\" y=\"430\" width=\"160\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"1100.0\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Ours-G [3.6]</text><text x=\"1100.0\" y=\"468\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">real-time render</text><text x=\"1100.0\" y=\"484\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">113 FPS (Waymo)</text></g>\n<path d=\"M190,112 L218,112\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M410,112 L438,112\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M630,112 L658,112\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M190,272 L218,272\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M470,272 L498,272\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M700,272 L728,272\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M240,475 L278,475\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M510,475 L548,475\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M750,475 L788,475\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M990,475 L1018,475\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<path d=\"M755,154 L755,190 L345,190 L345,228\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m1)\"/>\n<text x=\"550\" y=\"184\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z^c  (25,4,72,128)</text>\n<path d=\"M1030,70 L1030,63 L315,63 L315,68\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" stroke-dasharray=\"5 4\" marker-end=\"url(#m1)\"/>\n<text x=\"660\" y=\"60\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">edited objects feed the aggregation</text>\n<path d=\"M890,520 L890,560 L130,560 L130,522\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" stroke-dasharray=\"5 4\" marker-end=\"url(#m1)\"/>\n<text x=\"500\" y=\"554\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">extra supervision on novel trajectory (every 5000 iterations from 7000 to 22000)</text>\n<path d=\"M650,430 L650,372 L600,372 L600,316\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" stroke-dasharray=\"5 4\" marker-end=\"url(#m1)\"/>\n<text x=\"660\" y=\"368\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">same weights, two uses</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"620\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"629\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"620\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"629\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"620\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"629\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"620\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"629\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"620\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"629\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 1. End-to-end StreetCrafter (cf. paper Fig. 2). Top row: the LiDAR condition is built from the recorded drive (3.1, 3.2) and encoded and injected into the video U-Net (3.3); scene editing (3.9) changes the objects before aggregation. Middle row: the reference frame and the U-Net (3.4) generate a novel-view video (3.5). Bottom row: the 3D Gaussians (3.6) render a novel trajectory, the render is noised partway (3.7) and cleaned by the same model, and the cleaned frames supervise the Gaussians (3.8). Dashed arrows are conditioning or feedback paths.",
+   "number": "1",
+   "anchors": {
+    "drive": "s3-1",
+    "pcd": "s3-1",
+    "raster": "s3-2",
+    "inject": "s3-3",
+    "edit": "s3-9",
+    "ref": "s3-4",
+    "unet": "s3-4",
+    "sample": "s3-5",
+    "video": "s3-5",
+    "gs": "s3-6",
+    "noisy": "s3-7",
+    "gen": "s3-7",
+    "loss": "s3-8",
+    "ours": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3.1: colorize LiDAR, split background from objects, aggregate a +/- 1 s window in world space</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">Schematic top-down view; point counts are not stated in the paper.</text>\n<g data-claude-anchor=\"lidar-sweeps\"><rect x=\"20\" y=\"70\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"130.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">LiDAR sweeps [3.1]</text><text x=\"130.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">frames t-10 ... t+10 (10 Hz)</text><text x=\"130.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">points in ego frame</text></g>\n<g data-claude-anchor=\"colorize\"><rect x=\"20\" y=\"190\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"130.0\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Colorize [3.1]</text><text x=\"130.0\" y=\"228\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">project onto image plane,</text><text x=\"130.0\" y=\"244\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">sample pixel color</text></g>\n<g data-claude-anchor=\"split\"><rect x=\"290\" y=\"130\" width=\"220\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"400.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Split by tracklets [3.1]</text><text x=\"400.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">background P_b (world)</text><text x=\"400.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">object P_o (box coordinates)</text></g>\n<g data-claude-anchor=\"warp\"><rect x=\"560\" y=\"70\" width=\"240\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"680.0\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Warp objects [3.1]</text><text x=\"680.0\" y=\"108\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">T^o_t places P_o in the world</text><text x=\"680.0\" y=\"124\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">uses the pose at the target frame</text></g>\n<g data-claude-anchor=\"window\"><rect x=\"560\" y=\"190\" width=\"240\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"680.0\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Aggregate window [3.1]</text><text x=\"680.0\" y=\"228\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">union over frames t-l ... t+l</text><text x=\"680.0\" y=\"244\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">l covers +/- 1 s</text></g>\n<g data-claude-anchor=\"agg\"><rect x=\"850\" y=\"130\" width=\"230\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"965.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Global cloud P [3.1]</text><text x=\"965.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">dense, colored,</text><text x=\"965.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">still holes and noise</text></g>\n<path d=\"M130,160 L130,188\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<path d=\"M240,235 L288,200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<path d=\"M510,170 L558,125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<path d=\"M510,200 L558,235\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<path d=\"M680,160 L680,188\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<path d=\"M800,235 L850,205\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m2)\"/>\n<text x=\"40\" y=\"320\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Single sweep: sparse, only the points seen at one instant.</text>\n<text x=\"40\" y=\"340\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">A window of +/-10 frames (21 frames of sweeps in the code) covers more of the road, buildings and parked cars.</text>\n<text x=\"40\" y=\"360\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Moving cars would smear if their points were merged in world space, so each object is moved with its own pose.</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"395\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"404\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"395\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"404\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"395\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"404\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"395\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"404\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"395\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"404\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 2. Building the aggregated cloud (cf. paper Fig. 2a and §3.2). Sweeps are colored, split into background and object points, objects are moved with their own pose and everything is united over the window.",
+   "number": "2",
+   "anchors": {
+    "lidar-sweeps": "s3-1",
+    "colorize": "s3-1",
+    "split": "s3-1",
+    "warp": "s3-1",
+    "window": "s3-1",
+    "agg": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 2a, §3.2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 440\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3.2: rasterize the cloud into a pixel-aligned condition image</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">Fixed screen radius per point, nearest point wins, black where nothing was observed.</text>\n<g data-claude-anchor=\"cam\"><rect x=\"20\" y=\"80\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"120.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Novel camera [3.2]</text><text x=\"120.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">pose C_i, intrinsics K</text><text x=\"120.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(4,4), (3,3) per frame</text></g>\n<g data-claude-anchor=\"cloud\"><rect x=\"20\" y=\"210\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"120.0\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Global cloud P [3.1]</text><text x=\"120.0\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">world coordinates</text><text x=\"120.0\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">xyz + rgb</text></g>\n<g data-claude-anchor=\"project\"><rect x=\"270\" y=\"130\" width=\"220\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"380.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Project + size [3.2]</text><text x=\"380.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">screen radius ~ 0.01 in NDC</text><text x=\"380.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(~0.005 H pixels)</text></g>\n<g data-claude-anchor=\"zbuf\"><rect x=\"540\" y=\"130\" width=\"220\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"650.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Splat with depth order [3.2]</text><text x=\"650.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">nearest points occlude</text><text x=\"650.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">farther ones</text></g>\n<g data-claude-anchor=\"cond-img\"><rect x=\"810\" y=\"80\" width=\"270\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"945.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Condition image I^c [3.2]</text><text x=\"945.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(3,576,1024), RGB in [-1,1]</text><text x=\"945.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">holes stay black</text></g>\n<g data-claude-anchor=\"mask\"><rect x=\"810\" y=\"210\" width=\"270\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"945.0\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Coverage mask [3.2]</text><text x=\"945.0\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(1,576,1024)</text><text x=\"945.0\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">1 where a point covers the pixel</text></g>\n<path d=\"M220,125 L268,170\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m3)\"/>\n<path d=\"M220,255 L268,200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m3)\"/>\n<path d=\"M490,180 L538,180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m3)\"/>\n<path d=\"M760,160 L808,125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m3)\"/>\n<path d=\"M760,200 L808,245\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m3)\"/>\n<text x=\"40\" y=\"350\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Without a radius, a few thousand LiDAR points become isolated dots and far points show through near ones;</text>\n<text x=\"40\" y=\"370\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">the paper's ablation (Table 3, row 4 vs 5) shows plain projection is worse than radius-based rasterization.</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"414\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"414\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"414\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"414\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"414\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 3. From the world-frame cloud to the pixel-aligned condition image (cf. paper Fig. 2a and §3.2).",
+   "number": "3",
+   "anchors": {
+    "cam": "s3-2",
+    "cloud": "s3-2",
+    "project": "s3-2",
+    "zbuf": "s3-2",
+    "cond-img": "s3-2",
+    "mask": "s3-2"
+   },
+   "paper_ref": "cf. paper Fig. 2a, §3.2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3.3: the LiDAR condition enters the U-Net once, through a zero-initialized branch</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">Shapes for 25 frames, B = 1, 576 x 1024.</text>\n<g data-claude-anchor=\"cond-in\"><rect x=\"20\" y=\"80\" width=\"190\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"115.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">I^c, 25 frames [3.3]</text><text x=\"115.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(25,3,576,1024)</text><text x=\"115.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">scaled to [-1,1]</text></g>\n<g data-claude-anchor=\"vae-enc\"><rect x=\"240\" y=\"80\" width=\"190\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"335.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Frozen VAE encoder [3.3]</text><text x=\"335.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">divide size by 8</text><text x=\"335.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">z^c (25,4,72,128)</text></g>\n<g data-claude-anchor=\"cond-conv\"><rect x=\"460\" y=\"80\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"560.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Condition branch [3.3]</text><text x=\"560.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">conv 4-&gt;320, conv 320-&gt;320</text><text x=\"560.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">second conv starts at 0</text></g>\n<g data-claude-anchor=\"noisy-z\"><rect x=\"20\" y=\"230\" width=\"190\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"115.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Noisy latents [3.4]</text><text x=\"115.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(25,4,72,128)</text><text x=\"115.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">+ clean ref latent: 8 ch</text></g>\n<g data-claude-anchor=\"conv-in\"><rect x=\"240\" y=\"230\" width=\"190\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"335.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">First conv [3.3]</text><text x=\"335.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">8 -&gt; 320 channels</text><text x=\"335.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(25,320,72,128)</text></g>\n<g data-claude-anchor=\"sum\"><rect x=\"460\" y=\"230\" width=\"200\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"/><text x=\"560.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Add: h + s * g [3.3]</text><text x=\"560.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s = 1 on, 0 when dropped</text><text x=\"560.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(25,320,72,128)</text></g>\n<g data-claude-anchor=\"rest-unet\"><rect x=\"710\" y=\"230\" width=\"230\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"825.0\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Rest of U-Net [3.4]</text><text x=\"825.0\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">unchanged Vista/SVD layers</text><text x=\"825.0\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">predicts the clean latent</text></g>\n<path d=\"M210,125 L238,125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<path d=\"M430,125 L458,125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<path d=\"M210,275 L238,275\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<path d=\"M430,275 L458,275\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<path d=\"M660,275 L708,275\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<path d=\"M560,170 L560,228\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m4)\"/>\n<text x=\"572\" y=\"205\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">g (25,320,72,128)</text>\n<text x=\"40\" y=\"360\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">At step 0 the branch outputs exactly zero, so training starts from the unmodified Vista model.</text>\n<text x=\"40\" y=\"380\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Condition dropout (15% independently of the reference) sets s = 0 for the whole clip, which also trains the unconditional branch used by CFG.</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"414\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"414\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"414\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"414\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"405\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"414\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 4. Injection of the LiDAR condition (cf. paper Fig. 2b, Eq. 6; the 320-channel feature-space addition is from the code).",
+   "number": "4",
+   "anchors": {
+    "cond-in": "s3-3",
+    "vae-enc": "s3-3",
+    "cond-conv": "s3-3",
+    "noisy-z": "s3-4",
+    "conv-in": "s3-3",
+    "sum": "s3-3",
+    "rest-unet": "s3-4"
+   },
+   "paper_ref": "cf. paper Fig. 2b, Eq. 6"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"real clip: 25 frames\"] --> E[\"frozen VAE encoder\"]\n  E --> Z[\"clean latents (25,4,h,w)\"]\n  Z --> N[\"add noise sigma, keep frame 0 clean\"]\n  C[\"LiDAR renders of the clip's cameras\"] --> B[\"condition branch (3.3)\"]\n  REF[\"reference = frame 0: latent + CLIP\"] --> U\n  N --> U[\"video U-Net\"]\n  B --> U\n  U --> L[\"weighted squared error on frames 1..24\"]\n  Z --> L\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class U attn\n  class B conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "real clip: 25 frames",
+      "type": "other"
+     },
+     {
+      "id": "E",
+      "label": "frozen VAE encoder",
+      "type": "vae"
+     },
+     {
+      "id": "Z",
+      "label": "clean latents (25,4,h,w)",
+      "type": "other"
+     },
+     {
+      "id": "N",
+      "label": "add noise sigma, keep frame 0 clean",
+      "type": "other"
+     },
+     {
+      "id": "C",
+      "label": "LiDAR renders of the clip's cameras",
+      "type": "render"
+     },
+     {
+      "id": "B",
+      "label": "condition branch (3.3)",
+      "type": "conv"
+     },
+     {
+      "id": "REF",
+      "label": "reference = frame 0: latent + CLIP",
+      "type": "add"
+     },
+     {
+      "id": "U",
+      "label": "video U-Net",
+      "type": "attention"
+     },
+     {
+      "id": "L",
+      "label": "weighted squared error on frames 1..24",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "Z",
+      "kind": "main"
+     },
+     {
+      "from": "Z",
+      "to": "N",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "B",
+      "kind": "main"
+     },
+     {
+      "from": "REF",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "N",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "B",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "Z",
+      "to": "L",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 5. One StreetCrafter training step (cf. paper Fig. 2b and §4; weighting and clean first frame from the code).",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 2b, §4"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 440\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3.7: start from the noisy rendering, not from pure noise, and lower the noise scale during training</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">Numbers: 50 sampling steps, s from 0.7 at iteration 7000 to 0.3 at iteration 22000.</text>\n<line x1=\"80\" y1=\"340\" x2=\"1040\" y2=\"340\" stroke=\"var(--cds-chart-axis)\"/><line x1=\"80\" y1=\"340\" x2=\"80\" y2=\"90\" stroke=\"var(--cds-chart-axis)\"/>\n<polyline points=\"190,130 463,170 737,210 1010,250\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/>\n<g data-claude-anchor=\"samp1\"><rect x=\"120.0\" y=\"60.00000000000003\" width=\"140\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><text x=\"190.0\" y=\"80.00000000000003\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">iteration 7000</text><text x=\"190.0\" y=\"98.00000000000003\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s = 0.70, 35 steps</text></g>\n<circle cx=\"190\" cy=\"130\" r=\"5\" fill=\"var(--cds-chart-categorical-2)\"/>\n<g data-claude-anchor=\"samp2\"><rect x=\"393.3333333333333\" y=\"99.90000000000003\" width=\"140\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"463.3333333333333\" y=\"119.90000000000003\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">iteration 12000</text><text x=\"463.3333333333333\" y=\"137.90000000000003\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s = 0.57, 28 steps</text></g>\n<circle cx=\"463\" cy=\"170\" r=\"5\" fill=\"var(--cds-chart-categorical-2)\"/>\n<g data-claude-anchor=\"samp3\"><rect x=\"666.6666666666666\" y=\"140.1\" width=\"140\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"736.6666666666666\" y=\"160.1\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">iteration 17000</text><text x=\"736.6666666666666\" y=\"178.1\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s = 0.43, 21 steps</text></g>\n<circle cx=\"737\" cy=\"210\" r=\"5\" fill=\"var(--cds-chart-categorical-2)\"/>\n<g data-claude-anchor=\"samp4\"><rect x=\"940.0\" y=\"180.0\" width=\"140\" height=\"52\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"1010.0\" y=\"200.0\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">iteration 22000</text><text x=\"1010.0\" y=\"218.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">s = 0.30, 15 steps</text></g>\n<circle cx=\"1010\" cy=\"250\" r=\"5\" fill=\"var(--cds-chart-categorical-2)\"/>\n<text x=\"70\" y=\"345\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0</text>\n<text x=\"70\" y=\"130\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0.7</text>\n<text x=\"70\" y=\"254\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0.3</text>\n<text x=\"70\" y=\"96\" text-anchor=\"end\" font-size=\"10\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">s</text>\n<text x=\"560\" y=\"372\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">training iteration of the 3D Gaussians (30000 in total)</text>\n<text x=\"40\" y=\"395\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Steps = int(50 s). Small s keeps the structure of the 3D render and lets the diffusion prior only repair texture; large s allows bigger corrections early.</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"412\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"421\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"412\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"421\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"412\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"421\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"412\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"421\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"412\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"421\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 6. Progressive noise scale for the novel-view sampling (cf. paper §3.3 and §7.2; step counts computed with the code's formula).",
+   "number": "6",
+   "anchors": {
+    "samp1": "s3-7",
+    "samp2": "s3-7",
+    "samp3": "s3-7",
+    "samp4": "s3-7"
+   },
+   "paper_ref": "cf. paper §3.3, §7.2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  S[\"pick camera: novel with prob p = 0.4\"] -->|\"real\"| R1[\"render real view\"]\n  S -->|\"novel\"| R2[\"render novel view\"]\n  R1 --> L1[\"L_input = 0.2 L1 + 0.8 SSIM + 0.5 LPIPS + L_g (paper)\"]\n  GT[\"real image + LiDAR depth, sky mask\"] --> L1\n  R2 --> L2[\"L_novel = 0.1 LPIPS (paper)\"]\n  GEN[\"StreetCrafter image (3.7)\"] --> L2\n  L1 --> U[\"update Gaussians\"]\n  L2 --> U\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class U conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "S",
+      "label": "pick camera: novel with prob p = 0.4",
+      "type": "other"
+     },
+     {
+      "id": "R1",
+      "label": "render real view",
+      "type": "render"
+     },
+     {
+      "id": "R2",
+      "label": "render novel view",
+      "type": "render"
+     },
+     {
+      "id": "L1",
+      "label": "L_input = 0.2 L1 + 0.8 SSIM + 0.5 LPIPS + L_g (paper)",
+      "type": "add"
+     },
+     {
+      "id": "GT",
+      "label": "real image + LiDAR depth, sky mask",
+      "type": "add"
+     },
+     {
+      "id": "L2",
+      "label": "L_novel = 0.1 LPIPS (paper)",
+      "type": "other"
+     },
+     {
+      "id": "GEN",
+      "label": "StreetCrafter image (3.7)",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "update Gaussians",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "S",
+      "to": "R1",
+      "kind": "main",
+      "label": "real"
+     },
+     {
+      "from": "S",
+      "to": "R2",
+      "kind": "main",
+      "label": "novel"
+     },
+     {
+      "from": "R1",
+      "to": "L1",
+      "kind": "main"
+     },
+     {
+      "from": "GT",
+      "to": "L1",
+      "kind": "main"
+     },
+     {
+      "from": "R2",
+      "to": "L2",
+      "kind": "main"
+     },
+     {
+      "from": "GEN",
+      "to": "L2",
+      "kind": "main"
+     },
+     {
+      "from": "L1",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "L2",
+      "to": "U",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 7. Choice of loss per training step (cf. paper Eq. 9, Eq. 10 and §4).",
+   "number": "7",
+   "paper_ref": "cf. paper Eq. 9, 10"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n<defs><marker id=\"m6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3.9: editing is done on the LiDAR condition, not on the scene</text>\n<text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">The diffusion model sees the edited condition image and generates a consistent video.</text>\n<g data-claude-anchor=\"orig-boxes\"><rect x=\"20\" y=\"80\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.14\" stroke=\"var(--cds-text-secondary)\"/><text x=\"130.0\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Object tracks [3.9]</text><text x=\"130.0\" y=\"118\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">box pose T^o_t per frame</text><text x=\"130.0\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">points P_o in box coordinates</text></g>\n<g data-claude-anchor=\"op-move\"><rect x=\"290\" y=\"60\" width=\"220\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"400.0\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Translate [3.9]</text><text x=\"400.0\" y=\"98\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">shift the box pose</text></g>\n<g data-claude-anchor=\"op-swap\"><rect x=\"290\" y=\"150\" width=\"220\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"400.0\" y=\"170\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Replace [3.9]</text><text x=\"400.0\" y=\"188\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">use another object's points</text></g>\n<g data-claude-anchor=\"op-drop\"><rect x=\"290\" y=\"240\" width=\"220\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"400.0\" y=\"260\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Remove [3.9]</text><text x=\"400.0\" y=\"278\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">omit the object's points</text></g>\n<g data-claude-anchor=\"edited-cond\"><rect x=\"570\" y=\"130\" width=\"240\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"690.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Edited condition [3.9]</text><text x=\"690.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">aggregate + rasterize as in 3.1-3.2</text><text x=\"690.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">holes where objects moved away</text></g>\n<g data-claude-anchor=\"gen-edit\"><rect x=\"860\" y=\"130\" width=\"220\" height=\"100\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><text x=\"970.0\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">StreetCrafter [3.5]</text><text x=\"970.0\" y=\"168\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">generates the edited video</text><text x=\"970.0\" y=\"184\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">no scene optimization</text></g>\n<path d=\"M240,110 L288,95\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M240,125 L288,185\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M240,150 L288,270\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M510,95 L568,160\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M510,185 L568,180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M510,275 L568,200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<path d=\"M810,180 L858,180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#m6)\"/>\n<text x=\"40\" y=\"350\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Earlier reconstruction methods model each object separately and need re-optimization after an edit (paper §5.4).</text>\n<text x=\"40\" y=\"370\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Here the video model fills the revealed background and adapts shading; the paper shows qualitative results only (Fig. 7, Fig. 14).</text>\n<g data-claude-anchor=\"legend\" font-size=\"11\"><rect x=\"20\" y=\"400\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"40\" y=\"409\" fill=\"var(--cds-text-secondary)\">LiDAR condition</text><rect x=\"153\" y=\"400\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"173\" y=\"409\" fill=\"var(--cds-text-secondary)\">video diffusion</text><rect x=\"286\" y=\"400\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"306\" y=\"409\" fill=\"var(--cds-text-secondary)\">VAE / conditioning</text><rect x=\"440\" y=\"400\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"460\" y=\"409\" fill=\"var(--cds-text-secondary)\">3D Gaussians</text><rect x=\"552\" y=\"400\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.18\" stroke=\"var(--cds-text-secondary)\"/><text x=\"572\" y=\"409\" fill=\"var(--cds-text-secondary)\">data</text></g>\n</svg>",
+   "caption": "Figure 8. Editing is a change to the object tracks before the condition is built (cf. paper §5.4, Fig. 7 and Fig. 14).",
+   "number": "8",
+   "anchors": {
+    "orig-boxes": "s3-9",
+    "op-move": "s3-9",
+    "op-swap": "s3-9",
+    "op-drop": "s3-9",
+    "edited-cond": "s3-9",
+    "gen-edit": "s3-5"
+   },
+   "paper_ref": "cf. paper §5.4, Fig. 7"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  D[\"drive: images + LiDAR + tracklets\"] --> A[\"aggregate + rasterize (3.1, 3.2)\"]\n  A --> I[\"condition branch (3.3)\"]\n  I --> V[\"video U-Net (3.4)\"]\n  V --> OV[\"Ours-V video (3.5)\"]\n  D --> G[\"train dynamic Gaussians (3.6)\"]\n  G -->|\"render shifted cameras\"| N[\"noisy-render sampling (3.7)\"]\n  A -->|\"conditions for shifted cameras\"| N\n  V -->|\"same weights\"| N\n  N -->|\"generated images\"| L[\"distillation loss (3.8)\"]\n  L --> G\n  G --> OG[\"Ours-G real-time render\"]\n  E[\"editing (3.9)\"] -.-> A\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class A,I conv\n  class V,N attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "drive: images + LiDAR + tracklets",
+      "type": "add"
+     },
+     {
+      "id": "A",
+      "label": "aggregate + rasterize (3.1, 3.2)",
+      "type": "conv"
+     },
+     {
+      "id": "I",
+      "label": "condition branch (3.3)",
+      "type": "conv"
+     },
+     {
+      "id": "V",
+      "label": "video U-Net (3.4)",
+      "type": "attention"
+     },
+     {
+      "id": "OV",
+      "label": "Ours-V video (3.5)",
+      "type": "other"
+     },
+     {
+      "id": "G",
+      "label": "train dynamic Gaussians (3.6)",
+      "type": "other"
+     },
+     {
+      "id": "N",
+      "label": "noisy-render sampling (3.7)",
+      "type": "attention"
+     },
+     {
+      "id": "L",
+      "label": "distillation loss (3.8)",
+      "type": "loss"
+     },
+     {
+      "id": "OG",
+      "label": "Ours-G real-time render",
+      "type": "render"
+     },
+     {
+      "id": "E",
+      "label": "editing (3.9)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "I",
+      "kind": "main"
+     },
+     {
+      "from": "I",
+      "to": "V",
+      "kind": "main"
+     },
+     {
+      "from": "V",
+      "to": "OV",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "N",
+      "kind": "main",
+      "label": "render shifted cameras"
+     },
+     {
+      "from": "A",
+      "to": "N",
+      "kind": "main",
+      "label": "conditions for shifted cameras"
+     },
+     {
+      "from": "V",
+      "to": "N",
+      "kind": "main",
+      "label": "same weights"
+     },
+     {
+      "from": "N",
+      "to": "L",
+      "kind": "main",
+      "label": "generated images"
+     },
+     {
+      "from": "L",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "OG",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "A",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow between the condition pipeline, the video model and the Gaussian scene (cf. paper Fig. 2).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "clips per batch (per GPU)",
+   "kind": "input",
+   "display": "2 (low-res config)",
+   "prov_text": "[Assumed, `video_diffusion/configs/condition/waymo_low_res.yaml`, `data.params.batch_size`]; paper: batch size 16 (low-res) and 8 (high-res), see §6.3",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`video_diffusion/configs/condition/waymo_low_res.yaml`, `data.params.batch_size`"
+   },
+   "min": 1,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "frames per clip",
+   "kind": "input",
+   "display": "25",
+   "prov_text": "[Stated, §4] n = 25; [Assumed, `waymo_low_res.yaml`, `num_frames`]",
+   "value": 25,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "min": 1,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height at test time",
+   "kind": "input",
+   "display": "576",
+   "prov_text": "[Stated, §4]",
+   "value": 576,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "min": 320,
+   "max": 1024,
+   "step": 64
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width at test time",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Stated, §4]",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "min": 576,
+   "max": 2048,
+   "step": 64
+  },
+  {
+   "id": "H_lo_W_lo",
+   "latex": "H_{\\text{lo, W_lo}}",
+   "name": "low-resolution training size",
+   "kind": "const",
+   "display": "320, 576",
+   "prov_text": "[Stated, §4]",
+   "value": 320,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "VAE downsampling factor per side",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, SD-VAE; `video_diffusion/sample_condition.py:L305–312` reshapes masks by 8]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "SD-VAE; `video_diffusion/sample_condition.py:L305–312` reshapes masks by 8"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `waymo_low_res.yaml`, `z_channels: 4`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`waymo_low_res.yaml`, `z_channels: 4`"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height H/f",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] 576 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width W/f",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 1024 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f"
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "U-Net input channels",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, `waymo_high_res_mix.yaml`, `in_channels: 8`]: 4 noisy latent + 4 clean first-frame latent",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "`waymo_high_res_mix.yaml`, `in_channels: 8`"
+   }
+  },
+  {
+   "id": "c_0",
+   "latex": "c_{\\text{0}}",
+   "name": "U-Net base width",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, `model_channels: 320`, `channel_mult [1,2,4,4]`]",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "`model_channels: 320`, `channel_mult [1,2,4,4"
+   }
+  },
+  {
+   "id": "d_ctx",
+   "latex": "d_{\\text{ctx}}",
+   "name": "cross-attention context width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, `context_dim: 1024`]",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "`context_dim: 1024`"
+   }
+  },
+  {
+   "id": "l",
+   "latex": "l",
+   "name": "LiDAR aggregation half-window",
+   "kind": "const",
+   "display": "+/- 1 s = 10 frames",
+   "prov_text": "[Stated, §4] adjacent +/-1 s; [Assumed, `street_gaussian/config/config.py:L144`] `delta_frames = 10`",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "value": 10
+  },
+  {
+   "id": "rho",
+   "latex": "rho",
+   "name": "LiDAR point radius in NDC",
+   "kind": "const",
+   "display": "0.01",
+   "prov_text": "[Stated, §7.1]; [Assumed, `config.py:L162`]",
+   "value": 0.01,
+   "prov": {
+    "label": "stated",
+    "cite": "§7.1"
+   }
+  },
+  {
+   "id": "p_drop",
+   "latex": "p_{\\text{drop}}",
+   "name": "probability of dropping reference / LiDAR condition",
+   "kind": "const",
+   "display": "0.15 each",
+   "prov_text": "[Stated, §4]",
+   "value": 0.15,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "N_steps",
+   "latex": "N_{\\text{steps}}",
+   "name": "sampling steps",
+   "kind": "const",
+   "display": "50",
+   "prov_text": "[Stated, §4]",
+   "value": 50,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "g",
+   "latex": "g",
+   "name": "classifier-free guidance scale",
+   "kind": "const",
+   "display": "2.5",
+   "prov_text": "[Stated, §4]",
+   "value": 2.5,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "noise scale in distillation sampling",
+   "kind": "const",
+   "display": "0.7 to 0.3",
+   "prov_text": "[Stated, §7.2]",
+   "value": 0.7,
+   "prov": {
+    "label": "stated",
+    "cite": "§7.2"
+   }
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "probability of a novel-view training camera",
+   "kind": "const",
+   "display": "0.4",
+   "prov_text": "[Stated, §4]; [Assumed, `config.py:L50`]",
+   "value": 0.4,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "K_it",
+   "latex": "K_{\\text{it}}",
+   "name": "distillation iterations",
+   "kind": "const",
+   "display": "30000",
+   "prov_text": "[Stated, §4]",
+   "value": 30000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "id": "d_shift",
+   "latex": "d_{\\text{shift}}",
+   "name": "lateral shift of the novel trajectory",
+   "kind": "const",
+   "display": "3 m",
+   "prov_text": "[Stated, §4]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released StreetCrafter (Waymo), 25 frames, 576 x 1024",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "lidar",
+    "label": "Colored LiDAR cloud",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "aggregate +/- 1 s, objects by pose"
+   },
+   {
+    "id": "edit",
+    "label": "Scene editing",
+    "type": "other",
+    "stage": "s3-9",
+    "sublabel": "move / replace / remove boxes"
+   },
+   {
+    "id": "raster",
+    "label": "Point rasterization",
+    "type": "render",
+    "stage": "s3-2",
+    "sublabel": "radius 0.01 NDC"
+   },
+   {
+    "id": "venc",
+    "label": "Frozen VAE encoder",
+    "type": "vae",
+    "stage": "s3-3",
+    "sublabel": "÷8 per side"
+   },
+   {
+    "id": "branch",
+    "label": "Zero-init condition branch",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "added after first conv"
+   },
+   {
+    "id": "ref",
+    "label": "Reference frame + CLIP",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "closest input camera"
+   },
+   {
+    "id": "unet",
+    "label": "Video U-Net (Vista)",
+    "type": "diffusion",
+    "stage": "s3-4",
+    "sublabel": "spatial + temporal layers"
+   },
+   {
+    "id": "sampler",
+    "label": "EDM sampler, CFG 2.5",
+    "type": "diffusion",
+    "stage": "s3-5",
+    "sublabel": "50 steps"
+   },
+   {
+    "id": "vdec",
+    "label": "VAE decoder",
+    "type": "vae",
+    "stage": "s3-5",
+    "sublabel": "Ours-V video"
+   },
+   {
+    "id": "gs",
+    "label": "Dynamic 3D Gaussians",
+    "type": "render",
+    "stage": "s3-6",
+    "sublabel": "background + objects + sky"
+   },
+   {
+    "id": "noisy",
+    "label": "Noisy-render sampling",
+    "type": "diffusion",
+    "stage": "s3-7",
+    "sublabel": "s: 0.7 to 0.3"
+   },
+   {
+    "id": "loss",
+    "label": "Distillation loss",
+    "type": "loss",
+    "stage": "s3-8",
+    "sublabel": "L_input / L_novel, p = 0.4",
+    "phase": "train"
+   }
+  ],
+  "edges": [
+   {
+    "from": "edit",
+    "to": "lidar",
+    "kind": "skip"
+   },
+   {
+    "from": "lidar",
+    "to": "raster",
+    "label": "P"
+   },
+   {
+    "from": "raster",
+    "to": "venc",
+    "shape": [
+     "B*T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "venc",
+    "to": "branch",
+    "shape": [
+     "B*T",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "branch",
+    "to": "unet",
+    "shape": [
+     "B*T",
+     "c_0",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "ref",
+    "to": "unet",
+    "kind": "cross"
+   },
+   {
+    "from": "unet",
+    "to": "sampler",
+    "shape": [
+     "B*T",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "sampler",
+    "to": "vdec",
+    "shape": [
+     "B*T",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "gs",
+    "to": "noisy",
+    "label": "render"
+   },
+   {
+    "from": "noisy",
+    "to": "loss",
+    "shape": [
+     "B*T",
+     "3",
+     "H",
+     "W"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "loss",
+    "to": "gs",
+    "kind": "skip",
+    "phase": "train"
+   }
+  ],
+  "groups": []
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Colorized LiDAR point cloud, aggregated over a time window",
+   "purpose": "Turns the recorded LiDAR sweeps into one dense, colored point cloud in world coordinates for a given target frame, with moving objects moved to their pose at that frame; this cloud is the only geometry the video model is told about [Stated, §3.2].",
+   "input": {
+    "md": "For a scene with N recorded frames: LiDAR points per frame, calibrated images with poses, and object tracklets (3D boxes with poses over time). Point counts per sweep are Not specified. At 10 Hz the half-window of one second is 10 frames [Stated, §4, §5.1; Assumed, `street_gaussian/config/config.py:L144`].",
+    "shape": [
+     "'N_pts'",
+     "3"
+    ]
+   },
+   "operations": "Each LiDAR point is projected onto the calibrated image plane and takes the pixel color (§3.2, appendix: the nearest image plane). Tracklets separate the points into a background set P_b^i per frame, kept in world coordinates, and one set P_o^i per object o, kept in that object's canonical bounding-box coordinates. For the target frame t_i the background sets of all frames in the window of size l are concatenated, and each object's sets are concatenated in box coordinates and then moved to the world by the object pose at t_i [Stated, §3.2]. The code does exactly this per target frame: it takes the frames from `max(start, frame-10)` to `min(end, frame+10)`, concatenates the background points, and for every actor present at that frame places the actor's points with the actor's LiDAR box pose composed with the ego pose [Assumed, `street_gaussian/pointcloud_processor/base_processor.py:L32–56`, `waymo_processor.py:L179–226`].",
+   "output": {
+    "md": "P with shape `(N_pts, 6)`: xyz and rgb. The number of points is Not specified and varies per frame.",
+    "shape": [
+     "'N_pts'",
+     "6"
+    ]
+   },
+   "connections": "Feeds the rasterizer (3.2). The same cloud is reused for every novel camera on the trajectory; editing (3.9) changes the objects' poses or point sets before this union.",
+   "plain": "A single LiDAR sweep only covers the road in a thin pattern, so drawing it from a new viewpoint would leave mostly empty space. The method therefore stacks the sweeps from about a second before and after the target moment into one cloud, after giving the points their image colors. Static things such as road, buildings and parked cars can be stacked directly because they do not move; moving vehicles are first cut out and moved with their own tracked pose, so every vehicle appears once, in the right place and as a rigid shape, and the cloud at the target frame looks like a dense but still incomplete scan of the whole scene.",
+   "why": "The paper's reason is that LiDAR is geometrically precise but \"incomplete and noisy\", and that the cloud is defined in the world frame so that any camera pose can be rendered from it, unlike clouds predicted in a camera frame by geometry foundation models, which the paper says degrade as the camera leaves the input trajectory (§8.1, §2). The ablation in Table 3 switches the aggregation off: single-frame LiDAR (row 3) reaches 25.57 PSNR, 0.156 LPIPS and 73.25 FID on the random set and 106.01 FID on the hard set, against 27.00, 0.121, 55.53 and 77.03 for the full model; the text says the single-frame cloud lacks texture detail such as road icons. The cost is the need for tracked boxes and LiDAR data, which the paper lists as a limitation (§6), and aggregation across time is wrong for deformable objects such as pedestrians, where the model must rely on its generative prior (§8.5).",
+   "example": "At 10 Hz with a one-second half-window, the target frame 50 of a 100-frame sequence uses frames 40 to 60: 21 sweeps of background points plus, for each of the vehicles tracked at frame 50, their points from the frames of that window moved by the pose at frame 50. Near frame 0 or frame 99 the window is cut at the sequence ends [Assumed, `waymo_processor.py:L192–193`].",
+   "pitfalls": [
+    "The window is in frames, not seconds: the paper says adjacent plus and minus one second and the code uses 10 frames [Assumed, `config.py:L144`]; with a different sensor rate set it from the rate.",
+    "Object points must stay in box coordinates until the final pose transform; merging them in world coordinates first smears moving vehicles.",
+    "Only actors that exist at the target frame are placed [Assumed, `waymo_processor.py:L194–197`]; an object that left the scene must not leave points behind.",
+    "The color comes from one image; points that the camera cannot see but the LiDAR can (for example behind the camera's near field) get colors from whatever pixel they project onto, so projection depth checks are advisable (the paper does not say what it does)."
+   ],
+   "equations": [
+    {
+     "latex": "P \\;=\\; \\bigcup_{j=t_i-l}^{t_i+l} P_b^{\\,j} \\;\\cup\\; \\bigcup_{o} T^{o}_{t_i}\\Big(\\bigcup_{j=t_i-l}^{t_i+l} P_o^{\\,j}\\Big)",
+     "where": "The paper describes this aggregation in words and gives no equation; the formula above is the page's own compact restatement. P is the global point cloud in world coordinates (each point has a position and a color). P_b^j are background points of frame j, P_o^j the points of object o in its own box coordinates, T^o_{t_i} the object's rigid pose at the target frame, and l the half-window. The union enlarges the evidence: points seen at different times fill in what a single sweep missed, and moving the object points with a single pose keeps each object rigid and in the right place."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef aggregate_lidar(bg_frames, obj_frames, obj_pose_t, t, half_window):\n    \"\"\"bg_frames {frame: (N,6) world xyz+rgb}; obj_frames {oid: {frame: (M,6) box-frame xyz+rgb}};\n    obj_pose_t {oid: (4,4) object-to-world at frame t}. Returns P (N_pts, 6).\"\"\"\n    frames = [j for j in sorted(bg_frames) if t - half_window <= j <= t + half_window]\n    assert len(frames) > 0\n    parts = [bg_frames[j] for j in frames]\n    for oid, pose in obj_pose_t.items():\n        pts = [obj_frames[oid][j] for j in frames if j in obj_frames.get(oid, {})]\n        if not pts:\n            continue\n        p = torch.cat(pts)                                      # (M, 6) in the box frame\n        assert p.shape[1] == 6 and pose.shape == (4, 4)\n        xyz = p[:, :3] @ pose[:3, :3].T + pose[:3, 3]           # rigid move to the world at frame t\n        parts.append(torch.cat([xyz, p[:, 3:]], dim=1))\n    P = torch.cat(parts)\n    assert P.ndim == 2 and P.shape[1] == 6\n    return P",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "lidar"
+   ],
+   "links": {
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "'N_pts'",
+    "width": "6",
+    "length_label": "points"
+   },
+   "steps": [
+    {
+     "label": "LiDAR sweeps, window of 2l+1 frames",
+     "shape": [
+      "'N_pts'",
+      "3"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "project to image, read color",
+     "shape": [
+      "'N_pts'",
+      "6"
+     ],
+     "op": "xyz + rgb",
+     "type": "preprocess"
+    },
+    {
+     "label": "split by tracklets",
+     "shape": [
+      "'N_pts'",
+      "6"
+     ],
+     "op": "background / per object",
+     "type": "other"
+    },
+    {
+     "label": "move objects by pose at frame t",
+     "shape": [
+      "'N_pts'",
+      "6"
+     ],
+     "op": "rigid transform",
+     "type": "preprocess"
+    },
+    {
+     "label": "union = global cloud P",
+     "shape": [
+      "'N_pts'",
+      "6"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Rasterizing the point cloud into a LiDAR condition image",
+   "purpose": "Draws the aggregated cloud from the target camera into an image that is pixel-aligned with the frame the video model must produce; this image is the \"pixel-level pose condition\" [Stated, §3.2].",
+   "input": {
+    "md": "P `(N_pts, 6)`, camera pose C_i (camera-to-world, `(4, 4)`) and intrinsics K `(3, 3)`, output size `(H, W)`; the radius ρ = 0.01 in NDC [Stated, §7.1].",
+    "shape": [
+     "'N_pts'",
+     "6"
+    ],
+    "extra": [
+     {
+      "name": "camera pose and intrinsics",
+      "shape": [
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Instead of projecting each point to a single pixel, the method \"assigns a fixed radius to each LiDAR point in NDC space and performs point rasterization\" under the camera pose, so each point covers a small disk and nearer points occlude farther ones; the upper part of the condition map is cropped to match the diffusion model's input resolution in training and inference [Stated, §3.2, §7.1]. In the code the render is produced by a Gaussian point rasterizer: every point is an isotropic splat with opacity 1, black background, whose world-space scale is the NDC radius multiplied by depth over focal length (and by `0.5*H` pixels when `H <= W`), so its footprint is constant on screen; the rasterizer's fourth feature channel is a constant 1 that becomes the coverage mask [Assumed, `data_processor/utils/render_utils.py:L83–150`, `waymo_processor.py:L220–236`, `config.py:L162–164`].",
+   "output": {
+    "md": "I^c with shape `(3, H, W)` in [-1, 1] (RGB) and a mask `(1, H, W)` [Assumed, `street_gaussian/utils/diffusion_utils.py:L28–31` scales the guidance image to [-1, 1]]. The paper never mentions the mask; in the code it only feeds training-free blending options whose blending step is commented out in the released sampler [Assumed, `video_diffusion/vwm/modules/diffusionmodules/sampling.py:L145–160`].",
+    "shape": [
+     "T",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "coverage mask",
+      "shape": [
+       "T",
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "Gets P from 3.1 and, at test time, the novel camera from the trajectory (3.5) or from the 3D scene's novel cameras (3.7). Feeds the VAE encoder and injection branch (3.3).",
+   "plain": "The LiDAR cloud is a set of dots in 3D, but the video model works on images. Drawing the dots from the new camera turns the 3D evidence into a picture that lines up with the output frame pixel for pixel: where there is a car body, the picture has car-colored patches in the right place; where nothing was measured, such as the sky, the picture is black. Because each point is drawn with a fixed width, a dot that is far away is still visible as a small patch, and because nearer points are drawn over farther ones the picture respects who is in front of whom.",
+   "why": "Earlier camera-controlled models give the network a number vector or a ray map and ask it to learn how that turns into pixels; the paper argues the network then \"needs to recover clean images from noisy input conditions rather than learning the complicated process of converting camera parameters into video frames\" (§3.2). Table 3 ablates both the representation and the rasterization: replacing the LiDAR condition by Plücker ray embeddings (row 1) gives 22.88 PSNR and 92.75 FID on the random set, and a pose vector plus projected 3D boxes (row 2) gives 24.54 and 90.36, against 27.00 and 55.53; and plain projection of the aggregated points without a radius (row 4) gives 26.15 PSNR, 0.135 LPIPS and 66.29 FID, because it \"has difficulty handling occlusion relationships\". The trade-off is that the condition depends on the 3D point cloud: where LiDAR has no points (sky, far regions, regions never seen) the model has no guidance and relies on its prior (§8.2).",
+   "example": "In the code the screen radius of a point is `0.01 * 0.5 * H` pixels when `H <= W` [Derived from `render_utils.py:L116–118`]; for a render at the paper's Waymo size of 1066 by 1600 [Stated, §5.1] that is 0.01 * 0.5 * 1066 = 5.33 pixels. The render is then cropped and resized to 576 by 1024 for the model. Whether the condition is rendered at the full image size or at the model size is Not specified in the paper.",
+   "pitfalls": [
+    "The radius is set in NDC, not in pixels or world meters; a fixed world radius (the code's `use_ndc_scale=False` branch, comment \"should use 0.025\") behaves differently at different depths [Assumed, `config.py:L162`].",
+    "The black background is a real signal (\"no LiDAR here\"); do not fill it with the mean color before encoding.",
+    "Crop first, then encode: the upper part of the render, which is mostly sky, is cut to match the model's aspect ratio in training and inference [Stated, §7.1].",
+    "The sketch below is a plain nearest-point splatter for understanding; the official rasterizer splats Gaussians through a CUDA kernel and is not reproduced exactly."
+   ],
+   "equations": [
+    {
+     "latex": "I^c_i \\;=\\; \\mathrm{Raster}\\big(P,\\; C_i,\\; K,\\; \\rho\\big),\\qquad \\rho = 0.01\\ \\text{(NDC)}",
+     "where": "The paper gives this as a description, not an equation; the formula is the page's shorthand. I^c_i is the condition image for frame i, P the aggregated cloud, C_i the novel camera pose, K its intrinsics and ρ the fixed screen radius of every point. In words: render the cloud like a picture, with fat points, so that the sparse measurements form connected patches of color and geometry."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\n\ndef rasterize_points(P, c2w, K, H, W, radius_ndc=0.01):\n    \"\"\"P (N,6) world xyz+rgb; c2w (4,4); K (3,3). Returns rgb (3,H,W) in [-1,1] and mask (1,H,W).\"\"\"\n    assert P.shape[1] == 6 and c2w.shape == (4, 4) and K.shape == (3, 3)\n    w2c = torch.linalg.inv(c2w)\n    xyz = P[:, :3] @ w2c[:3, :3].T + w2c[:3, 3]\n    z = xyz[:, 2]\n    u = (K[0, 0] * xyz[:, 0] / z.clamp_min(1e-6) + K[0, 2]).round().long()\n    v = (K[1, 1] * xyz[:, 1] / z.clamp_min(1e-6) + K[1, 2]).round().long()\n    r = max(1, int(round(radius_ndc * 0.5 * min(H, W))))        # fixed screen radius\n    off = torch.arange(-r, r + 1)\n    dy, dx = torch.meshgrid(off, off, indexing=\"ij\")\n    disk = (dx ** 2 + dy ** 2 <= r * r).reshape(-1)\n    dx, dy = dx.reshape(-1)[disk], dy.reshape(-1)[disk]          # (S,)\n    uu, vv = u[:, None] + dx[None], v[:, None] + dy[None]         # (N,S)\n    ok = (z[:, None] > 0.1) & (uu >= 0) & (uu < W) & (vv >= 0) & (vv < H)\n    idx = (vv * W + uu)[ok]\n    depth = z[:, None].expand_as(uu)[ok]\n    color = P[:, None, 3:].expand(-1, uu.shape[1], -1)[ok]        # (M,3)\n    zbuf = torch.full((H * W,), float(\"inf\")).scatter_reduce(0, idx, depth, \"amin\")\n    win = depth <= zbuf[idx]                                      # nearest point per pixel\n    img = torch.zeros(H * W, 3)\n    img[idx[win]] = color[win]\n    mask = torch.isfinite(zbuf).float()\n    rgb = img.T.reshape(3, H, W) * 2 - 1                         # colors in [0,1] -> [-1,1]; empty pixels stay -1 (black)\n    assert rgb.shape == (3, H, W) and mask.reshape(1, H, W).shape == (1, H, W)\n    return rgb, mask.reshape(1, H, W)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "raster"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "world to camera",
+     "shape": [
+      "'N_pts'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "project to pixels",
+     "shape": [
+      "'N_pts'",
+      "2"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "disk of radius 0.01 NDC",
+     "shape": [
+      "'N_pts'",
+      "'S'"
+     ],
+     "op": "fixed screen size",
+     "type": "render"
+    },
+    {
+     "label": "nearest point per pixel",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "depth order",
+     "type": "render"
+    },
+    {
+     "label": "scale to [-1, 1]",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Encoding the condition and injecting it through a zero-initialized branch",
+   "purpose": "Compresses the condition frames with the pretrained VAE and adds them to the denoiser's first layer through trainable layers that start at zero, so the pretrained video model is not disturbed at the start [Stated, §3.2, Eq. 6].",
+   "input": {
+    "md": "Condition clip `I^c (T, 3, H, W) = (25, 3, 576, 1024)` and the noisy latent of the target clip `(T, C_z, h, w) = (25, 4, 72, 128)`.",
+    "shape": [
+     "B",
+     "T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "The pretrained VAE encoder maps each condition frame to a latent z^c_i of shape `(4, 72, 128)`; the paper adds \"a trainable zero convolutional layer Θ_z\" and performs \"element-wise addition\" with the noisy latent [Stated, §3.2, Eq. 6]. In the released code the VAE-encoded condition passes through two 3 x 3 convolutions, the second initialized to zero (`conv 4 -> 320`, `conv 320 -> 320`), and the result, multiplied by a per-clip scale (1 when the condition is on, 0 when it is dropped), is added to the feature map right after the U-Net's first convolution [Assumed, `video_diffusion/vwm/modules/diffusionmodules/video_model.py:L199–206, L500–512`, `diffusion_condition.py:L158–180`]. During training the scale is 0 for a clip with probability 0.15 [Stated, §4; Assumed, `diffusion_condition.py:L243`].",
+   "output": {
+    "md": "The modified first-layer features: in the paper's description a latent of the same shape `(25, 4, 72, 128)`; in the code the first-layer feature map `(25, 320, 72, 128)` after the addition.",
+    "shape": [
+     "B*T",
+     "c_0",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "condition latent z^c",
+      "shape": [
+       "B*T",
+       "C_z",
+       "h",
+       "w"
+      ]
+     }
+    ]
+   },
+   "connections": "Gets z^c from the rasterizer (3.2) through the frozen VAE, and the noisy latents from the sampler or the training noise (3.4, 3.5). Its output goes through the rest of the U-Net, which is unchanged from Vista (3.4).",
+   "plain": "The video model was pretrained to turn noise into a street video; it has no input for a LiDAR picture. The condition image is first shrunk by the same autoencoder the model already uses, so it lives in the same latent grid as the video, and then it is added to the model's input features through a small convolution whose weights start at exactly zero. At the very beginning the model therefore behaves like the original Vista, and training slowly opens the path so that the LiDAR picture steers where objects, lanes and buildings appear.",
+   "why": "A ControlNet-style copy of the whole encoder, or a separate camera encoder, adds parameters and compute; the paper says \"this minor modification could provide sufficient guidance without introducing additional computation costs\" (§3.2). Zero initialization is the usual way to avoid destroying the pretrained prior in the first steps. Table 3 compares the conditioning information rather than the injection layer, so there is no ablation for the zero convolution itself; the evidence that the injected picture matters is the LiDAR condition beating camera-vector and Plücker-ray conditions (rows 1 and 2 against row 5: 22.88 / 24.54 against 27.00 PSNR on the random set). The released code uses 933,760 added parameters for this branch, which the paper does not state (§4.4). The paper's appendix §8.2 applies the same idea to a Wan2.1 diffusion transformer through a zero-initialized linear layer.",
+   "example": "For one 25-frame clip: `I^c (25, 3, 576, 1024)` to the VAE encoder gives `z^c (25, 4, 72, 128)`; the first conv of the U-Net maps the 8-channel input (noisy latent plus clean reference latent) to `(25, 320, 72, 128)`; the condition branch maps `z^c` to `g (25, 320, 72, 128)`, and the sum is `h + s*g`.",
+   "pitfalls": [
+    "The VAE encoder must be the same frozen encoder used for the video latents, with the same scale factor 0.18215 [Assumed, `waymo_low_res.yaml`, `scale_factor`], otherwise the condition latent is on a different scale.",
+    "The branch's last convolution must be zero-initialized, not just small; check `g == 0` at step 0.",
+    "Condition dropout is per clip (one scalar per sample and frame set to 0 together), not per pixel [Assumed, `diffusion_condition.py:L172–175`].",
+    "The paper writes the addition in latent space and the code adds after the first convolution; both are zero-initialized, but they are not the same function class (see §6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat z_{i,t} \\;=\\; z_{i,t} \\;+\\; \\mathcal Z\\big(z^c_i;\\ \\Theta_z\\big)",
+     "where": "Here z_{i,t} is the noisy latent of frame i at diffusion time t, z^c_i the VAE latent of the LiDAR condition image of frame i, Z the zero-initialized convolution with trainable weights Θ_z, and ẑ the result passed on to the U-Net. Because Θ_z starts at zero, ẑ equals z at step 0 of training; the model then learns by gradient descent how strongly each frame's condition should influence the denoising."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass LiDARConditionBranch(nn.Module):\n    \"\"\"Two 3x3 convs, the second zero-initialized, added to the U-Net's first feature map (official code layout).\"\"\"\n    def __init__(self, c0=320, z_ch=4):\n        super().__init__()\n        self.conv1 = nn.Conv2d(z_ch, c0, 3, padding=1)\n        self.conv2 = nn.Conv2d(c0, c0, 3, padding=1)\n        nn.init.zeros_(self.conv2.weight); nn.init.zeros_(self.conv2.bias)\n\n    def forward(self, h, z_c, scale):\n        # h (B*T, c0, h, w) first-layer features; z_c (B*T, 4, h, w); scale (B*T,) in {0,1}\n        assert h.shape[0] == z_c.shape[0] == scale.shape[0] and z_c.shape[1] == 4\n        g = self.conv2(self.conv1(z_c))\n        out = h + g * scale[:, None, None, None]\n        assert out.shape == h.shape\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 6"
+   },
+   "nodes": [
+    "venc",
+    "branch"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "T*h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "fold frames into batch",
+     "shape": [
+      "B*T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "frozen VAE encoder, x0.18215",
+     "shape": [
+      "B*T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "z^c",
+     "type": "vae"
+    },
+    {
+     "label": "conv 4 -> 320",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "conv 320 -> 320 (zero init)",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "op": "g",
+     "type": "conv"
+    },
+    {
+     "label": "h + s * g",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "op": "s in {0,1}",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Video denoiser, reference-image conditioning and training objective",
+   "purpose": "The video diffusion backbone that turns a noisy latent clip plus the LiDAR condition (3.3) plus a reference image into a clean latent clip; it is Vista, a driving world model fine-tuned from Stable Video Diffusion, further fine-tuned here [Stated, §3.1, §3.2, §4].",
+   "input": {
+    "md": "Noisy latent clip `(T, C_z, h, w) = (25, 4, 72, 128)`; the reference image's clean latent as the first frame and its CLIP embedding as cross-attention context; the LiDAR condition latents from 3.3. In the code the reference latent is concatenated to the noisy latent, giving the U-Net 8 input channels, and extra Vista conditions (fps, motion bucket, condition augmentation) form a 768-wide vector [Assumed, `video_diffusion/configs/condition/waymo_high_res_mix.yaml` conditioner and `in_channels: 8`, `adm_in_channels: 768`].",
+    "shape": [
+     "B",
+     "T",
+     "C_in",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "CLIP reference embedding",
+      "shape": [
+       "B",
+       "1",
+       "d_ctx"
+      ]
+     }
+    ]
+   },
+   "operations": "A spatio-temporal U-Net with four resolution levels of widths 320, 640, 1280 and 1280, two residual blocks per level, spatial transformers (self-attention plus cross-attention to the CLIP context of width 1024) at three levels, and temporal layers (a temporal residual block and a temporal transformer) after each spatial block [Assumed, `config` above and `video_model.py`]. The condition branch (3.3) adds to the first feature map. Training is EDM-style denoising: noise of random strength σ is added to the clean latent, the network predicts the clean latent, and the squared error is minimized. The paper writes the forward noising and the loss as",
+   "plain": "This is the generator. It already knows how street videos look and move because Vista was trained on a large set of driving videos. During StreetCrafter training it sees real clips whose first frame is the reference image, whose LiDAR pictures are rendered from the clip's own cameras, and whose frames have been corrupted with noise; it learns to restore the real frames. Since the LiDAR picture shows where things are, the model only has to fill in colors, textures and unseen regions. Dropping the reference or the LiDAR picture at random teaches the model to work without them, which is what classifier-free guidance needs later.",
+   "why": "Starting from a driving world model rather than a generic video model means the street prior is already there, and the paper keeps the training budget small: 2 days on 8 A800 GPUs (§4). The two-stage schedule trains cheaply at low resolution first, then adapts the spatial layers to the final resolution while freezing the temporal ones, so the motion prior is not damaged (§4); the paper gives no ablation for this schedule or for freezing the temporal layers. The design choice that is ablated is the condition, not the backbone: replacing the LiDAR picture by Plücker ray embeddings or by a camera vector injected into temporal attention gives much worse PSNR and FID on both the random and hard sets (Table 3, rows 1 and 2). Costs: the U-Net is large, about 1.53 billion parameters by the count of §4.4, and sampling needs 50 steps per clip, so StreetCrafter runs at 0.2 frames per second (§1, §6); the paper suggests a more advanced base model as future work (§6) and shows qualitative results with Wan2.1-14B in the appendix (§8.2).",
+   "example": "One training sample: a 25-frame clip at 320 by 576, so latents `(25, 4, 40, 72)`; the first frame is the reference; the LiDAR pictures of all 25 frames are rendered from the clip's cameras and encoded to `(25, 4, 40, 72)`; σ is drawn per clip; the network predicts `(25, 4, 40, 72)`; the error on the 24 non-reference frames is weighted and averaged. At full resolution the latents are `(25, 4, 72, 128)`.",
+   "pitfalls": [
+    "The reference frame must stay clean (noise level zero) during training and sampling, and its loss is excluded [Assumed, `loss.py:L85–93`, `sampling.py:L187–196`].",
+    "Condition dropout is independent for the reference and the LiDAR picture, but classifier-free guidance at test time drops both together in the unconditional branch [Assumed, `video_diffusion/sample_condition.py:L282–290`]; train and test use different joint patterns.",
+    "When the temporal layers are frozen by setting their learning rate to zero, remember that Vista's `cond_time_stack_embed` also matches the name filter `time_stack` and is frozen too [Assumed, `diffusion_condition.py:L298–320`].",
+    "The paper trains with a plain squared error (Eq. 7); the code uses σ-dependent weighting, so loss values are not comparable with the paper's formula."
+   ],
+   "equations": [
+    {
+     "latex": "x_t=\\sqrt{\\bar\\alpha_t}\\,x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon,\\qquad\n\\mathcal L=\\mathbb E_{z_i,\\epsilon,c_{ref},c_p,t}\\,\\big\\|z_i-F_\\theta(\\hat z_{i,t},\\,t,\\,c_{ref},\\,c_p)\\big\\|_2^2",
+     "where": "where x_0 is a clean latent and ε Gaussian noise (Eq. 1), ᾱ_t the cumulative noise schedule, z_i the clean latent of frame i, ẑ_{i,t} the noisy latent with the condition added (3.3), t the diffusion time, c_ref the CLIP embedding of the reference image, c_p the LiDAR condition (Eq. 7), and F_θ the denoising network. The loss asks the network to recover the clean latent from the noisy one given the reference and the LiDAR picture [Stated, Eq. 1, Eq. 7]. The code uses the Vista/SVD preconditioning (`c_skip = 1/(σ²+1)`, `c_out = −σ/√(σ²+1)`, `c_in = 1/√(σ²+1)`, `c_noise = ¼ ln σ`), samples log σ from a normal with mean 1.0 and standard deviation 1.6, weights the squared error by (σ²+1)/σ², adds offset noise of 0.02 and a temporal-difference auxiliary loss of weight 0.1, and keeps the first frame clean [Assumed, `denoiser_scaling.py:L51–59`, `sigma_sampling.py:L7–19`, `loss_weighting.py:L22–30`, `loss.py:L70–110`, `waymo_low_res.yaml` loss section]. Training has two stages: all U-Net parameters at 320 by 576 (batch 16, learning rate 5e-5, 30000 iterations), then temporal layers fixed and spatial layers tuned at 576 by 1024 (batch 8, learning rate 1e-5, 3000 iterations); the reference and the LiDAR condition are each dropped with probability 15% [Stated, §4].\n4. Output. The predicted clean latent clip `(25, 4, 72, 128)`; sampling (3.5) turns repeated predictions into the final latents, decoded by the VAE to `(25, 3, 576, 1024)`.\n5. Connections. Gets the condition from 3.2 and 3.3 and is called by the sampler (3.5) in the video generator and by the noisy-render sampler (3.7) in the distillation. Its weights are shared by both uses."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass TinyVideoDenoiser(nn.Module):\n    \"\"\"Toy stand-in for the Vista U-Net: 8 input channels, zero-init LiDAR branch after conv_in, spatial + temporal layers, CLIP cross-attention.\"\"\"\n    def __init__(self, c=32, ctx=1024):\n        super().__init__()\n        self.conv_in = nn.Conv2d(8, c, 3, padding=1)\n        self.lidar = LiDARConditionBranch(c0=c)                 # stage 3.3\n        self.t_emb = nn.Linear(1, c)\n        self.spatial = nn.Conv2d(c, c, 3, padding=1)\n        self.temporal = nn.Conv3d(c, c, (3, 1, 1), padding=(1, 0, 0))\n        self.xattn = nn.MultiheadAttention(c, 4, kdim=ctx, vdim=ctx, batch_first=True)\n        self.out = nn.Conv2d(c, 4, 3, padding=1)\n\n    def forward(self, x_in, c_noise, clip, z_c, lidar_scale):\n        B, T, C, h, w = x_in.shape\n        assert C == 8 and z_c.shape == (B, T, 4, h, w) and clip.shape == (B, 1, 1024)\n        x = self.conv_in(x_in.flatten(0, 1))                                    # (B*T, c, h, w)\n        x = self.lidar(x, z_c.flatten(0, 1), lidar_scale.repeat_interleave(T))  # inject the condition\n        x = x + self.t_emb(c_noise.repeat_interleave(T)[:, None])[:, :, None, None]\n        x = F.silu(self.spatial(x))\n        c = x.shape[1]\n        x = x + self.temporal(x.view(B, T, c, h, w).permute(0, 2, 1, 3, 4)).permute(0, 2, 1, 3, 4).reshape(B * T, c, h, w)\n        tok = x.flatten(2).transpose(1, 2)                                      # (B*T, h*w, c)\n        att, _ = self.xattn(tok, clip.repeat_interleave(T, 0), clip.repeat_interleave(T, 0))\n        x = (tok + att).transpose(1, 2).reshape(B * T, c, h, w)\n        y = self.out(x).view(B, T, 4, h, w)\n        assert y.shape == (B, T, 4, h, w)\n        return y\n\ndef denoise(model, x_noisy, sigma, ref_latent, clip, z_c, lidar_scale):\n    \"\"\"EDM/v-style preconditioning used by Vista (code: denoiser_scaling.py).\"\"\"\n    s = sigma.view(-1, 1, 1, 1, 1)\n    c_skip, c_out, c_in = 1 / (s ** 2 + 1), -s / (s ** 2 + 1) ** 0.5, 1 / (s ** 2 + 1) ** 0.5\n    x_in = torch.cat([c_in * x_noisy, ref_latent], dim=2)                       # 4 + 4 channels\n    return c_skip * x_noisy + c_out * model(x_in, 0.25 * sigma.log(), clip, z_c, lidar_scale)\n\ndef streetcrafter_loss(model, z0, z_c, clip, p_drop=0.15):\n    B, T = z0.shape[:2]\n    sigma = torch.exp(1.0 + 1.6 * torch.randn(B))                               # log-normal noise level\n    noisy = z0 + sigma.view(B, 1, 1, 1, 1) * torch.randn_like(z0)\n    noisy[:, 0] = z0[:, 0]                                                      # reference frame stays clean\n    ref_latent = torch.zeros_like(z0); ref_latent[:, 0] = z0[:, 0]\n    keep_ref, keep_lidar = (torch.rand(B) > p_drop).float(), (torch.rand(B) > p_drop).float()\n    pred = denoise(model, noisy, sigma, ref_latent * keep_ref.view(B, 1, 1, 1, 1), clip * keep_ref.view(B, 1, 1), z_c, keep_lidar)\n    err = ((pred - z0) ** 2)[:, 1:].mean(dim=(1, 2, 3, 4))\n    return (((sigma ** 2 + 1) / sigma ** 2) * err).mean()",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.2, §4"
+   },
+   "nodes": [
+    "ref",
+    "unet"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T*h*w",
+    "width": "c_0",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "noisy latent + clean reference latent",
+     "shape": [
+      "B",
+      "T",
+      "C_in",
+      "h",
+      "w"
+     ],
+     "op": "8 channels",
+     "type": "concat"
+    },
+    {
+     "label": "conv_in + LiDAR branch",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "spatial ResNets + transformers (x-attn CLIP)",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "temporal ResNets + transformers",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "4 levels down and up with skips",
+     "shape": [
+      "B*T",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "preconditioning, clean latent",
+     "shape": [
+      "B",
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "c_skip x + c_out F",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Generating a video for a novel camera trajectory (Ours-V)",
+   "purpose": "Runs the trained model for a new camera path: render the LiDAR conditions along the path, pick the reference frame, and denoise from pure noise into a 25-frame clip, repeated for longer paths [Stated, §3.2, §4].",
+   "input": {
+    "md": "A novel camera trajectory {Ĉ_i}, i = 1..K, with K = 25 per clip; the recorded point cloud (3.1); the recorded images; noise `(25, 4, 72, 128)`.",
+    "shape": [
+     "B",
+     "T",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "Pick the input camera closest to Ĉ_1 as reference image I_ref; render the LiDAR condition images Î^c_i for all novel cameras (3.1, 3.2); start from Gaussian noise; run 50 denoising steps with classifier-free guidance scale 2.5; decode with the frozen VAE decoder [Stated, §3.2, §4]. For trajectories longer than 25 frames, successive clips are sampled with an overlap of 5 frames [Stated, §4]. The code uses an Euler sampler on the EDM noise schedule (σ from 700 down to 0.002, ρ = 7), and the guidance rule `x = x_uncond + g (x_cond − x_uncond)` where the unconditional branch zeroes both the reference and the LiDAR condition; it places the reference at slot 0 of the clip, generates 24 new frames per pass, and advances by 20 frames per chunk [Assumed, `video_diffusion/vwm/modules/diffusionmodules/discretizer.py:L25–34`, `guiders.py:L19–41`, `sample_condition.py:L122–125, L282–290`, `street_gaussian/utils/diffusion_utils.py:L233–236, L309–311`].",
+   "output": {
+    "md": "Novel-view video `(25, 3, 576, 1024)` per clip, one frame per novel camera; the paper evaluates this as Ours-V.",
+    "shape": [
+     "B",
+     "T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Uses 3.1 to 3.4. The same model and sampler logic is reused with a different starting point in 3.7. For interpolation evaluation the paper also replaces the prediction at the frames that exist in the training data by their clean latents [Stated, §7.3].",
+   "plain": "To render a street from a lane to the left, the method draws the LiDAR picture from that lane for 25 frames in a row, hands the model the closest real photo as the reference, and lets it paint the video from noise in 50 steps. The LiDAR pictures tell it where the road, cars and buildings must be in every frame, so the result follows the new camera path; the reference photo tells it the appearance. Longer paths are produced piece by piece, with each new piece starting from the end of the previous one.",
+   "why": "Rendering the condition from the new cameras, rather than giving the model the camera numbers, is what gives precise pose control; since the recorded cloud is in world coordinates, a lane shift of 3 meters is the same kind of input as the recorded path (§3.2). The evidence: on a Waymo lane shift of 3 meters Ours-V has FID 73.49 against 137.76 for ViewCrafter (Table 5, appendix), and the full model trained only on single-lane driving data renders other lanes at test time, as the paper notes (§1). Replacing the model's prediction by the real clean latents at training frames improves interpolation from 23.66 to 27.19 dB PSNR and 0.098 to 0.087 LPIPS (§7.3); there is no ablation for the guidance scale or the number of sampling steps. The cost is time: 50 steps of a 1.5-billion-parameter U-Net give 0.16 FPS (Table 1), and the model needs LiDAR and object tracklets at test time (§6).",
+   "example": "A 60-frame lane-shift path: chunk 1 covers frames 1 to 25 (the first slot is the reference); each following chunk advances by 20 frames, so a 60-frame path needs 3 chunks [Derived]. With 50 steps and classifier-free guidance, each step evaluates the U-Net twice (conditional and unconditional), 100 evaluations per chunk [Assumed, `guiders.py:L28–41`].",
+   "pitfalls": [
+    "The first slot of the clip is the reference, not a generated frame; drop it from the output and keep the overlap bookkeeping consistent [Assumed, `diffusion_utils.py:L247–311`].",
+    "The reference is chosen per chunk, not once for the whole path: the paper picks the input camera closest to the first novel camera [Stated, §3.2], and the released code picks the training frame whose frame index is nearest to the chunk's first frame [Assumed, `diffusion_utils.py:L258–261`], which is the same thing for a laterally shifted trajectory.",
+    "Later chunks overwrite earlier ones in the overlap in the released code instead of blending [Assumed, `diffusion_utils.py:L311`].",
+    "The unconditional CFG branch must remove both conditions; removing only one is a different sampler."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat x_{\\sigma_{k+1}}=\\hat x_{\\sigma_k}+(\\sigma_{k+1}-\\sigma_k)\\,\\frac{\\hat x_{\\sigma_k}-D_\\theta(\\hat x_{\\sigma_k},\\sigma_k)}{\\sigma_k},\\qquad\nD=D_u+g\\,(D_c-D_u),\\quad g=2.5",
+     "where": "The paper only states that the model iteratively denoises from noise (and, in §3.3, that it uses the EDM sampling of Vista); this equation is the Euler step of that sampler as implemented in the code [Assumed, `sampling.py` Euler EDM step]. σ_k is the noise level at step k, D_θ the denoiser's clean-latent estimate, D_c and D_u the estimates with and without conditions and g the guidance scale: the update moves the latent a small step toward the denoised estimate, and guidance extrapolates away from the unconditional estimate to follow the LiDAR picture and the reference more strongly."
+    }
+   ],
+   "code": "import torch\n\ndef edm_sigmas(n, s_min=0.002, s_max=700.0, rho=7.0):\n    ramp = torch.linspace(0, 1, n)\n    s = (s_max ** (1 / rho) + ramp * (s_min ** (1 / rho) - s_max ** (1 / rho))) ** rho\n    return torch.cat([s, torch.zeros(1)])                           # (n+1,), last sigma = 0\n\n@torch.no_grad()\ndef euler_edm_sample(denoiser, x, sigmas, start_step=0, g=2.5, ref=None):\n    \"\"\"denoiser(x, sigma, conditioned: bool) -> clean estimate. x (T,4,h,w); ref = clean latent of the reference frame (slot 0).\"\"\"\n    for i in range(start_step, len(sigmas) - 1):\n        if ref is not None:\n            x = torch.cat([ref[None], x[1:]], 0)                    # keep the reference frame clean\n        d_c, d_u = denoiser(x, sigmas[i], True), denoiser(x, sigmas[i], False)\n        d = d_u + g * (d_c - d_u)                                   # classifier-free guidance\n        x = x + (sigmas[i + 1] - sigmas[i]) * (x - d) / sigmas[i]   # Euler step\n    return x\n\ndef chunk_starts(n_frames, per_chunk=24, overlap=4):\n    step = per_chunk - overlap\n    return [min(s, n_frames - per_chunk) for s in range(0, max(n_frames - per_chunk, 0) + step, step)]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4"
+   },
+   "nodes": [
+    "sampler",
+    "vdec"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": []
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "noise x sigma_max",
+     "shape": [
+      "B",
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "Euler EDM step with CFG",
+     "shape": [
+      "B",
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "50 steps, g = 2.5",
+     "type": "diffusion"
+    },
+    {
+     "label": "keep reference slot clean",
+     "shape": [
+      "B",
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "B",
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "next chunk, 20 new frames",
+     "shape": [
+      "B",
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Dynamic 3D Gaussian scene representation",
+   "purpose": "The real-time scene representation that StreetCrafter is distilled into: a set of 3D Gaussians for the static background, one set per moving object that moves with the tracked pose, and a cubemap for the sky [Stated, §3.1, §3.3, §7.2].",
+   "input": {
+    "md": "Calibrated images, LiDAR (for initialization and depth supervision), object tracklets, camera poses.",
+    "shape": [
+     "'G'",
+     "23"
+    ]
+   },
+   "operations": "Each Gaussian has an opacity o, spherical-harmonic color coefficients z, a position μ, a rotation quaternion q and a scale s; its footprint is the kernel of Eq. 3, projected to the screen with the camera's extrinsic W and a local affine Jacobian J (Eq. 4), and colors are alpha-composited in depth order (Eq. 5) [Stated, §3.1]. Each foreground object has its own Gaussians G_v in the object's canonical box frame, which are mapped to the world at time t by the tracked pose (Eq. 8); the distant region is a high-resolution cubemap, blended with the rendered Gaussian color using the rendered opacity [Stated, §3.3]. The background is initialized from LiDAR plus SfM points, objects from aggregated LiDAR points of the tracklets (or random points), with densification threshold 0.0006 and 2D Mip filtering [Stated, §7.2].",
+   "output": {
+    "md": "For a camera and time: an RGB image, opacity (acc) and depth for background, objects and sky; no Gaussian count is stated in the paper.",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Trained on real images with the losses of 3.8; renders the novel cameras whose outputs are cleaned by 3.7; the optimized tracklet poses are also learned (appendix §7.2).",
+   "plain": "The video model is slow and cannot be queried at will for a simulator. The Gaussian scene is a fast stand-in: a cloud of small colored 3D blobs, with separate blobs for each moving vehicle that move along the tracked path, and a painted sky. It is trained on the real photos first, so it reproduces the recorded path well, but when the camera moves 3 meters sideways it has seen nothing there and shows blur and floaters; the next stages let the diffusion model teach it what those views should look like.",
+   "why": "The paper reuses the Street Gaussians design because it already handles moving vehicles and gives high rendering speed, and applies the same rendering kernel and optimization to the 3DGS baselines for a fair comparison (§3.3, §7.3). The Street Gaussians row of Table 1 is therefore the same representation without the diffusion supervision: on Waymo it has lane-shift FID 71.42 at 2 m and 93.38 at 3 m and 92.16 FPS, against 58.17, 71.40 and 113.16 FPS for Ours-G (Table 1); the paper gives no separate ablation of the cubemap or the object representation. The trade-off: a 3D Gaussian scene cannot generalize beyond what it has seen, which is the reason for the distillation, and moving objects need tracked boxes.",
+   "example": "At 113.16 FPS (Table 1), a 1066 by 1600 frame renders in about 8.8 milliseconds [Derived] 1000 / 113.16. With a degree-1 spherical-harmonic color (4 coefficients per channel) each Gaussian carries 1 + 12 + 3 + 4 + 3 = 23 numbers [Derived; sh_degree = 1 is Assumed, `configs/waymo_val_121.yaml`]; the number of Gaussians is Not specified.",
+   "pitfalls": [
+    "Object Gaussians must be moved by the pose at the rendered timestamp; using one fixed pose collapses moving cars onto their first position.",
+    "Sky pixels are a cubemap blended by opacity; if the sky mask is wrong (for example on cables) the cubemap can cause artifacts, which the repository's README documents for novel views [Assumed, `README.md` \"Sky Model\"].",
+    "The README notes that the initial release used a black background and that the cubemap sky is the paper's choice [Assumed, `README.md`].",
+    "Tracklet poses are optimized with their own, smaller learning rates (translation 5e-4 to 1e-5, rotation 1e-5 to 5e-6) [Stated, §7.2]."
+   ],
+   "equations": [
+    {
+     "latex": "G(x)=\\exp\\!\\big(-\\tfrac12 (x-\\mu)^\\top\\Sigma^{-1}(x-\\mu)\\big),\\quad \\Sigma=RSS^\\top R^\\top,\\quad \\Sigma^*=JW\\Sigma W^\\top J^\\top"
+    },
+    {
+     "latex": "C=\\sum_{i\\in\\mathcal N} c_i\\,\\alpha_i\\prod_{j=1}^{i-1}(1-\\alpha_j),\\qquad\n\\hat\\mu_v=R^t_v\\mu_v+t^t_v,\\quad \\hat R_v=R^t_v R_v",
+     "where": "G(x) is the Gaussian kernel at world point x with mean μ and covariance Σ, built from the rotation matrix R (from q) and the scale matrix S (from s); Σ* is its 2D covariance on the screen; C is a pixel's color, the sum over the Gaussians i sorted from near to far of color c_i times opacity α_i times the transmittance of everything in front (Eq. 3 to 5); μ_v and R_v are an object Gaussian's position and rotation in the object's frame and μ̂_v, R̂_v their world values under the object pose (R^t_v, t^t_v) at time t (Eq. 8). Together: render the scene by drawing soft 3D blobs front to back, and move the blobs of each vehicle with the vehicle."
+    }
+   ],
+   "code": "import torch\n\ndef object_to_world(mu, Rm, R_t, t_t):\n    \"\"\"Eq. 8: mu (G,3), Rm (G,3,3) in the object frame; pose R_t (3,3), t_t (3,). Returns world mu, R.\"\"\"\n    assert mu.shape[1] == 3 and Rm.shape[1:] == (3, 3)\n    return mu @ R_t.T + t_t, R_t @ Rm\n\ndef covariance(Rm, s):\n    \"\"\"Sigma = R S S^T R^T from rotations (G,3,3) and scales (G,3).\"\"\"\n    M = Rm * s[:, None, :]\n    return M @ M.transpose(1, 2)\n\ndef project_cov(Sigma, W, J):\n    \"\"\"Eq. 4: Sigma* = J W Sigma W^T J^T for (G,3,3) Sigma, W (3,3), J (G,2,3).\"\"\"\n    A = J @ W\n    out = A @ Sigma @ A.transpose(1, 2)\n    assert out.shape[1:] == (2, 2)\n    return out\n\ndef alpha_composite(colors, alphas):\n    \"\"\"Eq. 5: colors (N,3), alphas (N,), already sorted near to far.\"\"\"\n    T = torch.cumprod(torch.cat([torch.ones(1), 1 - alphas[:-1]]), 0)\n    C, O = (T[:, None] * alphas[:, None] * colors).sum(0), (T * alphas).sum()\n    assert C.shape == (3,)\n    return C, O\n\ndef add_sky(C_gauss, O_gauss, sky):\n    return C_gauss + (1 - O_gauss) * sky                            # cubemap fills what the Gaussians do not cover",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.3, §7.2"
+   },
+   "nodes": [
+    "gs"
+   ],
+   "links": {
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "object Gaussians to world (Eq. 8)",
+     "shape": [
+      "'G'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "project covariances (Eq. 4)",
+     "shape": [
+      "'G'",
+      "2",
+      "2"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "alpha composite (Eq. 5)",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "blend cubemap sky",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "C + (1 - O) sky",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Noisy-render sampling: generating supervision for the Gaussians",
+   "purpose": "Produces, for the current Gaussian scene, cleaned images along the novel trajectory by partly noising the scene's own render and letting StreetCrafter denoise it under the LiDAR condition; these images become extra supervision [Stated, §3.3 \"Novel view generation\"].",
+   "input": {
+    "md": "The Gaussian scene G (3.6); novel cameras {Ĉ_i} obtained by shifting the input cameras laterally by 3 meters along the sequence [Stated, §4]; their LiDAR conditions (3.1, 3.2); the reference image (closest training camera); the noise scale s [Stated, §3.3, §7.2].",
+    "shape": [
+     "T",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "LiDAR conditions",
+      "shape": [
+       "T",
+       "3",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Render images {I^r_i} from the novel views, encode them with the VAE to latents, perturb them to noisy latents z^r_{i,t} \"given diffusion timestep t derived from noise scale s\", then run the EDM sampling of Vista from that noise level to a clean latent, decode and use the result Î_i as supervision [Stated, §3.3]. Sampling happens every 5000 iterations from iteration 7000 to 22000 and s decreases linearly from 0.7 to 0.3, a \"progressive optimization strategy\" [Stated, §3.3, §7.2]. In the code, s is the fraction of the 50-step schedule that is run: `int(50*s)` steps starting at index `50 - int(50*s)` of the 700-to-0.002 sigma schedule, with the start latent `render_latent + noise * sigma_start`; at the four sampling events this gives 35, 28, 21 and 15 steps starting at sigma about 87.7, 25.6, 5.76 and 1.17 [Assumed, `video_diffusion/vwm/modules/diffusionmodules/sampling.py:L184–189`, `train.py:L128`, `configs/waymo_val_121.yaml:L81–82`; sigma values Derived from the discretizer formula].",
+   "output": {
+    "md": "Images Î_i `(3, 576, 1024)` for each novel camera, cached until the next sampling event, plus the render's coverage used for masking in the code [Assumed, `train.py:L122–140`].",
+    "shape": [
+     "T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Input from 3.6 (renders) and 3.1 to 3.5 (conditioned sampler); output goes to the novel-view loss in 3.8.",
+   "plain": "The Gaussian scene is rendered from a place it was never trained on; the picture is blurry and has holes, but its layout is right. Instead of letting the diffusion model invent a new picture from noise, which might disagree with the 3D scene, the method adds only some noise to the render and lets the model clean it up with the help of the LiDAR picture. The result keeps the scene's structure and gains sharp detail. Early in training, when the 3D scene is poor, a lot of noise is added so the model fixes large errors; later, a small amount is added so that only fine texture is refined.",
+   "why": "Generating from pure noise gives frames that are good on their own but not necessarily aligned with the evolving 3D scene, which hurts consistency; starting from the noisy render \"can help maintain the overall scene structure and accelerate the training process due to fewer denoising steps\" (§3.3). Evidence: starting from pure noise throughout (s = 1) gives lane-shift FID 65.80 at 2 m and 77.59 at 3 m against 64.70 and 73.45 for the progressive schedule, and artifacts appear where LiDAR conditions are lacking, such as road signs on traffic lights (Table 4 row 3, Fig. 6). A separate ablation on one sequence varies the upper limit of s: s_max = 1.0, 0.7 and 0.5 with s_min = 0.3 give FID at 3 m of 79.87, 79.19 and 81.23 (Table 7, appendix), so 0.7 is the best of those three for FID at 2 m and 3 m. The paper sets s_min to 0.3 because the added noise has little influence below that value (§8.4). Cost: four rounds of 50-step video sampling during one scene's 30000 iterations; the paper does not give the diffusion time per scene separately from the 1.5-hour total.",
+   "example": "With 50 steps: round 1 (iteration 7000) s = 0.7, 35 steps; round 2 (12000) s = 0.567, 28 steps; round 3 (17000) s = 0.433, 21 steps; round 4 (22000) s = 0.3, 15 steps [Derived from the code formula; the paper states only the endpoints and that the decrease is linear]. The novel trajectory is the input trajectory shifted 3 meters sideways [Stated, §4].",
+   "pitfalls": [
+    "The start latent is `render + noise*sigma`, not `sqrt(alpha)*render + ...`; mixing a variance-preserving convention with the EDM sigma schedule changes the noise level seriously [Assumed, `sampling.py:L189`].",
+    "Pure sampling from noise (no render) multiplies the noise by `sqrt(1+sigma_max^2)` in the code; the noisy-render branch does not [Assumed, `sampling.py:L190–193`].",
+    "Config switches `masked_guidance_iter`, `cond_masked_guidance` and `acc_masked_guidance` exist and masks are computed, but the blending step in the sampler is commented out in this release, so they have no effect [Assumed, `sampling.py:L145–160`, `config.py:L190–193`].",
+    "The generated frames are cached between rounds; the Gaussians train on the same fixed set of generated images for 5000 iterations."
+   ],
+   "equations": [
+    {
+     "latex": "z^r_{i,t}=z^r_i+\\sigma_{k_0}\\,\\epsilon,\\qquad k_0=N_{steps}-\\lfloor s\\,N_{steps}\\rfloor,\\qquad s_j = 0.7-0.4\\,\\tfrac{j}{3},\\; j=0,\\dots,3",
+     "where": "The paper does not give this equation; it is the code's form of \"perturb to noisy latents given s\". z^r_i is the VAE latent of the render of novel view i, ε unit Gaussian noise, σ_k the noise level at step k of the 50-step schedule, k_0 the step where sampling starts, s the noise scale and j the index of the sampling event (iterations 7000, 12000, 17000, 22000). A large s means the render is heavily corrupted and the diffusion model may repair a lot; a small s means the render is trusted and only light repairs are made."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef noise_scale(iteration, it0=7000, it1=22000, s0=0.7, s1=0.3):\n    return s0 + (s1 - s0) * (iteration - it0) / (it1 - it0)           # linear decrease (paper App. 7.2)\n\n@torch.no_grad()\ndef noisy_render_sample(denoiser, render_latent, s, n_steps=50, g=2.5, ref=None):\n    \"\"\"render_latent (T,4,h,w): VAE latent of the Gaussian render. Starts the EDM sampler part-way.\"\"\"\n    sigmas = edm_sigmas(n_steps)                                       # from stage 3.5\n    start = n_steps - int(n_steps * s)\n    x = render_latent + torch.randn_like(render_latent) * sigmas[start]  # noisy render, not pure noise\n    out = euler_edm_sample(denoiser, x, sigmas, start_step=start, g=g, ref=ref)\n    assert out.shape == render_latent.shape\n    return out, start",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Novel view generation\""
+   },
+   "nodes": [
+    "noisy"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-2",
+     "s3-4"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "T*h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "render novel cameras",
+     "shape": [
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "VAE encode",
+     "shape": [
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "noise to scale s",
+     "shape": [
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "z + sigma_k0 eps",
+     "type": "diffusion"
+    },
+    {
+     "label": "denoise int(50 s) steps",
+     "shape": [
+      "T",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Distillation losses: real views, generated views and the novel-view sampling ratio",
+   "purpose": "Trains the Gaussian scene on a mixture of real input views and the generated novel views, with a different loss for each kind, so that the scene absorbs the diffusion prior without drifting from the real data [Stated, §3.3 \"Loss function\"].",
+   "input": {
+    "md": "In each iteration one camera C; a rendered image from the Gaussians; the target is the real image (input camera) or the StreetCrafter image (novel camera).",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "target",
+      "shape": [
+       "3",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "A camera is drawn from the novel set with probability p = 0.4, otherwise from the real cameras; the loss is chosen accordingly [Stated, §3.3, §4]:",
+   "plain": "Real photos remain the ground truth wherever they exist, so they are matched strictly, pixel by pixel, plus structure and perceptual similarity, and the LiDAR depth keeps the geometry honest. The generated images are not real: they are plausible, but their small details can be wrong. They are therefore compared only by a perceptual distance, which asks for similar look and texture rather than identical pixels, and their loss is scaled down to 0.1. Four times in ten, a training step uses a generated view, so the scene gradually learns to render sharp, plausible pictures from the shifted lanes.",
+   "why": "A pixel loss against a generated image would force the 3D scene to copy every hallucinated detail and noise; LPIPS tolerates small misalignment. Evidence from Table 4 (two Waymo sequences): without the LPIPS loss, with an L1 loss for generated views instead, LPIPS is 0.108 against 0.043 and FID at 3 m 79.63 against 73.45 and sharp details are lost (Fig. 6); without the down-weighting, λ_novel = 1.0, PSNR drops to 29.38 from 30.88 and FID at 3 m rises to 82.11, with artifacts on moving objects (Table 4 row 2). The sampling ratio matters too: on one sequence p = 0.8, 0.6, 0.4 and 0.2 give FID at 3 m of 84.78, 81.26, 79.19 and 81.26 and p = 0.4 is the best overall (Table 6, appendix). The cost is a 1.5-hour optimization per scene on top of the diffusion sampling, far less than querying the diffusion model at render time, which runs at 0.2 frames per second.",
+   "example": "At p = 0.4, about 12000 of the 30000 iterations use a generated novel view and about 18000 use a real view [Derived] 0.4 * 30000 and 0.6 * 30000; a generated view contributes 0.1 times its LPIPS term in the paper's formula (Eq. 9).",
+   "pitfalls": [
+    "The generated targets are fixed between sampling rounds; the loss on them uses the render cropped and resized to the diffusion resolution, otherwise LPIPS compares different pixel grids [Stated, §7.2].",
+    "The geometry losses L_g are only computed on real views; novel views have no LiDAR depth or sky ground truth.",
+    "The printed λ_1 = 0.2 and λ_ssim = 0.8 look swapped relative to the code, where 0.8 multiplies L1 and 0.2 multiplies 1 - SSIM, the usual 3DGS weighting; see §6.3.",
+    "Keep the ratio of novel cameras p fixed; the paper reports that very high p (0.8) is clearly worse (Table 6)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{input}=\\lambda_1\\mathcal L_1+\\lambda_{ssim}\\mathcal L_{ssim}+\\lambda_{lpips}\\mathcal L_{lpips}+\\mathcal L_g,\\qquad\n\\mathcal L_{novel}=\\lambda_{novel}\\,\\mathcal L_{lpips}"
+    },
+    {
+     "latex": "\\mathcal L_g=\\lambda_{depth}\\mathcal L_{depth}+\\lambda_{sky}\\mathcal L_{sky}+\\lambda_{reg}\\mathcal L_{reg}",
+     "where": "L_1, L_ssim and L_lpips are the pixel, structural-similarity and perceptual losses between the rendering and the target; L_g are Street Gaussians' LiDAR depth, sky-mask and moving-object regularization losses, applied only to real views (Eq. 9, 10); the coefficients are λ_1 = 0.2, λ_ssim = 0.8, λ_lpips = 0.5, λ_novel = 0.1, λ_depth = 0.01, λ_sky = 0.05, λ_reg = 0.1 [Stated, §4, §7.2]. For novel views only the perceptual distance to the generated image is used, \"as it emphasizes high-level semantic similarity rather than photometric consistency\", after cropping the upper part of the render and resizing it to 576 by 1024 [Stated, §3.3, §7.2]. Optimization runs for 30000 iterations, about 1.5 hours on one A800 GPU [Stated, §4]. The released code differs from the printed coefficients and the novel-view loss (see §6.3): it weights `0.8*L1 + 0.2*(1-SSIM) + 0.5*LPIPS` for real views and `0.1*(0.09*L1 + 0.1*(1-SSIM) + 1.0*LPIPS)` for generated views, and ignores the top 40% of the rows of the generated image [Assumed, `train.py:L158–190`, `configs/waymo_val_121.yaml:L57–63`, `config.py:L78–96`].\n4. Output. A scalar loss and gradients on the Gaussian parameters (positions, scales, rotations, opacities, colors, tracklet poses, sky texture).\n5. Connections. Targets from 3.7, renders from 3.6; the geometry loss L_g and LiDAR depth are from the Street Gaussians codebase."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import random, torch\n\ndef pick_camera(n_train, n_novel, p=0.4):\n    use_novel = n_novel > 0 and random.random() < p\n    return (\"novel\", random.randrange(n_novel)) if use_novel else (\"real\", random.randrange(n_train))\n\ndef distillation_loss(render, target, is_novel, lpips_fn, l1_fn, ssim_fn, geo_loss=None,\n                      lam=dict(l1=0.2, ssim=0.8, lpips=0.5, novel=0.1)):\n    \"\"\"Paper form (Eq. 9): real views get L1 + SSIM + LPIPS + L_g, novel views get lambda_novel * LPIPS only.\"\"\"\n    assert render.shape == target.shape and render.shape[0] == 3\n    if is_novel:\n        return lam[\"novel\"] * lpips_fn(render, target)\n    loss = lam[\"l1\"] * l1_fn(render, target) + lam[\"ssim\"] * (1 - ssim_fn(render, target)) + lam[\"lpips\"] * lpips_fn(render, target)\n    return loss + (geo_loss() if geo_loss is not None else 0.0)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Loss function\""
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "pick camera, novel with p",
+     "shape": [
+      "1"
+     ],
+     "op": "p = 0.4",
+     "type": "other"
+    },
+    {
+     "label": "real: L1 + SSIM + LPIPS + L_g",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "novel: lambda_novel LPIPS",
+     "shape": [
+      "1"
+     ],
+     "op": "0.1",
+     "type": "loss"
+    },
+    {
+     "label": "update Gaussians",
+     "shape": [
+      "1"
+     ],
+     "op": "30000 iterations",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Scene editing through the LiDAR condition",
+   "purpose": "Edits moving objects in a recorded scene, translating, replacing or removing a vehicle, by changing what is drawn into the LiDAR condition, without optimizing a new scene [Stated, §5.4].",
+   "input": {
+    "md": "Object tracklets (box poses and point sets in box coordinates), the edit operation, the target cameras.",
+    "shape": [
+     "'N_pts'",
+     "6"
+    ]
+   },
+   "operations": "\"By adjusting the attributes of the object bounding boxes during multi-frame point cloud aggregation\": for translation, the object's pose is changed before its points are moved into the world; for removal, its points are left out; for replacement, the points (and boxes) of a different object are used [Stated, §5.4; the replacement mechanism in detail is Not specified]. The modified cloud is rasterized (3.2) and the video model (3.5) generates the result.",
+   "output": {
+    "md": "An edited novel-view video `(25, 3, 576, 1024)`; the paper shows qualitative results only (Fig. 7, Fig. 14) and no metric.",
+    "shape": [
+     "T",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Modifies the input of 3.1 and then uses 3.2 to 3.5 unchanged; it does not use 3.6 to 3.8.",
+   "plain": "Because the guidance is a picture assembled from points, the points of one vehicle can be moved, swapped or dropped before the picture is drawn. The video model then paints a street in which the vehicle has moved, changed or disappeared, filling the revealed road and adapting the surroundings. Reconstruction-based editors keep one model per object and must be retrained or re-optimized after each change.",
+   "why": "The paper argues that reconstruction methods \"model each object separately\", so editing requires scene-specific work, while StreetCrafter performs \"editing operations without per-scene optimization\" because its pixel-level condition is rebuilt from the boxes (§5.4). There is no quantitative evaluation or ablation for editing in the paper, only the qualitative figures 7 and 14; the paper also says that for deformable objects such as pedestrians, multi-frame aggregation gives incorrect guidance and the model relies on its generative prior (§8.5). I could not find editing code in the released repository at the pinned commit, so the sketch below is the page's own illustration [Assumed, repository search].",
+   "example": "Removing one car from a 25-frame clip: its points are not added to the union of 3.1, the rasterized condition has a hole where the car was, and the model fills the hole with road, sampled with the same 50 steps and guidance scale 2.5 [Stated, §4].",
+   "pitfalls": [
+    "Move the box pose and the points together; moving only the pose of an object whose points were already merged in the world frame would leave a ghost.",
+    "The edited condition must stay physically plausible (an object cannot teleport between frames); the model is not told that.",
+    "After removal, the LiDAR condition has no points in the revealed region; the quality depends fully on the generative prior.",
+    "The paper shows no failure analysis for edits."
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\ndef edit_objects(obj_pose_t, obj_frames, op, oid, new_pose=None, donor=None):\n    \"\"\"Returns edited (poses, point sets) before aggregation (stage 3.1). op in {'translate','remove','replace'}.\"\"\"\n    poses, pts = dict(obj_pose_t), {k: dict(v) for k, v in obj_frames.items()}\n    if op == \"translate\":\n        poses[oid] = new_pose                                          # (4,4): same points, new world pose\n    elif op == \"remove\":\n        poses.pop(oid); pts.pop(oid, None)                             # its points never enter the union\n    elif op == \"replace\":\n        pts[oid] = obj_frames[donor]                                   # another object's points, same box pose\n    else:\n        raise ValueError(op)\n    assert all(v.shape == (4, 4) for v in poses.values())\n    return poses, pts",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.4"
+   },
+   "nodes": [
+    "edit"
+   ],
+   "links": {
+    "to": [
+     "s3-1"
+    ]
+   },
+   "track": {
+    "length": "'N_pts'",
+    "width": "6",
+    "length_label": "points"
+   },
+   "steps": [
+    {
+     "label": "object tracks",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "op": "pose per frame",
+     "type": "io"
+    },
+    {
+     "label": "translate / replace / remove",
+     "shape": [
+      "'N_pts'",
+      "6"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "aggregate + rasterize",
+     "shape": [
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "generate with StreetCrafter",
+     "shape": [
+      "T",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "base model",
+   "value": "Vista, a driving world model fine-tuned from Stable Video Diffusion, continuous-timestep formulation",
+   "group": "Backbone",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "initialization",
+   "value": "pretrained Vista checkpoint",
+   "group": "Backbone",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "injection",
+   "value": "frozen-VAE latent of the LiDAR render through a trainable zero convolution, added to the first layer",
+   "group": "Condition",
+   "prov_text": "[Stated, §3.2, Eq. 6]; code adds after the first conv, see §6.3",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 6"
+   }
+  },
+  {
+   "name": "reference",
+   "value": "first frame as reference, CLIP image embedding as cross-attention condition",
+   "group": "Condition",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "resolution, batch, lr, iterations",
+   "value": "320 x 576, 16, 5e-5, 30000, all U-Net parameters",
+   "group": "Training stage 1",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "resolution, batch, lr, iterations",
+   "value": "576 x 1024, 8, 1e-5, 3000, temporal layers fixed, spatial layers tuned",
+   "group": "Training stage 2",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "hardware, time, optimizer",
+   "value": "8 NVIDIA A800 80GB, 2 days, Adam",
+   "group": "Training",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "condition dropout",
+   "value": "reference and LiDAR dropped independently, 15% each",
+   "group": "Training",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "data",
+   "value": "Waymo training set plus remaining PandaSet sequences, about 35,000 samples; clips start every 0.5 s (5 frames); high-res mix 0.9 Waymo / 0.1 PandaSet",
+   "group": "Training",
+   "prov_text": "[Stated, §5.1, §7.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1, §7.1"
+   }
+  },
+  {
+   "name": "adaptation from Vista",
+   "value": "action-control cross-attention ignored, first element of the frame mask set to 1, LoRA adapters of Vista kept",
+   "group": "Training",
+   "prov_text": "[Stated, §7.1]; in the code the adapters are merged into the base weights by `video_diffusion/bin_to_st.py`, so `add_lora` is False, see §6.3",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.1"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "50 steps, CFG 2.5, 25 frames, 576 x 1024, chunks overlap by 5 frames",
+   "group": "Inference",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "window",
+   "value": "adjacent +/- 1 s",
+   "group": "LiDAR",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "point radius",
+   "value": "0.01 in NDC, upper part of the condition map cropped to the model resolution",
+   "group": "LiDAR",
+   "prov_text": "[Stated, §7.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.1"
+   }
+  },
+  {
+   "name": "iterations",
+   "value": "30000, following Street Gaussians; about 1.5 h on one A800",
+   "group": "Distillation",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "novel trajectory",
+   "value": "input cameras shifted laterally by 3 m along the sequence; sampling ratio p = 0.4",
+   "group": "Distillation",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "loss coefficients",
+   "value": "lambda_1 = 0.2, lambda_ssim = 0.8, lambda_lpips = 0.5, lambda_novel = 0.1",
+   "group": "Distillation",
+   "prov_text": "[Stated, §4]; code differs, see §6.3",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "geometry loss",
+   "value": "lambda_depth 0.01, lambda_sky 0.05, lambda_reg 0.1",
+   "group": "Distillation",
+   "prov_text": "[Stated, §7.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.2"
+   }
+  },
+  {
+   "name": "diffusion sampling schedule",
+   "value": "every 5000 iterations from 7000 to 22000; s linear from 0.7 to 0.3",
+   "group": "Distillation",
+   "prov_text": "[Stated, §7.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.2"
+   }
+  },
+  {
+   "name": "representation",
+   "value": "background Gaussians, one Gaussian set per moving object, high-resolution cubemap sky",
+   "group": "Scene",
+   "prov_text": "[Stated, §3.3, §7.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §7.2"
+   }
+  },
+  {
+   "name": "tracklet learning rates",
+   "value": "translation 5e-4 to 1e-5, rotation 1e-5 to 5e-6, exponential decay",
+   "group": "Scene",
+   "prov_text": "[Stated, §7.2]; code ends translation at 1e-4, see §6.3",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.2"
+   }
+  },
+  {
+   "name": "densification threshold",
+   "value": "0.0006",
+   "group": "Scene",
+   "prov_text": "[Stated, §7.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§7.2"
+   }
+  },
+  {
+   "name": "splits",
+   "value": "15 Waymo validation sequences (about 100 frames), 5 PandaSet sequences (80 frames); half of the frames for testing; lane shift 2 m and 3 m",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  }
+ ],
+ "config_note": "Shapes follow the official code: video tensors are `(T, C, H, W)` per clip, folded into `(B*T, C, H, W)` inside the U-Net; the LiDAR condition has 3 color channels plus a coverage mask kept outside the network [Assumed, `video_diffusion/vwm/models/diffusion_condition.py:L158–180`].",
+ "stages_intro": "StreetCrafter runs in nine stages. Stages 3.1 to 3.3 build and inject the LiDAR condition. Stage 3.4 is the video denoiser with its reference-image conditioning and its training. Stage 3.5 generates a video for a novel camera trajectory (Ours-V). Stages 3.6 to 3.8 distill that generator into a dynamic 3D Gaussian scene (Ours-G): the scene representation, the noisy-render sampling that produces supervision, and the losses. Stage 3.9 edits objects through the LiDAR condition. The official code builds on Vista (`video_diffusion/`) and Street Gaussians (`street_gaussian/`); it is cited at commit `9937775`.",
+ "interactions": {
+  "intro": "StreetCrafter has one learned model, the video diffusion network, and one reusable scene representation. The LiDAR condition (3.1 to 3.3) is a deterministic preprocessing pipeline that costs no learned parameters except the small injection branch. The video model (3.4, 3.5) can be used directly for generation or as a teacher: the 3D Gaussians (3.6) are trained on real views, rendered along a novel trajectory, and the video model repairs the renders (3.7), whose outputs supervise the Gaussians (3.8). The only coupling between the two models is through generated images; no gradient flows through the diffusion model. Editing (3.9) acts on the input of the condition pipeline.",
+  "roles": [
+   {
+    "component": "Aggregated LiDAR cloud (3.1)",
+    "text": "precise world-frame geometry and color of the recorded scene, including moving objects."
+   },
+   {
+    "component": "Rasterizer (3.2)",
+    "text": "turns 3D evidence into a pixel-aligned picture for any camera."
+   },
+   {
+    "component": "Condition branch (3.3)",
+    "text": "injects that picture into the pretrained video model through a zero-initialized path."
+   },
+   {
+    "component": "Video U-Net with reference (3.4)",
+    "text": "the generative prior; fills what LiDAR does not cover and renders appearance."
+   },
+   {
+    "component": "Sampler (3.5)",
+    "text": "produces a clip for a novel trajectory (Ours-V), with classifier-free guidance and overlapping chunks."
+   },
+   {
+    "component": "Dynamic Gaussians (3.6)",
+    "text": "fast, consistent representation (Ours-G), but weak outside the recorded views."
+   },
+   {
+    "component": "Noisy-render sampling (3.7)",
+    "text": "lets the video model repair the Gaussians' own renders without changing their layout."
+   },
+   {
+    "component": "Distillation loss (3.8)",
+    "text": "mixes real and generated supervision, with generated views weighted down."
+   },
+   {
+    "component": "Editing (3.9)",
+    "text": "changes objects before the condition is built."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Build clips from Waymo and PandaSet: front camera and LiDAR, clip starts every 5 frames, about 35,000 samples in total [Stated, §5.1, §7.1]."
+     },
+     {
+      "md": "For each clip render the LiDAR condition from the clip's own cameras (3.1, 3.2), encode it (3.3), use frame 0 as the reference."
+     },
+     {
+      "md": "Stage 1: train all U-Net parameters at 320 by 576, batch 16, lr 5e-5, 30000 iterations with L = E ||z - F(z_t, t, c_ref, c_p)||^2 and 15% independent dropout of the reference and condition (3.4)."
+     },
+     {
+      "md": "Stage 2: freeze temporal layers, tune spatial layers at 576 by 1024, batch 8, lr 1e-5, 3000 iterations [Stated, §4]."
+     },
+     {
+      "md": "Per scene (distillation): train the dynamic Gaussians on the real images; at iterations 7000, 12000, 17000, 22000 render the shifted trajectory, run noisy-render sampling with s = 0.7 to 0.3 (3.7); throughout, sample novel views with probability 0.4 and apply L_novel, otherwise L_input (3.8); 30000 iterations in total."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Ours-V: choose a novel trajectory; build the aggregated cloud for each frame (3.1); render conditions (3.2); pick the reference (closest input camera); sample 25-frame chunks from noise with 50 steps and CFG 2.5, overlapping chunks (3.5); decode."
+     },
+     {
+      "md": "Ours-G: render the trained Gaussians from any camera in real time (113.16 FPS on Waymo, Table 1); no diffusion model is needed."
+     },
+     {
+      "md": "Editing: modify the tracklets, then follow the Ours-V flow (3.9)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "U-Net input convolution (8 to 320)",
+   "value": 23360,
+   "how": "9*C_in*c_0 + c_0",
+   "expr": "9*C_in*c_0 + c_0",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9*C_in*c_0 + c_0"
+   }
+  },
+  {
+   "name": "Downsamplers and upsamplers (3 x 3 convs)",
+   "value": 52536640,
+   "how": "one at 320, two at 640, three at 1280: (9*c_0^2 + c_0) + 2*(9*(2c_0)^2 + 2c_0) + 3*(9*(4c_0)^2 + 4c_0)",
+   "expr": "(9*c_0^2 + c_0) + 2*(9*(2*c_0)^2 + 2*c_0) + 3*(9*(4*c_0)^2 + 4*c_0)",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "one at 320, two at 640, three at 1280: (9*c_0^2 + c_0) + 2*(9*(2c_0)^2 + 2c_0) + 3*(9*(4c_0)^2 + 4c_0)"
+   }
+  },
+  {
+   "name": "Spatial ResNet blocks (22)",
+   "value": 537670400,
+   "how": "per block (in c, out c'): GroupNorm 2c, 3 x 3 conv 9cc' + c', time projection 4c_0*c' + c', GroupNorm 2c', 3 x 3 conv 9c'^2 + c', 1 x 1 skip cc' + c' when c differs from c'; summed over the 22 blocks, including the widened inputs of the decoder skip concatenations: 5249*c_0^2 + 540*c_0",
+   "expr": "5249*c_0^2 + 540*c_0",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "per block (in c, out c'): GroupNorm 2c, 3 x 3 conv 9cc' + c', time projection 4c_0*c' + c', GroupNorm 2c', 3 x 3 conv 9c'^2 + c', 1 x 1 skip cc' + c' when c differs from c'; summed over the 22 blocks, including the widened inputs of the decoder skip concatenations: 5249*c_0^2 + 540*c_0"
+   }
+  },
+  {
+   "name": "Transformer norm, proj_in/proj_out and frame-position MLP (16)",
+   "value": 124016320,
+   "how": "per width c: GroupNorm 2c, proj_in and proj_out 2c^2 + 2c, `time_pos_embed` MLP 8c^2 + 5c, so 10c^2 + 9c; 5 at 320, 5 at 640, 6 at 1280",
+   "expr": "5*(10*c_0^2 + 9*c_0) + 5*(10*(2*c_0)^2 + 9*2*c_0) + 6*(10*(4*c_0)^2 + 9*4*c_0)",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: GroupNorm 2c, proj_in and proj_out 2c^2 + 2c, `time_pos_embed` MLP 8c^2 + 5c, so 10c^2 + 9c; 5 at 320, 5 at 640, 6 at 1280"
+   }
+  },
+  {
+   "name": "Spatial transformer blocks (16)",
+   "value": 248798400,
+   "how": "per width c: self-attention 4c^2 + c, cross-attention to the 1024-wide CLIP context 2c^2 + 2*1024*c + c, GEGLU feed-forward 12c^2 + 9c, three LayerNorms 6c, so 18c^2 + (2*d_ctx + 17)c",
+   "expr": "5*(18*c_0^2 + (2*d_ctx + 17)*c_0) + 5*(18*(2*c_0)^2 + (2*d_ctx + 17)*2*c_0) + 6*(18*(4*c_0)^2 + (2*d_ctx + 17)*4*c_0)",
+   "nodes": [
+    "unet",
+    "ref"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: self-attention 4c^2 + c, cross-attention to the 1024-wide CLIP context 2c^2 + 2*1024*c + c, GEGLU feed-forward 12c^2 + 9c, three LayerNorms 6c, so 18c^2 + (2*d_ctx + 17)c"
+   }
+  },
+  {
+   "name": "Temporal ResNet blocks (`time_stack`, 22)",
+   "value": 159270720,
+   "how": "per width c: two (3,1,1) convs 6c^2 + 2c, time projection 4c_0*c + c, two GroupNorms 4c, so 6c^2 + (4c_0 + 7)c; 5 at 320, 5 at 640, 12 at 1280",
+   "expr": "5*(6*c_0^2 + (4*c_0 + 7)*c_0) + 5*(6*(2*c_0)^2 + (4*c_0 + 7)*2*c_0) + 12*(6*(4*c_0)^2 + (4*c_0 + 7)*4*c_0)",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: two (3,1,1) convs 6c^2 + 2c, time projection 4c_0*c + c, two GroupNorms 4c, so 6c^2 + (4c_0 + 7)c; 5 at 320, 5 at 640, 12 at 1280"
+   }
+  },
+  {
+   "name": "Temporal transformer blocks (`time_stack`, 16)",
+   "value": 397620480,
+   "how": "per width c: input GEGLU feed-forward 12c^2 + 9c, self-attention 4c^2 + c, cross-attention 2c^2 + 2*1024*c + c, feed-forward 12c^2 + 9c, four LayerNorms 8c, so 30c^2 + (2*d_ctx + 28)c",
+   "expr": "5*(30*c_0^2 + (2*d_ctx + 28)*c_0) + 5*(30*(2*c_0)^2 + (2*d_ctx + 28)*2*c_0) + 6*(30*(4*c_0)^2 + (2*d_ctx + 28)*4*c_0)",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: input GEGLU feed-forward 12c^2 + 9c, self-attention 4c^2 + c, cross-attention 2c^2 + 2*1024*c + c, feed-forward 12c^2 + 9c, four LayerNorms 8c, so 30c^2 + (2*d_ctx + 28)c"
+   }
+  },
+  {
+   "name": "Learned blend factors (`time_mixer`, 38)",
+   "value": 38,
+   "how": "one scalar per spatio-temporal ResNet block (22) and per transformer (16)",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "one scalar per spatio-temporal ResNet block (22) and per transformer (16)"
+   }
+  },
+  {
+   "name": "Time embedding (Linear 320 to 1280, Linear 1280 to 1280)",
+   "value": 2050560,
+   "how": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0",
+   "expr": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0"
+   }
+  },
+  {
+   "name": "Conditioned time embedding (`cond_time_stack_embed`, same shape)",
+   "value": 2050560,
+   "how": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0",
+   "expr": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "c_0*4*c_0 + 4*c_0 + 4*c_0*4*c_0 + 4*c_0"
+   }
+  },
+  {
+   "name": "Vista condition-vector embedding (768 to 1280 to 1280)",
+   "value": 2624000,
+   "how": "768*4*c_0 + 4*c_0 + 16*c_0^2 + 4*c_0",
+   "expr": "768*4*c_0 + 4*c_0 + 16*c_0^2 + 4*c_0",
+   "nodes": [
+    "ref",
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "768*4*c_0 + 4*c_0 + 16*c_0^2 + 4*c_0"
+   }
+  },
+  {
+   "name": "Output head (GroupNorm 320 + conv 320 to 4)",
+   "value": 12164,
+   "how": "2*c_0 + 9*c_0*4 + 4",
+   "expr": "2*c_0 + 9*c_0*4 + 4",
+   "nodes": [
+    "unet"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2*c_0 + 9*c_0*4 + 4"
+   }
+  },
+  {
+   "name": "LiDAR condition branch (new in StreetCrafter)",
+   "value": 933760,
+   "how": "(4*9*c_0 + c_0) + (9*c_0^2 + c_0)",
+   "expr": "(4*9*c_0 + c_0) + (9*c_0^2 + c_0)",
+   "nodes": [
+    "branch"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(4*9*c_0 + c_0) + (9*c_0^2 + c_0)"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter count. The counts below are [Derived] by hand arithmetic from the configuration `video_diffusion/configs/condition/waymo_high_res_mix.yaml` (`in_channels 8`, `model_channels 320`, `channel_mult [1,2,4,4]`, `num_res_blocks 2`, `attention_resolutions [4,2,1]`, `context_dim 1024`, `adm_in_channels 768`, `extra_ff_mix_layer True`, `video_kernel_size [3,1,1]`, `add_lora False`, `action_control False`) and the module definitions in `video_model.py`, `video_attention.py` and `attention.py`, read as text; no repository code was run (`work/streetcrafter/param_arith.py` is plain arithmetic). Widths are c_0 = 320, 2c_0 = 640 and 4c_0 = 1280; the time-embedding width is 4c_0 = 1280. There are 22 spatio-temporal ResNet blocks (output widths: 5 at 320, 5 at 640, 12 at 1280) and 16 spatio-temporal transformers (5 at 320, 5 at 640, 6 at 1280). \"Spatial\" and \"temporal\" follow the code's parameter names: temporal means a name containing `time_stack` or `time_mixer`. The frozen VAE and the frozen OpenCLIP image encoder are not counted.\n\nTotal 1,527,607,402 parameters in the denoising U-Net including the new branch [Derived]. Grouped by the code's names, that is spatial 963,045,120 (input convolution, samplers, spatial ResNets, transformer projections with the frame-position MLP, spatial transformer blocks), temporal 556,891,238 (temporal ResNets, temporal transformer blocks and the 38 blend factors), embeddings and head 6,737,284, and branch 933,760.\n\nCross-check against Stable Video Diffusion. Another page of this site counts the SVD U-Net with the same configuration at 1,524,623,082 parameters (`mvsplat360`, §4.4). Vista, and therefore StreetCrafter, differs by exactly two modules: Vista's `cond_time_stack_embed` (a second time-embedding MLP applied to the condition frames, 2,050,560, `video_model.py:L158–162`, used at L475) and StreetCrafter's condition branch (933,760, `video_model.py:L199–206`). 1,524,623,082 + 2,050,560 + 933,760 = 1,527,607,402, which is the total above; with `add_lora False` and `action_control False` the attention layers create no adapter weights (`attention.py:L294–324`).\n\nTrained parameters per stage. Stage 1 trains all 1,527,607,402. Stage 2 (`slow_temporal_layers: True`, scale 0) puts every parameter whose name contains `time_stack` into a group with learning rate 0 (`diffusion_condition.py:L310–318`). That name filter catches the temporal ResNets and temporal transformer blocks (556,891,200) and also `cond_time_stack_embed` (2,050,560), but not the 38 `time_mixer` blend factors or the `time_pos_embed` MLPs, which keep training. So 968,665,642 parameters are trained in stage 2 [Derived: 1,527,607,402 − 556,891,200 − 2,050,560]. Relative to Vista, only the 933,760 parameters of the condition branch are new (0.061% of the total) [Derived, from the reconciliation above]. The Gaussian scene is not counted; the paper gives no Gaussian count.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Aggregated colored LiDAR cloud",
+    "input": "sweeps, images, tracklets",
+    "ops": "project and color, split by tracklets, move objects by pose, union over +/- 1 s",
+    "output": "P `(N_pts, 6)`",
+    "prov": "[Stated, §3.2, §4]; window in frames [Assumed, `config.py:L144`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "LiDAR rasterization",
+    "input": "P, C_i `(4,4)`, K `(3,3)`",
+    "ops": "fixed NDC radius 0.01, nearest point wins",
+    "output": "I^c `(3, 576, 1024)` per frame",
+    "prov": "[Stated, §3.2, §7.1]; mask [Assumed, `render_utils.py`]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Condition encoding and injection",
+    "input": "I^c `(25, 3, 576, 1024)`",
+    "ops": "frozen VAE, zero-initialized conv branch, add to first layer",
+    "output": "z^c `(25, 4, 72, 128)`, features `(25, 320, 72, 128)`",
+    "prov": "[Stated, §3.2, Eq. 6]; code layout [Assumed, `video_model.py:L199–206`]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Video U-Net, reference, training",
+    "input": "noisy `(25, 4, 72, 128)` + ref",
+    "ops": "Vista U-Net, CLIP cross-attention, 15% dropout, two-stage training",
+    "output": "clean latent `(25, 4, 72, 128)`",
+    "prov": "[Stated, §3.1, §4, Eq. 7]; weighting [Assumed, `loss.py`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Novel-trajectory sampling",
+    "input": "noise `(25, 4, 72, 128)`, conditions, reference",
+    "ops": "50 steps, CFG 2.5, chunks with overlap",
+    "output": "video `(25, 3, 576, 1024)`",
+    "prov": "[Stated, §4]; sampler [Assumed, `sampling.py`]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Dynamic 3D Gaussians",
+    "input": "images, LiDAR, tracklets",
+    "ops": "Gaussians + per-object sets + cubemap, alpha compositing",
+    "output": "render `(3, H, W)`",
+    "prov": "[Stated, §3.1, §3.3, Eq. 3 to 5, 8]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Noisy-render sampling",
+    "input": "render `(3, 576, 1024)` per novel camera",
+    "ops": "VAE encode, noise to s, EDM sampling, decode",
+    "output": "image `(3, 576, 1024)`",
+    "prov": "[Stated, §3.3, §7.2]; steps [Assumed, `sampling.py:L184–189`]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Distillation losses",
+    "input": "render, target",
+    "ops": "L_input or L_novel, p = 0.4",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 9, Eq. 10, §4]; code weights differ [Assumed, `train.py`]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Scene editing",
+    "input": "tracklets, edit op",
+    "ops": "change boxes before aggregation",
+    "output": "edited video `(25, 3, 576, 1024)`",
+    "prov": "[Stated, §5.4]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for the main configuration, one 25-frame clip at 576 by 1024."
+ },
+ "impl": {
+  "intro": "The official repository (`zju3dv/street_crafter`, commit `9937775`) contains `video_diffusion/` (a Vista-based model with a `condition` config family, sampling in `sample_condition.py`), `street_gaussian/` (the Street Gaussians based 3DGS code with the diffusion hooks in `train.py` and `utils/diffusion_utils.py`) and `data_processor/` (Waymo and PandaSet processing, point-cloud rendering in `utils/render_utils.py`). It was read, not run. The skeleton below reuses the stage sketches of §3 and runs them on dummy data; it is not the released code. Paste the sketches of 3.1 to 3.8 above it in one module.",
+  "full_code": "import torch, torch.nn as nn\n\nclass StreetCrafterToy(nn.Module):\n    \"\"\"Wires stages 3.1-3.8 at toy size (c=32, 64x128 images, 8x VAE stand-in). The denoiser is untrained.\"\"\"\n    def __init__(self, c=32):\n        super().__init__()\n        self.denoiser = TinyVideoDenoiser(c)                                  # 3.3 + 3.4\n        self.vae_enc = nn.Sequential(nn.AvgPool2d(8), nn.Conv2d(3, 4, 1))      # stand-in for the frozen SD VAE encoder\n        self.vae_dec = nn.Sequential(nn.Upsample(scale_factor=8), nn.Conv2d(4, 3, 1))\n\n    def encode(self, x): return self.vae_enc(x) * 0.18215\n    def decode(self, z): return self.vae_dec(z / 0.18215)\n\n    def _denoiser_fn(self, z_c, ref_latent, clip):\n        def fn(x, sigma, conditioned):\n            on = torch.tensor([1.0 if conditioned else 0.0])\n            ref = ref_latent[None] * on.view(1, 1, 1, 1, 1)\n            return denoise(self.denoiser, x[None], sigma.reshape(1), ref, clip * on.view(1, 1, 1), z_c[None], on)[0]\n        return fn\n\n    @torch.no_grad()\n    def generate(self, I_c, ref_img, clip, n_steps=6, g=2.5):\n        \"\"\"Stage 3.5: I_c (T,3,H,W) LiDAR renders for the novel cameras; ref_img (3,H,W).\"\"\"\n        T, _, H, W = I_c.shape\n        z_c = self.encode(I_c); z_ref = self.encode(ref_img[None])[0]\n        ref_latent = torch.zeros_like(z_c); ref_latent[0] = z_ref\n        sigmas = edm_sigmas(n_steps)\n        x = torch.randn_like(z_c) * sigmas[0]\n        z = euler_edm_sample(self._denoiser_fn(z_c, ref_latent, clip), x, sigmas, g=g, ref=z_ref)\n        video = self.decode(z)\n        assert video.shape == (T, 3, H, W)\n        return video\n\n    @torch.no_grad()\n    def distill_targets(self, render, I_c, ref_img, clip, s, n_steps=6, g=2.5):\n        \"\"\"Stage 3.7: render (T,3,H,W) from the Gaussians; returns generated images used as L_novel targets.\"\"\"\n        z_c = self.encode(I_c); z_ref = self.encode(ref_img[None])[0]\n        ref_latent = torch.zeros_like(z_c); ref_latent[0] = z_ref\n        z_r = self.encode(render)\n        z, _ = noisy_render_sample(self._denoiser_fn(z_c, ref_latent, clip), z_r, s, n_steps=n_steps, g=g, ref=z_ref)\n        out = self.decode(z)\n        assert out.shape == render.shape\n        return out\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    H, W, T = 64, 128, 4\n    P = aggregate_lidar({j: torch.cat([torch.randn(200, 3) * 5 + torch.tensor([0., 0., 15.]), torch.rand(200, 3)], 1) for j in range(5)},\n                        {}, {}, t=2, half_window=1)\n    K = torch.tensor([[100., 0, W / 2], [0, 100., H / 2], [0, 0, 1]]); c2w = torch.eye(4)\n    I_c = torch.stack([rasterize_points(P, c2w, K, H, W)[0] for _ in range(T)])\n    model = StreetCrafterToy()\n    clip = torch.randn(1, 1, 1024); ref = torch.rand(3, H, W) * 2 - 1\n    video = model.generate(I_c, ref, clip)\n    tgt = model.distill_targets(torch.randn(T, 3, H, W), I_c, ref, clip, s=noise_scale(7000))\n    loss = streetcrafter_loss(model.denoiser, torch.randn(1, T, 4, H // 8, W // 8), model.encode(I_c)[None], clip)\n    print(video.shape, tgt.shape, float(loss))",
+  "notes": [
+   "The U-Net is initialized from the pretrained Vista checkpoint; the condition branch is the only new module and its last convolution is zero-initialized [Stated, §3.2, §4; Assumed, `video_model.py:L206`].",
+   "The VAE is frozen and shared by the video, the condition and the render latents; the latent scale factor is 0.18215 [Assumed, `waymo_low_res.yaml`].",
+   "Normalization and positional encoding are those of the SVD/Vista U-Net (GroupNorm, LayerNorm in transformer blocks, sinusoidal timestep embedding of `c_noise`, learned temporal mixing factors); the paper adds none [Assumed, `video_model.py`].",
+   "LiDAR condition pixels are in [-1, 1] and empty pixels are black [Assumed, `diffusion_utils.py:L28–31`].",
+   "The Gaussian scene follows Street Gaussians: SH degree 1 in the released scene configs, a cubemap sky, learned tracklet poses [Assumed, `configs/waymo_val_121.yaml`; Stated, §7.2].",
+   "Compared pages: GEN3C (site page `gen3c`) injects the rendered 3D cache, encoded by the frozen VAE, into the first layer of its video model in the same spirit but builds the cache from predicted depth and does not model moving objects separately; CameraCtrl (page `cameractrl`) conditions on Plücker ray maps, which is the variant StreetCrafter's Table 3 row 1 shows to be much weaker for street scenes; Cosmos-Transfer1 (page `cosmos-transfer1`) treats LiDAR as one of several control modalities through separate side networks, whereas StreetCrafter adds one small branch and then distills into 3D."
+  ],
+  "ambiguities": [
+   {
+    "title": "Where the condition is added",
+    "md": "Where the condition is added. The paper's Eq. 6 adds a zero-convolved condition latent to the noisy latent, in latent space [Stated, §3.2, Eq. 6]; the code applies two 3 x 3 convolutions (4 to 320, 320 to 320, the second zero-initialized) and adds the result to the first-layer features after the U-Net's first convolution, scaled per clip [Assumed, `video_model.py:L199–206, L500–512`]. The page follows the code for shapes and counts (933,760 parameters); a paper-literal variant adds a zero-initialized convolution on the 4-channel latent (kernel size Not specified). Test: compare both on the Table 3 random set."
+   },
+   {
+    "title": "Distillation coefficients",
+    "md": "Distillation coefficients. The paper prints λ_1 = 0.2 and λ_ssim = 0.8 [Stated, §4]; the code weights `(1 - 0.2) * 1.0 * L1 + 0.2 * (1 - SSIM)` (the usual 3DGS weights) and λ_lpips = 0.5 [Assumed, `train.py:L186`, `config.py:L78–80`, `configs/waymo_val_121.yaml:L57–62`], so the printed values look swapped. The page states both and uses the paper's symbols in the sketch. Test: rerun the distillation with each assignment."
+   },
+   {
+    "title": "Novel-view loss",
+    "md": "Novel-view loss. The paper says L_novel = λ_novel L_lpips [Stated, Eq. 9]; the code uses `lambda_novel * (0.9*0.1*L1 + 0.1*(1-SSIM) + 1.0*LPIPS)` and masks the top 40% of the rows [Assumed, `train.py:L164–177`, `config.py:L93–96`]; the appendix also crops the upper part [Stated, §7.2]. The page follows the paper in the sketch."
+   },
+   {
+    "title": "Batch size and schedule",
+    "md": "Batch size and schedule. The paper trains stage 1 with batch size 16 [Stated, §4]; the released low-resolution config sets 2 clips per device, 2-step gradient accumulation and training script devices 8, which would be 32 if all multiply [Assumed, `waymo_low_res.yaml`, `video_diffusion/training.sh`]; the config also lists `devices: 0,1` and `max_epochs: 30` with 16000 samples per epoch. The effective batch is therefore unclear. Test: run one step and print the global batch."
+   },
+   {
+    "title": "Overlap of chunks",
+    "md": "Overlap of chunks. The paper says 25-frame clips with an overlap of 5 [Stated, §4]; the code uses the reference as slot 0, 24 new frames per pass and `window_size = 4`, giving 20 new frames per chunk and overlapping chunks by 4, and the later chunk overwrites the earlier one [Assumed, `diffusion_utils.py:L233–236`, `config.py:L193`, `diffusion_utils.py:L311`]. The step per chunk (20) is the same, the counting of the reference differs."
+   },
+   {
+    "title": "LoRA adapters",
+    "md": "LoRA adapters. The appendix says Vista's LoRA adapters are incorporated [Stated, §7.1]. All released configs, including the plain Vista inference config, set `add_lora: False` [Assumed, `video_diffusion/configs/condition/*.yaml`, `configs/inference/vista.yaml:L39`], but this is not a contradiction: the checkpoint converter `video_diffusion/bin_to_st.py:L10–31` merges every LoRA pair into the base attention weights (`to_q += up @ down`, likewise for `to_k`, `to_v`, `to_out`), so the adapters' effect is kept inside the ordinary weights and adds no parameters. Whether the released `vista.safetensors` used for initialization was produced this way cannot be checked without the weights."
+   },
+   {
+    "title": "How s maps to the diffusion timestep",
+    "md": "How s maps to the diffusion timestep. The paper says the timestep is \"derived from noise scale s\" [Stated, §3.3]; the code runs the last `int(50*s)` steps of a 700-to-0.002 sigma schedule [Assumed, `sampling.py:L184–189`]. Whether the paper's experiments used exactly this mapping is not stated."
+   },
+   {
+    "title": "Training-free blending",
+    "md": "Training-free blending. The released config has `masked_guidance_iter`, `cond_masked_guidance` and `acc_masked_guidance` and the code computes masks, but the blending step is commented out [Assumed, `sampling.py:L145–160`, `config.py:L190–193`]; the paper does not describe it. The page treats it as inactive."
+   },
+   {
+    "title": "Rendering speed",
+    "md": "Rendering speed. The introduction says 0.2 FPS for 576 by 1024 [Stated, §1]; Table 1 lists 0.16 FPS for Waymo and Table 2 lists 0.19 for PandaSet [Stated, Tables 1, 2]. Presumably rounding."
+   },
+   {
+    "title": "Resolution of evaluation",
+    "md": "Resolution of evaluation. Ours-V is evaluated at 576 by 1024 while the baselines render at 1066 by 1600 (Waymo) or 900 by 1600 (PandaSet) [Stated, Tables 1, 2]; the paper crops and resizes the input image for Ours-V [Stated, §5.1]; the effect on PSNR and LPIPS comparisons is not analysed."
+   },
+   {
+    "title": "Where and at what size the LiDAR condition is rasterized (render size versus model size) and what the radius means in pixels at that size is Not specified; the ",
+    "md": "Where and at what size the LiDAR condition is rasterized (render size versus model size) and what the radius means in pixels at that size is Not specified; the code's radius formula gives `0.005*H` pixels at the render size."
+   },
+   {
+    "title": "Editing code and details (how a replacement object is placed, how many points it contributes) are Not specified and not in the released repository.",
+    "md": "Editing code and details (how a replacement object is placed, how many points it contributes) are Not specified and not in the released repository."
+   },
+   {
+    "title": "Table 4 versus Table 1",
+    "md": "Table 4 versus Table 1. The full model's row in Table 4 (PSNR 30.88, FID 64.70 and 73.45) differs from Ours-G in Table 1 (30.05, 58.17, 71.40) because the ablation uses two selected Waymo sequences [Stated, §5.3, Table 4]; absolute numbers across the two tables must not be compared."
+   },
+   {
+    "title": "Tracklet learning rate",
+    "md": "Tracklet learning rate. The appendix says the translation learning rate decays from 5e-4 to 1e-5 [Stated, §7.2]; the released scene config decays it from 5e-4 to 1e-4 (`track_position_lr_final: 0.0001`), while the rotation schedule (1e-5 to 5e-6) matches [Assumed, `configs/waymo_val_121.yaml:L66–72`]. The page states the paper's values."
+   },
+   {
+    "title": "Numbers of Gaussians, per-scene diffusion time and the number of generated frames per sampling round are Not specified.",
+    "md": "Numbers of Gaussians, per-scene diffusion time and the number of generated frames per sampling round are Not specified."
+   }
+  ],
+  "checklist": [
+   "Run the sketches of §3 and the module of §6.1 on CPU: `generate` returns `(4, 3, 64, 128)` and `distill_targets` returns the render's shape (done by `work/streetcrafter/run_skeleton.py`).",
+   "Parameter arithmetic of §4.4: 1,527,607,402 parameters, 933,760 of them in `condition_input_blocks`, equal to the SVD U-Net count 1,524,623,082 plus `cond_time_stack_embed` 2,050,560 plus the branch (done by hand arithmetic in `work/streetcrafter/param_arith.py`, which runs no repository code).",
+   "At step 0, the output of the condition branch is exactly zero for any input.",
+   "Table 3: LiDAR condition versus Plücker (row 1) on the random set: PSNR 22.88 to 27.00, FID 92.75 to 55.53.",
+   "Table 1 (Waymo) Ours-G: lane-shift FID 58.17 at 2 m and 71.40 at 3 m, 113.16 FPS.",
+   "Table 4: removing the novel weight, the noise scale or the LPIPS loss raises FID at 3 m from 73.45 to 82.11, 77.59 and 79.63.",
+   "Sampling events at iterations 7000, 12000, 17000 and 22000 with 35, 28, 21 and 15 steps (`noise_scale` and `int(50*s)`).",
+   "Not done: load the Vista or StreetCrafter weights (not downloaded) and compare outputs numerically."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

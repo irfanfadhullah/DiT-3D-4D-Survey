@@ -1,0 +1,2301 @@
+{
+ "schema_version": 1,
+ "id": "easycontrol",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper (ICCV 2025 open-access camera-ready main text plus its supplementary from openaccess.thecvf.com; the arXiv 2503.07027 PDF has the same content with the supplement appended and the same table and figure numbering) and the official code; doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + sk/s3N.py sketches + skeleton_full.py by rebuild.sh. Completion added: symbol kinds/expressions, one config, main graph, stage shapes/steps, attention panels, parameter formulas, figure anchors, tags.",
+   "Code: Xiaojiu-z/EasyControl (the tracker's code link) pinned at da44fa8. No repo file was imported, run or copied; counts come from the clean-room skeleton_full.py (meta-device LoRA layers at d = 3072) and closed-form arithmetic. No weights were downloaded; only the Hugging Face file listing and the safetensors headers of canny and subject were read (src/hf_meta/), which confirm rank 128 and 149,422,080 parameters per released LoRA.",
+   "Parameter check: the paper states 15M (one condition) and 30M (two) in Table 1 but no rank. The page counts the code's LoRA layout (q, k, v in 19 double and 38 single blocks, plus out-projection in double blocks) at the training script's rank 128 = 149,422,080; The released checkpoints' headers give exactly 149,422,080 (380 bf16 tensors, rank 128, 298,895,992-byte files); reported_params stays at the paper's 15M so the page check shows the paper-vs-release disagreement (about 10×) instead of hiding it. Each row formula reproduces the skeleton exactly.",
+   "Paper vs code (the page follows the code for mechanism): Eq. 10 prints 'i ∈ n_t&n or j ∈ n_t&n' (inconsistent with Eq. 8; the code mask isolates condition rows); LoRA also on the double-block out-projection (code) vs q, k, v only (paper Eq. 2–3); the cache also stores the condition attention output and pre-norm keys, warm-up uses 32 noise tokens, and the condition rows still run embedding, frozen projections, out-projection LoRA and MLP every step; the condition stream uses a zero timestep modulation (code only); PAI 'original size' is the generated image's token grid in the code; steps 25 (§4.1, Table 1 caption) vs 20 (§4.3.2).",
+   "Cross-checked with the reviewed OminiControl page: same FLUX.1-dev shapes (width 3072, 24 heads, 19 + 38 blocks, 512 text tokens) and LoRA convention (A r × in, B out × r, no bias); OminiControl's 14.5M at rank 4 explains Table 1's 15M for it; its condition-only LoRA and timestep-0 condition modulation are noted in 3.3 and 3.4 as prior to EasyControl.",
+   "Inputs: B (1–4), H and W (512–1536 in steps of 16; default 1024 × 1024 of Table 1), m conditions (1–4; Table 1 uses 1 and 2) and the LoRA rank r (default 128 from the training script; the paper does not state it). All FLUX sizes are constants taken from code defaults.",
+   "Main graph: the KV cache and multi-condition nodes are infer-only, the loss node is train-only; the three attention nodes form one repeated group for the 19 double + 38 single blocks. Tags reuse the catalog vocabulary and match ominicontrol / in-context-lora (no 'LoRA' family tag; 'subject-driven generation' as on ominicontrol)."
+  ],
+  "paper_url": "https://openaccess.thecvf.com/content/ICCV2025/papers/Zhang_EasyControl_Adding_Efficient_and_Flexible_Control_for_Diffusion_Transformer_ICCV_2025_paper.pdf"
+ },
+ "meta": {
+  "title": "EasyControl — Efficient, Flexible Control for DiTs",
+  "short_name": "EasyControl",
+  "byline": "Zhang et al., ICCV 2025 · Paper: https://arxiv.org/abs/2503.07027 · Code: https://github.com/Xiaojiu-z/EasyControl/tree/da44fa8e9de1586a2bc36e25947eb6f906ab2eff",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2503.07027",
+   "pdf": "https://openaccess.thecvf.com/content/ICCV2025/papers/Zhang_EasyControl_Adding_Efficient_and_Flexible_Control_for_Diffusion_Transformer_ICCV_2025_paper.pdf",
+   "code": "https://github.com/Xiaojiu-z/EasyControl/tree/da44fa8e9de1586a2bc36e25947eb6f906ab2eff"
+  },
+  "authors": [
+   "Zhang et al."
+  ],
+  "summary": "Adding control to a text-to-image diffusion transformer, for example making the picture follow a depth map, a human pose or a face photo, is harder than it was for the earlier U-Net models. ControlNet and IP-Adapter made control a plug-in for U-Net models, but the transformer-era methods either paste extra condition tokens into the sequence, which makes attention slow, or fine-tune LoRA layers that disturb the base model, clash with community style models and break when two conditions are combined. EasyControl keeps the large FLUX.1-dev model frozen and gives every condition its own small LoRA that touches only that condition's tokens. The condition tokens live in a separate branch that is shrunk to a fixed small size, given position codes that are interpolated so the control still lines up at any output size, and masked so that they never read the image being generated. Because the condition then no longer depends on the denoising step, its keys and values are computed once and cached, and several separately trained conditions can be stacked without joint training. For one condition at 1024 by 1024 the full model takes 16.3 seconds, against 38.9 seconds when the position-aware training and the cache are removed, and Table 1 lists the add-on as 15M parameters against 3B for ControlNet, although each released condition LoRA actually holds 149,422,080 parameters (rank 128; see 4.4).",
+  "overview": [
+   {
+    "md": "The task is controllable image generation: the user gives a text prompt plus extra conditions, such as edges, depth, human pose, a segmentation map, an inpainting mask or a reference face or object, and the diffusion model must follow both. In the U-Net era (Stable Diffusion 1.5 and XL) a rich ecosystem of plug-ins grew around frozen base models: ControlNet and similar modules align a condition such as edges or depth with the output pixel by pixel, and IP-Adapter and its relatives inject subject-specific conditions for non-pixel-aligned control [Stated, §1, §2.2]. The field has since moved to diffusion transformers such as SD3 and FLUX, which give better image quality and resolution [Stated, §2.1], and the plug-in ecosystem has not followed.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The DiT-based condition methods the paper discusses (In-context LoRA, OminiControl, ACE, UniReal and others; only OminiControl is also measured) convert the condition image into tokens with the VAE, concatenate them with the noisy image tokens and fine-tune the model, often with a task-specific LoRA [Stated, §1, §2.2]. The paper names three problems with this recipe. First, efficiency: every added token enlarges the self-attention matrix, whose cost grows with the square of the sequence length, so inference gets slower; in Table 1 OminiControl needs 31.6 seconds for one 1024 by 1024 image against 16.5 seconds for ControlNet, although ControlNet carries 3B extra parameters and OminiControl only 15M [Stated, §1, Table 1]. Second, multi-condition conflicts: when two conditions are trained separately and then used together, their representations clash in the shared latent space and quality drops, because nothing in the training taught the conditions to coexist [Stated, §1]. Third, adaptability: a conventional LoRA modifies weights that the base model and the community's customised or style LoRA models also use, so the two sets of changes conflict and style is lost [Stated, §1]. The paper adds that most DiT methods are not open-source or plug-and-play [Stated, §2.2]."
+   },
+   {
+    "md": "The gap EasyControl sets out to close is therefore a DiT counterpart of the ControlNet/IP-Adapter ecosystem that is cheap to run, supports arbitrary resolution and aspect ratio, can be combined across conditions without retraining, and leaves the base weights untouched so that other fine-tuned models keep working."
+   },
+   {
+    "md": "The key idea is to treat each condition as an isolated branch that only ever adds a low-rank change to its own tokens, and to make that branch independent of the image being generated, so that it can be cached and combined freely.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Condition Injection LoRA (CIL). The low-rank adapters are applied only to the condition tokens; the text and noise tokens keep the original projections exactly. This addresses the adaptability and multi-condition conflicts of 1.1: the base model and other LoRAs stay untouched, and conditions trained alone can be loaded together [Stated, §3.1]. Evidence: replacing it by a standard LoRA works for one condition but fails zero-shot multi-condition control (Fig. 5, §4.3.3)."
+   },
+   {
+    "md": "2. Position-Aware Training Paradigm (PATP). The condition is always resized to a fixed small size (512 by 512 in the paper) so the sequence stays short, and Position-Aware Interpolation (PAI) rewrites the position codes of the shrunk condition so that each condition token still points at the right place in the full-size image. A fixed height offset serves subject conditions. This addresses the efficiency and resolution problems [Stated, §3.3]. Evidence: removing it raises single-condition time from 16.3 to 25.0 seconds and causes artifacts at 1024 by 1024 or 1024 by 768 (Table 1, §4.3.3)."
+   },
+   {
+    "md": "3. Causal attention and KV cache. A mask stops condition tokens from reading noise and text tokens, and from reading each other. The condition features then do not change with the denoising step, so their keys and values are computed once and reused. This addresses efficiency and multi-condition interference [Stated, §3.2, §3.4]. Evidence: removing the cache raises time from 16.3 to 22.4 seconds (Table 1)."
+   },
+   {
+    "md": "4. Plug-and-play use. The paper lists the lack of open-source or plug-and-play support as a limitation of earlier DiT methods [Stated, §2.2]; the released code loads one LoRA file per condition and stacks them at inference [Assumed, `README.md`, `src/lora_helper.py:L96–173`]. The multi-condition comparison is Table 4 and Fig. 4."
+   },
+   {
+    "md": "Start from FLUX.1-dev, a diffusion transformer that turns a noisy latent image and a text prompt into a prediction of how to remove the noise. Its image is a sequence of tokens, one for every 16 by 16 block of pixels [Assumed, FLUX.1-dev VAE factor 8 and 2 × 2 patches; not in the paper]. EasyControl never changes this model. It adds a branch next to it, and then explains how that branch is built, positioned, trained, masked and cached. In practice the steps are:",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "1. Prepare the condition. The condition image (a canny edge map, a depth map, a pose skeleton or a photo of a subject) is resized to a fixed small square, encoded by the same VAE that encodes ordinary images, and cut into tokens in the same way as the image latent. At 512 by 512 that gives 1,024 tokens, a quarter of what a 1024 by 1024 condition would need."
+   },
+   {
+    "md": "2. Give each token a position. FLUX tells tokens apart with rotary position codes that depend on their row and column. A condition that was shrunk to half size would otherwise claim the wrong rows and columns. Position-Aware Interpolation multiplies the condition tokens' rows and columns by the shrink factor, so a condition token carries the code of the image tokens it lies over. Subject images, which need no pixel alignment, instead get their rows shifted by a fixed 64."
+   },
+   {
+    "md": "3. Run the condition as its own branch. The condition tokens travel through the same transformer blocks as the image tokens, using the same frozen weights, but they are normalised with the time embedding of step zero instead of the current step, so they never \"see\" the noise level."
+   },
+   {
+    "md": "4. Add the Condition Injection LoRA. Inside every attention layer, a small low-rank update to the query, key and value projections is added for condition tokens only. For the text and noise tokens the added term is exactly zero, so the original model's computation is unchanged."
+   },
+   {
+    "md": "5. Mask the attention. In the joint attention, noise and text tokens may look at every token, condition tokens included, so the image can read the control signal. Condition tokens may only look at themselves. With several conditions, each sees only its own block."
+   },
+   {
+    "md": "6. Cache the condition. Since condition tokens neither depend on the noise nor on the step, their keys, values and attention outputs are computed once, in a warm-up pass at the first step, and reused in all later steps."
+   },
+   {
+    "md": "7. Train one condition at a time. Each LoRA is trained alone with the ordinary flow-matching loss on single-condition data, with the base model frozen. Because every LoRA touches only its own tokens, several can be loaded together at inference time, which is the zero-shot multi-condition result."
+   },
+   {
+    "md": "An analogy: the base model is a painter at an easel, and each condition is a reference sheet pinned beside the canvas. The painter may look at all sheets, but the sheets are stuck on a board that does not move while the painter works, so each sheet is read once and then remembered; and each sheet comes with its own sticky note (the LoRA) that only explains that sheet, so adding or removing sheets does not change how the painter treats the canvas."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Single condition, 1024 × 1024, one A100 | Inference time, seconds (lower is better) | OminiControl 31.6 | Ours (full) 16.3 | Table 1 |\n| Single condition | Parameters of the added module | ControlNet 3B | Ours 15M as printed (OminiControl also 15M); each released checkpoint holds 149.4M (4.4) | Table 1 |\n| Single condition, ablation: remove both PATP and KV cache | Inference time, seconds | Ours without PATP and KV cache 38.9 | Ours (full) 16.3 (−58%) | Table 1 |\n| Single condition, ablation: keep PATP only (no cache) | Inference time, seconds | 38.9 | 22.4 (−42%) | Table 1 |\n| Single condition, ablation: keep the cache only (no PATP) | Inference time, seconds | 38.9 | 25.0 (−36%) | Table 1 |\n| Two conditions, ablation: remove both | Inference time, seconds | Ours without PATP and KV cache 72.4 | Ours (full) 18.3 (−75%) | Table 1 |\n| Two conditions, ablation: PATP only / cache only | Inference time, seconds | 72.4 | 29.9 (−59%) / 36.7 (−50%) | Table 1 |\n| Two conditions vs plug-in baselines | Time (s) and added parameters | ControlNet+IPA 16.8, 4B; Multi-ControlNet 20.3, 6B | Ours 18.3, 30M | Table 1 |\n| Canny, COCO val | F1 (higher is better) / FID (lower) / MAN-IQA (higher) | OminiControl 0.314 / 17.237 / 0.471 | Ours 0.311 / 16.074 / 0.503 | Table 2 (supp.) |\n| Depth, COCO val | MSE (lower) / FID / MAN-IQA | OminiControl 1103 / 18.536 / 0.431 | Ours 1092 / 20.394 / 0.469 | Table 2 (supp.) |\n| Subject, Concept-101 | CLIP-I / DINO-I / FID / MAN-IQA | OminiControl 0.663 / 0.445 / 72.298 / 0.579 | Ours 0.667 / 0.443 / 71.910 / 0.595 | Table 3 (supp.) |\n| OpenPose + Face, zero-shot two conditions | MJPE (lower) / Face Sim. (higher) / FID | Best baseline per metric: ControlNet+Uni-portrait 46.0 MJPE; ControlNet+InstantID 0.521 Face Sim.; ControlNet+Redux 200.70 FID | Ours 36.7 / 0.530 / 184.93 | Table 4 (supp.) |\n| Ablation: standard LoRA instead of the Condition Injection LoRA | Multi-condition control | Single condition works, zero-shot multi-condition fails | Harmonious zero-shot multi-condition control | Fig. 5, §4.3.3 (qualitative) |\n| Ablation: no PATP (condition and noise fixed at 512 × 512) | Quality at 1024 × 1024 or 1024 × 768 | Artifacts and quality degradation | Artifacts mitigated | Fig. 5, §4.3.3 (qualitative) |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The numbers show a large efficiency gain without added model size: the position-aware training and the cache together cut single-condition time by 58% and two-condition time by 75% relative to the same model without them, and the full model is about as fast as ControlNet (16.3 against 16.5 seconds) with a small fraction of its added parameters (15M against 3B as printed; even the 149.4M of the released checkpoints is 5% of 3B). Each component helps alone (PATP only: 22.4 seconds; cache only: 25.0 seconds, from 38.9) and the two gains compound. On quality the paper's own tables show a mixed picture against OminiControl: EasyControl is slightly lower on Canny F1 (0.311 against 0.314) and on subject DINO-I (0.443 against 0.445), and worse on depth FID (20.394 against 18.536), while winning on text consistency, MAN-IQA and the multi-condition setting. In that setting ControlNet, IP-Adapter and Redux are FLUX community implementations, but Uni-ControlNet and the identity methods (InstantID, PhotoMaker, Uni-portrait) run on SD1.5 or SDXL bases [Stated, Supp. F], so part of the gap there is a base-model gap. The ablation of CIL, PATP and the causal mutual attention is only shown visually (Fig. 5), without a metric. The costs and limitations the paper admits are conflicting conditions, which can produce artifacts with overlapping layers, and very high resolutions, where control decreases [Stated, Supp. H]. The paper's text and Table 1 caption disagree on the number of sampling steps (20 in §4.3.2, 25 in the caption and §4.1)."
+   }
+  ],
+  "catalog_no": "252",
+  "focus": "Control, editing, personalization and restoration",
+  "venue": "ICCV 2025",
+  "year": 2025,
+  "tags": {
+   "task": [
+    "text-to-image",
+    "image-to-image translation",
+    "subject-driven generation"
+   ],
+   "family": [
+    "DiT",
+    "transformer",
+    "latent diffusion",
+    "rectified flow",
+    "flow matching"
+   ],
+   "modality": [
+    "image + text → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens"
+   ]
+  },
+  "takeaways": [
+   "**The control branch is a LoRA on the condition tokens only**: text and noise tokens keep the frozen FLUX.1-dev projections, so style LoRAs and customised models keep working and separately trained conditions combine zero-shot [Stated, §3.1, §4.3.3].",
+   "**Causal attention makes the condition cacheable**: condition tokens cannot read noise, text or each other, so their keys and values are computed once; with Position-Aware Training single-condition time at 1024 × 1024 falls from 38.9 s to 16.3 s (−58%), two conditions from 72.4 s to 18.3 s [Stated, §3.2, §3.4, Table 1].",
+   "**Position-Aware Interpolation keeps a shrunk condition aligned**: the condition is fixed at 512 × 512 and its position ids are scaled by the grid ratio, giving control at other resolutions and aspect ratios; the paper ablates the whole paradigm, not PAI alone [Stated, §3.3, §4.3.3].",
+   "**Small add-on, mixed quality against OminiControl**: 15M parameters in Table 1 (149.4M in the released rank-128 checkpoints) against 3B for ControlNet; it is slightly lower on Canny F1 (0.311 vs 0.314) and depth FID (20.394 vs 18.536) but better on MAN-IQA and multi-condition face + pose (MJPE 36.7 vs 46.0) [Stated, Table 1, Supp. Tables 2–4]."
+  ],
+  "bibtex": "@inproceedings{zhang2025easycontrol,\n  title = {EasyControl: Adding Efficient and Flexible Control for Diffusion Transformer},\n  author = {Zhang, Yuxuan and Yuan, Yirui and Song, Yiren and Wang, Haofan and Liu, Jiaming},\n  booktitle = {Proceedings of the IEEE/CVF International Conference on Computer Vision},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 552\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <g data-claude-anchor=\"cond_tokens\">\n    <rect x=\"20\" y=\"20\" width=\"270\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"155.0\" y=\"40.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition image [3.1]</text>\n    <text x=\"155.0\" y=\"55.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">any M x N -&gt; 512 x 512 -&gt; VAE -&gt; pack</text>\n    <text x=\"155.0\" y=\"70.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 1024, 64) condition tokens</text>\n  </g>\n  <g data-claude-anchor=\"pos_ids\">\n    <rect x=\"20\" y=\"112\" width=\"270\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"155.0\" y=\"132.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Position ids + PAI [3.2]</text>\n    <text x=\"155.0\" y=\"147.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">noise 64 x 64 grid, cond ids = 2 * (i, j)</text>\n    <text x=\"155.0\" y=\"162.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">subject: +64 on the height axis</text>\n  </g>\n  <g data-claude-anchor=\"branch\">\n    <rect x=\"20\" y=\"204\" width=\"270\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"155.0\" y=\"224.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition branch [3.3]</text>\n    <text x=\"155.0\" y=\"239.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own stream, shared FLUX weights,</text>\n    <text x=\"155.0\" y=\"254.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">modulation always at t = 0</text>\n  </g>\n  <g data-claude-anchor=\"noise_in\">\n    <rect x=\"20\" y=\"320\" width=\"270\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"155.0\" y=\"340.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Text + noise tokens</text>\n    <text x=\"155.0\" y=\"355.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">T5/CLIP prompt (512), noise latent</text>\n    <text x=\"155.0\" y=\"370.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 4096, 64) at 1024 x 1024</text>\n  </g>\n  <g data-claude-anchor=\"blocks\">\n    <rect x=\"340\" y=\"20\" width=\"330\" height=\"362\" rx=\"9\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"352\" y=\"42\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">FLUX.1-dev blocks, frozen [3.6]</text>\n    <text x=\"352\" y=\"58\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">19 double-stream + 38 single-stream, d = 3072</text>\n  </g>\n  <g data-claude-anchor=\"lora\">\n    <rect x=\"356\" y=\"72\" width=\"298\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"505.0\" y=\"94.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition Injection LoRA [3.4]</text>\n    <text x=\"505.0\" y=\"109.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">q, k, v (+ out-proj in double blocks)</text>\n    <text x=\"505.0\" y=\"124.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">applied to this condition's tokens only</text>\n  </g>\n  <g data-claude-anchor=\"mask\">\n    <rect x=\"356\" y=\"156\" width=\"298\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"505.0\" y=\"178.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Causal attention mask [3.5]</text>\n    <text x=\"505.0\" y=\"193.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">noise/text rows see everything,</text>\n    <text x=\"505.0\" y=\"208.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">condition rows see only their own block</text>\n  </g>\n  <g data-claude-anchor=\"attn\">\n    <rect x=\"356\" y=\"240\" width=\"298\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"505.0\" y=\"257.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Joint attention + MLP</text>\n    <text x=\"505.0\" y=\"272.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">base weights for text / noise tokens</text>\n    <text x=\"505.0\" y=\"287.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">base weights + LoRA for condition tokens</text>\n  </g>\n  <g data-claude-anchor=\"out\">\n    <rect x=\"356\" y=\"314\" width=\"298\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"505.0\" y=\"331.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Denoised noise tokens</text>\n    <text x=\"505.0\" y=\"346.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">velocity prediction (B, 4096, 64)</text>\n    <text x=\"505.0\" y=\"361.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">condition tokens are not decoded</text>\n  </g>\n  <g data-claude-anchor=\"cache\">\n    <rect x=\"720\" y=\"72\" width=\"260\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"850.0\" y=\"94.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">KV cache [3.7]</text>\n    <text x=\"850.0\" y=\"109.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">cond K, V and attention output</text>\n    <text x=\"850.0\" y=\"124.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">stored once, reused every step</text>\n  </g>\n  <g data-claude-anchor=\"multi\">\n    <rect x=\"720\" y=\"166\" width=\"260\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"850.0\" y=\"188.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Multi-condition [3.8]</text>\n    <text x=\"850.0\" y=\"203.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">one LoRA per condition, own slice</text>\n    <text x=\"850.0\" y=\"218.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">zero-shot union at inference</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"720\" y=\"260\" width=\"260\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"850.0\" y=\"282.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Flow-matching loss [3.9]</text>\n    <text x=\"850.0\" y=\"297.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">single-condition training only</text>\n    <text x=\"850.0\" y=\"312.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">only the LoRA weights are trained</text>\n  </g>\n  <line x1=\"155\" y1=\"82\" x2=\"155\" y2=\"112\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"161.0\" y=\"101.0\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,1024,64)</text>\n  <line x1=\"155\" y1=\"174\" x2=\"155\" y2=\"204\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"290\" y1=\"235\" x2=\"340\" y2=\"235\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"296\" y=\"227\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cond stream</text>\n  <line x1=\"290\" y1=\"351\" x2=\"340\" y2=\"351\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"296\" y=\"343\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">text + noise</text>\n  <line x1=\"505\" y1=\"138\" x2=\"505\" y2=\"156\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"505\" y1=\"222\" x2=\"505\" y2=\"240\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"505\" y1=\"296\" x2=\"505\" y2=\"314\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"670\" y1=\"105\" x2=\"720\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"676\" y=\"97\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">K, V</text>\n  <line x1=\"670\" y1=\"199\" x2=\"720\" y2=\"199\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <line x1=\"850\" y1=\"326\" x2=\"850\" y2=\"346\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"858\" y=\"342\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">train</text>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"20\" y=\"420\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"54\" y=\"430\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention / LoRA / mask (this paper's change)</text>\n  <rect x=\"20\" y=\"438\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"54\" y=\"448\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tokens in / out</text>\n  <rect x=\"20\" y=\"456\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"54\" y=\"466\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">inference-only cache</text>\n  <rect x=\"20\" y=\"474\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"54\" y=\"484\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">training-only</text>\n  <rect x=\"20\" y=\"492\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"54\" y=\"502\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">positions / multi-condition</text>\n  </g>\n  <text x=\"20\" y=\"540\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Fig. 2: condition branch with Condition Injection LoRA, PATP, causal attention + KV cache.</text>\n</svg>",
+   "caption": "Figure 1. EasyControl end to end. The condition image becomes 1,024 tokens (3.1) whose position ids are interpolated (3.2); the condition branch reuses the frozen FLUX weights with step-zero modulation (3.3); inside the 19 double-stream and 38 single-stream blocks (3.6) the Condition Injection LoRA (3.4) and the causal mask (3.5) act; the cache (3.7) and the multi-condition slots (3.8) are inference features, and only the LoRA weights are trained with the flow-matching loss (3.9). (cf. paper Fig. 2)",
+   "number": "1",
+   "anchors": {
+    "cond_tokens": "s3-1",
+    "pos_ids": "s3-2",
+    "branch": "s3-3",
+    "noise_in": "s3-6",
+    "blocks": "s3-6",
+    "lora": "s3-4",
+    "mask": "s3-5",
+    "attn": "s3-6",
+    "out": "s3-6",
+    "cache": "s3-7",
+    "multi": "s3-8",
+    "loss": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 660 392\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Position ids (axis 1 = height, axis 2 = width); drawn at 1/8 scale: 8 x 8 noise grid stands for 64 x 64</text>\n  <g data-claude-anchor=\"noise_grid\">\n    <circle cx=\"50\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"70\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"98\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"154\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"182\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"210\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"238\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"50\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"106\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"134\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"162\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"190\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"218\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"246\" cy=\"266\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"50\" y=\"300\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">noise tokens: ids (0, i, j), i, j = 0..63</text>\n  </g>\n  <g data-claude-anchor=\"cond_grid\">\n    <rect x=\"44\" y=\"64\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"100\" y=\"64\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"156\" y=\"64\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"212\" y=\"64\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"44\" y=\"120\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"100\" y=\"120\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"156\" y=\"120\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"212\" y=\"120\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"44\" y=\"176\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"100\" y=\"176\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"156\" y=\"176\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"212\" y=\"176\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"44\" y=\"232\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"100\" y=\"232\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"156\" y=\"232\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"212\" y=\"232\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.7\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"50\" y=\"318\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">condition tokens (squares): 32 x 32 tokens, ids (0, 2i, 2j)</text>\n  </g>\n  <g data-claude-anchor=\"formula\">\n    <rect x=\"330\" y=\"60\" width=\"300\" height=\"108\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"344\" y=\"84\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Position-Aware Interpolation (PAI)</text>\n    <text x=\"344\" y=\"106\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">S = noise grid / condition grid = 64 / 32 = 2</text>\n    <text x=\"344\" y=\"124\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">condition token (i, j) gets id (i * S_h, j * S_w)</text>\n    <text x=\"344\" y=\"142\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">so it shares the RoPE angle of the noise</text>\n    <text x=\"344\" y=\"158\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">pixel it sits over (paper Eq. 11-14)</text>\n  </g>\n  <g data-claude-anchor=\"subject_grid\">\n    <rect x=\"330\" y=\"196\" width=\"300\" height=\"104\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"344\" y=\"220\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Subject condition: PE offset (supp. B)</text>\n    <text x=\"344\" y=\"242\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">ids (0, i + 64, j) on a 32 x 32 grid:</text>\n    <text x=\"344\" y=\"260\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">fixed shift of 64 along the height axis,</text>\n    <text x=\"344\" y=\"278\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">no pixel alignment is wanted</text>\n  </g>\n  <path d=\"M 232 70 C 280 40 300 40 330 90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"286\" y=\"52\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">S = 2</text>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"330\" y=\"330\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"364\" y=\"340\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">noise token (circle)</text>\n  <rect x=\"330\" y=\"348\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"364\" y=\"358\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">condition token (square)</text>\n  <rect x=\"330\" y=\"366\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"364\" y=\"376\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">subject-offset rule</text>\n  </g>\n  <text x=\"20\" y=\"350\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">A condition token is drawn on the noise token whose id it copies.</text>\n</svg>",
+   "caption": "Figure 2. Position-Aware Interpolation at 1/8 scale: each condition token (square) takes the id of the noise token it covers (circle); a subject condition keeps the ordinary grid shifted by 64 along the height axis. (cf. paper §3.3.1, Eq. 11–14)",
+   "number": "2",
+   "anchors": {
+    "noise_grid": "s3-2",
+    "cond_grid": "s3-2",
+    "formula": "s3-2",
+    "subject_grid": "s3-2"
+   },
+   "paper_ref": "cf. paper §3.3.1, Eq. 11–14"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 690 484\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"22\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">One attention projection (q, k or v) of one FLUX block, input sequence of the image stream</text>\n  <g data-claude-anchor=\"seq\">\n    <rect x=\"20\" y=\"40\" width=\"470\" height=\"34\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"500\" y=\"40\" width=\"160\" height=\"34\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"255\" y=\"62\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">noise tokens (4096 at 1024 x 1024)</text>\n    <text x=\"580\" y=\"62\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">condition (1024)</text>\n  </g>\n  <g data-claude-anchor=\"base\">\n    <rect x=\"20\" y=\"120\" width=\"300\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"170.0\" y=\"137.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen base W_q / W_k / W_v</text>\n    <text x=\"170.0\" y=\"152.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">applied to every token</text>\n    <text x=\"170.0\" y=\"167.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d = 3072, shared weights</text>\n  </g>\n  <g data-claude-anchor=\"lora_ab\">\n    <rect x=\"360\" y=\"110\" width=\"300\" height=\"76\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"510.0\" y=\"137.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LoRA branch (rank r)</text>\n    <text x=\"510.0\" y=\"152.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">down: d -&gt; r   up: r -&gt; d</text>\n    <text x=\"510.0\" y=\"167.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">init: down ~ N(0, 1/r), up = 0</text>\n  </g>\n  <g data-claude-anchor=\"slice_mask\">\n    <rect x=\"360\" y=\"210\" width=\"300\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"510.0\" y=\"224.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Slice mask</text>\n    <text x=\"510.0\" y=\"239.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">zero outside this condition's rows</text>\n    <text x=\"510.0\" y=\"254.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(no bias, so exactly 0 there)</text>\n  </g>\n  <g data-claude-anchor=\"sum\">\n    <rect x=\"160\" y=\"300\" width=\"340\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"330.0\" y=\"317.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sum  Q' / K' / V'</text>\n    <text x=\"330.0\" y=\"332.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">noise: W Z    condition: W Z + weight * B A Z</text>\n    <text x=\"330.0\" y=\"347.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Eq. 2 - 4</text>\n  </g>\n  <line x1=\"170\" y1=\"74\" x2=\"170\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"178\" y=\"100\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">all rows</text>\n  <line x1=\"580\" y1=\"74\" x2=\"580\" y2=\"110\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"588\" y=\"96\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cond rows kept</text>\n  <line x1=\"510\" y1=\"186\" x2=\"510\" y2=\"210\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"170\" y1=\"176\" x2=\"260\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"510\" y1=\"260\" x2=\"420\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"20\" y=\"390\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"54\" y=\"400\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen FLUX weight</text>\n  <rect x=\"20\" y=\"408\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"54\" y=\"418\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">trainable LoRA</text>\n  <rect x=\"20\" y=\"426\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"54\" y=\"436\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">slice mask</text>\n  <rect x=\"20\" y=\"444\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"54\" y=\"454\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">result</text>\n  </g>\n  <text x=\"20\" y=\"470\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Text and noise rows receive base output + 0; the base model is mathematically untouched for them.</text>\n</svg>",
+   "caption": "Figure 3. One attention projection: the frozen weight acts on every token, the LoRA branch is masked to the condition's rows and added, so noise and text rows are unchanged (cf. paper §3.1, Eq. 1–4).",
+   "number": "3",
+   "anchors": {
+    "seq": "s3-4",
+    "base": "s3-4",
+    "lora_ab": "s3-4",
+    "slice_mask": "s3-4",
+    "sum": "s3-4"
+   },
+   "paper_ref": "cf. paper §3.1, Eq. 1–4"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 760 346\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"22\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Attention mask for two conditions (rows = queries, columns = keys)</text>\n  <text x=\"195.0\" y=\"50\" font-size=\"11\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">text + noise</text>\n  <text x=\"325.0\" y=\"50\" font-size=\"11\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">condition 1</text>\n  <text x=\"455.0\" y=\"50\" font-size=\"11\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">condition 2</text>\n  <g data-claude-anchor=\"tn_row\">\n    <text x=\"122\" y=\"94.0\" text-anchor=\"end\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">text + noise</text>\n    <rect x=\"130\" y=\"60\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"193.0\" y=\"92.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">0</text>\n    <rect x=\"260\" y=\"60\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"323.0\" y=\"92.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">0</text>\n    <rect x=\"390\" y=\"60\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"453.0\" y=\"92.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">0</text>\n  </g>\n  <g data-claude-anchor=\"c1_row\">\n    <text x=\"122\" y=\"154.0\" text-anchor=\"end\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">condition 1</text>\n    <rect x=\"130\" y=\"120\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"193.0\" y=\"152.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">-inf</text>\n    <rect x=\"260\" y=\"120\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"323.0\" y=\"152.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">0</text>\n    <rect x=\"390\" y=\"120\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"453.0\" y=\"152.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">-inf</text>\n  </g>\n  <g data-claude-anchor=\"c2_row\">\n    <text x=\"122\" y=\"214.0\" text-anchor=\"end\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">condition 2</text>\n    <rect x=\"130\" y=\"180\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"193.0\" y=\"212.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">-inf</text>\n    <rect x=\"260\" y=\"180\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"323.0\" y=\"212.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">-inf</text>\n    <rect x=\"390\" y=\"180\" width=\"126\" height=\"56\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"453.0\" y=\"212.0\" text-anchor=\"middle\" font-size=\"12\" fill=\"var(--cds-text-primary)\">0</text>\n  </g>\n  <g data-claude-anchor=\"ccond\">\n    <rect x=\"540\" y=\"60\" width=\"210\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"645.0\" y=\"89.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Causal Conditional Attention</text>\n    <text x=\"645.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">[3.5] condition rows cannot</text>\n    <text x=\"645.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">read text / noise keys (Eq. 8)</text>\n  </g>\n  <g data-claude-anchor=\"cmut\">\n    <rect x=\"540\" y=\"160\" width=\"210\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"645.0\" y=\"189.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Causal Mutual Attention</text>\n    <text x=\"645.0\" y=\"204.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">[3.5] condition 1 and 2 do not</text>\n    <text x=\"645.0\" y=\"219.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">read each other (Eq. 10)</text>\n  </g>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"20\" y=\"270\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"54\" y=\"280\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">0 = allowed</text>\n  <rect x=\"20\" y=\"288\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-axis)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"54\" y=\"298\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">-inf = blocked</text>\n  </g>\n  <text x=\"20\" y=\"330\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Code writes the blocked cells as -1e20 (additive), rows of text + noise are all 0.</text>\n</svg>",
+   "caption": "Figure 4. The attention mask for two conditions: rows are queries, columns keys; green cells are allowed (0), grey blocked (−∞). (cf. paper §3.2, Eq. 8 and 10)",
+   "number": "4",
+   "anchors": {
+    "tn_row": "s3-5",
+    "c1_row": "s3-5",
+    "c2_row": "s3-5",
+    "ccond": "s3-5",
+    "cmut": "s3-5"
+   },
+   "paper_ref": "cf. paper §3.2, Eq. 8, 10"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 880 316\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"22\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Condition computation over the denoising steps (one attention layer)</text>\n  <g data-claude-anchor=\"warm\">\n    <rect x=\"20\" y=\"50\" width=\"250\" height=\"96\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"145.0\" y=\"79.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Warm-up pass (step 0)</text>\n    <text x=\"145.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">cond tokens + last 32 noise tokens</text>\n    <text x=\"145.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">t = 0 modulation for the condition</text>\n    <text x=\"145.0\" y=\"124.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">-&gt; cond K, V and cond attention out</text>\n  </g>\n  <g data-claude-anchor=\"cache_box\">\n    <rect x=\"330\" y=\"50\" width=\"220\" height=\"96\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"440.0\" y=\"79.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Cache (per layer)</text>\n    <text x=\"440.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">bank_kv: K, V of cond tokens</text>\n    <text x=\"440.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">bank_attn: cond attention output</text>\n    <text x=\"440.0\" y=\"124.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 24, 1024, 128) each</text>\n  </g>\n  <g data-claude-anchor=\"step\">\n    <rect x=\"610\" y=\"50\" width=\"250\" height=\"96\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"735.0\" y=\"79.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Every denoising step</text>\n    <text x=\"735.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">noise queries Q: (B, 24, 4096+512, 128)</text>\n    <text x=\"735.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">keys = [text/noise K ; cached cond K]</text>\n    <text x=\"735.0\" y=\"124.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">no cond q/k/v LoRA, no cond query rows</text>\n  </g>\n  <g data-claude-anchor=\"layer_out\">\n    <rect x=\"610\" y=\"190\" width=\"250\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"735.0\" y=\"212.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Layer output</text>\n    <text x=\"735.0\" y=\"227.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">[ noise/text out ; cached cond out ]</text>\n    <text x=\"735.0\" y=\"242.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">cond hidden state still flows on</text>\n  </g>\n  <line x1=\"270\" y1=\"98\" x2=\"330\" y2=\"98\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"280\" y=\"90\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">store</text>\n  <line x1=\"550\" y1=\"98\" x2=\"610\" y2=\"98\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"560\" y=\"90\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">reuse</text>\n  <line x1=\"735\" y1=\"146\" x2=\"735\" y2=\"190\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <path d=\"M 440 146 C 440 230 500 224 610 224\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"470\" y=\"238\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cached cond out</text>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"20\" y=\"190\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"54\" y=\"200\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">once per image</text>\n  <rect x=\"20\" y=\"208\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"54\" y=\"218\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">stored</text>\n  <rect x=\"20\" y=\"226\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"54\" y=\"236\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">every step</text>\n  <rect x=\"20\" y=\"244\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"54\" y=\"254\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">result</text>\n  </g>\n  <text x=\"20\" y=\"300\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Valid because the condition rows attend only to themselves and use the t = 0 modulation.</text>\n</svg>",
+   "caption": "Figure 5. The condition's cost over the denoising steps: computed and stored once in a warm-up pass, then reused in every step; only noise and text queries run each step. (cf. paper §3.4, Supp. D Algorithm 1)",
+   "number": "5",
+   "anchors": {
+    "warm": "s3-7",
+    "cache_box": "s3-7",
+    "step": "s3-7",
+    "layer_out": "s3-7"
+   },
+   "paper_ref": "cf. paper §3.4, Supp. D Alg. 1"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 840 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"22\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Sequence layout and LoRA slots with two conditions (spatial + subject)</text>\n  <g data-claude-anchor=\"layout\">\n    <rect x=\"20\" y=\"40\" width=\"150\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"95.0\" y=\"62\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">text 512</text>\n    <rect x=\"175\" y=\"40\" width=\"330\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"340.0\" y=\"62\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">noise 4096</text>\n    <rect x=\"510\" y=\"40\" width=\"150\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"585.0\" y=\"62\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">cond 1 (pose) 1024</text>\n    <rect x=\"665\" y=\"40\" width=\"150\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"740.0\" y=\"62\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">cond 2 (face) 1024</text>\n  </g>\n  <g data-claude-anchor=\"slot0\">\n    <rect x=\"510\" y=\"130\" width=\"150\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"585.0\" y=\"154.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LoRA slot 0</text>\n    <text x=\"585.0\" y=\"169.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">weight w_0 (pose)</text>\n    <text x=\"585.0\" y=\"184.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">sees slice 1 only</text>\n  </g>\n  <g data-claude-anchor=\"slot1\">\n    <rect x=\"665\" y=\"130\" width=\"150\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"740.0\" y=\"154.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LoRA slot 1</text>\n    <text x=\"740.0\" y=\"169.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">weight w_1 (face)</text>\n    <text x=\"740.0\" y=\"184.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">sees slice 2 only</text>\n  </g>\n  <g data-claude-anchor=\"base_rows\">\n    <rect x=\"20\" y=\"130\" width=\"440\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"240.0\" y=\"154.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen base for text + noise</text>\n    <text x=\"240.0\" y=\"169.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">no LoRA output reaches these rows</text>\n    <text x=\"240.0\" y=\"184.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(user LoRA / style checkpoints keep working)</text>\n  </g>\n  <g data-claude-anchor=\"compose\">\n    <rect x=\"165\" y=\"240\" width=\"520\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"425.0\" y=\"257.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Zero-shot composition [3.8]</text>\n    <text x=\"425.0\" y=\"272.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">each LoRA was trained alone (one condition); stacking</text>\n    <text x=\"425.0\" y=\"287.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">them is a code-level slot assignment, not new training</text>\n  </g>\n  <line x1=\"585\" y1=\"200\" x2=\"585\" y2=\"76\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <line x1=\"740\" y1=\"200\" x2=\"740\" y2=\"76\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <line x1=\"585\" y1=\"200\" x2=\"420\" y2=\"240\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"740\" y1=\"200\" x2=\"560\" y2=\"240\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <g data-claude-anchor=\"legend\">\n  <rect x=\"20\" y=\"320\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"54\" y=\"330\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">condition 1 + LoRA 0</text>\n  <rect x=\"20\" y=\"338\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"54\" y=\"348\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">condition 2 + LoRA 1</text>\n  <rect x=\"20\" y=\"356\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"54\" y=\"366\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">noise / frozen base</text>\n  <rect x=\"20\" y=\"374\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"54\" y=\"384\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">composition</text>\n  </g>\n</svg>",
+   "caption": "Figure 6. Sequence layout and LoRA slots with two conditions: text and noise rows use the frozen base, each condition's block gets its own LoRA. (cf. paper Fig. 2, §3.2.2)",
+   "number": "6",
+   "anchors": {
+    "layout": "s3-8",
+    "slot0": "s3-8",
+    "slot1": "s3-8",
+    "base_rows": "s3-8",
+    "compose": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 2, §3.2.2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  C[\"condition image (B,3,M,N)\"] -->|\"(B,1024,64)\"| T[\"condition tokens + ids 3.1 3.2\"]\n  T --> BR[\"condition branch, t = 0 3.3\"]\n  BR -->|\"warm-up once\"| K[\"KV cache 3.7\"]\n  N[\"noise + text tokens (B,4096,64)\"] --> A[\"joint attention, LoRA, mask 3.4 3.5 3.6\"]\n  K -->|\"cached K, V, output\"| A\n  A -->|\"velocity, every step\"| V[\"flow-matching sampler\"]\n  V -->|\"next latent\"| N\n  W[\"LoRA weights, trained alone 3.9\"] -.-> A\n  classDef cond fill:#dcfce7,stroke:#15803d,color:#111\n  class C,T,BR,K cond",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "C",
+      "label": "condition image (B,3,M,N)",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "T",
+      "label": "condition tokens + ids 3.1 3.2",
+      "type": "embed",
+      "stage": "s3-2"
+     },
+     {
+      "id": "BR",
+      "label": "condition branch, t = 0 3.3",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "K",
+      "label": "KV cache 3.7",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "N",
+      "label": "noise + text tokens (B,4096,64)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "A",
+      "label": "joint attention, LoRA, mask 3.4 3.5 3.6",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "V",
+      "label": "flow-matching sampler",
+      "type": "sample",
+      "stage": "s3-6"
+     },
+     {
+      "id": "W",
+      "label": "LoRA weights, trained alone 3.9",
+      "type": "loss",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "C",
+      "to": "T",
+      "kind": "main",
+      "label": "(B,1024,64)"
+     },
+     {
+      "from": "T",
+      "to": "BR",
+      "kind": "main"
+     },
+     {
+      "from": "BR",
+      "to": "K",
+      "kind": "main",
+      "label": "warm-up once"
+     },
+     {
+      "from": "N",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "K",
+      "to": "A",
+      "kind": "main",
+      "label": "cached K, V, output"
+     },
+     {
+      "from": "A",
+      "to": "V",
+      "kind": "main",
+      "label": "velocity, every step"
+     },
+     {
+      "from": "V",
+      "to": "N",
+      "kind": "main",
+      "label": "next latent"
+     },
+     {
+      "from": "W",
+      "to": "A",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 7. Information flow: the condition is prepared and cached once (left, green); the picture tokens are refined every step and read the cached condition (right). (cf. paper Fig. 2)",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "images per batch",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, §4.1] batch size 1 per GPU, 4 GPUs",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "output image height in pixels",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Stated, Table 1] 1024 × 1024 images; other sizes allowed",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   },
+   "min": 512,
+   "max": 1536,
+   "step": 16
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "output image width in pixels",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Stated, Table 1]",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   },
+   "min": 512,
+   "max": 1536,
+   "step": 16
+  },
+  {
+   "id": "p_t",
+   "latex": "p_{\\text{t}}",
+   "name": "pixels per token side (VAE factor 8 × patch 2)",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `src/pipeline.py:L154–156`, `train/train.py:L809`] FLUX.1-dev VAE; not in the paper",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/pipeline.py:L154–156`, `train/train.py:L809`"
+   }
+  },
+  {
+   "id": "h_n",
+   "latex": "h_{\\text{n}}",
+   "name": "noise token rows, H / p_t",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 1024 / 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/p_t"
+  },
+  {
+   "id": "w_n",
+   "latex": "w_{\\text{n}}",
+   "name": "noise token columns, W / p_t",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 1024 / 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/p_t"
+  },
+  {
+   "id": "N_n",
+   "latex": "N_{\\text{n}}",
+   "name": "noise tokens, h_n · w_n",
+   "kind": "derived",
+   "display": "4096",
+   "prov_text": "[Derived] 64 · 64",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h_n*w_n"
+  },
+  {
+   "id": "N_t",
+   "latex": "N_{\\text{t}}",
+   "name": "text tokens (T5 sequence)",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `src/pipeline.py:L524`] max_sequence_length = 512",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/pipeline.py:L524`"
+   }
+  },
+  {
+   "id": "c_s",
+   "latex": "c_{\\text{s}}",
+   "name": "condition image side before the VAE",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, §3.3] H = W = 512",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "id": "h_c",
+   "latex": "h_{\\text{c}}",
+   "name": "condition token rows and columns, c_s / p_t",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 512 / 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "c_s/p_t"
+  },
+  {
+   "id": "L_c",
+   "latex": "L_{\\text{c}}",
+   "name": "tokens of one condition, h_c²",
+   "kind": "derived",
+   "display": "1024",
+   "prov_text": "[Derived] 32 · 32",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h_c^2"
+  },
+  {
+   "id": "m",
+   "latex": "m",
+   "name": "number of conditions used together",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, Table 1] single; 2 in the \"double\" rows",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 1"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "D_in",
+   "latex": "D_{\\text{in}}",
+   "name": "token feature size before embedding, 16 latent channels × 2 × 2",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Assumed, `src/pipeline.py:L376–380`] FLUX latent packing",
+   "value": 64,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/pipeline.py:L376–380`"
+   }
+  },
+  {
+   "id": "N_tot",
+   "latex": "N_{\\text{tot}}",
+   "name": "image-stream length, N_n + m · L_c (double blocks)",
+   "kind": "derived",
+   "display": "5120",
+   "prov_text": "[Derived] 4096 + 1024",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "N_n + m*L_c"
+  },
+  {
+   "id": "N_seq",
+   "latex": "N_{\\text{seq}}",
+   "name": "full joint length, N_t + N_n + m · L_c",
+   "kind": "derived",
+   "display": "5632",
+   "prov_text": "[Derived] 512 + 4096 + 1024",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "N_t + N_n + m*L_c"
+  },
+  {
+   "id": "d",
+   "latex": "d",
+   "name": "transformer width",
+   "kind": "const",
+   "display": "3072",
+   "prov_text": "[Assumed, `src/lora_helper.py:L52–53`, `src/transformer_flux.py:L246–254`] 24 · 128",
+   "value": 3072,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/lora_helper.py:L52–53`, `src/transformer_flux.py:L246–254`"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "24",
+   "prov_text": "[Assumed, `src/transformer_flux.py:L246`]",
+   "value": 24,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/transformer_flux.py:L246`"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width, d / n_h",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 3072 / 24; [Assumed, `src/transformer_flux.py:L245`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "d/n_h"
+  },
+  {
+   "id": "L_d",
+   "latex": "L_{\\text{d}}",
+   "name": "double-stream blocks",
+   "kind": "const",
+   "display": "19",
+   "prov_text": "[Assumed, `src/transformer_flux.py:L243`, `src/lora_helper.py:L35`]",
+   "value": 19,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/transformer_flux.py:L243`, `src/lora_helper.py:L35`"
+   }
+  },
+  {
+   "id": "L_s",
+   "latex": "L_{\\text{s}}",
+   "name": "single-stream blocks",
+   "kind": "const",
+   "display": "38",
+   "prov_text": "[Assumed, `src/transformer_flux.py:L244`, `src/lora_helper.py:L36`]",
+   "value": 38,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/transformer_flux.py:L244`, `src/lora_helper.py:L36`"
+   }
+  },
+  {
+   "id": "r",
+   "latex": "r",
+   "name": "LoRA rank",
+   "kind": "input",
+   "display": "128",
+   "prov_text": "[Assumed, `train/train_spatial.sh` `--ranks 128`]; every released checkpoint has `down.weight` of shape (128, 3072) [Assumed, `work/easycontrol/src/hf_meta/hdr_canny.json` (Hugging Face header of `models/canny.safetensors`, metadata only)]; the paper does not state the rank",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "`train/train_spatial.sh` `--ranks 128`"
+   },
+   "min": 1,
+   "max": 256,
+   "step": 1
+  },
+  {
+   "id": "a",
+   "latex": "a",
+   "name": "LoRA alpha (scale a / r)",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Assumed, `train/train_spatial.sh` `--network_alphas 128`, `src/lora_helper.py:L53`] a = r, so the scale is 1",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train/train_spatial.sh` `--network_alphas 128`, `src/lora_helper.py:L53`"
+   },
+   "expr": "r"
+  },
+  {
+   "id": "S_h",
+   "latex": "S_{\\text{h}}",
+   "name": "height interpolation factor, h_n / h_c",
+   "kind": "derived",
+   "display": "2",
+   "prov_text": "[Derived] 64 / 32; [Stated, §3.3.1, Eq. 11]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h_n/h_c"
+  },
+  {
+   "id": "S_w",
+   "latex": "S_{\\text{w}}",
+   "name": "width interpolation factor, w_n / w_c",
+   "kind": "derived",
+   "display": "2",
+   "prov_text": "[Derived] 64 / 32; [Stated, §3.3.1, Eq. 11]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "w_n/h_c"
+  },
+  {
+   "id": "Delta",
+   "latex": "Δ",
+   "name": "height offset for subject position ids",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Stated, Supp. B]",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "Supp. B"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "denoising steps at inference",
+   "kind": "const",
+   "display": "25",
+   "prov_text": "[Stated, §4.1] (but 20 in §4.3.2; see 6.3)",
+   "value": 25,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "n_w",
+   "latex": "n_{\\text{w}}",
+   "name": "noise tokens used in the cache warm-up pass",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, `src/pipeline.py:L666–667`]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`src/pipeline.py:L666–667`"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released EasyControl on FLUX.1-dev, one 512 × 512 condition, 1024 × 1024 output, LoRA rank 128 (training script)",
+   "values": {},
+   "reported_params": {
+    "value": 15000000.0,
+    "display": "15M for one condition (paper, Table 1); the released checkpoints (rank 128, safetensors headers) and the code layout both count 149,422,080",
+    "tolerance": 0.05,
+    "prov": {
+     "label": "stated",
+     "cite": "Table 1"
+    }
+   }
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Condition image",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "→ 512 × 512, VAE, pack"
+   },
+   {
+    "id": "ids",
+    "label": "Position ids + PAI",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "cond id = S · (i, j)"
+   },
+   {
+    "id": "branch",
+    "label": "Condition branch",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "shared weights, t = 0"
+   },
+   {
+    "id": "tn",
+    "label": "Text + noise tokens",
+    "type": "io",
+    "stage": "s3-6",
+    "sublabel": "T5 512, noise N_n"
+   },
+   {
+    "id": "lora",
+    "label": "Condition Injection LoRA",
+    "type": "attention",
+    "stage": "s3-4",
+    "sublabel": "q, k, v (+ out) on cond rows"
+   },
+   {
+    "id": "mask",
+    "label": "Causal attention mask",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "cond rows see own block"
+   },
+   {
+    "id": "blocks",
+    "label": "Joint attention + MLP",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "frozen FLUX weights"
+   },
+   {
+    "id": "out",
+    "label": "Velocity (noise rows)",
+    "type": "head",
+    "stage": "s3-6",
+    "sublabel": "cond rows dropped"
+   },
+   {
+    "id": "cache",
+    "label": "KV cache",
+    "type": "other",
+    "stage": "s3-7",
+    "sublabel": "warm-up once",
+    "phase": "infer"
+   },
+   {
+    "id": "multi",
+    "label": "Multi-condition slots",
+    "type": "concat",
+    "stage": "s3-8",
+    "sublabel": "one LoRA per condition",
+    "phase": "infer"
+   },
+   {
+    "id": "loss",
+    "label": "Flow-matching loss",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "LoRA weights only",
+    "phase": "train"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "ids",
+    "shape": [
+     "B",
+     "L_c",
+     "D_in"
+    ]
+   },
+   {
+    "from": "ids",
+    "to": "branch",
+    "shape": [
+     "B",
+     "L_c",
+     "d"
+    ]
+   },
+   {
+    "from": "ids",
+    "to": "multi",
+    "label": "m blocks",
+    "phase": "infer"
+   },
+   {
+    "from": "multi",
+    "to": "lora",
+    "kind": "concat",
+    "label": "slots",
+    "phase": "infer"
+   },
+   {
+    "from": "branch",
+    "to": "lora",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "N_tot",
+     "d"
+    ]
+   },
+   {
+    "from": "tn",
+    "to": "lora",
+    "shape": [
+     "B",
+     "N_n",
+     "d"
+    ]
+   },
+   {
+    "from": "lora",
+    "to": "mask",
+    "shape": [
+     "B",
+     "n_h",
+     "N_seq",
+     "d_h"
+    ]
+   },
+   {
+    "from": "mask",
+    "to": "blocks"
+   },
+   {
+    "from": "blocks",
+    "to": "out",
+    "shape": [
+     "B",
+     "N_n",
+     "D_in"
+    ]
+   },
+   {
+    "from": "lora",
+    "to": "cache",
+    "kind": "skip",
+    "label": "K, V",
+    "phase": "infer"
+   },
+   {
+    "from": "cache",
+    "to": "blocks",
+    "kind": "skip",
+    "label": "cached",
+    "phase": "infer"
+   },
+   {
+    "from": "out",
+    "to": "loss",
+    "phase": "train"
+   }
+  ],
+  "groups": [
+   {
+    "id": "flux",
+    "label": "FLUX.1-dev blocks (frozen)",
+    "nodes": [
+     "lora",
+     "mask",
+     "blocks"
+    ],
+    "repeat": "L_d + L_s"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Condition image to condition tokens",
+   "purpose": "Converts the user's condition image (canny, depth, pose, segmentation, inpainting input or a subject photo) into a short sequence of tokens in the same format as FLUX's noisy image tokens, at a fixed small size [Stated, §3.3].",
+   "input": {
+    "md": "Condition image `(B, 3, M, N)` of any size, for example `(1, 3, 720, 1280)`.",
+    "shape": [
+     "B",
+     "3",
+     "'M'",
+     "'N'"
+    ]
+   },
+   "operations": "A spatial condition is resized to c_s × c_s = 512 × 512 with H = W = 512 [Stated, §3.3]; the code resizes to a square without keeping the aspect ratio [Assumed, `src/pipeline.py:L579–583`]. A subject image is instead scaled so its longer side is 512 and zero-padded to a 512 × 512 square [Assumed, `src/pipeline.py:L557–574`]. The FLUX VAE encoder maps the image to a 16-channel latent at 1/8 resolution, which is shifted and scaled like an ordinary image latent [Assumed, `src/pipeline.py:L309–321`]. The latent is then cut into 2 × 2 patches (\"Patchify\" in the paper) and flattened into tokens [Stated, §3.3]; [Assumed, `src/pipeline.py:L376–380`]. No noise is added to the condition latent [Assumed, `train/train.py:L876–912`].",
+   "output": {
+    "md": "Condition tokens `(B, L_c, D_in) = (1, 1024, 64)`; they are later embedded to width 3072 by FLUX's own input layer.",
+    "shape": [
+     "B",
+     "L_c",
+     "D_in"
+    ]
+   },
+   "connections": "Feeds the position-id builder (3.2) and the condition branch (3.3); the text prompt and the noise latent are prepared as in plain FLUX.",
+   "plain": "The condition image is made small and turned into the same kind of tokens that the model already uses for the picture it is drawing. A small fixed size keeps the extra sequence short: 1,024 condition tokens next to 4,096 image tokens and 512 text tokens, instead of 4,096 more. Spatial conditions such as edge maps are squashed to a square; subject photos keep their shape and get a black border, because for a subject the layout inside the picture does not matter. The condition goes through the same VAE as normal images, so no new encoder has to be trained.",
+   "why": "Earlier DiT methods concatenate full-resolution condition tokens, so the attention matrix grows with every condition, which the paper identifies as the efficiency bottleneck [Stated, §1]. EasyControl normalises the condition to a fixed size instead, and the Table 1 ablation shows what that buys: with the position-aware training removed (cache only) single-condition time is 25.0 seconds against 16.3 for the full model, and 36.7 against 18.3 for two conditions [Stated, Table 1]. The paper notes that this \"naive downscaling\" works for subject conditions but loses spatial alignment for spatial ones, which is what 3.2 repairs [Stated, §3.3]. The cost is lost detail in the condition: the code's README advises larger cond_size for finer detail control [Assumed, `train/readme.md`], a trade-off the paper does not measure.",
+   "example": "A 720 × 1280 canny map is resized to `(1, 3, 512, 512)`; the VAE gives `(1, 16, 64, 64)`; patchify gives `(1, 1024, 64)`; the input layer gives `(1, 1024, 3072)`, 1024 · 3072 · 2 bytes ≈ 6.3 MB in bfloat16. A 600 × 400 subject photo becomes 512 × 341 and is padded to 512 × 512 before the same steps.",
+   "pitfalls": [
+    "Spatial and subject conditions are resized differently (squash versus pad); using one preprocessing for both changes the aspect ratio of subjects or leaves empty borders on edge maps.",
+    "The condition latent is encoded with the VAE's shift and scale and without noise; adding noise as for the target would break the t = 0 treatment in 3.3.",
+    "Conditions must be passed to the pipeline in the same order as their LoRA files (3.8): the pipeline concatenates subject images before spatial images [Assumed, `src/pipeline.py:L463–486`, `L557–585`]."
+   ],
+   "equations": [
+    {
+     "latex": "L_c = \\left(\\frac{c_s}{p_t}\\right)^2 = \\left(\\frac{512}{16}\\right)^2 = 1024, \\qquad N_n = \\frac{H}{p_t}\\cdot\\frac{W}{p_t} = 4096",
+     "where": "L_c is the number of tokens one condition contributes, c_s the condition side after resizing and p_t the number of image pixels covered by one token side (VAE factor 8 times patch 2). N_n is the number of noise tokens for a H × W output. The equation says the condition adds a fixed 1,024 tokens however large the output is, whereas a condition kept at the output size would add as many tokens as the output itself."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\ndef pack_latents(z):\n    \"\"\"FLUX 2x2 patchify: (B, 16, h, w) -> (B, (h/2)*(w/2), 64).\"\"\"\n    B, C, h, w = z.shape\n    assert C == 16 and h % 2 == 0 and w % 2 == 0\n    z = z.view(B, C, h // 2, 2, w // 2, 2).permute(0, 2, 4, 1, 3, 5)\n    return z.reshape(B, (h // 2) * (w // 2), C * 4)\n\ndef prepare_spatial_condition(cond_img, vae_encode, cond_size=512):\n    \"\"\"Spatial condition (canny, depth, pose ...): any M x N image is squashed to cond_size x cond_size.\"\"\"\n    B = cond_img.shape[0]\n    x = F.interpolate(cond_img, size=(cond_size, cond_size), mode=\"bilinear\", align_corners=False)\n    z = vae_encode(x)                                   # (B, 16, cond_size/8, cond_size/8) -- clean latent, no noise added\n    assert z.shape == (B, 16, cond_size // 8, cond_size // 8)\n    tok = pack_latents(z)\n    assert tok.shape == (B, (cond_size // 16) ** 2, 64)  # (B, 1024, 64) for cond_size = 512\n    return tok\n\ndef prepare_subject_condition(img, vae_encode, cond_size=512):\n    \"\"\"Subject condition: keep the aspect ratio (longer side -> cond_size), zero-pad to a square.\"\"\"\n    B, _, h, w = img.shape\n    s = cond_size / max(h, w)\n    nh, nw = int(h * s), int(w * s)\n    x = F.interpolate(img, size=(nh, nw), mode=\"bilinear\", align_corners=False)\n    ph, pw = cond_size - nh, cond_size - nw\n    x = F.pad(x, (pw // 2, pw - pw // 2, ph // 2, ph - ph // 2), value=0.0)\n    assert x.shape == (B, 3, cond_size, cond_size)\n    return pack_latents(vae_encode(x))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "img"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "L_c",
+    "width": "D_in",
+    "length_label": "condition tokens"
+   },
+   "steps": [
+    {
+     "label": "resize to c_s × c_s (subject: longer side, pad)",
+     "shape": [
+      "B",
+      "3",
+      "c_s",
+      "c_s"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "VAE encode + shift/scale (clean)",
+     "shape": [
+      "B",
+      "16",
+      "c_s/8",
+      "c_s/8"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "2 × 2 patchify",
+     "shape": [
+      "B",
+      "L_c",
+      "D_in"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Position ids and Position-Aware Interpolation",
+   "purpose": "Builds the rotary-position ids that tell attention where each token sits, and rewrites those of the shrunk condition so that spatial conditions stay pixel-aligned with the output; subject conditions get a fixed offset instead [Stated, §3.3, §3.3.1, Supp. B].",
+   "input": {
+    "md": "Noise token grid `(h_n, w_n) = (64, 64)`, condition token grid `(h_c, w_c) = (32, 32)`.",
+    "shape": [
+     "h_n",
+     "w_n"
+    ],
+    "extra": [
+     {
+      "name": "condition grid",
+      "shape": [
+       "h_c",
+       "h_c"
+      ]
+     }
+    ]
+   },
+   "operations": "FLUX gives every token a 3-number id (0, row, column); text tokens have all zeros, image tokens a grid [Assumed, `src/pipeline.py:L46–50`, `src/transformer_flux.py:L473–474`]. For a spatial condition the scale factors are the ratio of the grid of the generated image to the grid of the condition, and the condition token in row i, column j gets the id (i · S_h, j · S_w) [Stated, §3.3.1, Eq. 11–12]; [Assumed, `src/pipeline.py:L63–79`]. For a subject condition the ids are the ordinary grid with 64 added to the row coordinate [Stated, Supp. B]; [Assumed, `src/pipeline.py:L468–471`].",
+   "output": {
+    "md": "Ids for all tokens `(N_seq, 3) = (5632, 3)`: 512 zero ids for text, 4096 grid ids for noise, 1024 PAI ids for the condition.",
+    "shape": [
+     "N_seq",
+     "3"
+    ]
+   },
+   "connections": "Consumed by the rotary embedding of every attention layer (3.6); the grid sizes come from 3.1.",
+   "plain": "Rotary position codes make attention care about where tokens are. A condition that was shrunk to half size would, with ordinary ids 0 to 31, claim the top-left quarter of the image. Position-Aware Interpolation stretches the ids instead: condition token 1 is given id 2, token 2 id 4, and so on, so a pixel in the shrunk edge map carries the same position code as the output pixels it controls. For a subject photo, nothing in the output is meant to line up with it, so the model is simply told it lives in a different, shifted region.",
+   "why": "Shrinking the condition saves tokens, but the paper says naive shrinking \"fails to preserve spatial alignment for spatial conditions, limiting the model's ability to generate images at arbitrary resolutions\" [Stated, §3.3]. Interpolating the ids keeps alignment at any output size and any aspect ratio, because the ratios are computed per axis (1.5 and 2 for a 768 × 1024 image). The offset for subjects follows OminiControl, which the paper credits for the idea and says gives faster convergence [Stated, Supp. B]. The paper has no ablation that isolates PAI: its \"w.o. PATP\" model removes the whole position-aware training paradigm and shows artifacts at 1024 × 1024 and 1024 × 768 (Fig. 5, §4.3.3), while Table 1 attributes 25.0 versus 16.3 seconds to the combination. The cost is that the interpolated ids are fractional and unseen by the pre-trained model, so the LoRA must learn to read them.",
+   "example": "1024 × 1024 output: noise ids rows 0–63, columns 0–63; condition ids rows 0, 2, …, 62 and columns 0, 2, …, 62, so the condition token at (31, 31) carries id (62, 62). 768 × 1024 output: noise grid 48 × 64, S_h = 1.5, S_w = 2, condition rows 0, 1.5, …, 46.5. A subject token at (0, 0) carries id (64, 0): below the 0–63 range of the noise rows.",
+   "pitfalls": [
+    "Ids are floats for the interpolated condition; casting them to integers collapses neighbouring tokens onto the same position.",
+    "The scale uses token-grid sizes, not pixel sizes; mixing the two makes the factor 16 times off.",
+    "With several conditions the pipeline repeats the same id block for each [Assumed, `src/pipeline.py:L471`, `L484`]; condition blocks therefore overlap in position and stay apart only through the mask (3.5)."
+   ],
+   "equations": [
+    {
+     "latex": "S_h = \\frac{M}{H}, \\quad S_w = \\frac{N}{W}, \\qquad (P_i, P_j) = (i \\cdot S_h,\\; j \\cdot S_w), \\qquad \\mathrm{PE}_{\\text{subject}}(i, j) \\leftarrow \\mathrm{PE}(i, j) + \\Delta_h\\, e_h,\\ \\Delta_h = 64",
+     "where": "Here (M, N) is the size of the reference grid and (H, W) the resized condition grid, i and j are token row and column in the resized condition, (P_i, P_j) the id that the token receives, e_h a unit step along the height axis and Δ_h = 64 the subject offset. The paper defines M × N as the original condition image and H × W as the resized one [Stated, §3.3.1]; in the code the reference is the grid of the image being generated, which equals the condition's original grid when the condition is aligned with the output (see 6.3). The equation maps each condition token to the output position it lies over."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef grid_ids(th, tw):\n    \"\"\"RoPE ids of a (th x tw) token grid: (th*tw, 3) = (0, row, col).\"\"\"\n    ids = torch.zeros(th, tw, 3)\n    ids[..., 1] = torch.arange(th)[:, None]\n    ids[..., 2] = torch.arange(tw)[None, :]\n    return ids.reshape(th * tw, 3)\n\ndef pai_ids(noise_tokens_hw, cond_tokens_hw):\n    \"\"\"Position-Aware Interpolation: condition token (i, j) takes the id of the noise token it covers.\n    noise_tokens_hw = (Hn, Wn) token grid of the image being generated, cond_tokens_hw = (Hc, Wc).\"\"\"\n    (Hn, Wn), (Hc, Wc) = noise_tokens_hw, cond_tokens_hw\n    sh, sw = Hn / Hc, Wn / Wc                         # S_h, S_w of Eq. 11 (noise grid / condition grid)\n    ids = torch.zeros(Hc, Wc, 3)\n    ids[..., 1] = torch.arange(Hc)[:, None] * sh      # Eq. 12: P_i = i * S_h\n    ids[..., 2] = torch.arange(Wc)[None, :] * sw      #         P_j = j * S_w\n    out = ids.reshape(Hc * Wc, 3)\n    assert out.shape == (Hc * Wc, 3)\n    return out\n\ndef subject_ids(cond_tokens_hw, offset=64):\n    \"\"\"Subject condition: ordinary grid ids with a fixed shift on the height axis (supp. B, Delta_h = 64).\"\"\"\n    ids = grid_ids(*cond_tokens_hw)\n    ids[:, 1] += offset\n    return ids\n\ndef all_ids(noise_hw, cond_hw, text_len=512, n_cond=1, subject=False):\n    txt = torch.zeros(text_len, 3)\n    noise = grid_ids(*noise_hw)\n    one = subject_ids(cond_hw) if subject else pai_ids(noise_hw, cond_hw)\n    ids = torch.cat([txt, noise] + [one] * n_cond, 0)\n    assert ids.shape == (text_len + noise_hw[0] * noise_hw[1] + n_cond * cond_hw[0] * cond_hw[1], 3)\n    return ids",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §3.3.1, Supp. B"
+   },
+   "nodes": [
+    "ids"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N_seq",
+    "width": "3",
+    "length_label": "ids"
+   },
+   "steps": [
+    {
+     "label": "text ids = 0",
+     "shape": [
+      "N_t",
+      "3"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "noise grid ids (0, row, col)",
+     "shape": [
+      "N_n",
+      "3"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "PAI: cond id = (i·S_h, j·S_w)",
+     "shape": [
+      "L_c",
+      "3"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "subject: row + 64",
+     "shape": [
+      "L_c",
+      "3"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Condition branch inside the frozen FLUX blocks",
+   "purpose": "Gives the condition tokens their own stream through the FLUX blocks: shared frozen weights, but a separate residual state and a modulation that is always computed for time zero [Stated, §3.1, §3.4]; [Assumed, `src/transformer_flux.py:L436`, `L450–456`].",
+   "input": {
+    "md": "Noise tokens `(B, N_n, 64)`, condition tokens `(B, L_c, 64)`, timestep t, text embedding.",
+    "shape": [
+     "B",
+     "L_c",
+     "D_in"
+    ],
+    "extra": [
+     {
+      "name": "noise tokens",
+      "shape": [
+       "B",
+       "N_n",
+       "D_in"
+      ]
+     }
+    ]
+   },
+   "operations": "Both token sets pass through FLUX's input layer (a linear map 64 → 3072) [Assumed, `src/transformer_flux.py:L435–436`]. The normalisation of the noise stream is modulated by an embedding of the current step t (plus guidance and pooled text), whereas the condition stream uses the same embedding computed for t = 0 [Assumed, `src/transformer_flux.py:L444–456`]. In each block the condition tokens get their own norm, gate, feed-forward and residual update; only their attention is joint with the other tokens [Assumed, `src/transformer_flux.py:L160–213`].",
+   "output": {
+    "md": "Embedded tokens `(B, N_n, 3072)` and `(B, L_c, 3072)`, carried through all blocks.",
+    "shape": [
+     "B",
+     "L_c",
+     "d"
+    ],
+    "extra": [
+     {
+      "name": "noise tokens",
+      "shape": [
+       "B",
+       "N_n",
+       "d"
+      ]
+     }
+    ]
+   },
+   "connections": "Gets tokens from 3.1 and ids from 3.2; the attention inside each block is 3.4–3.6; the condition stream's per-step output is cached by 3.7.",
+   "plain": "In an ordinary image-to-image setup the condition would be treated like part of the noisy picture: at every step it would be told \"this is noise level t\". Here the condition is told the same fixed thing at every step. That makes the condition tokens a constant reference that does not change as denoising proceeds, which is the property the cache in 3.7 relies on. The frozen FLUX weights are reused for the condition tokens, so no new transformer is trained, only the low-rank terms in 3.4.",
+   "why": "A condition that depended on the step would have to be recomputed at every step; the paper writes that the conditioning branch's computations \"are independent of the denoising timestep\", and then caches them once [Stated, §3.4]. The fixed-time modulation is how the released code achieves that independence; the paper does not describe it and gives no ablation for it, so its separate effect on quality is Not specified. It is not new: OminiControl's released code already gives its condition tokens timestep 0 (see the OminiControl page); what EasyControl adds is the mask of 3.5, without which the condition would still change with the noisy image. Sharing weights keeps the parameter cost to the LoRA only (15M in Table 1; 149,422,080 in each released checkpoint, see 4.4) instead of a ControlNet-style copy of the network (3B) [Stated, Table 1]. The trade-off is that the condition cannot adapt its features to the current noise level.",
+   "example": "Noise `(1, 4096, 64)` → `(1, 4096, 3072)` modulated by e_t; condition `(1, 1024, 64)` → `(1, 1024, 3072)` modulated by e_0. The modulation vector for each stream is `(1, 3072)` per block, so the condition costs one extra small matrix product per block compared with sharing e_t.",
+   "pitfalls": [
+    "Passing the real timestep to the condition stream still runs, but invalidates the cache logic: cached keys would differ from fresh ones.",
+    "The guidance value and pooled text are still part of e_0; only the timestep is zeroed [Assumed, `src/transformer_flux.py:L450–456`].",
+    "The condition stream has its own residual state and gates; reusing the noise stream's gates for it changes the layer's output scale."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde z_n = \\mathrm{LN}(z_n)\\,\\big(1 + \\gamma(e_t)\\big) + \\beta(e_t), \\qquad \\tilde z_c = \\mathrm{LN}(z_c)\\,\\big(1 + \\gamma(e_0)\\big) + \\beta(e_0)",
+     "where": "z_n and z_c are the noise and condition hidden states, LN a layer norm without learned scale, e_t the embedding of the current timestep and e_0 the embedding of time zero, and γ, β the scale and shift produced from an embedding by FLUX's frozen modulation layer. The equation is code-derived: the paper does not write it, it only states that the condition branch's computation is independent of the timestep [Stated, §3.4]. It says the condition never receives the noise level."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass AdaLayerNormZero(nn.Module):\n    \"\"\"Same recipe as FLUX's image stream norm: LayerNorm(x) * (1 + scale) + shift, plus gates, from a conditioning vector.\"\"\"\n    def __init__(self, d, n_out=6):\n        super().__init__()\n        self.silu, self.lin = nn.SiLU(), nn.Linear(d, n_out * d)\n        self.norm = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.n_out = n_out\n    def forward(self, x, emb):                         # x (B, n, d), emb (B, d)\n        parts = self.lin(self.silu(emb)).chunk(self.n_out, dim=1)\n        shift, scale = parts[0], parts[1]\n        out = self.norm(x) * (1 + scale[:, None]) + shift[:, None]\n        assert out.shape == x.shape\n        return out, parts[2:]\n\ndef time_embedding(t, d):                              # stand-in for FLUX's time_text_embed (t, guidance, pooled text)\n    freqs = torch.exp(-torch.arange(d // 2) / (d // 2) * 6.0)\n    a = t[:, None].float() * 1000 * freqs\n    return torch.cat([a.sin(), a.cos()], -1)\n\ndef condition_branch_inputs(noise_tok, cond_tok, t, x_embed, norm):\n    \"\"\"Noise tokens are modulated by the embedding of the current timestep t; condition tokens always by t = 0.\"\"\"\n    d = x_embed.out_features\n    h, c = x_embed(noise_tok), x_embed(cond_tok)       # shared x_embedder: 64 -> d\n    temb, cond_temb = time_embedding(t, d), time_embedding(torch.zeros_like(t), d)\n    hn, _ = norm(h, temb)\n    cn, _ = norm(c, cond_temb)\n    assert hn.shape == h.shape and cn.shape == c.shape\n    return hn, cn",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.4"
+   },
+   "nodes": [
+    "branch"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "L_c",
+    "width": "d",
+    "length_label": "condition tokens"
+   },
+   "steps": [
+    {
+     "label": "shared input layer 64 → d",
+     "shape": [
+      "B",
+      "L_c",
+      "d"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "modulation from e_0 (cond) / e_t (noise)",
+     "shape": [
+      "B",
+      "6*d"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "LN · (1 + scale) + shift",
+     "shape": [
+      "B",
+      "L_c",
+      "d"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Condition Injection LoRA",
+   "purpose": "A pair of small low-rank matrices per attention projection that adapts the model to a condition, applied to the condition tokens only; text and noise tokens keep the original projections [Stated, §3.1, Eq. 1–4].",
+   "input": {
+    "md": "Hidden states of the image stream `(B, N_tot, d) = (1, 5120, 3072)`, in which the condition rows are the last L_c = 1024.",
+    "shape": [
+     "B",
+     "N_tot",
+     "d"
+    ]
+   },
+   "operations": "For the condition rows, the query, key and value are the frozen projection plus a low-rank update: `Δ = B A Z_c`, with A of size r × d (down) and B of size d × r (up) [Stated, §3.1, Eq. 2–3]. For text and noise rows nothing is added [Stated, Eq. 4]. In the code, the LoRA layer multiplies the whole sequence by a 0/1 mask that keeps only this condition's rows, then applies down and up projections (no bias) and scales by a / r; because it has no bias, all other rows get exactly zero [Assumed, `src/layers_cache.py:L26–27`, `L43–64`]. The down matrix is initialised N(0, 1/r) and the up matrix to zero, so a new LoRA starts as an exact no-op [Assumed, `src/layers_cache.py:L35–36`]. Beyond the paper, the code also puts a LoRA on the output projection of the image stream in double blocks [Assumed, `src/layers_cache.py:L214–217`, `L359–360`].",
+   "output": {
+    "md": "Q', K', V' of the same shape `(B, N_tot, d)`; noise and text rows are identical to what plain FLUX computes.",
+    "shape": [
+     "B",
+     "N_tot",
+     "d"
+    ]
+   },
+   "connections": "Feeds the masked attention (3.5) inside each double and single block (3.6); the LoRA weights are the only parameters trained (3.9) and the per-condition unit loaded and stacked in 3.8.",
+   "plain": "The frozen model already knows how to turn tokens into queries, keys and values; the LoRA teaches it how to read a condition, such as \"this is a depth map\", through a small correction that is added only to the condition tokens. Everything else in the model, and everything the model does for text and noise tokens, is exactly as before. A user who loads a style LoRA or a fine-tuned FLUX checkpoint is therefore not fighting EasyControl: the two never touch the same tokens.",
+   "why": "The paper says that conventional LoRA fine-tuning modules conflict with community custom models and struggle to combine several conditions [Stated, §1, §2.2]; restricting the update to the condition branch leaves the text and noise path of the base model exactly as it was. The restriction alone is not new: OminiControl also switches its LoRA on only for condition tokens, but adds it to more layers (embedder, modulation, MLP) and lets condition tokens attend to the image (see the OminiControl page). EasyControl's difference is the combination with the mask of 3.5, which keeps each condition's features independent of the image and of other conditions. The ablation replaces the Condition Injection LoRA with a standard LoRA: single-condition control still works but zero-shot multi-condition control fails (Fig. 5, §4.3.3); Fig. 3(b) shows EasyControl keeping style-LoRA stylisation where ControlNet and OminiControl lose it [Stated, §4.3.1]. The costs are the new parameters (15M per condition in the paper's Table 1, but 149,422,080 in every released checkpoint, see 4.4) and the need to train one LoRA per condition type; the paper reports no ablation of the rank.",
+   "example": "One projection: d = 3072, r = 128: A is `(128, 3072)`, B is `(3072, 128)`, 786,432 parameters. For the 1,024 condition rows: `(1024, 3072) → (1024, 128) → (1024, 3072)`; the other 4,096 rows are multiplied by zero before the LoRA and get zero back. At initialisation B = 0, so Q' = Q exactly.",
+   "pitfalls": [
+    "The LoRA must see the whole sequence and mask by position; applying it to a slice and concatenating also works, but the slice start must account for text tokens and for earlier conditions.",
+    "The scale is a / r; the released scripts set a = r, so it is 1, and a mismatched a changes the strength of every condition.",
+    "LoRA weights are also applied to the out-projection of double blocks in the code but not described in the paper; a reimplementation from the paper alone has fewer parameters."
+   ],
+   "equations": [
+    {
+     "latex": "Q_i, K_i, V_i = W_Q Z_i,\\ W_K Z_i,\\ W_V Z_i; \\qquad\n\\Delta Q_c, \\Delta K_c, \\Delta V_c = B_Q A_Q Z_c,\\ B_K A_K Z_c,\\ B_V A_V Z_c; \\qquad\nQ'_c, K'_c, V'_c = Q_c + \\Delta Q_c,\\ K_c + \\Delta K_c,\\ V_c + \\Delta V_c; \\qquad\nQ'_i = Q_i,\\ K'_i = K_i,\\ V'_i = V_i,\\ i \\in \\{t, n\\}",
+     "where": "Z_i are the tokens of branch i (t text, n noise, c condition), W_Q, W_K, W_V the frozen projections shared by all branches, A and B the low-rank factors of rank r ≪ d, and the primed tensors are the final query, key and value. The equations say that only the condition's features are changed, and only by a rank-r correction."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass ConditionLoRALinear(nn.Module):\n    \"\"\"Condition Injection LoRA for ONE projection and ONE condition slot (rank r, alpha = r in the released scripts).\"\"\"\n    def __init__(self, d, r, slot, n_slots, cond_len, alpha=None):\n        super().__init__()\n        self.down, self.up = nn.Linear(d, r, bias=False), nn.Linear(r, d, bias=False)\n        nn.init.normal_(self.down.weight, std=1 / r); nn.init.zeros_(self.up.weight)\n        self.r, self.alpha, self.slot, self.n_slots, self.cond_len = r, alpha or r, slot, n_slots, cond_len\n    def forward(self, z):                              # z: (B, N_total, d) with the condition slices at the end\n        B, N, d = z.shape\n        start = N - (self.n_slots - self.slot) * self.cond_len           # first row of this condition's slice\n        mask = torch.zeros(1, N, 1, dtype=z.dtype)\n        mask[:, start:start + self.cond_len] = 1                         # only this condition's rows survive\n        out = self.up(self.down(z * mask)) * (self.alpha / self.r)       # no bias -> rows outside give exactly 0\n        assert out.shape == z.shape\n        return out\n\ndef project_qkv(z, W_q, W_k, W_v, loras_q, loras_k, loras_v, weights):\n    \"\"\"Eq. 1-4: base projection for all rows, plus LoRA outputs that are non-zero only on their own condition rows.\"\"\"\n    q, k, v = W_q(z), W_k(z), W_v(z)\n    for i, w in enumerate(weights):\n        q = q + w * loras_q[i](z); k = k + w * loras_k[i](z); v = v + w * loras_v[i](z)\n    assert q.shape == k.shape == v.shape == z.shape\n    return q, k, v",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 1–4"
+   },
+   "nodes": [
+    "lora"
+   ],
+   "repeat": "L_d + L_s",
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "N_tot",
+    "width": "d",
+    "length_label": "image-stream tokens"
+   },
+   "steps": [
+    {
+     "label": "frozen W_q, W_k, W_v on all rows",
+     "shape": [
+      "B",
+      "N_tot",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "mask: keep this condition's rows",
+     "shape": [
+      "B",
+      "N_tot",
+      "d"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "down d → r, up r → d, × a / r",
+     "shape": [
+      "B",
+      "L_c",
+      "r"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "add to condition rows only",
+     "shape": [
+      "B",
+      "N_tot",
+      "d"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Causal attention mask",
+   "purpose": "An attention mask that lets noise and text tokens read everything but forbids condition tokens from reading noise, text or other conditions [Stated, §3.2, Eq. 5–10].",
+   "input": {
+    "md": "Joint query, key and value of all tokens `(B, n_h, N_seq, d_h) = (1, 24, 5632, 128)` (code values).",
+    "shape": [
+     "B",
+     "n_h",
+     "N_seq",
+     "d_h"
+    ]
+   },
+   "operations": "The paper builds an additive mask M with 0 for allowed and −∞ for blocked entries and adds it to the attention logits before softmax. Causal Conditional Attention (single condition): a condition row may not attend to text/noise columns, everything else is allowed [Stated, Eq. 8]. Causal Mutual Attention (several conditions, used at multi-condition inference): condition i's rows attend only to condition i's block [Stated, §3.2.2, Eq. 10]. The code uses one construction for both: rows of text and noise are all zero, each condition's diagonal block is zero, everything else is −1e20, added to the scores of PyTorch's scaled-dot-product attention [Assumed, `src/layers_cache.py:L142–152`, `L301–311`]. The same mask is used in training with a single block [Assumed, `train/src/layers.py`].",
+   "output": {
+    "md": "Attention output of the same shape as the values; noise and text rows are mixtures over all tokens, condition rows over their own block.",
+    "shape": [
+     "B",
+     "n_h",
+     "N_seq",
+     "d_h"
+    ]
+   },
+   "connections": "Sits inside every attention of 3.6; the isolation of condition rows is what makes the cache of 3.7 valid.",
+   "plain": "Think of it as a one-way street. The picture being drawn can look at the condition (that is how control happens), but the condition may not look back at the picture, and different conditions may not look at each other. The condition's own features therefore never depend on the noisy image or on another condition, and each stays clean and unchanged while the image is refined.",
+   "why": "A full bidirectional attention, as in the token-concatenation methods, makes the condition's features change with every step and with every other condition. Blocking the arrow from the condition to the image makes its keys and values step-independent and so cacheable (3.7), and blocking condition-to-condition arrows prevents the \"untrained cross-condition interactions\" that appear when separately trained conditions are used together [Stated, §3.2.2]. The ablation without Causal Mutual Attention still produces images, but conflicts between conditions reduce control accuracy: altered human poses in multi-control scenarios and shifted objects such as the moon (Fig. 5, §4.3.3); the paper shows this only visually. The cost is that condition tokens cannot be refined by the generated image, so the condition is read-only.",
+   "example": "N_seq = 5632 with one condition: text + noise = 4608 rows × 5632 columns are all zero; the 1024 condition rows have zeros only in the last 1024 columns, so 1024 · 4608 entries are blocked. With two conditions of 1024 tokens (N_seq = 6656) the two condition blocks are 1024 × 1024 zero squares on the diagonal.",
+   "pitfalls": [
+    "\"Causal\" here does not mean lower-triangular in token order; the mask is block-wise, with three groups of tokens.",
+    "The mask is additive with a large negative number (−1e20 in the code) rather than a boolean mask; in half precision the value must be representable [Assumed, `src/layers_cache.py:L149–150`].",
+    "The mask must be rebuilt when the number or size of conditions changes: it is defined by L_c and m."
+   ],
+   "equations": [
+    {
+     "latex": "M_{ij} = \\begin{cases} 0 & i \\in n_{t\\&n} \\\\ 0 & i, j \\text{ in the same condition block} \\\\ -\\infty & \\text{otherwise}\\end{cases} \\qquad \\mathrm{Attn} = \\mathrm{Softmax}\\!\\left(\\frac{QK^\\top}{\\sqrt{d_k}} + M\\right) V",
+     "where": "Rows i index queries and columns j index keys, n_{t&n} is the set of text and noise positions, and d_k is the head width. In words: a text or noise query sees every key, a condition query sees only keys of its own condition. The paper prints the first case of Eq. 10 as \"i ∈ n_{t&n} or j ∈ n_{t&n}\", which would also let condition queries read text and noise keys and contradicts Eq. 8; the equation above follows Eq. 8 and the code (see 6.3)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef build_mask(n_tn, cond_lens, dtype=torch.float32, neg=-1e20):\n    \"\"\"Additive attention mask of Eq. 8 / Eq. 10 for [text+noise ; cond_1 ; ... ; cond_m]:\n    text+noise rows see every key; each condition row sees only its own block.\"\"\"\n    n = n_tn + sum(cond_lens)\n    m = torch.full((n, n), neg, dtype=dtype)\n    m[:n_tn, :] = 0\n    s = n_tn\n    for L in cond_lens:\n        m[s:s + L, s:s + L] = 0\n        s += L\n    assert m.shape == (n, n) and (m[:n_tn] == 0).all()\n    return m\n\ndef masked_attention(q, k, v, mask):\n    \"\"\"q,k,v: (B, heads, N, dh); mask: (N, N) additive.\"\"\"\n    s = q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5 + mask\n    out = s.softmax(-1) @ v\n    assert out.shape == q.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 5–10"
+   },
+   "nodes": [
+    "mask"
+   ],
+   "repeat": "L_d + L_s",
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N_seq",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N_seq",
+    "keys": "N_seq",
+    "toy_tokens": 9,
+    "masked": true,
+    "note": "Block mask: text + noise queries see all keys; each condition's queries see only their own block. Toy grid is illustrative (3 text/noise tokens, 2 conditions of 3)."
+   },
+   "steps": [
+    {
+     "label": "scores Q'K'ᵀ / √d_h",
+     "shape": [
+      "B",
+      "n_h",
+      "N_seq",
+      "N_seq"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "+ M (0 or −1e20)",
+     "shape": [
+      "B",
+      "n_h",
+      "N_seq",
+      "N_seq"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "softmax · V'",
+     "shape": [
+      "B",
+      "n_h",
+      "N_seq",
+      "d_h"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Placement in the FLUX double- and single-stream blocks",
+   "purpose": "Shows where 3.4 and 3.5 sit in FLUX.1-dev's 19 double-stream and 38 single-stream blocks, and which tokens use which projections [Stated, §3 (built on FLUX.1 dev)]; [Assumed, `src/transformer_flux.py:L243–244`, `src/lora_helper.py:L35–36`].",
+   "input": {
+    "md": "Text `(B, 512, 3072)`, image stream `(B, N_tot, 3072)` with N_tot = N_n + m · L_c.",
+    "shape": [
+     "B",
+     "N_t",
+     "d"
+    ],
+    "extra": [
+     {
+      "name": "image stream",
+      "shape": [
+       "B",
+       "N_tot",
+       "d"
+      ]
+     }
+    ]
+   },
+   "operations": "In a double-stream block, text tokens use their own projections (add_q, add_k, add_v) and the image stream (noise plus condition rows) uses to_q, to_k, to_v; LoRA is added to q, k, v and to the output projection of the image stream, for the condition rows only. Queries, keys and values of text and image are concatenated, normalised, rotary-embedded with the ids of 3.2, and attended with the mask of 3.5 [Assumed, `src/layers_cache.py:L223–312`]. In a single-stream block text, noise and condition share one sequence and one set of projections; LoRA is on q, k, v only [Assumed, `src/layers_cache.py:L67–153`]. Everything else (feed-forward layers, gates, modulation) uses the frozen weights, with the condition rows following the t = 0 path of 3.3.",
+   "output": {
+    "md": "Updated text and image streams of the same shape; the condition rows are updated too but are dropped at the end, and only the noise rows are decoded into a velocity prediction [Assumed, `src/transformer_flux.py:L571–573`].",
+    "shape": [
+     "B",
+     "N_n",
+     "D_in"
+    ]
+   },
+   "connections": "Receives LoRA outputs from 3.4, the mask from 3.5 and ids from 3.2; its attention outputs are cached by 3.7.",
+   "plain": "EasyControl does not add layers to FLUX. It reuses each existing attention layer and lets the condition tokens ride along with the picture tokens, with the small LoRA correction attached only to them. Text, noise and condition all go through one joint attention in each block, as FLUX already does for text and noise, so the picture can read the condition at every depth of the network.",
+   "why": "Putting the condition into the existing joint attention uses the mechanism FLUX was trained with, rather than a parallel control network such as the 3B-parameter ControlNet of Table 1 [Stated, Table 1]. The paper does not say which blocks carry the LoRA or whether the out-projection has one; the code, and every released checkpoint, adapts all 57 blocks and, in double blocks, the output projection too, and the paper reports no ablation of that choice. The cost is that each of the 57 blocks gets four or three extra low-rank layers per condition (4.4), and that the condition has to follow FLUX's token layout exactly.",
+   "example": "Double block, one condition: text 512 + image stream 5120 → joint length 5632; queries `(1, 24, 5632, 128)`. Single block: one sequence of 5632 tokens. Both give noise outputs `(1, 4096, 3072)` after the last block.",
+   "pitfalls": [
+    "Double and single blocks order the tokens differently (text separate, versus text first); the position of the condition slice must be computed per block type.",
+    "The attention normalises queries and keys with FLUX's RMS norms before the rotary embedding; the LoRA is added before those norms.",
+    "Only the noise rows are decoded; keeping the condition rows in the output shape breaks the unpatchify step."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Attn}(Q', K', V') = \\mathrm{Softmax}\\!\\left(\\frac{Q' K'^{\\top}}{\\sqrt{d_k}} + M\\right) V', \\qquad Q' = [Q'_t; Q'_n; Q'_c],\\ K' = [K'_t; K'_n; K'_c],\\ V' = [V'_t; V'_n; V'_c]",
+     "where": "The semicolons concatenate the text, noise and condition parts along the token axis; M is the mask of 3.5 and d_k the head width. The equation is the paper's joint attention (Eq. 5–6) and says the three branches are attended jointly under the mask."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\nimport torch.nn.functional as F\n\nclass DoubleStreamCondAttention(nn.Module):\n    \"\"\"FLUX double-stream attention with condition tokens appended to the IMAGE stream.\n    Text keeps its own projections (add_q/k/v); image stream = noise rows + condition rows share to_q/k/v.\n    LoRA (q, k, v and out-projection) touches only condition rows. RoPE omitted in this sketch.\"\"\"\n    def __init__(self, d=64, heads=4, r=4, n_cond=1, cond_len=16):\n        super().__init__()\n        self.h, self.dh, self.cond_len, self.n_cond = heads, d // heads, cond_len, n_cond\n        self.to_q, self.to_k, self.to_v, self.to_out = (nn.Linear(d, d) for _ in range(4))\n        self.add_q, self.add_k, self.add_v, self.to_add_out = (nn.Linear(d, d) for _ in range(4))\n        mk = lambda: nn.ModuleList(ConditionLoRALinear(d, r, i, n_cond, cond_len) for i in range(n_cond))\n        self.lq, self.lk, self.lv, self.lo = mk(), mk(), mk(), mk()\n        self.q_norm, self.k_norm = nn.RMSNorm(self.dh), nn.RMSNorm(self.dh)\n    def split(self, x):\n        B, N, d = x.shape\n        return x.view(B, N, self.h, self.dh).transpose(1, 2)\n    def forward(self, txt, img, weights=None):         # txt (B, Nt, d); img (B, Nn + n_cond*Lc, d)\n        weights = weights or [1.0] * self.n_cond\n        B, Nt, d = txt.shape\n        Nn = img.shape[1] - self.n_cond * self.cond_len\n        q, k, v = project_qkv(img, self.to_q, self.to_k, self.to_v, self.lq, self.lk, self.lv, weights)\n        q, k, v = self.split(q), self.split(k), self.split(v)\n        q, k = self.q_norm(q), self.k_norm(k)\n        tq, tk, tv = self.split(self.add_q(txt)), self.split(self.add_k(txt)), self.split(self.add_v(txt))\n        Q, K, V = torch.cat([tq, q], 2), torch.cat([tk, k], 2), torch.cat([tv, v], 2)\n        mask = build_mask(Nt + Nn, [self.cond_len] * self.n_cond)\n        o = masked_attention(Q, K, V, mask).transpose(1, 2).reshape(B, Nt + img.shape[1], d)\n        t_out, i_out = o[:, :Nt], o[:, Nt:]\n        i_out = self.to_out(i_out)\n        for i, w in enumerate(weights):                # out-projection LoRA exists in double blocks only\n            i_out = i_out + w * self.lo[i](i_out)\n        assert i_out.shape == img.shape and t_out.shape == txt.shape\n        return self.to_add_out(t_out), i_out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3 (built on FLUX.1 dev)"
+   },
+   "nodes": [
+    "blocks",
+    "out",
+    "tn"
+   ],
+   "repeat": "L_d + L_s",
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-4",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_seq",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N_seq",
+    "keys": "N_seq",
+    "toy_tokens": 8,
+    "masked": true,
+    "note": "Joint attention of one FLUX block: text, noise and condition tokens attend jointly under the block mask. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "double block: text own q,k,v; image stream + LoRA",
+     "shape": [
+      "B",
+      "N_seq",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "single block: one stream [text ; noise ; cond]",
+     "shape": [
+      "B",
+      "N_seq",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "drop text and condition rows",
+     "shape": [
+      "B",
+      "N_n",
+      "d"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "norm_out + proj_out",
+     "shape": [
+      "B",
+      "N_n",
+      "D_in"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "KV cache for the condition",
+   "purpose": "Computes the condition's keys and values once, at the first denoising step, stores them, and reuses them in every later step, so the condition costs almost nothing per step [Stated, §3.4, Supp. D Alg. 1].",
+   "input": {
+    "md": "Condition keys and values per layer `(B, n_h, L_c, d_h) = (1, 24, 1024, 128)` each (code values), and at every step the noise and text queries.",
+    "shape": [
+     "B",
+     "n_h",
+     "L_c",
+     "d_h"
+    ]
+   },
+   "operations": "Algorithm 1: at the first step, for each condition compute its keys and values and store them in a dictionary; at every step, compute queries, keys and values of the current noise and text, concatenate the cached condition keys and values behind the noise keys and values, and run attention with the noise queries [Stated, Supp. D, Alg. 1]. The code works layer by layer: a warm-up forward pass with the condition tokens and only the last 32 noise tokens at the first timestep fills `bank_kv` (condition K, V) and `bank_attn` (the condition rows' attention output); in later steps the attention processor builds keys and values from the new noise and text plus the bank, uses only the noise and text queries, and appends the stored condition output [Assumed, `src/pipeline.py:L659–681`, `src/layers_cache.py:L108–153`, `L155–183`]. The bank is cleared before each image [Assumed, `src/pipeline.py:L662–664`, `README.md`].",
+   "output": {
+    "md": "Attention output for all rows, `(B, N_seq, d)`, in which the condition rows are the stored ones.",
+    "shape": [
+     "B",
+     "n_h",
+     "N_seq",
+     "d_h"
+    ]
+   },
+   "connections": "Valid because of the mask (3.5) and the t = 0 modulation (3.3); the q, k, v LoRAs of 3.4 are evaluated only in the warm-up pass, since later keys and values of the condition come from the bank; the out-projection LoRA of the double blocks still runs every step on the cached condition output [Assumed, `src/layers_cache.py:L357–360`].",
+   "plain": "While the picture is refined over 25 steps, the condition never changes, so reading and processing it 25 times would be wasted work. The model reads it once, remembers what it looked like to the attention layers, and from then on only the changing picture tokens do any work. It is the same idea as the key-value cache that language models use for a fixed prompt.",
+   "why": "Earlier DiT condition methods recompute the condition at every step because it takes part in bidirectional attention with the noisy image; the paper calls this \"N-fold recomputation\" for N steps [Stated, §3.4]. The Table 1 ablation shows the gain: without the cache but with PATP the single-condition time is 22.4 seconds against 16.3 for the full model, and with the cache only it is 25.0 against 38.9 for neither; for two conditions the cache alone brings 72.4 down to 36.7 and the full model reaches 18.3 [Stated, Table 1]. The paper asserts, without a separate quality ablation, that generation quality is preserved [Stated, §3.4]. The costs are memory for the stored tensors in each of the 57 layers and a cache that must be cleared per image. The released code still passes the condition tokens through the model at every step: their embedding, modulation, frozen q, k, v projections (computed, then discarded), out-projection with its LoRA and feed-forward layers all run again [Assumed, `src/pipeline.py:L692–703`, `src/layers_cache.py:L156–168`, `L315–327`, `L357–360`, `src/transformer_flux.py:L192–213`]. The saving is therefore the condition rows of attention and the q, k, v LoRAs, not the whole branch.",
+   "example": "1024 × 1024, one condition, bfloat16: each layer stores condition K and V, 2 · 24 · 1024 · 128 · 2 bytes = 12.6 MB, plus the condition attention output (24 · 1024 · 128 · 2 = 6.3 MB), about 18.9 MB per layer and 1.08 GB for 57 layers (code assumption of 57 layers; not in the paper) [Derived]. Per step the keys have length 512 + 4096 + 1024 (double blocks) while the queries have length 512 + 4096, saving the 1024 condition query rows.",
+   "pitfalls": [
+    "Always clear the cache between images and when LoRAs or conditions change; stale entries silently reuse the previous condition [Assumed, `README.md` `clear_cache`].",
+    "The code caches keys before the QK normalisation and rotary embedding and applies both again each step, so cached tensors must be stored at that point [Assumed, `src/layers_cache.py:L129–140`, `L167–178`].",
+    "The warm-up pass uses the first timestep but only 32 noise tokens; the cached result does not depend on those tokens because of the mask."
+   ],
+   "equations": [
+    {
+     "latex": "\\text{step } 0:\\ (K_c, V_c, O_c) \\to \\mathcal{D};\\qquad\n\\text{step } s \\ge 1:\\ O_{t\\&n} = \\mathrm{Softmax}\\!\\Big(\\frac{Q_{t\\&n}\\,[K_{t\\&n}; K_c]^{\\top}}{\\sqrt{d_k}}\\Big)[V_{t\\&n}; V_c]",
+     "where": "𝒟 is the dictionary of cached tensors, K_c, V_c the keys and values of the condition, O_c its attention output, Q, K, V with subscript t&n the text and noise features of the current step, and the semicolon concatenation along tokens. The first part stores the condition once; the second says that at later steps the noise attends over its own keys plus the cached condition keys, while the condition rows are not recomputed. The cached condition output O_c is a code detail: the paper's algorithm caches only keys and values."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\nclass CondKVCache:\n    \"\"\"Per-layer bank of the condition rows: K, V (after the LoRA, before QK-norm / RoPE, as in the code) and attention output.\"\"\"\n    def __init__(self): self.k = self.v = self.out = None\n    def clear(self): self.k = self.v = self.out = None\n\ndef attend_with_cache(q, k, v, cache, n_tn, cond_len_total):\n    \"\"\"q,k,v: (B, heads, N, dh) for [text+noise ; cond]. First call (warm-up) fills the cache using the full masked\n    attention; later calls reuse cond K, V and cond outputs and compute noise/text queries only.\"\"\"\n    if cache.k is None:                                           # warm-up pass: step 0\n        cache.k, cache.v = k[:, :, n_tn:], v[:, :, n_tn:]\n        N = q.shape[2]\n        mask = torch.full((N, N), -1e20); mask[:n_tn] = 0; mask[n_tn:, n_tn:] = 0     # single condition block\n        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)\n        cache.out = out[:, :, n_tn:]\n        return out\n    kk = torch.cat([k[:, :, :n_tn], cache.k], 2)                  # noise/text keys of this step + cached cond keys\n    vv = torch.cat([v[:, :, :n_tn], cache.v], 2)\n    out_tn = F.scaled_dot_product_attention(q[:, :, :n_tn], kk, vv)   # queries: text + noise rows only\n    out = torch.cat([out_tn, cache.out], 2)                       # cond rows: stored attention output\n    assert out.shape == q.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Supp. D Alg. 1"
+   },
+   "nodes": [
+    "cache"
+   ],
+   "phase": "infer",
+   "repeat": "L_d + L_s",
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "L_c",
+    "width": "d",
+    "length_label": "cached condition tokens"
+   },
+   "steps": [
+    {
+     "label": "warm-up pass: cond + n_w noise tokens at step 0",
+     "shape": [
+      "B",
+      "n_h",
+      "L_c",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "store cond K, V (pre-norm) and cond output",
+     "shape": [
+      "B",
+      "n_h",
+      "L_c",
+      "d_h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "each step: [K_tn ; K_c], noise queries only",
+     "shape": [
+      "B",
+      "n_h",
+      "N_t + N_n + L_c",
+      "d_h"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "append stored cond output",
+     "shape": [
+      "B",
+      "n_h",
+      "N_seq",
+      "d_h"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Multi-condition composition",
+   "purpose": "Combines separately trained single-condition LoRAs at inference time by giving each condition its own token block and LoRA slot, with no joint training [Stated, §3.2.2, §4.3.3].",
+   "input": {
+    "md": "Condition token blocks `(B, L_c, 64)` for m conditions, one LoRA file per condition, one weight per LoRA.",
+    "shape": [
+     "m",
+     "B",
+     "L_c",
+     "D_in"
+    ]
+   },
+   "operations": "The condition blocks are concatenated behind the noise tokens in the order subject images first, then spatial images, and the ids of 3.2 are concatenated in the same order; the LoRA list follows the same order. Each LoRA slot sees only its own block, since the mask in the LoRA layer zeroes other rows; the attention mask keeps blocks apart; each LoRA contribution is multiplied by a user-set weight [Assumed, `src/lora_helper.py:L96–173`, `src/pipeline.py:L463–497`, `src/layers_cache.py:L117–120`]. The joint sequence is Z = [Z_{t&n}; Z_{c1}; …; Z_{cm}] [Stated, §3.2.2, Eq. 9].",
+   "output": {
+    "md": "Same as the single-condition case: noise rows `(B, N_n, 64)`.",
+    "shape": [
+     "B",
+     "m*L_c",
+     "D_in"
+    ]
+   },
+   "connections": "Uses 3.4 for every slot and 3.5 for the block structure; 3.7 caches all condition blocks at once.",
+   "plain": "Each condition has been trained alone, never seeing another. At inference, the pose block and the face block are simply placed next to each other and each is read with its own LoRA. They cannot disturb one another, because the mask keeps their features apart and each LoRA only changes its own rows; the picture tokens then collect what they need from both. That is how a pose LoRA and a face LoRA, trained on different datasets, can be used together.",
+   "why": "The paper trains only on single conditions and argues that interference appears because of untrained cross-condition token interactions, which Causal Mutual Attention removes [Stated, §3.2.2]. Table 4 compares the combination with plug-and-play baselines on face plus OpenPose: EasyControl obtains the lowest MJPE (36.7 against 46.0 for ControlNet+Uni-portrait), the best face similarity (0.530 against 0.521 for ControlNet+InstantID) and the lowest FID (184.93) [Stated, Table 4, Supp. F]; the standard-LoRA ablation fails zero-shot multi-condition control (Fig. 5). Table 1 shows the efficiency side: two conditions in 18.3 seconds with 30M parameters, against ControlNet+IPA at 16.8 seconds and 4B. The paper admits that conflicting conditions can give artifacts with overlapping layers (Supp. H, Fig. 7).",
+   "example": "Pose + face with L_c = 1024 each: sequence 512 + 4096 + 2048 = 6656; the mask has two 1024 × 1024 zero blocks; LoRA slot 0 touches rows 4608–5631 and slot 1 rows 5632–6655 (counting from 0, after the 512 text tokens).",
+   "pitfalls": [
+    "The LoRA order must equal the condition order; swapping files assigns each LoRA to the wrong block.",
+    "Two conditions of the same type share the same id block (3.2), so only the mask separates them.",
+    "Increasing the number of conditions grows the sequence by L_c each, so the speed advantage shrinks gradually."
+   ],
+   "equations": [
+    {
+     "latex": "Z = [Z_{t\\&n};\\, Z_{c_1};\\, Z_{c_2};\\, \\dots;\\, Z_{c_m}], \\qquad Q'_{c_k} = Q_{c_k} + w_k\\, B_{Q}^{(k)} A_{Q}^{(k)} Z_{c_k}",
+     "where": "Z is the joint token sequence, Z_{c_k} the tokens of condition k, w_k a user-chosen strength (code: `lora_weights`, 1 in the examples) and A^{(k)}, B^{(k)} the LoRA factors of condition k; the same holds for K and V. The weight w_k is not in the paper's equations; it is the code's strength control. The equation says that each condition receives its own correction and nothing else."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef compose_conditions(cond_tokens, ids_list, lora_weights):\n    \"\"\"Zero-shot multi-condition input: concatenate the token blocks and ids of independently trained conditions.\n    cond_tokens: list of (B, L_i, 64); ids_list: list of (L_i, 3); lora_weights: one scalar per condition slot.\"\"\"\n    assert len(cond_tokens) == len(ids_list) == len(lora_weights)\n    tokens = torch.cat(cond_tokens, 1)\n    ids = torch.cat(ids_list, 0)\n    slots = []                                         # (start, end, weight) of each LoRA slot inside the condition span\n    s = 0\n    for t, w in zip(cond_tokens, lora_weights):\n        slots.append((s, s + t.shape[1], float(w))); s += t.shape[1]\n    assert tokens.shape[1] == ids.shape[0] == s\n    return tokens, ids, slots\n\ndef slot_isolated(lora_out, slot_start, slot_end):\n    \"\"\"A LoRA slot's contribution must vanish outside its rows (this is what makes stacking safe).\"\"\"\n    outside = torch.cat([lora_out[:, :slot_start], lora_out[:, slot_end:]], 1)\n    return bool((outside == 0).all())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2.2, §4.3.3"
+   },
+   "nodes": [
+    "multi"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-4"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "m*L_c",
+    "width": "D_in",
+    "length_label": "condition tokens"
+   },
+   "steps": [
+    {
+     "label": "order: subject first, then spatial",
+     "shape": [
+      "m",
+      "B",
+      "L_c",
+      "D_in"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "concatenate blocks and ids",
+     "shape": [
+      "B",
+      "m*L_c",
+      "D_in"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "LoRA slot k on rows of block k, weight w_k",
+     "shape": [
+      "B",
+      "m*L_c",
+      "d"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Training: single-condition flow matching",
+   "purpose": "Trains one Condition Injection LoRA per condition type on single-condition data, with the base model frozen [Stated, §3.3.2, §4.1].",
+   "input": {
+    "md": "Target image latent x₀, condition tokens (clean latents), caption, ids; one sampled noise level per example.",
+    "shape": [
+     "B",
+     "N_n",
+     "D_in"
+    ],
+    "extra": [
+     {
+      "name": "target ε − x₀",
+      "shape": [
+       "B",
+       "N_n",
+       "D_in"
+      ]
+     }
+    ]
+   },
+   "operations": "Sample a timestep and noise ε, form x_t = (1 − σ) x₀ + σ ε, run the transformer with the condition branch, and regress the output onto ε − x₀ with a mean-squared error [Stated, Eq. 15]; [Assumed, `train/train.py:L848–863`, `L950–958`]. Only parameters with `_lora` in the name are trained; all FLUX weights, the VAE and the text encoders are frozen [Assumed, `train/train.py:L682–684`]. Condition images are 512 × 512, targets vary in resolution and aspect ratio, so every step has a different token count (batch size 1) [Assumed, `train/src/jsonl_datasets.py:L12–14`, `train/readme.md`]. Captions are replaced by an empty string 10% of the time [Assumed, `train/src/jsonl_datasets.py:L104–106`].",
+   "output": {
+    "md": "A scalar loss; gradients reach only the LoRA matrices of 3.4.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Uses 3.1–3.6 in the forward pass; the trained LoRA files are what 3.7 and 3.8 load.",
+   "plain": "Training is the ordinary FLUX recipe with two differences: the original model is frozen, and a condition image comes with every example. For each example the model is shown a partly noised picture and asked to say how to remove the noise; the only things that learn are the small LoRA matrices that read the condition. Different pictures have different sizes, so the model sees many resolutions and aspect ratios, while the condition always stays at 512 × 512, which is what the position ids of 3.2 are for.",
+   "why": "Single-condition training keeps data requirements low: spatial conditions use MultiGen-20M, subjects Subject200K and faces LAION-Face plus a private multi-view set [Stated, Supp. C], and the zero-shot combination comes from the architecture rather than joint data. Training with varied target resolutions is what Position-Aware Training adds: the \"w.o. PATP\" model trained with both control signal and noise fixed at 512 × 512 shows artifacts at 1024 × 1024 and 1024 × 768 (Fig. 5, §4.3.3), and the full model needs 16.3 seconds against 25.0 [Stated, Table 1]. The paper does not ablate the loss, the LoRA rank, or the number of training steps; training takes 100,000 steps on 4 A100 GPUs for each condition [Stated, §4.1]. The cost is that one LoRA must be trained per condition type.",
+   "example": "Batch size 1 per GPU, 4 GPUs, 100,000 steps ≈ 400,000 examples seen per condition [Derived]; each step has noise tokens `(1, N_n, 64)` with N_n varying with resolution plus `(1, 1024, 64)` condition tokens and 512 text tokens.",
+   "pitfalls": [
+    "Do not noise the condition latents; they enter clean at every step [Assumed, `train/train.py:L876–912`].",
+    "The released scripts set `train_batch_size=1` because of multi-resolution targets [Assumed, `train/readme.md`]; larger batches need bucketed resolutions.",
+    "The resolution draw in the script's dataset factory happens once per run (see 6.3); per-example variety needs an extra change."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{RF} = \\mathbb{E}_{t,\\epsilon \\sim \\mathcal{N}(0, I)} \\left\\| v_\\theta(z, t, c_i) - (\\epsilon - x_0) \\right\\|_2^2",
+     "where": "z is the image feature at time t, c_i the input condition, v_θ the transformer's velocity prediction, x₀ the clean image latent and ε Gaussian noise. The paper calls ε \"the predicted noise\"; in the objective it is the sampled noise and the network predicts the velocity ε − x₀ [Stated, Eq. 15]. The equation says the model learns to move from the noisy latent towards the noise-free image given the prompt and the condition."
+    }
+   ],
+   "code": "import torch\n\ndef flow_matching_step(model, x0, cond_tokens, text, ids, sigma):\n    \"\"\"Eq. 15 as implemented: x_t = (1 - sigma) x0 + sigma eps, target = eps - x0, MSE on the noise-token prediction.\n    Only the Condition Injection LoRA parameters have requires_grad = True; the condition latent is clean (no noise).\"\"\"\n    eps = torch.randn_like(x0)\n    xt = (1 - sigma.view(-1, 1, 1)) * x0 + sigma.view(-1, 1, 1) * eps\n    pred = model(xt, cond_tokens, text, ids, sigma)\n    assert pred.shape == x0.shape\n    target = eps - x0\n    loss = ((pred.float() - target.float()) ** 2).reshape(x0.shape[0], -1).mean(1).mean()\n    return loss\n\ndef sample_resolution(min_size=512, max_size=1024, multiple=16):   # max_size = --noise_size (1024 in the released scripts); drawn once per run\n    import random\n    return random.randint(min_size // multiple, max_size // multiple) * multiple",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3.2, §4.1"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N_n",
+    "width": "D_in",
+    "length_label": "noise tokens"
+   },
+   "steps": [
+    {
+     "label": "x_t = (1 − σ) x₀ + σ ε (condition stays clean)",
+     "shape": [
+      "B",
+      "N_n",
+      "D_in"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "forward with condition branch",
+     "shape": [
+      "B",
+      "N_n",
+      "D_in"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "MSE to ε − x₀",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "gradients to LoRA only",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "pre-trained DiT",
+   "value": "FLUX.1-dev, frozen",
+   "group": "Base model",
+   "prov_text": "[Stated, §3, §4.1]; frozen: [Assumed, `train/train.py:L682–684`] only parameters with `_lora` in the name train",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.1"
+   }
+  },
+  {
+   "name": "what is trained",
+   "value": "the Condition Injection LoRA weights of one condition",
+   "group": "Trainable",
+   "prov_text": "[Stated, §3.1]; [Assumed, `train/train.py:L682–684`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "hardware, batch",
+   "value": "4 × A100 (80 GB), batch size 1 per GPU",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "learning rate, steps",
+   "value": "1e-4, 100,000 steps",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "optimiser",
+   "value": "AdamW, β = (0.9, 0.999), gradient clip 1.0, constant learning rate (the 500-step warm-up default is ignored by the `constant` scheduler)",
+   "group": "Training",
+   "prov_text": "[Assumed, `train/train.py:L718`, `L383–386`, `L421`, `L324–333`, `L751–755`] the paper states none of these",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train/train.py:L718`, `L383–386`, `L421`, `L324–333`, `L751–755`"
+   }
+  },
+  {
+   "name": "loss",
+   "value": "flow-matching MSE on the velocity ε − x₀; uniform timesteps, no loss weighting",
+   "group": "Training",
+   "prov_text": "[Stated, §3.3.2, Eq. 15]; [Assumed, `train/train.py:L351–355`, `L950–958`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3.2, Eq. 15"
+   }
+  },
+  {
+   "name": "condition size / target size",
+   "value": "condition 512 × 512; target longer side drawn once per run from 512 to `noise_size` (1024 in the released scripts) in steps of 16",
+   "group": "Training",
+   "prov_text": "[Stated, §3.3]; [Assumed, `train/src/jsonl_datasets.py:L12–14`, `L42`, `train/train_spatial.sh`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "text dropout",
+   "value": "caption replaced by a single space with probability 0.1",
+   "group": "Training",
+   "prov_text": "[Assumed, `train/src/jsonl_datasets.py:L104–106`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train/src/jsonl_datasets.py:L104–106`"
+   }
+  },
+  {
+   "name": "data",
+   "value": "MultiGen-20M (depth, canny, OpenPose), Subject200K (subject), LAION-Face subset + private multi-view human dataset (face)",
+   "group": "Training",
+   "prov_text": "[Stated, Supp. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "Supp. C"
+   }
+  },
+  {
+   "name": "PE offset for subject conditions",
+   "value": "64 along the height axis",
+   "group": "Position",
+   "prov_text": "[Stated, Supp. B]; [Assumed, `src/pipeline.py:L470`, `train/train.py:L812`, `L883`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Supp. B"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "flow-matching sampling, 25 steps",
+   "group": "Inference",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "guidance",
+   "value": "3.5 (FLUX guidance embedding)",
+   "group": "Inference",
+   "prov_text": "[Assumed, `infer.py:L52`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`infer.py:L52`"
+   }
+  },
+  {
+   "name": "cache",
+   "value": "KV pairs of the condition computed once at the first step",
+   "group": "Inference",
+   "prov_text": "[Stated, §3.4, Supp. D Alg. 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Supp. D Alg. 1"
+   }
+  },
+  {
+   "name": "benchmarks",
+   "value": "COCO 2017 val (5,000 images) for canny and depth; Concept-101 for subject; FFHQ faces + 1,000 pose images + 1,000 prompts for OpenPose + face",
+   "group": "Evaluation",
+   "prov_text": "[Stated, Supp. E, F]",
+   "prov": {
+    "label": "stated",
+    "cite": "Supp. E, F"
+   }
+  }
+ ],
+ "config_note": "Token tensors are written `(B, N, d)`: B images per batch, N tokens, d features. The FLUX image stream holds the noise tokens and, appended behind them, the condition tokens of every active condition; text tokens have their own stream in the double blocks and are prepended in the single blocks. The paper gives few sizes (it states the base model, the condition size 512 and a few training settings); FLUX.1-dev's own sizes come from the code, which this page labels as such.",
+ "notation_extra": [
+  {
+   "heading": "2.2 Hyperparameters",
+   "md": "The paper gives no LoRA rank, dropout, scheduler or data size for training; the table keeps those as code values or Not specified."
+  }
+ ],
+ "stages_intro": "The stages follow one generation, then training. 3.1 turns the condition image into tokens; 3.2 gives all tokens position ids (Position-Aware Interpolation); 3.3 sets up the condition branch inside the frozen FLUX blocks; 3.4 is the Condition Injection LoRA; 3.5 the causal attention mask; 3.6 shows where both sit in FLUX's double- and single-stream blocks; 3.7 is the KV cache used while sampling; 3.8 combines several conditions at inference; 3.9 is the single-condition training step. Shapes are for one 1024 × 1024 image with one 512 × 512 condition.",
+ "interactions": {
+  "intro": "EasyControl is a thin layer on a frozen FLUX.1-dev: a condition becomes a short token block that rides through the existing joint attention, is changed only by its own LoRA, may not read anything but itself, and is therefore the same at every denoising step. The sections below say who does what, how training and sampling differ, and where the trainable parameters sit.",
+  "roles": [
+   {
+    "component": "Frozen FLUX.1-dev transformer",
+    "text": "the generator; its 19 double-stream and 38 single-stream blocks, text encoders, VAE and input and output layers are never changed [Stated, §3, §4.1]; [Assumed, `train/train.py:L682–684`]."
+   },
+   {
+    "component": "Condition tokens (3.1)",
+    "text": "the user's control signal in FLUX's token format, at a fixed 512 × 512 size."
+   },
+   {
+    "component": "Position ids with PAI (3.2)",
+    "text": "put each condition token at the right place in the output grid, or at an offset for subjects."
+   },
+   {
+    "component": "Condition branch (3.3)",
+    "text": "separate residual stream with step-zero modulation, so the condition does not depend on the noise level."
+   },
+   {
+    "component": "Condition Injection LoRA (3.4)",
+    "text": "the only trained weights; a low-rank update on the condition's q, k, v (and out-projection in double blocks)."
+   },
+   {
+    "component": "Causal attention mask (3.5)",
+    "text": "picture reads the condition, the condition reads only itself."
+   },
+   {
+    "component": "KV cache (3.7)",
+    "text": "stores condition keys, values and outputs from the first step."
+   },
+   {
+    "component": "Multi-condition slots (3.8)",
+    "text": "one LoRA and one token block per condition, optional weights."
+   },
+   {
+    "component": "Flow-matching loss (3.9)",
+    "text": "the single training objective, per condition."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load FLUX.1-dev, freeze every weight, attach the LoRA processors (rank r, scale a / r, here 1) [Assumed, `train/train.py:L596–684`]."
+     },
+     {
+      "md": "Take a target image resized to a random-multiple-of-16 resolution and its condition resized to 512 × 512; encode both with the VAE and patchify [Assumed, `train/src/jsonl_datasets.py:L36–90`]."
+     },
+     {
+      "md": "Build position ids: noise grid ids, PAI ids for the condition, or subject ids with the offset 64 [Stated, §3.3; Supp. B]."
+     },
+     {
+      "md": "Sample a timestep and noise, form x_t = (1 − σ) x₀ + σ ε; the condition latent stays clean [Assumed, `train/train.py:L857–863`, `L876–912`]."
+     },
+     {
+      "md": "Forward through the blocks with the condition branch (t = 0 modulation), the LoRA on the condition rows and the mask of 3.5 [Assumed, `train/src/layers.py`]."
+     },
+     {
+      "md": "Take the noise rows, compute the loss against ε − x₀:",
+      "equations": [
+       {
+        "latex": "\\mathcal{L}_{RF} = \\mathbb{E}_{t,\\epsilon}\\, \\| v_\\theta(z, t, c_i) - (\\epsilon - x_0) \\|_2^2"
+       }
+      ]
+     },
+     {
+      "md": "Back-propagate into the LoRA matrices only; AdamW with learning rate 1e-4, 100,000 steps, 4 A100 GPUs, batch 1 per GPU [Stated, §4.1]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Load FLUX.1-dev and the LoRA file or files of the wanted conditions; set one weight per LoRA [Assumed, `src/lora_helper.py:L96–173`, `README.md`]."
+     },
+     {
+      "md": "Prepare each condition (3.1), build ids (3.2) and concatenate: [noise ; subject conditions ; spatial conditions] [Assumed, `src/pipeline.py:L463–497`]."
+     },
+     {
+      "md": "Clear the cache and run the warm-up pass at the first timestep with the condition tokens and the last 32 noise tokens, filling the per-layer bank [Assumed, `src/pipeline.py:L661–682`]."
+     },
+     {
+      "md": "For each of the T = 25 steps [Stated, §4.1]: run the transformer on the noise and text tokens, with the cached condition K, V and outputs, then take a flow-matching sampler step on the noise latent."
+     },
+     {
+      "md": "Decode the final latent with the VAE; clear the cache."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-7"
+  ]
+ },
+ "params": [
+  {
+   "name": "Double-stream q, k, v LoRA (19 blocks)",
+   "value": 44826624,
+   "how": "L_d · 3 · 2 · d · r: each projection has A (r × d) and B (d × r), so 2·d·r = 786,432 at r = 128, times 3 projections, times 19 blocks",
+   "expr": "L_d*3*2*d*r",
+   "nodes": [
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_d · 3 · 2 · d · r: each projection has A (r × d) and B (d × r), so 2·d·r = 786,432 at r = 128, times 3 projections, times 19 blocks"
+   }
+  },
+  {
+   "name": "Double-stream out-projection LoRA (19 blocks)",
+   "value": 14942208,
+   "how": "L_d · 2 · d · r (code detail; not in the paper's Eq. 2–3)",
+   "expr": "L_d*2*d*r",
+   "nodes": [
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_d · 2 · d · r (code detail; not in the paper's Eq. 2–3)"
+   }
+  },
+  {
+   "name": "Single-stream q, k, v LoRA (38 blocks)",
+   "value": 89653248,
+   "how": "L_s · 3 · 2 · d · r",
+   "expr": "L_s*3*2*d*r",
+   "nodes": [
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_s · 3 · 2 · d · r"
+   }
+  },
+  {
+   "name": "Total, one condition",
+   "value": 149422080,
+   "how": "(L_d · 4 + L_s · 3) · 2 · d · r = 190 · 6144 · 128",
+   "expr": "(L_d*4 + L_s*3)*2*d*r",
+   "nodes": [
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(L_d · 4 + L_s · 3) · 2 · d · r = 190 · 6144 · 128"
+   },
+   "in_total": false
+  }
+ ],
+ "params_note": "The paper states the added module sizes only in Table 1: 15M for one condition and 30M for two, and does not state the rank [Stated, Table 1]. The counts below are arithmetic on the FLUX.1-dev block layout of the code (d = 3072, 19 double and 38 single blocks) at the released training script's rank r = 128; the clean-room skeleton `skeleton_full.py` instantiates these layers on the meta device and prints the same numbers. All of them are trainable and none belongs to FLUX, so new parameters = trained parameters. The released checkpoints confirm this layout: the safetensors header of each of the eight files on Hugging Face (canny, depth, hedsketch, inpainting, pose, seg, subject, Ghibli; 298,895,992 bytes each) lists 380 bfloat16 tensors, q, k, v and out-projection LoRAs in the 19 double blocks and q, k, v LoRAs in the 38 single blocks, all of rank 128, totalling exactly 149,422,080 parameters [Assumed, `work/easycontrol/src/hf_meta/hdr_canny.json` (Hugging Face header of `models/canny.safetensors`, metadata only)]. This is about ten times the paper's 15M, which is flagged in 6.3.\n\nThe total of one condition at r = 128 is 149,422,080 trainable parameters, 190 low-rank pairs of 786,432 each; two conditions double it to 298,844,160. The frozen FLUX.1-dev transformer (about 12 billion parameters in its public release; not stated in the paper) is not counted and is not trained. The paper's 15M would correspond to a rank of about 13 under the same layout (15,000,000 / 1,167,360 ≈ 12.85), which no released file uses (r = 16 would give 18,677,760). 149.4M rounds to 150M, so a dropped zero in Table 1 is the simplest explanation, but the paper does not say; Table 1's 15M also equals the figure it gives for OminiControl, whose own paper states 14.5M at rank 4.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Condition to tokens",
+    "input": "`(1, 3, M, N)`",
+    "ops": "resize to 512², VAE, 2 × 2 patchify",
+    "output": "`(1, 1024, 64)`",
+    "prov": "[Stated, §3.3]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Position ids + PAI",
+    "input": "grids 64 × 64 and 32 × 32",
+    "ops": "condition id = (i · S_h, j · S_w); subject +64 on height",
+    "output": "`(5632, 3)`",
+    "prov": "[Stated, §3.3.1, Eq. 11–14, Supp. B]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Condition branch",
+    "input": "`(1, 4096, 64)`, `(1, 1024, 64)`",
+    "ops": "shared embedder, modulation at t = 0 for the condition",
+    "output": "`(1, 4096, 3072)`, `(1, 1024, 3072)`",
+    "prov": "[Stated, §3.1, §3.4]; [Assumed, `src/transformer_flux.py:L450–456`]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Condition Injection LoRA",
+    "input": "`(1, 5120, 3072)`",
+    "ops": "q, k, v += B A Z on condition rows only",
+    "output": "`(1, 5120, 3072)`",
+    "prov": "[Stated, §3.1, Eq. 1–4]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Causal attention mask",
+    "input": "`(1, 24, 5632, 128)`",
+    "ops": "additive 0 / −∞ block mask",
+    "output": "`(1, 24, 5632, 128)`",
+    "prov": "[Stated, §3.2, Eq. 5–10]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Placement in FLUX blocks",
+    "input": "text 512 + image stream 5120",
+    "ops": "19 double + 38 single blocks, joint attention",
+    "output": "noise rows `(1, 4096, 3072)`",
+    "prov": "[Stated, §3]; [Assumed, `src/layers_cache.py`]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "KV cache",
+    "input": "cond K, V `(1, 24, 1024, 128)`",
+    "ops": "warm-up once; reuse each step",
+    "output": "attention `(1, 24, 5632, 128)`",
+    "prov": "[Stated, §3.4, Alg. 1]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Multi-condition",
+    "input": "m blocks `(1, 1024, 64)`",
+    "ops": "concatenate blocks and ids, one LoRA slot each",
+    "output": "`(1, 4096, 64)`",
+    "prov": "[Stated, §3.2.2, Eq. 9]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Training step",
+    "input": "latent, condition, caption",
+    "ops": "flow-matching MSE on ε − x₀, LoRA only",
+    "output": "scalar",
+    "prov": "[Stated, §3.3.2, Eq. 15, §4.1]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for one 1024 × 1024 image and one 512 × 512 condition (B = 1)."
+ },
+ "impl": {
+  "full_code": "\"\"\"EasyControl clean-room skeleton (paper arXiv 2503.07027 / ICCV 2025 + official code Xiaojiu-z/EasyControl @ da44fa8).\nSingle condition-aware attention stack with Condition Injection LoRA, the causal mask, and the condition KV cache.\nReduced width/depth for the CPU test; real FLUX.1-dev sizes (d = 3072, 19 double + 38 single blocks) are used only\nto COUNT the trainable LoRA parameters on the meta device. MLPs, modulation and RoPE of the FLUX blocks are omitted.\"\"\"\nimport torch, torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass ConditionLoRALinear(nn.Module):\n    def __init__(self, d, r, slot, n_slots, cond_len, alpha=None):\n        super().__init__()\n        self.down, self.up = nn.Linear(d, r, bias=False), nn.Linear(r, d, bias=False)\n        nn.init.normal_(self.down.weight, std=1 / r); nn.init.zeros_(self.up.weight)\n        self.r, self.alpha, self.slot, self.n_slots, self.cond_len = r, alpha or r, slot, n_slots, cond_len\n\n    def forward(self, z):\n        B, N, d = z.shape\n        start = N - (self.n_slots - self.slot) * self.cond_len\n        mask = torch.zeros(1, N, 1, dtype=z.dtype)\n        mask[:, start:start + self.cond_len] = 1\n        out = self.up(self.down(z * mask)) * (self.alpha / self.r)\n        assert out.shape == z.shape\n        return out\n\n\ndef build_mask(n_tn, cond_lens, dtype=torch.float32, neg=-1e20):\n    n = n_tn + sum(cond_lens)\n    m = torch.full((n, n), neg, dtype=dtype)\n    m[:n_tn, :] = 0\n    s = n_tn\n    for L in cond_lens:\n        m[s:s + L, s:s + L] = 0\n        s += L\n    return m\n\n\nclass CondAttention(nn.Module):\n    \"\"\"kind = 'double': text has own projections, image stream = noise + cond rows, LoRA on q, k, v, out-proj.\n       kind = 'single': one stream [text ; noise ; cond], LoRA on q, k, v only (no out-proj LoRA).\"\"\"\n    def __init__(self, kind, d, heads, r, n_cond, cond_len):\n        super().__init__()\n        self.kind, self.h, self.dh, self.n_cond, self.cond_len = kind, heads, d // heads, n_cond, cond_len\n        self.to_q, self.to_k, self.to_v = (nn.Linear(d, d) for _ in range(3))\n        if kind == \"double\":\n            self.to_out = nn.Linear(d, d)\n            self.add_q, self.add_k, self.add_v, self.to_add_out = (nn.Linear(d, d) for _ in range(4))\n        mk = lambda: nn.ModuleList(ConditionLoRALinear(d, r, i, n_cond, cond_len) for i in range(n_cond))\n        self.lq, self.lk, self.lv = mk(), mk(), mk()\n        if kind == \"double\":\n            self.lo = mk()\n        self.qn, self.kn = nn.RMSNorm(self.dh), nn.RMSNorm(self.dh)\n        self.bank = None                                           # (cond K, cond V, cond attention output)\n\n    def heads(self, x):\n        B, N, _ = x.shape\n        return x.view(B, N, self.h, self.dh).transpose(1, 2)\n\n    def forward(self, txt, img, weights, use_cache=False):\n        B, Nt, d = txt.shape\n        Lc = self.n_cond * self.cond_len\n        Nn = img.shape[1] - Lc\n        seq = img if self.kind == \"double\" else torch.cat([txt, img], 1)\n        q, k, v = self.to_q(seq), self.to_k(seq), self.to_v(seq)\n        for i, w in enumerate(weights):\n            q = q + w * self.lq[i](seq); k = k + w * self.lk[i](seq); v = v + w * self.lv[i](seq)\n        q, k, v = self.heads(q), self.heads(k), self.heads(v)\n        q, k = self.qn(q), self.kn(k)\n        if self.kind == \"double\":\n            tq, tk, tv = self.heads(self.add_q(txt)), self.heads(self.add_k(txt)), self.heads(self.add_v(txt))\n            q, k, v = torch.cat([tq, q], 2), torch.cat([tk, k], 2), torch.cat([tv, v], 2)\n        N = q.shape[2]\n        n_tn = N - Lc\n        if use_cache and self.bank is not None:                    # later steps: noise/text queries, cached condition keys\n            k2 = torch.cat([k[:, :, :n_tn], self.bank[0]], 2)\n            v2 = torch.cat([v[:, :, :n_tn], self.bank[1]], 2)\n            o = torch.cat([F.scaled_dot_product_attention(q[:, :, :n_tn], k2, v2), self.bank[2]], 2)\n        else:\n            o = F.scaled_dot_product_attention(q, k, v, attn_mask=build_mask(n_tn, [self.cond_len] * self.n_cond))\n            if use_cache:\n                self.bank = (k[:, :, n_tn:].clone(), v[:, :, n_tn:].clone(), o[:, :, n_tn:].clone())\n        o = o.transpose(1, 2).reshape(B, N, d)\n        if self.kind == \"double\":\n            t_out, i_out = o[:, :Nt], self.to_out(o[:, Nt:])\n            for i, w in enumerate(weights):\n                i_out = i_out + w * self.lo[i](i_out)\n            return self.to_add_out(t_out), i_out\n        return o[:, :Nt], o[:, Nt:]\n\n\nclass ToyEasyControl(nn.Module):\n    def __init__(self, d=64, heads=4, r=4, n_double=2, n_single=2, n_cond=1, cond_len=16):\n        super().__init__()\n        self.blocks = nn.ModuleList([CondAttention(\"double\", d, heads, r, n_cond, cond_len) for _ in range(n_double)]\n                                    + [CondAttention(\"single\", d, heads, r, n_cond, cond_len) for _ in range(n_single)])\n        self.embed = nn.Linear(64, d)                              # stand-in for x_embedder\n        self.out = nn.Linear(d, 64)                                # stand-in for proj_out\n        self.n_cond, self.cond_len = n_cond, cond_len\n\n    def forward(self, noise_tok, cond_tok, txt, weights=None, use_cache=False):\n        weights = weights or [1.0] * self.n_cond\n        B, Nn, _ = noise_tok.shape\n        assert cond_tok.shape[1] == self.n_cond * self.cond_len\n        img = self.embed(torch.cat([noise_tok, cond_tok], 1))\n        for blk in self.blocks:\n            t_new, i_new = blk(txt, img, weights, use_cache)\n            txt, img = (txt + t_new, img + i_new) if blk.kind == \"double\" else (txt + t_new, img + i_new)\n        return self.out(img[:, :Nn])                               # only the noise rows are decoded; cond rows are dropped\n\n\ndef count_lora_params(r, d=3072, n_double=19, n_single=38, n_cond=1):\n    \"\"\"Trainable parameters of n_cond condition LoRAs at the FLUX.1-dev sizes, counted on the meta device.\"\"\"\n    with torch.device(\"meta\"):\n        mk = lambda: sum(p.numel() for p in ConditionLoRALinear(d, r, 0, 1, 1).parameters())\n        double = sum(mk() for _ in range(n_double * 4))            # q, k, v, out-proj\n        single = sum(mk() for _ in range(n_single * 3))            # q, k, v\n    return n_cond * double, n_cond * single\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    m = ToyEasyControl()\n    noise, cond, txt = torch.randn(2, 64, 64), torch.randn(2, 16, 64), torch.randn(2, 8, 64)\n    for p in m.parameters():\n        p.requires_grad_(False)\n    for n_, p in m.named_parameters():                              # randomise the LoRA 'up' weights so the test is non-trivial\n        if \".up.\" in n_:\n            p.copy_(torch.randn_like(p) * 0.2)\n    y_full = m(noise, cond, txt)\n    assert y_full.shape == noise.shape\n    y_warm = m(noise, cond, txt, use_cache=True)                    # warm-up fills the bank\n    y_cached = m(noise, cond, txt, use_cache=True)                  # later step reuses it\n    print(\"max |full - cached| =\", float((y_full - y_cached).abs().max()))\n    assert torch.allclose(y_full, y_cached, atol=1e-4)\n    d1, s1 = count_lora_params(128)\n    print(\"rank 128:\", d1, s1, d1 + s1)",
+  "extra": [
+   {
+    "heading": "6.1 Full model skeleton",
+    "md": "A reduced-width, reduced-depth skeleton with the same structure (condition LoRA on masked rows, block mask, double and single attention, KV cache). Its `__main__` checks that the cached run equals the uncached run and counts the trainable parameters at the real FLUX.1-dev sizes on the meta device. MLPs, modulation and rotary embeddings are omitted."
+   }
+  ],
+  "notes": [
+   "LoRA: A (down) ~ N(0, 1/r), B (up) = 0, scale a / r with a = r; a fresh condition LoRA is therefore a no-op [Assumed, `src/layers_cache.py:L35–36`, `src/lora_helper.py:L53`].",
+   "The frozen FLUX weights, including their RMS QK-norms, are unchanged; the LoRA is added before the QK-norm and rotary embedding [Assumed, `src/layers_cache.py:L118–140`].",
+   "Positions: 3-axis rotary ids (0, row, column); text zeros; condition ids interpolated by the grid ratio; subject ids shifted by 64 on the row axis [Stated, §3.3.1, Supp. B]; [Assumed, `src/pipeline.py:L46–79`].",
+   "Condition modulation always uses the time-zero embedding (with the usual guidance and pooled-text inputs) [Assumed, `src/transformer_flux.py:L450–456`].",
+   "Mask: additive −1e20 blocks [Assumed, `src/layers_cache.py:L142–152`]; bfloat16 compute with fp32 LoRA parameters under fp16 mixed precision [Assumed, `train/train.py:L708–711`].",
+   "Training: AdamW, learning rate 1e-4, constant learning rate (the `constant` scheduler ignores the 500-step warm-up default), gradient clipping 1.0 [Assumed, `train/train.py:L324–333`, `L421`, `L751–755`]; text dropout 0.1 (caption replaced by a space) [Assumed, `train/src/jsonl_datasets.py:L104`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "LoRA rank and size",
+    "md": "LoRA rank and size. The paper reports 15M added parameters for one condition and 30M for two (Table 1) but never states the rank; the released training script recommends r = 128, which gives 149,422,080 for the LoRA layout of the code (10 times more). Checked against the released checkpoints without downloading weights: the Hugging Face safetensors headers of all eight condition LoRAs (each 298,895,992 bytes; `work/easycontrol/src/hf_meta/`) list 380 bfloat16 tensors of rank 128 that sum to exactly 149,422,080, including the double-block out-projection LoRAs. So the released models are ten times the paper's 15M, and 30M for two conditions is equally off (298,844,160). Whether the paper's experiments used a smaller rank or Table 1 dropped a zero (149.4M ≈ 150M) is not stated. The page follows the released layout and rank; the paper's 15M is quoted as printed, and the parameter check keeps it as the reported value so the mismatch stays visible."
+   },
+   {
+    "title": "Eq",
+    "md": "Eq. 10 versus Eq. 8. Eq. 10 reads \"0 if i ∈ n_{t&n} or j ∈ n_{t&n}\", which would let a condition query read text and noise keys, while Eq. 8 and the prose forbid it. The page follows Eq. 8, the prose and the code mask (`src/layers_cache.py:L142–150`). Test: print the mask of a two-condition run and compare the condition rows."
+   },
+   {
+    "title": "Sampling steps",
+    "md": "Sampling steps. §4.3.2 says 20 sampling steps, the Table 1 caption and §4.1 say 25 (the code example `infer.py:L53` uses 25, the pipeline default is 28 at `src/pipeline.py:L515`). The page uses 25. Test: time one 1024 × 1024 generation at 20 and 25 steps and compare with Table 1."
+   },
+   {
+    "title": "Meaning of \"original\" size in PAI",
+    "md": "Meaning of \"original\" size in PAI. The paper defines M × N as the original condition size and H × W as the resized size (Eq. 11–12); the code uses the token grid of the generated image as the reference and always resizes spatial conditions to 512 × 512 regardless of aspect ratio (`src/pipeline.py:L63–79`, `L579–583`). The two agree when the condition has the same shape as the output. Consequence: for a non-square condition and a different output shape the code squashes first and interpolates ids by the output grid. The page follows the code."
+   },
+   {
+    "title": "Out-projection LoRA",
+    "md": "Out-projection LoRA. The paper writes the LoRA only for query, key and value (Eq. 2–3); the code also adds one to the output projection of the image stream in the 19 double blocks (`src/layers_cache.py:L214–217`, `L359–360`), 14,942,208 parameters at r = 128. The page follows the code. Test: drop the `proj_loras` and compare outputs."
+   },
+   {
+    "title": "What the cache stores",
+    "md": "What the cache stores. Algorithm 1 caches condition keys and values; the code also caches the condition rows' attention output, caches keys before QK-norm and rotary, runs the warm-up with only 32 noise tokens, and still runs the condition tokens' embedding, frozen q, k, v projections, out-projection (with LoRA) and feed-forward layers every step (`src/pipeline.py:L661–703`, `src/layers_cache.py:L129–183`, `L315–360`, `src/transformer_flux.py:L192–213`). The page follows the code. Test: compare the output of a cached and a full run for the same seed."
+   },
+   {
+    "title": "Step-zero modulation",
+    "md": "Step-zero modulation. The paper says the condition branch is independent of the timestep (§3.4) without saying how; the code feeds a zero timestep to the condition's modulation (`src/transformer_flux.py:L450–456`). No ablation in the paper separates this choice from the mask. Test: replace e_0 by e_t and compare the output with the cache disabled."
+   },
+   {
+    "title": "Training resolution",
+    "md": "Training resolution. The paper does not say how target resolutions are drawn; the training script draws `noise_size` once inside the dataset factory (`train/src/jsonl_datasets.py:L42`) and uses it for every example in that call, so a run may train at a single resolution unless the factory is rerun. This is a reading of the code, not an executed check. Test: log `pixel_values.shape` over a few batches."
+   },
+   {
+    "title": "Table 1 percentages",
+    "md": "Table 1 percentages. Most of the printed reductions follow from the times (22.4 against 38.9 is −42%), but the two-condition \"w.o. PATP\" row prints 36.7 (−50%), whereas 36.7 against 72.4 is −49%. The page quotes the printed values."
+   },
+   {
+    "title": "Wording in §1",
+    "md": "Wording in §1. The paper says the \"model parameter count is proportional to the square of the number of tokens\"; it is attention compute that grows quadratically with sequence length. The page uses the compute reading."
+   },
+   {
+    "title": "Ablations are visual",
+    "md": "Ablations are visual. The ablations of the Condition Injection LoRA, PATP and Causal Mutual Attention are shown only in Fig. 5, without metrics; the page cites them as qualitative and gives no numbers for them."
+   },
+   {
+    "title": "Base model size",
+    "md": "Base model size. The paper does not state the FLUX.1-dev parameter count; \"about 12 billion\" is the public figure and is not used in any formula."
+   }
+  ],
+  "checklist": [
+   "The §6.1 skeleton runs on CPU: cached and uncached outputs agree (max difference below 1e-4) for one and for two conditions.",
+   "`count_lora_params(128)` returns 149,422,080 = 190 · 6144 · 128, split 59,768,832 (double) and 89,653,248 (single).",
+   "At initialisation (up weights zero) the output with LoRA equals the output without it.",
+   "LoRA outputs vanish outside the condition's rows for every projection.",
+   "The mask has zero rows for text and noise and block-diagonal zero squares for each condition.",
+   "PAI ids: 1024 × 1024 output gives condition ids 0, 2, …, 62; a 768 × 1024 output gives row spacing 1.5 and column spacing 2.",
+   "Subject ids start at row 64.",
+   "Single-condition time at 1024 × 1024 and 25 steps with and without the cache and PATP is compared with Table 1 on the reader's own GPU.",
+   "Training loss is the flow-matching MSE on ε − x₀ and the condition latent is not noised."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

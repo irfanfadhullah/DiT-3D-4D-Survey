@@ -1,0 +1,1950 @@
+{
+ "schema_version": 1,
+ "id": "vggt-slam",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Built from the paper (arXiv 2505.12549 v2, preprint, main text and appendix A–C; PDF text read in full, Tables 1–8 and Fig. 3 checked against the rendered pages) and the official code; doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + skeleton.py + stage_sketches.py by rebuild.sh.",
+   "Code: MIT-SPARK/VGGT-SLAM, branch version1.0 (the code of this paper; the default branch is the later VGGT-SLAM 2.0), pinned at 1c548f7 (shallow clone). Nothing from the repository was installed, instantiated or run and no checkpoint was downloaded; the wiring in section 6.1 and the stage sketches are clean-room code with a stand-in for VGGT. Code facts are tagged Assumed with file:line.",
+   "Parameter check: VGGT-SLAM adds no learned parameters (the repository defines no nn.Module; only VGGT and the SALAD retrieval network are loaded). The §4.4 VGGT counts are copied from the reviewed vggt page (1,256,537,516, identical to that page); the SALAD rows (DINOv2 ViT-B/14 86,580,480 + aggregation head 1,411,009) are arithmetic from SALAD's public configuration (hubconf.py / models/aggregators/salad.py, read as text, nothing downloaded); total 1,344,529,005. The paper states no parameter count, so no reported_params.",
+   "Paper vs code: tau_disparity 25 px (paper) vs 50 (code defaults and evaluation scripts); tau_conf 'of the average confidence' vs a percentile; information matrix identity vs sigma 0.05 and an anchor prior. Paper wording/notation: tau_desc 'similarity' is an L2 distance maximum; camera correction order. Paper: Eq. 4 J_i adjoint argument inverted under the paper's own conventions (re-derived and checked numerically); 'best overall' holds only among uncalibrated methods; Table 7 cites [63] for 7-Scenes. Code observations: odometry-mask precedence bug, identity fallbacks in the homography solver, no inlier refit, evo_ape -as alignment. See doc §6.3.",
+   "Main graph: groups omitted (no repeated block); retrieval is a side edge into the loop homography; edge labels are short to avoid fan-out collisions.",
+   "Tags: existing catalog vocabulary only (SLAM as family, as on the mast3r-slam page; 'point cloud' and 'camera trajectory' as representation)."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2505.12549"
+ },
+ "meta": {
+  "title": "VGGT-SLAM — Dense RGB SLAM Optimized on the SL(4) Manifold (Context)",
+  "focus": "Pose, localization and mapping",
+  "short_name": "VGGT-SLAM",
+  "byline": "Maggio et al., 2025 · Paper: https://arxiv.org/abs/2505.12549 · Code: https://github.com/MIT-SPARK/VGGT-SLAM/tree/1c548f7dd72e9ae418bbbd74e7f9c16a886405bc",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2505.12549",
+   "pdf": "https://arxiv.org/pdf/2505.12549",
+   "code": "https://github.com/MIT-SPARK/VGGT-SLAM/tree/1c548f7dd72e9ae418bbbd74e7f9c16a886405bc"
+  },
+  "year": 2025,
+  "authors": [
+   "Maggio et al."
+  ],
+  "summary": "Building a dense map and a camera trajectory from an ordinary video, with no calibration of the camera, is a core robotics problem, and a feed-forward network called VGGT can now reconstruct a whole scene in one pass from a set of uncalibrated pictures. Its weakness is size: on a 24 GB graphics card it handles only about 60 pictures at once, so a longer video must be cut into pieces and the pieces glued together. The closest earlier system, MASt3R-SLAM, glues pieces with similarity transforms (rotation, translation and one global scale), and so would the obvious VGGT recipe. VGGT-SLAM shows that this is not always enough: pictures taken by uncalibrated cameras only fix the scene up to a projective transformation, which in addition to a similarity allows shear, stretch and perspective, fifteen degrees of freedom in all. The key idea is therefore to align neighbouring pieces, called submaps, with a full four-by-four homography found from the many points that two submaps share, and to combine all homographies, including those from loop closures found by image retrieval, in a factor graph optimised directly on the group SL(4) of unit-determinant matrices. Nothing is trained: the frozen VGGT is the only network. On the TUM RGB-D benchmark the SL(4) version reaches an average trajectory error of 0.053 m against 0.074 m for its own similarity-only variant and 0.060 m for MASt3R-SLAM run without calibration, while on 7-Scenes it is on par with MASt3R-SLAM (0.067 m against 0.066 m).",
+  "overview": [
+   {
+    "md": "The task is dense monocular SLAM from uncalibrated cameras: given a long sequence of ordinary RGB images with unknown camera intrinsics, estimate the 6-degree-of-freedom pose of every camera and a dense 3D reconstruction of the scene [Stated, §1, §5]. Classical systems rely on multi-view geometry constraints, data association and backend optimisation such as bundle adjustment [Stated, §1]. The paper names the following earlier approaches and what limits them.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "- Classical feature-based reconstruction and SLAM estimate camera poses from sparse features, matches and robust pose estimation, optimising SE(3) transformations with bundle adjustment; several dense SLAM systems exist as well [Stated, §2]. They rely on sparse feature extraction and matching rather than on a feed-forward network.\n- DUSt3R takes a pair of images and outputs a dense point cloud for each in the frame of the first camera, from which focal lengths and poses are recovered [Stated, §1, §2]. MASt3R adds descriptors for pairwise correspondences, but MASt3R-SfM, which optimises many images globally, has a computation that \"scales quickly with the number of frames\" [Stated, §2].\n- Spann3R (a learned memory module) and Cut3R (a recurrent state) reconstruct incrementally from multiple frames but \"are each limited to short sequences\"; Pow3R, Splatt3R, PreF3R and Reloc3r are further extensions of the DUSt3R idea [Stated, §2].\n- VGGT takes any number of frames and outputs depth maps, point maps, feature tracks, camera poses and intrinsics, but it is bounded by GPU memory: about 60 frames on a 24 GB RTX 4090, so \"reconstructions requiring hundreds or thousands of frames\" are infeasible [Stated, §1].\n- MASt3R-SLAM is \"most similar\" and builds a real-time dense uncalibrated SLAM system on MASt3R with Sim(3) poses and loop closures; since MASt3R is limited to two frames, the paper wants the broader scene information of VGGT instead, and it argues that fusing VGGT submaps \"goes beyond a traditional point cloud registration problem\" because a similarity transform is not enough [Stated, §2]. The paper's own note is that, unlike MASt3R-SLAM, no correspondences need to be estimated between frames [Stated, §2].\n- The obvious recipe, cut the video into VGGT submaps that share at least one frame and fix only the scale between them (a Sim(3) alignment), \"shows impressive reconstructions in many cases\" but fails when the feed-forward reconstruction from uncalibrated cameras carries a projective ambiguity, \"especially when the disparity between frames becomes small\" [Stated, §1].\n- Optimisation on matrix Lie groups exists for the 8-degree-of-freedom SL(3) homography used in image stitching and dense SLAM, and the 15-degree-of-freedom 3D homography is used in auto-calibration; to the authors' knowledge, nobody had built a factor graph for point-cloud alignment on SL(4) [Stated, §2]."
+   },
+   {
+    "md": "The gap is a SLAM system that extends the VGGT reconstruction to scenes too large for one inference, works with uncalibrated monocular cameras and no extra training, and aligns the pieces with the transformation that the geometry actually demands, a projective one, rather than a similarity."
+   },
+   {
+    "md": "The core insight, taken from classical multi-view geometry, is that a reconstruction from uncalibrated cameras with no assumption on camera motion or scene structure is only defined up to a 15-degree-of-freedom projective transformation (the Projective Reconstruction Theorem), so two VGGT submaps of the same scene generally differ by an element of SL(4), the 4x4 matrices of determinant 1, and not by an element of Sim(3), which has 7 degrees of freedom [Stated, §1, §4.2]. Three contributions are stated [Stated, §1]; each is tied below to the limitation it fixes and to its evidence.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. The first SLAM system built on VGGT. It removes the 60-frame limit by chaining submaps, uses only monocular RGB, needs no known or consistent intrinsics and no additional training. Evidence: TUM RGB-D average ATE 0.053 m and 7-Scenes 0.067 m (Tables 1 and 2), a 22-submap, 55 m office-corridor loop (Fig. 2)."
+   },
+   {
+    "md": "2. An analysis of when Sim(3) alignment fails. It addresses the silent assumption of earlier submap systems that a similarity transform is enough: the paper shows ghosting such as one banana reconstructed as two and single bollards reconstructed as clusters (Figs. 1, 5 and 6) and, on TUM, a lower average error for SL(4) than for Sim(3) (0.053 against 0.074 at w = 32, Table 2)."
+   },
+   {
+    "md": "3. The first factor graph on the SL(4) manifold. Each submap is a variable in SL(4), every overlap or loop closure is a relative-homography factor, and optimisation is Levenberg-Marquardt on the group with a 15-dimensional tangent space (Eqs. 3 to 5). Evidence: with loop closures the error falls (Fig. 3a and b) and on 7-Scenes the dense-map Chamfer distance is 0.055 m against 0.056 m for MASt3R-SLAM without calibration (Table 3)."
+   },
+   {
+    "md": "Imagine reconstructing a long corridor from photographs with a very capable assistant, VGGT, who can look at about sixty photographs at once and draw a 3D model of everything they show. Her drawings come out in her own units and viewpoint for each batch, and, without knowing the camera's lens, she can bend the model in ways that look plausible in every photograph: stretched, sheared or with perspective foreshortening. VGGT-SLAM is the bookkeeping that joins her drawings into one map. It works in these steps.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "1. Choose keyframes. Incoming frames are compared with the previous keyframe by tracking corner features with the Lucas-Kanade method and measuring their mean displacement, the disparity; a frame becomes a keyframe if the disparity exceeds 25 pixels (the paper's value; the released code and its evaluation scripts use 50, see 6.3). Keyframes are collected until a submap holds w of them (stage 3.1)."
+   },
+   {
+    "md": "2. Build the input list. Each submap is the w new keyframes, plus the last frame of the previous submap (so that consecutive submaps share one frame), plus up to w_loop frames retrieved from older submaps for loop closure (stage 3.1)."
+   },
+   {
+    "md": "3. Reconstruct the submap with frozen VGGT. VGGT returns, for every frame, a depth map, a confidence map and a camera pose with intrinsics; the depth is turned into 3D points in the coordinate frame of the submap's first camera, and low-confidence points are dropped; the code drops the least confident 25% of each submap, while the paper words the threshold as 25% of the average confidence (stage 3.2, 6.3)."
+   },
+   {
+    "md": "4. Realise that a similarity is not enough. Two submaps of the same scene, from uncalibrated cameras, may differ by shear, stretch and perspective; the paper models the difference with a full 4x4 homography with 15 degrees of freedom (stage 3.3)."
+   },
+   {
+    "md": "5. Estimate the homography between neighbours. Because the two submaps contain the very same frame, every pixel of that frame is a ready-made correspondence between the two 3D coordinate systems. A direct linear solve on any 5 such points gives a candidate; 300 random 5-point draws are each rescaled to determinant 1 and scored by how many points they explain within 0.01, and the best one is kept (stage 3.4)."
+   },
+   {
+    "md": "6. Look for loops. Each keyframe gets a compact image descriptor (SALAD); if a keyframe of the new submap is close (L2 distance below 0.8) to a frame in a submap older than the previous one, that old frame is added to the new submap's input list (stage 3.5)."
+   },
+   {
+    "md": "7. Turn the loop into a constraint. VGGT then sees the retrieved frame in the new submap's coordinates, while the old submap contains the same frame in its own coordinates; the same 5-point solve gives the homography between the two submaps, again with no matching (stage 3.6)."
+   },
+   {
+    "md": "8. Build the factor graph. Each submap is one unknown homography H_i; each overlap or loop is a factor saying that H_i^-1 H_j should equal the measured homography; the first node is anchored (stage 3.7)."
+   },
+   {
+    "md": "9. Optimise on the manifold. Levenberg-Marquardt linearises the factors in the 15-dimensional tangent space, solves for small updates and applies them by multiplying with the matrix exponential, which keeps determinants equal to 1 (stage 3.8)."
+   },
+   {
+    "md": "10. Read out the map. Points of each submap are multiplied by its H_i and divided by their fourth coordinate; camera projection matrices are multiplied by H_i^-1 and decomposed into intrinsics, rotation and position (stage 3.9)."
+   },
+   {
+    "md": "Figure 1 shows the whole system; later figures zoom in on the stages."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| TUM RGB-D, uncalibrated, average of 9 sequences | ATE RMSE (m) | MASt3R-SLAM* 0.060; DROID-SLAM* 0.158 | Ours (SL(4), w = 32) 0.053 | Table 2 |\n| TUM RGB-D, own similarity-only variant | ATE RMSE (m) | Ours (Sim(3), w = 32) 0.074 | Ours (SL(4), w = 32) 0.053 | Table 2 |\n| 7-Scenes, uncalibrated, average of 7 sequences | ATE RMSE (m) | MASt3R-SLAM* 0.066; DROID-SLAM* 0.078 | Ours (SL(4), w = 32) 0.067 (Sim(3) also 0.067) | Table 1 |\n| TUM floor (planar views), w = 32 | ATE RMSE (m) | Ours (Sim(3)) 0.254 (MASt3R-SLAM* 0.056) | Ours (SL(4)) 0.141 | Table 2 |\n| 7-Scenes dense map | accuracy / completion / Chamfer (m) | MASt3R-SLAM* 0.068 / 0.045 / 0.056 | Ours (SL(4), w = 32) 0.052 / 0.058 / 0.055 | Table 3 |\n| 7-Scenes, submap size, SL(4) | average ATE (m) | w = 1: 0.090; w = 8: 0.084 | w = 32: 0.067 (w = 16: 0.075) | Table 4 |\n| TUM, submap size, SL(4) | average ATE (m) | w = 8: 0.115; w = 16: 0.083 | w = 32: 0.053 | Table 5 |\n| TUM, submap size w = 8, similarity versus SL(4) | average ATE (m) | Ours (Sim(3), w = 8) 0.040 | Ours (SL(4), w = 8) 0.115 (worse) | Table 5 |\n| TUM 360 scene, w = 8 versus w = 32 (SL(4)) | ATE RMSE (m) | w = 8: 0.179 | w = 32: 0.071 | Table 5 |\n| Loop closure on or off, TUM, w = 8, 16, 32 | ATE | without loop closure: larger (values only in plot) | with loop closure: lower, gap grows with the number of submaps | Fig. 3a, 3b |\n| Confidence threshold tau_conf = 10, 25, 50 %, 7-Scenes | accuracy and completion | tau_conf = 10 %: lower accuracy, better completion (values only in plot) | larger tau_conf: higher accuracy, worse completion; 25 % kept as the balance | Fig. 3c |\n| Uncalibrated versus calibrated MASt3R-SLAM, TUM | average ATE (m) | MASt3R-SLAM (calibrated) 0.030 | Ours (SL(4), uncalibrated) 0.053 (loses) | Table 2 |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The system is most useful where a similarity is not enough and where the sequence is too long for one VGGT call: on TUM RGB-D it is the best uncalibrated method in the table (0.053 m against 0.060 m and 0.158 m), and on 7-Scenes it is on par (0.067 m against 0.066 m), with better dense accuracy (0.052 m against 0.068 m) and Chamfer distance (0.055 m against 0.056 m) but worse completion (0.058 m against 0.045 m). Several costs and limits are stated. SL(4) is not uniformly better than Sim(3): on 7-Scenes the averages tie at 0.067 m, on TUM at w = 8 the Sim(3) variant (0.040 m) is far better than SL(4) (0.115 m), and the paper itself writes that Sim(3) \"generally achieves accurate performance\" and that SL(4) \"maintains competitive performance\". The full 15-degree-of-freedom homography is degenerate for planar scenes, which hurts the TUM floor scene; very small submaps (w = 1) make the backend numerically unstable on some TUM scenes; the 5-point RANSAC can be fooled by outliers that are locally consistent; the extra degrees of freedom give \"added opportunity of scene drift\", including drift in perspective; and calibrated methods remain better on TUM (MASt3R-SLAM 0.030 m, GO-SLAM 0.035 m, DROID-SLAM 0.038 m). The paper reports no run time, FPS or memory figures for the whole system (the stated future goal is \"real-time performance\"); its numbers are averages over five runs, because RANSAC makes the method random [Stated, §5.1, §6]. The two rows for the loop-closure and confidence ablations are read from plots (Fig. 3), where the paper gives no numeric values in the text."
+   }
+  ],
+  "catalog_no": "197",
+  "venue": "arXiv 2025 (preprint, under review)",
+  "tags": {
+   "task": [
+    "camera pose estimation",
+    "multi-view 3D reconstruction"
+   ],
+   "family": [
+    "SLAM",
+    "transformer"
+   ],
+   "modality": [
+    "RGB video → camera poses + 3D"
+   ],
+   "representation": [
+    "point cloud",
+    "camera trajectory"
+   ]
+  },
+  "takeaways": [
+   "**Nothing is trained**: frozen VGGT (1.26 B parameters) does the reconstruction and a frozen SALAD model (88 M) the loop retrieval; VGGT-SLAM adds 0 learned parameters and extends VGGT beyond its roughly 60-frame GPU limit by chaining submaps [Stated, §1].",
+   "**Why SL(4)**: from uncalibrated cameras a reconstruction is only fixed up to a 15-DoF projective transformation, so Sim(3) (7 DoF) cannot always align submaps (one banana reconstructed as two); the paper aligns neighbours with a 5-point RANSAC homography and optimises a factor graph on SL(4) [Stated, §4.2, §4.4, Fig. 5].",
+   "**Results**: TUM RGB-D average ATE 0.053 m for SL(4) against 0.074 for its Sim(3) variant and 0.060 for uncalibrated MASt3R-SLAM; 7-Scenes ties (0.067 vs 0.066) with dense accuracy 0.052 vs 0.068 [Stated, Tables 1 to 3].",
+   "**Limits**: planar scenes make the homography degenerate (TUM floor 0.141), small submaps are unstable (w = 8: 0.115 on TUM), 15 DoF add drift, and no run time is reported [Stated, §5.2, §6, Table 5]."
+  ],
+  "bibtex": "@article{maggio2025vggtslam,\n  title = {VGGT-SLAM: Dense RGB SLAM Optimized on the SL(4) Manifold},\n  author = {Maggio, Dominic and Lim, Hyungtae and Carlone, Luca},\n  journal = {arXiv preprint arXiv:2505.12549},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 880 450\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"10\" y=\"18\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">FOR EVERY INCOMING FRAME, then every full submap (one pass of the loop)</text>\n  <g data-claude-anchor=\"kf\">\n    <rect x=\"10\" y=\"30\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"95.0\" y=\"51.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Keyframes [3.1]</text>\n    <text x=\"95.0\" y=\"66.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">mean disparity &gt; 25 px</text>\n    <text x=\"95.0\" y=\"81.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">w new + prior + loop</text>\n  </g>\n  <g data-claude-anchor=\"vggt\">\n    <rect x=\"216\" y=\"30\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"301.0\" y=\"51.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen VGGT [3.2]</text>\n    <text x=\"301.0\" y=\"66.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">depth + conf + poses</text>\n    <text x=\"301.0\" y=\"81.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">unproject, prune 25%</text>\n  </g>\n  <g data-claude-anchor=\"amb\">\n    <rect x=\"422\" y=\"30\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"507.0\" y=\"51.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Why not Sim(3)? [3.3]</text>\n    <text x=\"507.0\" y=\"66.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">projective ambiguity</text>\n    <text x=\"507.0\" y=\"81.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">15-DoF homography</text>\n  </g>\n  <g data-claude-anchor=\"dlt\">\n    <rect x=\"628\" y=\"30\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"713.0\" y=\"51.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Relative H [3.4]</text>\n    <text x=\"713.0\" y=\"66.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">5-point DLT RANSAC</text>\n    <text x=\"713.0\" y=\"81.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">det = 1 (in SL(4))</text>\n  </g>\n  <line x1=\"180\" y1=\"62\" x2=\"216\" y2=\"62\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"386\" y1=\"62\" x2=\"422\" y2=\"62\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"592\" y1=\"62\" x2=\"628\" y2=\"62\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"183\" y=\"54\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">images</text>\n  <text x=\"389\" y=\"54\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">X^S</text>\n  <text x=\"595\" y=\"54\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">model</text>\n  <g data-claude-anchor=\"ret\">\n    <rect x=\"628\" y=\"150\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"713.0\" y=\"171.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loop retrieval [3.5]</text>\n    <text x=\"713.0\" y=\"186.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">SALAD, L2 &lt; 0.8,</text>\n    <text x=\"713.0\" y=\"201.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">skip last 2 submaps</text>\n  </g>\n  <g data-claude-anchor=\"lc\">\n    <rect x=\"422\" y=\"150\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"507.0\" y=\"171.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loop homography [3.6]</text>\n    <text x=\"507.0\" y=\"186.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same frame, 2 submaps</text>\n    <text x=\"507.0\" y=\"201.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">no matching needed</text>\n  </g>\n  <path d=\"M713.0,94 L713.0,150\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"721.0\" y=\"126\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">new submap</text>\n  <line x1=\"628\" y1=\"182\" x2=\"592\" y2=\"182\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"595\" y=\"174\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">I_loop</text>\n  <g data-claude-anchor=\"fg\">\n    <rect x=\"216\" y=\"150\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"301.0\" y=\"171.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Factor graph [3.7]</text>\n    <text x=\"301.0\" y=\"186.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">nodes H_i in SL(4)</text>\n    <text x=\"301.0\" y=\"201.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">odometry + loops</text>\n  </g>\n  <line x1=\"422\" y1=\"182\" x2=\"386\" y2=\"182\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"389\" y=\"174\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">H_ij</text>\n  <g data-claude-anchor=\"lm\">\n    <rect x=\"216\" y=\"260\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"301.0\" y=\"281.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LM on the manifold [3.8]</text>\n    <text x=\"301.0\" y=\"296.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">H &lt;- H Exp(delta)</text>\n    <text x=\"301.0\" y=\"311.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">15-dim tangent space</text>\n  </g>\n  <path d=\"M301.0,214 L301.0,260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"309.0\" y=\"244\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">residuals e_ij</text>\n  <g data-claude-anchor=\"map\">\n    <rect x=\"10\" y=\"260\" width=\"170\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"95.0\" y=\"281.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Map read-out [3.9]</text>\n    <text x=\"95.0\" y=\"296.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">X_w = H_i X, then /w</text>\n    <text x=\"95.0\" y=\"311.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">poses from P H^-1</text>\n  </g>\n  <line x1=\"216\" y1=\"292\" x2=\"180\" y2=\"292\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"183\" y=\"284\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">H_i</text>\n  <path d=\"M95.0,260 L95.0,130 L30,130 L30,94\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"14\" y=\"124\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">next submap overlaps the last frame</text>\n  <rect x=\"10\" y=\"350\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"360\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">keyframes and retrieval</text>\n  <rect x=\"10\" y=\"368\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"378\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen network / optimiser</text>\n  <rect x=\"10\" y=\"386\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"44\" y=\"396\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">geometry</text>\n  <rect x=\"10\" y=\"404\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"414\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">relative homographies</text>\n  <rect x=\"10\" y=\"422\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"432\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">graph and map</text>\n</svg>",
+   "caption": "Figure 1. VGGT-SLAM end to end (cf. paper Fig. 1 and Sec. 4). Keyframes form submaps (3.1) that frozen VGGT reconstructs (3.2); a projective ambiguity (3.3) makes a 5-point RANSAC homography (3.4) necessary between neighbouring submaps; retrieval (3.5) and a second homography solve (3.6) create loop constraints; the factor graph (3.7) is optimised on SL(4) (3.8) and the map is read out with the optimised homographies (3.9). Solid arrows are data flow; the dashed arrow shows that the next submap re-uses the last frame of this one.",
+   "number": "1",
+   "anchors": {
+    "kf": "s3-1",
+    "vggt": "s3-2",
+    "amb": "s3-3",
+    "dlt": "s3-4",
+    "ret": "s3-5",
+    "lc": "s3-6",
+    "fg": "s3-7",
+    "lm": "s3-8",
+    "map": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 1, Sec. 4"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 840 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"10\" y=\"18\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Input video (every frame)</text>\n  <rect x=\"10\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"36\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"62\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"88\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"114\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"140\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"166\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"192\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"218\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"244\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"270\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"296\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"322\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"348\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"374\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"400\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"426\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"452\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"478\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"504\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"530\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"556\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"582\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"608\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"634\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"660\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"686\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"712\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"738\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <rect x=\"764\" y=\"28\" width=\"22\" height=\"22\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"1\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"10\" y=\"66\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">filled = keyframe (mean Lucas-Kanade disparity to the previous keyframe &gt; tau_disparity = 25 px)</text>\n  <g data-claude-anchor=\"setk\">\n    <rect x=\"10\" y=\"90\" width=\"300\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"160.0\" y=\"114.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap k: M_prior + w new keyframes</text>\n    <text x=\"160.0\" y=\"129.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">+ up to w_loop loop frames</text>\n  </g>\n  <g data-claude-anchor=\"setk1\">\n    <rect x=\"340\" y=\"90\" width=\"300\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"490.0\" y=\"114.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap k+1: M_prior (= last frame of k)</text>\n    <text x=\"490.0\" y=\"129.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">+ w new keyframes + loop frames</text>\n  </g>\n  <path d=\"M160,146 L160,190 L470,190 L470,146\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"165\" y=\"206\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">shared frame M_prior: same pixels, two submap frames</text>\n  <g data-claude-anchor=\"vggtbox\">\n    <rect x=\"10\" y=\"230\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"110.0\" y=\"254.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen VGGT [3.2]</text>\n    <text x=\"110.0\" y=\"269.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">one forward pass per submap</text>\n  </g>\n  <line x1=\"110\" y1=\"146\" x2=\"110\" y2=\"230\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"210\" y1=\"258\" x2=\"330\" y2=\"258\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"220\" y=\"250\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">S^k = (X^k, C^k)</text>\n  <g data-claude-anchor=\"node\">\n    <rect x=\"330\" y=\"230\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"430.0\" y=\"247.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap node [3.2]</text>\n    <text x=\"430.0\" y=\"262.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">points in the frame of</text>\n    <text x=\"430.0\" y=\"277.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">its first camera</text>\n  </g>\n  <rect x=\"10\" y=\"312\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"322\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frames chosen by the SLAM front end</text>\n  <rect x=\"10\" y=\"330\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"340\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen VGGT</text>\n  <rect x=\"10\" y=\"348\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"358\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">submap = one node of the graph</text>\n</svg>",
+   "caption": "Figure 2. Keyframes and submaps (cf. paper Sec. 4.1). Filled frames are keyframes chosen by disparity; each submap is built from w new keyframes plus the last frame of the previous submap (and loop frames, stage 3.5) and reconstructed by one forward pass of the frozen VGGT into one node.",
+   "number": "2",
+   "anchors": {
+    "setk": "s3-1",
+    "setk1": "s3-1",
+    "vggtbox": "s3-2",
+    "node": "s3-2"
+   },
+   "paper_ref": "cf. paper Sec. 4.1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 840 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"10\" y=\"18\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Reconstruction from uncalibrated cameras: which transformation is left unknown?</text>\n  <g data-claude-anchor=\"metric\">\n    <rect x=\"10\" y=\"34\" width=\"230\" height=\"170\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <line x1=\"50\" y1=\"80\" x2=\"88\" y2=\"80\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"88\" y1=\"80\" x2=\"88\" y2=\"118\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"88\" y1=\"118\" x2=\"50\" y2=\"118\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"50\" y1=\"118\" x2=\"50\" y2=\"80\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"64\" y1=\"66\" x2=\"102\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"102\" y1=\"66\" x2=\"102\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"102\" y1=\"104\" x2=\"64\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"64\" y1=\"104\" x2=\"64\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"50\" y1=\"80\" x2=\"64\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"88\" y1=\"80\" x2=\"102\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"88\" y1=\"118\" x2=\"102\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"50\" y1=\"118\" x2=\"64\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <text x=\"125\" y=\"56\" font-size=\"11.5\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Metric [3.3]</text>\n  <text x=\"125\" y=\"186\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Sim(3): 7 DoF</text>\n  </g>\n  <g data-claude-anchor=\"affine\">\n    <rect x=\"260\" y=\"34\" width=\"230\" height=\"170\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <line x1=\"300\" y1=\"80\" x2=\"352\" y2=\"80\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"352\" y1=\"80\" x2=\"368\" y2=\"118\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"368\" y1=\"118\" x2=\"316\" y2=\"118\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"316\" y1=\"118\" x2=\"300\" y2=\"80\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"314\" y1=\"66\" x2=\"378\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"378\" y1=\"66\" x2=\"386\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"386\" y1=\"104\" x2=\"330\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"330\" y1=\"104\" x2=\"314\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"300\" y1=\"80\" x2=\"314\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"352\" y1=\"80\" x2=\"378\" y2=\"66\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"368\" y1=\"118\" x2=\"386\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"316\" y1=\"118\" x2=\"330\" y2=\"104\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <text x=\"375\" y=\"56\" font-size=\"11.5\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Affine [3.3]</text>\n  <text x=\"375\" y=\"186\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">adds shear + stretch: 12 DoF</text>\n  </g>\n  <g data-claude-anchor=\"projective\">\n    <rect x=\"540\" y=\"34\" width=\"230\" height=\"170\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.14\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <line x1=\"580\" y1=\"80\" x2=\"624\" y2=\"84\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"624\" y1=\"84\" x2=\"620\" y2=\"108\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"620\" y1=\"108\" x2=\"576\" y2=\"120\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"576\" y1=\"120\" x2=\"580\" y2=\"80\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"594\" y1=\"72\" x2=\"640\" y2=\"76\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"640\" y1=\"76\" x2=\"630\" y2=\"98\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"630\" y1=\"98\" x2=\"588\" y2=\"106\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"588\" y1=\"106\" x2=\"594\" y2=\"72\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"580\" y1=\"80\" x2=\"594\" y2=\"72\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"624\" y1=\"84\" x2=\"640\" y2=\"76\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"620\" y1=\"108\" x2=\"630\" y2=\"98\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <line x1=\"576\" y1=\"120\" x2=\"588\" y2=\"106\" stroke=\"var(--cds-text-primary)\" stroke-width=\"1.2\"/>\n  <text x=\"655\" y=\"56\" font-size=\"11.5\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Projective [3.3]</text>\n  <text x=\"655\" y=\"186\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">adds perspective: 15 DoF = SL(4)</text>\n  </g>\n  <line x1=\"240\" y1=\"120\" x2=\"262\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"500\" y1=\"120\" x2=\"540\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"10\" y=\"226\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Priors (parallel lines, right angles) let a network rectify projective -&gt; affine -&gt; metric. When its priors are unreliable, only the SL(4) step is safe.</text>\n  <g data-claude-anchor=\"simfail\">\n    <rect x=\"10\" y=\"244\" width=\"380\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"200.0\" y=\"266.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sim(3) alignment of two submaps</text>\n    <text x=\"200.0\" y=\"281.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">residual shear / perspective stays: ghost copies of objects</text>\n  </g>\n  <g data-claude-anchor=\"slok\">\n    <rect x=\"430\" y=\"244\" width=\"400\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"630.0\" y=\"266.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SL(4) alignment (4 x 4, det = 1)</text>\n    <text x=\"630.0\" y=\"281.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">absorbs the extra 8 degrees of freedom</text>\n  </g>\n  <rect x=\"10\" y=\"312\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"322\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">similarity (metric up to scale)</text>\n  <rect x=\"10\" y=\"330\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"340\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">affine</text>\n  <rect x=\"10\" y=\"348\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"358\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">projective</text>\n</svg>",
+   "caption": "Figure 3. The ambiguity ladder (cf. paper Fig. 1 and Sec. 4.2). A cube reconstructed from uncalibrated cameras is defined up to a projective transformation (15 degrees of freedom); priors rectify it to an affine (12) and finally a metric (7, a similarity) reconstruction. Aligning two submaps with Sim(3) cannot undo shear, stretch or perspective; the SL(4) homography can.",
+   "number": "3",
+   "anchors": {
+    "metric": "s3-3",
+    "affine": "s3-3",
+    "projective": "s3-3",
+    "simfail": "s3-3",
+    "slok": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 1, Sec. 4.2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 740 360\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <g data-claude-anchor=\"pairs\">\n    <rect x=\"10\" y=\"20\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"110.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Shared frame M_prior [3.4]</text>\n    <text x=\"110.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">X^{S_i}: (H*W, 3) old frame</text>\n    <text x=\"110.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">X^{S_j}: (H*W, 3) new frame</text>\n  </g>\n  <g data-claude-anchor=\"sample\">\n    <rect x=\"260\" y=\"20\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"360.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Mask + sample [3.4]</text>\n    <text x=\"360.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">keep conf &gt; threshold</text>\n    <text x=\"360.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">draw 5 points, 300 times</text>\n  </g>\n  <g data-claude-anchor=\"dltbox\">\n    <rect x=\"510\" y=\"20\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"610.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DLT null space [3.4]</text>\n    <text x=\"610.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">A (15 x 16) h = 0</text>\n    <text x=\"610.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">smallest singular vector</text>\n  </g>\n  <g data-claude-anchor=\"norm\">\n    <rect x=\"510\" y=\"140\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"610.0\" y=\"164.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Normalise [3.4]</text>\n    <text x=\"610.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">H / H[3,3], then</text>\n    <text x=\"610.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">/ det(H)^(1/4): det = 1</text>\n  </g>\n  <g data-claude-anchor=\"score\">\n    <rect x=\"260\" y=\"140\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"360.0\" y=\"164.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Score [3.4]</text>\n    <text x=\"360.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">apply H, divide by w</text>\n    <text x=\"360.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">inlier if error &lt; 0.01</text>\n  </g>\n  <g data-claude-anchor=\"best\">\n    <rect x=\"10\" y=\"140\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"110.0\" y=\"164.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Best H_ij [3.4]</text>\n    <text x=\"110.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">most inliers wins</text>\n    <text x=\"110.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">edge for the graph</text>\n  </g>\n  <line x1=\"210\" y1=\"55\" x2=\"260\" y2=\"55\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"460\" y1=\"55\" x2=\"510\" y2=\"55\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"468\" y=\"47\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">5 pairs</text>\n  <path d=\"M610,90 L610,140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"618\" y=\"120\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">H (4 x 4)</text>\n  <line x1=\"510\" y1=\"175\" x2=\"460\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"260\" y1=\"175\" x2=\"210\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"214\" y=\"167\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">inlier counts</text>\n  <path d=\"M360,140 L360,115 L330,115 L330,90\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"336\" y=\"110\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">repeat</text>\n  <text x=\"10\" y=\"236\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Planar scene -&gt; the 15 equations have a null space of dimension &gt; 1 (checked: 5 for 8 coplanar points) -&gt; the homography is not unique.</text>\n  <rect x=\"10\" y=\"256\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"266\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">data</text>\n  <rect x=\"10\" y=\"274\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"284\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">sampling and result</text>\n  <rect x=\"10\" y=\"292\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"302\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">solver</text>\n  <rect x=\"10\" y=\"310\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"44\" y=\"320\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">SL(4) projection</text>\n  <rect x=\"10\" y=\"328\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"338\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">robust scoring</text>\n</svg>",
+   "caption": "Figure 4. Relative homography by 5-point RANSAC (cf. paper Sec. 4.2). Pixels of the shared frame give 3D point pairs in two submap frames; each hypothesis is the null vector of a 15 × 16 system, normalised to determinant 1 and scored by its inliers; the best one becomes the odometry factor.",
+   "number": "4",
+   "anchors": {
+    "pairs": "s3-4",
+    "sample": "s3-4",
+    "dltbox": "s3-4",
+    "norm": "s3-4",
+    "score": "s3-4",
+    "best": "s3-4"
+   },
+   "paper_ref": "cf. paper Sec. 4.2"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 800 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"10\" y=\"18\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Submaps in time order; the new submap k looks back for a visually similar older frame</text>\n  <g data-claude-anchor=\"sm0\">\n    <rect x=\"20\" y=\"40\" width=\"100\" height=\"48\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"70.0\" y=\"60.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap 0</text>\n    <text x=\"70.0\" y=\"75.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own frame</text>\n  </g>\n  <rect x=\"150\" y=\"40\" width=\"100\" height=\"48\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"200.0\" y=\"60.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap 1</text>\n  <text x=\"200.0\" y=\"75.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own frame</text>\n  <rect x=\"280\" y=\"40\" width=\"100\" height=\"48\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"330.0\" y=\"60.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap 2</text>\n  <text x=\"330.0\" y=\"75.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own frame</text>\n  <rect x=\"410\" y=\"40\" width=\"100\" height=\"48\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"460.0\" y=\"60.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap 3</text>\n  <text x=\"460.0\" y=\"75.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own frame</text>\n  <rect x=\"540\" y=\"40\" width=\"100\" height=\"48\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"590.0\" y=\"60.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap k</text>\n  <text x=\"590.0\" y=\"75.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">own frame</text>\n  <line x1=\"120\" y1=\"64\" x2=\"150\" y2=\"64\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"250\" y1=\"64\" x2=\"280\" y2=\"64\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"380\" y1=\"64\" x2=\"410\" y2=\"64\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"510\" y1=\"64\" x2=\"540\" y2=\"64\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"250\" y=\"112\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">odometry factors H_(i,i+1) from the shared frame (3.4)</text>\n  <path d=\"M590,88 L590,150 L70,150 L70,88\" fill=\"none\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <text x=\"90\" y=\"168\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loop closure: query frame of k  &lt;-&gt;  frame found in submap 0</text>\n  <g data-claude-anchor=\"retr\">\n    <rect x=\"10\" y=\"196\" width=\"220\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"120.0\" y=\"220.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Retrieve [3.5]</text>\n    <text x=\"120.0\" y=\"235.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">SALAD descriptors, min L2 distance</text>\n    <text x=\"120.0\" y=\"250.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">&lt; 0.8, submaps &lt;= k - 2</text>\n  </g>\n  <g data-claude-anchor=\"append\">\n    <rect x=\"280\" y=\"196\" width=\"220\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"390.0\" y=\"220.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Append + run VGGT [3.6]</text>\n    <text x=\"390.0\" y=\"235.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frame I_loop joins submap k</text>\n    <text x=\"390.0\" y=\"250.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">so VGGT sees it in k's frame</text>\n  </g>\n  <g data-claude-anchor=\"lchom\">\n    <rect x=\"550\" y=\"196\" width=\"220\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"660.0\" y=\"220.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loop homography [3.6]</text>\n    <text x=\"660.0\" y=\"235.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same pixels in old and new</text>\n    <text x=\"660.0\" y=\"250.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frame -&gt; 5-point RANSAC</text>\n  </g>\n  <line x1=\"230\" y1=\"231\" x2=\"280\" y2=\"231\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"500\" y1=\"231\" x2=\"550\" y2=\"231\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <text x=\"10\" y=\"292\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Result: one extra between-factor (detected submap, submap k) that ties the end of the chain back to its start.</text>\n  <rect x=\"10\" y=\"308\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"318\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">retrieval and older submaps</text>\n  <rect x=\"10\" y=\"326\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"336\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">newest submap</text>\n  <rect x=\"10\" y=\"344\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"354\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen VGGT</text>\n  <rect x=\"10\" y=\"362\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"372\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">relative homography</text>\n</svg>",
+   "caption": "Figure 5. Loop closure (cf. paper Sec. 4.3). Odometry factors tie each submap to the previous one; retrieval finds an older frame that looks like a frame of the new submap, VGGT reconstructs that frame again inside the new submap, and the two reconstructions of the same image give the loop homography.",
+   "number": "5",
+   "anchors": {
+    "sm0": "s3-5",
+    "retr": "s3-5",
+    "append": "s3-6",
+    "lchom": "s3-6"
+   },
+   "paper_ref": "cf. paper Sec. 4.3"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 800 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"10\" y=\"18\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Factor graph: one SL(4) variable per submap, one relative-homography factor per constraint</text>\n  <g data-claude-anchor=\"node0\">\n    <circle cx=\"60\" cy=\"80\" r=\"26\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"60\" y=\"84\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">H_0</text>\n  </g>\n  <g>\n    <circle cx=\"200\" cy=\"80\" r=\"26\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"200\" y=\"84\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">H_1</text>\n  </g>\n  <g>\n    <circle cx=\"340\" cy=\"80\" r=\"26\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"340\" y=\"84\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">H_2</text>\n  </g>\n  <g>\n    <circle cx=\"480\" cy=\"80\" r=\"26\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"480\" y=\"84\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">H_3</text>\n  </g>\n  <g>\n    <circle cx=\"620\" cy=\"80\" r=\"26\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"620\" y=\"84\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">H_4</text>\n  </g>\n  <line x1=\"86\" y1=\"80\" x2=\"174\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"125.0\" y=\"60\" width=\"10\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\"/>\n  <line x1=\"226\" y1=\"80\" x2=\"314\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"265.0\" y=\"60\" width=\"10\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\"/>\n  <line x1=\"366\" y1=\"80\" x2=\"454\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"405.0\" y=\"60\" width=\"10\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\"/>\n  <line x1=\"506\" y1=\"80\" x2=\"594\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"545.0\" y=\"60\" width=\"10\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\"/>\n  <path d=\"M620,106 Q340,190 60,106\" fill=\"none\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#ar)\"/>\n  <rect x=\"335\" y=\"146\" width=\"10\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"350\" y=\"166\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loop factor</text>\n  <text x=\"190\" y=\"54\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">odometry factors</text>\n\n  <g data-claude-anchor=\"prior\"><rect x=\"10\" y=\"108\" width=\"100\" height=\"22\" rx=\"4\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/><text x=\"60\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">prior on H_0 (1e-6)</text></g>\n  <g data-claude-anchor=\"resid\">\n    <rect x=\"10\" y=\"200\" width=\"220\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"120.0\" y=\"228.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Residual [3.7]</text>\n    <text x=\"120.0\" y=\"243.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">e_ij = Log(H_i^-1 H_j H_ij^-1)</text>\n    <text x=\"120.0\" y=\"258.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">15-vector, sigma 0.05 (code)</text>\n  </g>\n  <g data-claude-anchor=\"linear\">\n    <rect x=\"270\" y=\"200\" width=\"220\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"380.0\" y=\"228.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Linearise [3.8]</text>\n    <text x=\"380.0\" y=\"243.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">J_i, J_j via adjoint Ad_H</text>\n    <text x=\"380.0\" y=\"258.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">solve (J^T J + lambda D) d = -J^T e</text>\n  </g>\n  <g data-claude-anchor=\"retract\">\n    <rect x=\"530\" y=\"200\" width=\"240\" height=\"78\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"650.0\" y=\"228.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Retract [3.8]</text>\n    <text x=\"650.0\" y=\"243.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">H &lt;- H Exp(delta), det stays 1</text>\n    <text x=\"650.0\" y=\"258.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">repeat until the cost stops falling</text>\n  </g>\n  <line x1=\"230\" y1=\"239\" x2=\"270\" y2=\"239\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"490\" y1=\"239\" x2=\"530\" y2=\"239\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"10\" y=\"300\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"310\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">SL(4) variables / solver</text>\n  <rect x=\"10\" y=\"318\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"328\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">factor residuals</text>\n  <rect x=\"10\" y=\"336\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"346\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">gauge anchor</text>\n  <rect x=\"10\" y=\"354\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"364\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loop closure</text>\n  <rect x=\"10\" y=\"372\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"44\" y=\"382\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">group update</text>\n</svg>",
+   "caption": "Figure 6. The SL(4) factor graph and its optimisation (cf. paper Sec. 4.4). One variable per submap, relative-homography factors for odometry and loops, an anchor on the first node; each Levenberg-Marquardt step linearises the 15-dimensional residuals, solves for tangent updates and applies them by H ← H Exp(delta).",
+   "number": "6",
+   "anchors": {
+    "node0": "s3-7",
+    "prior": "s3-7",
+    "resid": "s3-7",
+    "linear": "s3-8",
+    "retract": "s3-8"
+   },
+   "paper_ref": "cf. paper Sec. 4.4"
+  },
+  {
+   "id": "fig-7",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 780 340\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"system-ui, sans-serif\">\n<defs><marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <g data-claude-anchor=\"local\">\n    <rect x=\"10\" y=\"20\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"110.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Submap points X^k [3.9]</text>\n    <text x=\"110.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(S, H, W, 3), local frame</text>\n    <text x=\"110.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">confidence-pruned</text>\n  </g>\n  <g data-claude-anchor=\"habs\">\n    <rect x=\"260\" y=\"20\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"360.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Absolute H_k [3.9]</text>\n    <text x=\"360.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">from the optimised graph</text>\n    <text x=\"360.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(det = 1)</text>\n  </g>\n  <g data-claude-anchor=\"gpts\">\n    <rect x=\"510\" y=\"20\" width=\"230\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"625.0\" y=\"44.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Global points [3.9]</text>\n    <text x=\"625.0\" y=\"59.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">[X_w, w] = H_k [X, 1]</text>\n    <text x=\"625.0\" y=\"74.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">then X_w / w: perspective divide</text>\n  </g>\n  <line x1=\"210\" y1=\"55\" x2=\"260\" y2=\"55\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <line x1=\"460\" y1=\"55\" x2=\"510\" y2=\"55\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <g data-claude-anchor=\"cams\">\n    <rect x=\"260\" y=\"140\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"360.0\" y=\"164.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Cameras [3.9]</text>\n    <text x=\"360.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">P = K [R | t] H_k^-1</text>\n    <text x=\"360.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">decompose P: K, R, centre</text>\n  </g>\n  <path d=\"M360,90 L360,140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <g data-claude-anchor=\"out\">\n    <rect x=\"510\" y=\"140\" width=\"230\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"625.0\" y=\"164.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output</text>\n    <text x=\"625.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">dense map + trajectory</text>\n    <text x=\"625.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">poses logged per frame</text>\n  </g>\n  <line x1=\"460\" y1=\"175\" x2=\"510\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#ar)\"/>\n  <rect x=\"10\" y=\"240\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"44\" y=\"250\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">VGGT-frame data</text>\n  <rect x=\"10\" y=\"258\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"44\" y=\"268\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">optimised variables</text>\n  <rect x=\"10\" y=\"276\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"44\" y=\"286\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">map</text>\n  <rect x=\"10\" y=\"294\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"44\" y=\"304\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">poses</text>\n  <rect x=\"10\" y=\"312\" width=\"26\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"44\" y=\"322\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">outputs</text>\n</svg>",
+   "caption": "Figure 7. Map read-out (cf. paper Sec. 4.2 and Fig. 2). Local points are multiplied by the optimised homography and divided by the fourth coordinate; camera projection matrices are multiplied by its inverse and decomposed into pose.",
+   "number": "7",
+   "anchors": {
+    "local": "s3-9",
+    "habs": "s3-9",
+    "gpts": "s3-9",
+    "cams": "s3-9",
+    "out": "s3-9"
+   },
+   "paper_ref": "cf. paper Sec. 4.2, Fig. 2"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  VID[\"video frames 3.1\"] --> KF[\"keyframes + M_prior 3.1\"]\n  KF -->|\"S images (S, 3, H, W)\"| VGGT[\"frozen VGGT 3.2\"]\n  KF -->|\"descriptors\"| RET[\"SALAD retrieval 3.5\"]\n  RET -->|\"I_loop\"| VGGT\n  VGGT -->|\"points (S, H, W, 3)\"| HOM[\"5-point RANSAC homography 3.4, 3.6\"]\n  HOM -->|\"H_ij (4, 4)\"| FG[\"SL(4) factor graph 3.7\"]\n  FG -->|\"factors\"| LM[\"LM on the manifold 3.8\"]\n  LM -->|\"H_i (n, 4, 4)\"| MAP[\"map + poses 3.9\"]\n  LM -.->|\"next submap shares last frame\"| KF\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class VGGT,LM attn\n  class HOM,FG,MAP mlp\n  class VID,KF,RET norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "VID",
+      "label": "video frames 3.1",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "KF",
+      "label": "keyframes + M_prior 3.1",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "VGGT",
+      "label": "frozen VGGT 3.2",
+      "type": "attention",
+      "stage": "s3-2"
+     },
+     {
+      "id": "RET",
+      "label": "SALAD retrieval 3.5",
+      "type": "embed",
+      "stage": "s3-5"
+     },
+     {
+      "id": "HOM",
+      "label": "5-point RANSAC homography 3.4, 3.6",
+      "type": "head",
+      "stage": "s3-4"
+     },
+     {
+      "id": "FG",
+      "label": "SL(4) factor graph 3.7",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "LM",
+      "label": "LM on the manifold 3.8",
+      "type": "attention",
+      "stage": "s3-8"
+     },
+     {
+      "id": "MAP",
+      "label": "map + poses 3.9",
+      "type": "add",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "VID",
+      "to": "KF",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "VGGT",
+      "kind": "main",
+      "label": "S images (S, 3, H, W)"
+     },
+     {
+      "from": "KF",
+      "to": "RET",
+      "kind": "main",
+      "label": "descriptors"
+     },
+     {
+      "from": "RET",
+      "to": "VGGT",
+      "kind": "main",
+      "label": "I_loop"
+     },
+     {
+      "from": "VGGT",
+      "to": "HOM",
+      "kind": "main",
+      "label": "points (S, H, W, 3)"
+     },
+     {
+      "from": "HOM",
+      "to": "FG",
+      "kind": "main",
+      "label": "H_ij (4, 4)"
+     },
+     {
+      "from": "FG",
+      "to": "LM",
+      "kind": "main",
+      "label": "factors"
+     },
+     {
+      "from": "LM",
+      "to": "MAP",
+      "kind": "main",
+      "label": "H_i (n, 4, 4)"
+     },
+     {
+      "from": "LM",
+      "to": "KF",
+      "kind": "residual",
+      "label": "next submap shares last frame"
+     }
+    ]
+   },
+   "caption": "Figure 8. Information flow of VGGT-SLAM (cf. paper Sec. 4). Frames become submaps; frozen VGGT reconstructs them; homographies relate submaps; the graph is optimised on SL(4) and the map is read out; the dashed arrow shows the one-frame overlap with the next submap.",
+   "number": "8",
+   "paper_ref": "cf. paper Sec. 4"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "new keyframes per submap, excluding the shared frame and loop frames",
+   "kind": "input",
+   "display": "16 (worked example)",
+   "prov_text": "input; [Stated, §5.1] evaluated with w = 8, 16, 32 (w = 1 in App. B.1); [Assumed, `main.py:L26`] default 16",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   },
+   "min": 1,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "w_loop",
+   "latex": "w_{\\text{loop}}",
+   "name": "loop-closure frames appended to a submap",
+   "kind": "const",
+   "display": "1",
+   "prov_text": "[Stated, §5.1] w_loop = 1",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "frames in one VGGT call, 1 + w + w_loop",
+   "kind": "derived",
+   "display": "18",
+   "prov_text": "[Derived] 1 + 16 + 1",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "1 + w + w_loop"
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height",
+   "kind": "input",
+   "display": "392",
+   "prov_text": "[Derived] VGGT crop-mode preprocessing of 640 × 480 frames (TUM, 7-Scenes); the paper does not state the image size",
+   "value": 392,
+   "prov": {
+    "label": "derived"
+   },
+   "min": 168,
+   "max": 518,
+   "step": 14
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width",
+   "kind": "const",
+   "display": "518",
+   "prov_text": "[Assumed, VGGT `vggt/utils/load_fn.py:L164`] width fixed to 518; not stated in this paper",
+   "value": 518,
+   "prov": {
+    "label": "assumed",
+    "cite": "VGGT `vggt/utils/load_fn.py:L164`"
+   }
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "pixels per frame, H·W",
+   "kind": "derived",
+   "display": "203,056",
+   "prov_text": "[Derived] 392 · 518",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H*W"
+  },
+  {
+   "id": "n",
+   "latex": "n",
+   "name": "submaps (graph nodes) in the example",
+   "kind": "input",
+   "display": "5",
+   "prov_text": "input (grows with the video; 22 in the paper's Fig. 2 corridor loop)",
+   "value": 5,
+   "min": 2,
+   "max": 30,
+   "step": 1
+  },
+  {
+   "id": "g",
+   "latex": "g",
+   "name": "dimension of SL(4) and of its tangent space",
+   "kind": "const",
+   "display": "15",
+   "prov_text": "[Stated, §4.2, §4.4] 15 DoF; 4·4 − 1",
+   "value": 15,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, §4.4"
+   }
+  },
+  {
+   "id": "m",
+   "latex": "m",
+   "name": "points drawn per RANSAC hypothesis",
+   "kind": "const",
+   "display": "5",
+   "prov_text": "[Stated, §4.2] \"5-point solver\"",
+   "value": 5,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   }
+  },
+  {
+   "id": "T_r",
+   "latex": "T_{\\text{r}}",
+   "name": "RANSAC iterations",
+   "kind": "const",
+   "display": "300",
+   "prov_text": "[Stated, §5.1]",
+   "value": 300,
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "dimension of one retrieval descriptor",
+   "kind": "const",
+   "display": "8448",
+   "prov_text": "[Derived] 64 clusters · 128 + 256 token dimensions from the public SALAD configuration (`hubconf.py`, `dinov2_salad`); Not specified in this paper",
+   "value": 8448,
+   "prov": {
+    "label": "derived"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Frozen VGGT-1B + frozen SALAD + SL(4) backend, w = 16, one loop frame (VGGT counts from the vggt page, SALAD by arithmetic)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "kf",
+    "label": "Keyframes + submap list",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "disparity > 25 px, w new + prior + loop"
+   },
+   {
+    "id": "vggt",
+    "label": "Frozen VGGT",
+    "type": "attention",
+    "stage": "s3-2",
+    "sublabel": "depth, conf, poses, intrinsics"
+   },
+   {
+    "id": "amb",
+    "label": "Projective model",
+    "type": "norm",
+    "stage": "s3-3",
+    "sublabel": "H in SL(4), 15 DoF"
+   },
+   {
+    "id": "dlt",
+    "label": "Relative homography",
+    "type": "head",
+    "stage": "s3-4",
+    "sublabel": "5-point RANSAC, det = 1"
+   },
+   {
+    "id": "ret",
+    "label": "SALAD retrieval",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "L2 < 0.8, skip last 2"
+   },
+   {
+    "id": "lc",
+    "label": "Loop homography",
+    "type": "head",
+    "stage": "s3-6",
+    "sublabel": "same frame in two submaps"
+   },
+   {
+    "id": "fg",
+    "label": "SL(4) factor graph",
+    "type": "other",
+    "stage": "s3-7",
+    "sublabel": "node per submap"
+   },
+   {
+    "id": "lm",
+    "label": "LM on the manifold",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "H <- H Exp(delta)"
+   },
+   {
+    "id": "map",
+    "label": "Map read-out",
+    "type": "add",
+    "stage": "s3-9",
+    "sublabel": "H_i X, divide; P H_i^-1"
+   }
+  ],
+  "edges": [
+   {
+    "from": "kf",
+    "to": "vggt",
+    "shape": [
+     "S",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "vggt",
+    "to": "amb",
+    "shape": [
+     "S",
+     "H",
+     "W",
+     "3"
+    ]
+   },
+   {
+    "from": "amb",
+    "to": "dlt",
+    "label": "model"
+   },
+   {
+    "from": "dlt",
+    "to": "fg",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "kf",
+    "to": "ret",
+    "kind": "cross"
+   },
+   {
+    "from": "ret",
+    "to": "lc",
+    "label": "I_loop"
+   },
+   {
+    "from": "lc",
+    "to": "fg",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "fg",
+    "to": "lm",
+    "shape": [
+     "g"
+    ]
+   },
+   {
+    "from": "lm",
+    "to": "map",
+    "shape": [
+     "n",
+     "4",
+     "4"
+    ]
+   }
+  ],
+  "groups": []
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Keyframe selection and submap assembly",
+   "purpose": "Incremental keyframe selection by disparity and construction of the image list that is sent to VGGT; it makes the stream of images into overlapping submaps small enough for one VGGT call [Stated, §4.1]; [Assumed, `main.py:L74–105`, `vggt_slam/frame_overlap.py:L117–168`].",
+   "input": {
+    "md": "A stream of RGB frames. For each new frame, the tracked corner points of the last keyframe and of the current frame, `(n_pts, 2)` pixel positions each. Concrete: original frames of 480 × 640 pixels for TUM and 7-Scenes (the tracker reads the full-resolution image, before the VGGT resize), up to 1000 corners per keyframe [Assumed, `vggt_slam/frame_overlap.py:L126–132`].",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Corners of the last keyframe are tracked into the current frame with Lucas-Kanade optical flow; the mean displacement of the successfully tracked corners is the disparity. If it exceeds tau_disparity the frame becomes the new keyframe and its corners replace the old ones. Keyframes accumulate in the list I_latest until it holds w frames. The input list of the submap is then built by prepending M_prior, the last non-loop frame of the previous submap, and appending up to w_loop loop-closure frames I_loop (stage 3.5); the last frame of I_latest becomes M_prior of the next submap.",
+   "plain": "The system does not feed every video frame to VGGT. It keeps a frame only when the camera has moved enough, which the paper measures as the average pixel displacement of tracked corners since the last kept frame. Kept frames are stacked into a group of w; to this group it adds the last frame of the previous group, so the two groups have one picture in common, and, when a loop has been found, a picture from an older group. VGGT then reconstructs each group on its own, and the picture that two groups share is the bridge along which their coordinate systems are later related.",
+   "why": "Frames with little parallax carry little multi-view information, and the paper says that using frames with enough disparity \"improves relative depth estimation performance\" and reduces the number of frames to process [Stated, §4.1]. Choosing submaps that share one frame gives a dense set of correspondences for free in 3.4, with no feature matching, which is the stated difference from MASt3R-SLAM [Stated, §2]. The paper gives no ablation of tau_disparity; Fig. 1 sets it to 0 on purpose to show the projective ambiguity, and the introduction says that the ambiguity is worst \"when the disparity between frames becomes small\" [Stated, §1, §5.4]. The submap size w is ablated: for SL(4) the TUM average falls from 0.115 (w = 8) to 0.083 (w = 16) to 0.053 (w = 32), and on 7-Scenes from 0.090 (w = 1) to 0.067 (w = 32) (Tables 4 and 5), at the price of more GPU memory for each VGGT call (about 60 frames fit on a 24 GB card, §1).",
+   "example": "Worked example (illustrative numbers, not from the paper). A 640 × 480 video; the last keyframe has 1000 tracked corners; some frames later 640 are still tracked and their mean displacement is 26.3 pixels, which exceeds the paper's 25, so the frame is kept (with the code's default of 50 it would not be). When 16 keyframes are collected, the list is [M_prior, 16 keyframes, 1 loop frame] = 18 frames; M_prior is frame 17 of the previous submap, and frame 16 of this submap's keyframes becomes M_prior of the next one.",
+   "pitfalls": [
+    "The shared frame must be the last non-loop frame of the previous submap, not the loop frame appended after it; the code keeps the last `overlapping_window_size` = 1 names of the list, and loop frames are added inside the prediction call, not in this list [Assumed, `main.py:L105`, `vggt_slam/solver.py:L418–424`].",
+    "The default `--min_disparity` in the code and in all evaluation scripts is 50 pixels, while §5.1 states 25 for the experiments; the paper's own App. C uses 50 for Figs. 4 and 5 and 25 for Fig. 6. The evaluation scripts also pass `--conf_threshold 25 --max_loops 1` [Assumed, `main.py:L30`, `evals/eval_7scenes.sh:L40`]. Which value produced Tables 1 to 6 is not stated.",
+    "When fewer than 10 corners are tracked the code starts a new keyframe at once, a rule the paper does not mention [Assumed, `vggt_slam/frame_overlap.py:L152–154`].",
+    "Disparity is measured in pixels of the original image, so it depends on resolution; the paper does not say whether it is measured before or after the VGGT resize."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{I}_{\\text{latest}} \\leftarrow \\{M_{\\text{prior}}\\} \\cup \\mathcal{I}_{\\text{latest}} \\cup \\mathcal{I}_{\\text{loop}}",
+     "where": "Here I_latest is the list of the w newest keyframes, M_prior the single frame shared with the previous submap, and I_loop at most w_loop frames that stage 3.5 retrieved from older submaps; the union, in this order, is the image set that is given to VGGT [Stated, §4.1]. The effect is that consecutive submaps overlap in exactly one frame and loop frames are placed last.\n4. Output. A list of S = 1 + w + w_loop = 18 image paths (the very first submap has no M_prior and the code gives it w + 1 frames [Assumed, `main.py:L86`]), and the descriptors for retrieval.\n5. Connections. Frames come from the video; the list goes to VGGT (3.2), the retrieval descriptors to 3.5, and the frame shared with the previous submap is what makes 3.4 possible."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import numpy as np\n\nclass SubmapBuilder:\n    \"\"\"Keyframe selection by mean optical-flow disparity and assembly of the VGGT input list\n    I = {M_prior} + I_latest + I_loop  (Sec. 4.1).  Tracking itself (Lucas-Kanade) is outside this sketch:\n    the caller passes the tracked point pairs.\"\"\"\n    def __init__(self, w=16, tau_disparity=25.0, w_loop=1):\n        self.w, self.tau, self.w_loop = w, tau_disparity, w_loop\n        self.latest = []          # frame ids of keyframes in the submap being collected (I_latest)\n        self.m_prior = None       # last non-loop-closure frame of the previous submap\n\n    def disparity(self, pts_kf, pts_cur):\n        \"\"\"pts_kf, pts_cur: (n, 2) pixel positions of the same tracked points in the last keyframe and the current frame.\"\"\"\n        assert pts_kf.shape == pts_cur.shape and pts_kf.shape[1] == 2\n        return float(np.linalg.norm(pts_cur - pts_kf, axis=1).mean())\n\n    def offer(self, frame_id, pts_kf, pts_cur):\n        \"\"\"Return True and store the frame when its disparity to the previous keyframe exceeds tau_disparity.\"\"\"\n        if not self.latest or self.disparity(pts_kf, pts_cur) > self.tau:\n            self.latest.append(frame_id)\n            return True\n        return False\n\n    def full(self):\n        return len(self.latest) >= self.w\n\n    def image_set(self, loop_frames=()):\n        \"\"\"Final list sent to VGGT: M_prior first (if any), then I_latest, then at most w_loop loop-closure frames.\"\"\"\n        assert len(loop_frames) <= self.w_loop\n        out = ([self.m_prior] if self.m_prior is not None else []) + self.latest + list(loop_frames)\n        self.m_prior = self.latest[-1]    # becomes the shared frame of the next submap\n        self.latest = []\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "kf"
+   ],
+   "output": {
+    "shape": [
+     "S"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "1",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "track corners, mean disparity",
+     "shape": [
+      "P"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "keep if > 25 px",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "collect w keyframes",
+     "shape": [
+      "w"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "prepend M_prior, append I_loop",
+     "shape": [
+      "S"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Frozen VGGT submap inference and confidence pruning",
+   "purpose": "The frozen VGGT network, which turns the S frames of a submap into per-frame depth, confidence, camera poses and intrinsics; VGGT-SLAM keeps the depth maps and confidences and the camera head, and unprojects the depth to a point cloud X^S in the frame of the first camera [Stated, §3]; [Assumed, `vggt_slam/solver.py:L252–256`, `main.py:L57–62`].",
+   "input": {
+    "md": "The images of stage 3.1, `(S, 3, H, W) = (18, 3, 392, 518)`, run as one batch of one scene [Assumed, `vggt_slam/solver.py:L398–433`].",
+    "shape": [
+     "S",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "VGGT tokenises the frames with a fine-tuned DINO backbone and applies alternating frame-wise and global attention; a camera head regresses poses and intrinsics and Dense Prediction Transformer heads regress depth maps and confidences [Stated, §3]. VGGT-SLAM does not run the 3D point head, because the VGGT authors observed that more accurate point clouds come from inverse projecting the depth with the camera-head matrices [Stated, §3]. The depth map D of each frame is lifted with the estimated intrinsics and extrinsics into 3D, in the coordinate frame of the first camera of the submap. Points whose confidence is below the threshold tau_conf are pruned. The network runs in bfloat16 on GPUs of compute capability 8 or higher and float16 otherwise [Assumed, `vggt_slam/solver.py:L404`, `L433`].",
+   "plain": "VGGT looks at all frames of the group at once and, for each frame, says how far away every pixel is, how sure it is, and where the camera was and what its lens looked like, all relative to the group's first picture. Multiplying each pixel's viewing direction by its depth gives a 3D point, so each group becomes its own little point cloud in its own coordinates. The least certain points are thrown away before anything is aligned; in the released code that is the least certain quarter of each submap.",
+   "why": "The depth-plus-camera route is used rather than the network's own point head because the VGGT paper found the unprojected depth more accurate [Stated, §3]. VGGT-SLAM trains nothing: it takes the pretrained feed-forward model and extends it to long sequences [Stated, §1]. For the pruning level the paper shows the effect of tau_conf on 7-Scenes in Fig. 3c (values 10, 25 and 50 %): larger values give higher accuracy and worse completion, and 25 % is described as \"an appropriate balance\"; the numeric values are only in the plot. A hard memory limit explains why submaps exist at all: VGGT handles only about 60 frames on a 24 GB GPU [Stated, §1].",
+   "example": "Worked example (arithmetic on the assumed 392 × 518 size). S = 18 frames: the depth tensor is 18 × 392 × 518 = 3,655,008 floats (14.6 MB in float32); unprojected points are 3 floats each, 43.9 MB; with the code's rule the 25th percentile of the submap's confidence values becomes the threshold, so about three quarters of the points (about 2.74 million) survive. Under the paper's wording (25% of the mean confidence) the threshold would be lower and more points would survive.",
+   "pitfalls": [
+    "The threshold is a percentile of the confidences of the submap, computed with `np.percentile(conf, 25)` and applied with `>=`; the paper's wording \"of the average confidence\" would give a different threshold [Assumed, `vggt_slam/submap.py:L33`, `L119`]. The page follows the code here because the code and the evaluation scripts (`--conf_threshold 25`) are what ran; the difference is listed in 6.3.",
+    "VGGT's extrinsics are camera-from-first-camera; inverting them (closed form for SE(3)) is needed before unprojecting, as in the sketch [Assumed, `vggt_slam/solver.py:L262`].",
+    "The code multiplies the depth points by no scale in the SL(4) mode; only the `--use_sim3` mode applies a per-submap scale factor to the points and to the translations [Assumed, `vggt_slam/solver.py:L296–304`].",
+    "The VGGT weights are loaded from `facebook/VGGT-1B/model.pt` at start-up; the checkpoint is not part of the repository [Assumed, `main.py:L57–59`]."
+   ],
+   "equations": [
+    {
+     "latex": "X^{\\mathcal{S}} = \\pi^{-1}\\!\\left(D,\\; K,\\; P\\right), \\qquad \\text{keep } X_p \\text{ if } C_p \\ge \\tau_{\\text{conf}}",
+     "where": "Here D is the depth map of a frame, K its intrinsic matrix and P its pose, both from the camera head, pi^-1 the inverse projection that multiplies the pixel's viewing ray by its depth and moves it into the first camera's frame, and C_p the confidence of pixel p; the equation says that each submap becomes a dense coloured point cloud X^S with unreliable points removed. The paper states the pruning as dropping points whose confidence is \"less than tau_conf of the average confidence\" and uses tau_conf = 25 % [Stated, §3, §5.1].\n4. Output. Points `(S, H, W, 3) = (18, 392, 518, 3)`, confidences `(S, H, W)`, poses `(S, 3, 4)`, intrinsics `(S, 3, 3)`; about 3.66 million points per submap before pruning (18 · 203,056).\n5. Connections. Fed by 3.1; the point clouds and the shared-frame points go to 3.4 and 3.6, the camera matrices to 3.9."
+    }
+   ],
+   "code": "import numpy as np\n\ndef unproject_depth(depth, K, E):\n    \"\"\"depth (S, H, W); K (S, 3, 3) intrinsics; E (S, 3, 4) extrinsics (camera <- first camera, VGGT convention).\n    Returns points (S, H, W, 3) in the frame of the FIRST camera of the submap.\"\"\"\n    S, H, W = depth.shape\n    assert K.shape == (S, 3, 3) and E.shape == (S, 3, 4)\n    v, u = np.meshgrid(np.arange(H), np.arange(W), indexing=\"ij\")\n    pix = np.stack([u, v, np.ones_like(u)], -1).reshape(-1, 3).astype(np.float64)       # (H*W, 3)\n    pts = np.empty((S, H, W, 3))\n    for s in range(S):\n        rays = pix @ np.linalg.inv(K[s]).T                      # (H*W, 3) camera rays with z = 1\n        X_cam = rays * depth[s].reshape(-1, 1)                  # (H*W, 3)\n        R, t = E[s, :, :3], E[s, :, 3]\n        X_first = (X_cam - t) @ R                               # inverse of X_cam = R X + t\n        pts[s] = X_first.reshape(H, W, 3)\n    assert pts.shape == (S, H, W, 3)\n    return pts\n\ndef confidence_mask(conf, tau_conf_percent=25.0):\n    \"\"\"Drop points below the tau_conf-th percentile of the submap's confidences (paper: tau_conf = 25 %).\"\"\"\n    thr = np.percentile(conf, tau_conf_percent)\n    mask = conf >= thr\n    assert mask.shape == conf.shape\n    return mask, thr",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "vggt"
+   ],
+   "output": {
+    "shape": [
+     "S",
+     "H",
+     "W",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "confidence",
+      "shape": [
+       "S",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-4",
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "P",
+    "length_label": "frames, pixels"
+   },
+   "steps": [
+    {
+     "label": "frozen VGGT forward",
+     "shape": [
+      "S",
+      "H",
+      "W",
+      "1"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "unproject depth with K, E",
+     "shape": [
+      "S",
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "prune lowest 25% confidence",
+     "shape": [
+      "S",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Why Sim(3) is not enough: the projective ambiguity and the 15-DoF homography",
+   "purpose": "The model that relates two submaps of the same scene: a 4x4 homography H_ij in SL(4), instead of a similarity transform [Stated, §4.2].",
+   "input": {
+    "md": "Corresponding 3D points of two submaps S_i and S_j, `(N, 3)` each, in the local frames of the two submaps.",
+    "shape": [
+     "P",
+     "3"
+    ]
+   },
+   "operations": "This is the conceptual stage: the paper recalls the Projective Reconstruction Theorem, which says that if correspondences between two uncalibrated images determine the fundamental matrix uniquely, they can be used to reconstruct the 3D points up to a 15-degree-of-freedom homography, the same for every point except those on the line joining the camera centres; with more than two cameras the statement still holds [Stated, §4.2]. Scene priors (parallel lines) allow to upgrade to an affine reconstruction, further priors (orthogonal lines) to a metric one, which differs from the truth only by a similarity [Stated, §4.2]. VGGT \"is thus able to leverage learned scene priors to potentially estimate metric reconstruction\", but when those estimates are unreliable the submaps differ by a projective transformation [Stated, §4.2]. SL(4) is the group of real 4x4 matrices with determinant 1; it is not the 8-degree-of-freedom SL(3) of planar image homographies [Stated, §4.2].",
+   "plain": "A camera that has not been calibrated cannot tell a cube from a cube that has been stretched, sheared or viewed with a slightly tilted perspective: all of them produce exactly the same photographs. VGGT fills in the missing information from what it has learned about typical scenes, and when its guess is good the group's reconstruction is a faithful scaled copy of the world; when it is not, two groups of the same scene can be bent differently. Gluing them with a rigid motion plus a scale then leaves a visible mismatch, such as the same object appearing twice. Allowing the glue to also shear, stretch and foreshorten removes the mismatch.",
+   "why": "The paper's own evidence is qualitative and quantitative. Fig. 1 and Figs. 4 to 6 show scenes where Sim(3) cannot align the submaps and SL(4) can, for instance a tabletop where \"the true scene only has one banana, but the Sim(3) reconstruction shows a hallucination of two\" and an outdoor scene where bollards are duplicated into clusters; for Fig. 1 tau_disparity is set to 0 to expose the effect [Stated, §5.4, App. C.1]. On benchmarks the two alignments differ less: on 7-Scenes both reach 0.067 average ATE, and on TUM the SL(4) variant reaches 0.053 against 0.074 (Tables 1 and 2). The paper itself says that \"these scenes are generally cases where VGGT is able to leverage strong priors for metric reconstruction\", so the benefit is largest where those priors fail. The cost is more freedom: 15 degrees of freedom give \"added opportunity of scene drift\", including drift in perspective, and the homography is degenerate for planar scenes (§6, §5.2).",
+   "example": "Worked example (illustrative). A toy check run for this page: 500 random points in a scene about 2 units wide, deformed by a determinant-1 homography with mild shear and perspective (entries of the bottom row 0.03, -0.02, 0.05). The best similarity fit (Umeyama) leaves a mean residual of 0.40 units, the homography reproduces the points exactly (residual 0). This is the author's own toy computation, not a result of the paper.",
+   "pitfalls": [
+    "Homogeneous points must be divided by the fourth coordinate after the product; with only a similarity this division is trivially 1, with a homography it is not, and forgetting it silently drops the perspective part [Assumed, `vggt_slam/h_solve.py:L9–14`].",
+    "Determinant 1 fixes only the overall scale of the matrix (up to the sign for even dimension); the matrix is a projective object, so H and −H give the same map.",
+    "The reconstruction may be projective only along some directions: if VGGT's priors work, the SL(4) estimate should come out close to a similarity, and the benefit is then zero (7-Scenes, Table 1)."
+   ],
+   "equations": [
+    {
+     "latex": "X^{\\mathcal{S}_i}_a \\;=\\; \\mathbf{H}_{ij}\\, X^{\\mathcal{S}_j}_b ,\\qquad \\mathbf{H}_{ij}\\in SL(4),\\; \\det \\mathbf{H}_{ij}=1",
+     "where": "Here X_a^{S_i} and X_b^{S_j} are the same physical point as reconstructed in submap i and submap j (points are written in homogeneous coordinates when multiplied by the 4x4 matrix, then divided by the fourth coordinate), and H_ij is the unknown alignment. The equation says that the two clouds are related by one matrix, whose group decides what distortions can be undone: a Sim(3) element has 7 degrees of freedom, an affine one 12, and an SL(4) element 15 [Stated, Eq. 1]; [Derived] 7 + 5 + 3 degrees of freedom for scale, rotation and translation, then shear and stretch, then perspective.\n4. Output. The decision to estimate a full homography per overlapping pair rather than a similarity.\n5. Connections. Motivates 3.4 (estimation), 3.6 (loop constraints) and the SL(4) graph of 3.7 and 3.8; the code also implements the similarity variant (`--use_sim3`) for comparison."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import numpy as np\n\ndef apply_h(H, X):\n    \"\"\"4x4 homography on (N, 3) points: lift to homogeneous, multiply, divide by the 4th coordinate.\"\"\"\n    Xh = np.hstack([X, np.ones((len(X), 1))]) @ H.T\n    return Xh[:, :3] / Xh[:, 3:]\n\ndef umeyama_sim3(X, Y):\n    \"\"\"Best similarity (s, R, t) with Y ~ s R X + t (least squares, Umeyama 1991). X, Y: (N, 3).\"\"\"\n    mx, my = X.mean(0), Y.mean(0)\n    Xc, Yc = X - mx, Y - my\n    U, D, Vt = np.linalg.svd(Yc.T @ Xc / len(X))\n    S = np.eye(3); S[2, 2] = np.sign(np.linalg.det(U) * np.linalg.det(Vt))\n    R = U @ S @ Vt\n    s = np.trace(np.diag(D) @ S) / Xc.var(0).sum()\n    t = my - s * R @ mx\n    return s, R, t\n\ndef dof_ladder():\n    \"\"\"Degrees of freedom of the 4x4 transformation groups that relate two reconstructions of one scene.\"\"\"\n    return {\"similarity Sim(3)\": 7, \"affine (adds shear + stretch)\": 12, \"projective SL(4) (adds perspective)\": 15}\n\ndef sim3_vs_projective_residual(seed=0, n=500):\n    rng = np.random.default_rng(seed)\n    X = rng.normal(size=(n, 3)) * [2.0, 1.0, 1.0] + [0, 0, 6]\n    H = np.eye(4); H[:3, :3] += 0.15 * rng.normal(size=(3, 3)); H[3, :3] = [0.03, -0.02, 0.05]   # mild shear + perspective\n    H /= np.linalg.det(H) ** 0.25                                                                    # unit determinant: in SL(4)\n    Y = apply_h(H, X)\n    s, R, t = umeyama_sim3(X, Y)\n    res_sim3 = np.linalg.norm(s * X @ R.T + t - Y, axis=1).mean()\n    res_h = np.linalg.norm(apply_h(H, X) - Y, axis=1).mean()          # the true H explains the data exactly\n    assert res_sim3 > 1e-2 and res_h < 1e-9 and abs(np.linalg.det(H) - 1) < 1e-9\n    return res_sim3, res_h",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "nodes": [
+    "amb"
+   ],
+   "output": {
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "P",
+    "width": "3",
+    "length_label": "points"
+   },
+   "steps": [
+    {
+     "label": "homogeneous lift",
+     "shape": [
+      "P",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "H in SL(4): 15 DoF",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "perspective divide",
+     "shape": [
+      "P",
+      "3"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Relative homography between consecutive submaps: 5-point RANSAC",
+   "purpose": "Estimates H_ij between each new submap and the previous one from the pixels of the frame that both contain, with a closed-form direct linear solve inside a RANSAC loop [Stated, §4.2]; [Assumed, `vggt_slam/h_solve.py:L43–164`, `vggt_slam/solver.py:L279–308`].",
+   "input": {
+    "md": "Two point sets of the shared frame, masked by confidence: `(N, 3)` points of M_prior in the previous submap's frame and `(N, 3)` points of the same frame in the new submap's frame; N up to P = 203,056.",
+    "shape": [
+     "P",
+     "3"
+    ]
+   },
+   "operations": "Because the two submaps contain the same frame, pixel (u, v) in both point clouds is the same physical point, so correspondences are given. The homography is the solution of a homogeneous linear system A h = 0 in the 16 flattened entries h; each point contributes constraints, and 5 points are the minimum [Stated, §4.2]. In the code each point gives three rows (x', y' and z' equations), so 5 points give 15 equations in 16 unknowns and the unique null vector of A is h [Assumed, `vggt_slam/h_solve.py:L57–83`]. To be robust against wrong depths, 5-point RANSAC is run: 300 hypotheses are drawn, each is applied to all points, and the hypothesis with the most points whose Euclidean error after the perspective divide is below 0.01 is kept [Stated, §4.2, §5.1]; [Assumed, `vggt_slam/h_solve.py:L132–164`]. Each homography is first divided by its (4,4) entry and then by the fourth root of its determinant so that the determinant is 1 and the matrix lies in SL(4) [Stated, §4.2]; [Assumed, `vggt_slam/h_solve.py:L88–94`].",
+   "plain": "The new group of frames and the old group both contain one identical picture, so for each pixel of that picture there are two 3D points, one from each group. The task is to find the one 4x4 matrix that carries the new group's coordinates onto the old one's. Any five of these point pairs determine such a matrix by solving a small linear system; since some of VGGT's depths are wrong, many random five-point choices are tried and the matrix that explains the most points wins.",
+   "why": "A pairwise Sim(3) fit, as in the earlier recipe, cannot represent shear or perspective (3.3). The closed-form direct solve is the classical \"direct reconstruction method\" of multi-view geometry, which avoids iterative matching because the correspondences are free here [Stated, §4.2]. RANSAC is used because individual depths are unreliable. The paper gives no ablation of the 5-point RANSAC itself, but it reports where it breaks: on the TUM floor scene, where views see only the flat floor, the solution is \"non-unique\" and the reconstruction diverges (SL(4) 0.141 versus 0.056 for MASt3R-SLAM*; Table 2), and small submaps near pure rotation have \"reduced depth accuracy and hence a higher outlier ratio\" (360 scene: w = 8 gives 0.179, w = 32 gives 0.071; Table 5) [Stated, §5.2]. The limitations section adds that the point-based homography is \"vulnerable to outliers\" and that the ray-based matching of MASt3R-SLAM could be adapted [Stated, §6].",
+   "example": "Worked example (illustrative; the RANSAC numbers come from this page's own toy test, not from the paper). Shared frame 392 × 518: P = 203,056 point pairs; if the mask removed the least confident quarter, roughly 152,000 pairs would remain (the code's mask, see the pitfalls, keeps more). 300 hypotheses are each built from 5 random pairs, each evaluated on all surviving pairs (about 152,000 or more); the winning hypothesis has the largest inlier count. Toy check in the author's own test: with 2000 synthetic points, 600 of them given random errors of unit scale, the 5-point RANSAC recovers the true homography to 1.5e-12 with 1400 of 1400 true inliers; with 8 coplanar points the linear system has a 5-dimensional null space instead of a 1-dimensional one, which is why the planar case fails.",
+   "pitfalls": [
+    "Code observation: a hypothesis with an empty null space or a (4,4) entry of 0, or whose determinant after dividing by that entry is NaN or below 1e-4, is replaced by the identity without any warning, so a failed sample silently becomes \"no motion\" [Assumed, `vggt_slam/h_solve.py:L78–94`]; a negative determinant takes the same path. The paper does not describe failure handling.",
+    "The best hypothesis is returned as is: there is no least-squares refit on its inliers [Assumed, `vggt_slam/h_solve.py:L160–164`].",
+    "The code builds the hypotheses in a Python loop of `null_space` calls and moves the result to CUDA unconditionally, so the homography solve needs a GPU [Assumed, `vggt_slam/h_solve.py:L75–96`].",
+    "Code observation (a bug, not a paper disagreement): the confidence mask for the pair is written `prior_conf > thr * (conf_new > thr)`, with `thr` the previous submap's threshold. Python evaluates `thr * (conf_new > thr)` first, so where the new frame is confident the test is `prior_conf > thr`, and where it is not the test is `prior_conf > 0`, which always holds because VGGT confidences are 1 + exp(·) ≥ 1. The effect is that a pair is dropped only when the new frame is confident and the old one is not; low-confidence points of the new frame are never removed [Assumed, `vggt_slam/solver.py:L285`; VGGT `vggt/heads/head_act.py:L103`]. The source comment (\"TODO conf should be using the threshold in its own submap\") shows that one threshold for both frames was the intent.",
+    "A helper that normalises points to mean distance sqrt(3) is defined but not called by the RANSAC solver, so there is no Hartley-style conditioning before the linear solve [Assumed, `vggt_slam/h_solve.py:L104–130`, `L132–164`]."
+   ],
+   "equations": [
+    {
+     "latex": "A_k\\,\\mathbf{h}=0,\\quad \\mathbf{h}\\in\\mathbb{R}^{16},\\; k\\in\\{1:5\\};\\qquad \\mathbf{H}\\leftarrow \\mathbf{H}/\\det(\\mathbf{H})^{1/4},\\qquad P_i=\\mathbf{H}_{ij}^{-1}P_j",
+     "where": "Here A_k stacks the linear constraints of a set of k points on the flattened homography h (16 numbers), the second part rescales the matrix so that its determinant is 1 (a 4x4 matrix scaled by s has determinant s^4, hence the fourth root), and P is the camera matrix built from VGGT's poses and intrinsics, which is corrected by the homography as P_i = H_ij^-1 P_j [Stated, Eq. 2 and §4.2]. The equation says that the alignment is solved in closed form from points, and that the cameras move with the inverse of the matrix that moves the points.\n4. Output. A 4x4 matrix H_ij of determinant 1 and the odometry factor (i, j, H_ij) for the graph.\n5. Connections. Fed by the two overlapping point clouds (3.2, 3.3); its output is the between factor of 3.7 and the initial value of the new node."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import numpy as np\n\ndef dlt_homography(src, dst):\n    \"\"\"Direct 3D homography: dst ~ H src (src, dst: (N, 3), N >= 5).  Each point gives 3 rows of A (A h = 0, h in R^16).\"\"\"\n    N = len(src)\n    assert src.shape == dst.shape and src.shape[1] == 3 and N >= 5\n    X = np.hstack([src, np.ones((N, 1))])                    # (N, 4)\n    A = np.zeros((3 * N, 16))\n    for k in range(3):                                        # x', y', z' equations\n        A[k::3, 4 * k:4 * k + 4] = -X\n        A[k::3, 12:16] = dst[:, k:k + 1] * X\n    _, _, Vt = np.linalg.svd(A)\n    H = Vt[-1].reshape(4, 4)                                  # null-space vector (smallest singular value)\n    if abs(H[3, 3]) < 1e-12:\n        return None\n    H = H / H[3, 3]\n    det = np.linalg.det(H)\n    if not np.isfinite(det) or det < 1e-4:\n        return None\n    return H / det ** 0.25                                    # fourth root of det -> det(H) = 1, so H is in SL(4)\n\ndef ransac_h(src, dst, iters=300, thr=0.01, k=5, seed=0):\n    \"\"\"5-point RANSAC for the 15-DoF homography; inliers = Euclidean error < thr after the perspective divide.\"\"\"\n    rng = np.random.default_rng(seed)\n    best, best_n = np.eye(4), -1\n    for _ in range(iters):\n        idx = rng.choice(len(src), k, replace=False)\n        H = dlt_homography(src[idx], dst[idx])\n        if H is None:\n            continue\n        Xh = np.hstack([src, np.ones((len(src), 1))]) @ H.T\n        pred = Xh[:, :3] / Xh[:, 3:]\n        n_in = int((np.linalg.norm(pred - dst, axis=1) < thr).sum())\n        if n_in > best_n:\n            best, best_n = H, n_in\n    assert abs(np.linalg.det(best) - 1) < 1e-6\n    return best, best_n",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "nodes": [
+    "dlt"
+   ],
+   "output": {
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T_r",
+    "width": "m",
+    "length_label": "hypotheses, points each"
+   },
+   "steps": [
+    {
+     "label": "sample m points",
+     "shape": [
+      "m",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "null space of A (3m x 16)",
+     "shape": [
+      "16"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "H / det(H)^(1/4)",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "score inliers < 0.01",
+     "shape": [
+      "P"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Loop-closure retrieval with SALAD descriptors",
+   "purpose": "Finds, for the newest submap, the most similar frame in an older submap and appends it to the submap's VGGT input list, so that the loop can be measured in 3.6 [Stated, §4.3]; [Assumed, `vggt_slam/loop_closure.py:L53–91`, `vggt_slam/map.py:L29–57`].",
+   "input": {
+    "md": "The keyframes of the new submap (M_prior and the w new ones), `(w + 1, 3, 224, 224)` after the retrieval network's resizing, and the descriptors stored for every frame of all older submaps `(n_i, D)` [Assumed, `vggt_slam/loop_closure.py:L54`, `L59`]. The descriptor length is not given in the paper; the public SALAD configuration (64 clusters of 128 dimensions plus a 256-dimensional global token) gives D = 8448, and SALAD normalises the whole descriptor to unit length [Assumed, SALAD `hubconf.py`, `models/aggregators/salad.py`].",
+    "shape": [
+     "w",
+     "D"
+    ]
+   },
+   "operations": "One SALAD descriptor is computed and stored for every keyframe when it is added to a submap. Once the list I_latest has reached size w, the descriptors of the new keyframes are compared with those of submaps S_1 to S_(latest − tau_interval) using the L2 norm; the w_loop frames with the highest similarity (smallest distance) to any keyframe of I_latest, and passing the user threshold tau_desc, form I_loop [Stated, §4.3]. With tau_interval = 2 the current submap and the one before it are never searched [Stated, §5.1]; [Assumed, `vggt_slam/map.py:L35–39`]. The code takes, for each query frame, the single best database frame, keeps those with distance below 0.8 and retains the best w_loop of them, with w_loop = 1 [Assumed, `vggt_slam/loop_closure.py:L78–91`].",
+   "plain": "The system keeps a compact fingerprint of every frame it has seen. When a new group is ready, it compares the fingerprints of its frames with those of older groups, skipping the two most recent, and picks the one older picture that looks most like something in the new group. That picture is added to the new group's input list. Revisiting a place later in the video therefore creates a second route between the two submaps, in addition to the chain of shared frames, and that second route is what removes accumulated drift.",
+   "why": "Image retrieval with a global descriptor is the standard way to find loop candidates and is cheap; the paper uses SALAD for it [Stated, §4.3]. The alternative the authors discuss is to take the descriptor from the output tokens of VGGT's own DINO backbone, which would avoid a separate module and avoid storing the images, but would need larger features in memory; they keep SALAD because its features are \"relatively small\" and image storage is \"relatively low\" [Stated, §4.3]. Loop closures are ablated: Fig. 3a and 3b show lower ATE with loop closure on TUM for w = 8, 16 and 32, with a gap that grows with the number of submaps (the values are only in the plot), and Tables 7 and 8 list how many loops each scene produces (for example TUM 360 with w = 8: 21 submaps and 4 loops; with w = 1: 168 submaps and 151 loops). There is no ablation of tau_desc or tau_interval in the paper.",
+   "example": "Worked example (illustrative counts for w = 16). The 10th submap (index 9) has 17 query frames (M_prior and 16 new frames); the database holds the descriptors of submaps 0 to 7, 17 frames each (the first submap also has w + 1 = 17), so 136 candidate frames; 17 × 136 = 2,312 distances between 8448-dimensional unit vectors are computed, the single smallest one below 0.8 is kept, and that older frame joins the submap as frame number 18 of the VGGT call.",
+   "pitfalls": [
+    "The paper says a frame must \"exceed\" a similarity threshold measured \"using the L2 norm\"; the code treats the threshold as a maximum L2 distance (`best_score < max_similarity_thres`), so \"more similar\" means a smaller number [Assumed, `vggt_slam/loop_closure.py:L83`]. Because SALAD descriptors have unit length, a distance below 0.8 is the same as a cosine similarity above 1 − 0.8²/2 = 0.68 [Derived].",
+    "The code scans every stored descriptor of every older submap with a Python loop of `torch.linalg.norm` calls for every query frame, which grows with the length of the video; the paper does not discuss retrieval cost [Assumed, `vggt_slam/map.py:L45–47`].",
+    "The retrieval network is the SALAD model loaded by `torch.hub` (`serizba/salad`, `dinov2_salad`) plus a checkpoint, fed with frames resized to 224 × 224; none of this is in the paper beyond the citation [Assumed, `vggt_slam/loop_closure.py:L54–59`].",
+    "Loop frames are appended at the end of the VGGT input, after the new keyframes, so they are reconstructed in the new submap's frame [Assumed, `vggt_slam/solver.py:L420–424`]."
+   ],
+   "equations": [
+    {
+     "latex": "(q^\\star, s^\\star, j^\\star)=\\arg\\min_{q\\in\\mathcal{I}_{\\text{latest}},\\; s\\le \\text{latest}-\\tau_{\\text{interval}},\\; j}\\ \\lVert f_q-f_{s,j}\\rVert_2 ,\\quad \\text{accept if } \\lVert f_{q^\\star}-f_{s^\\star,j^\\star}\\rVert_2<\\tau_{\\text{desc}}",
+     "where": "Here f_q is the SALAD descriptor of query keyframe q of the new submap, f_(s,j) the descriptor of frame j of older submap s, and the minimum is taken over all query frames and all allowed older frames. The equation, which formalises the prose of Sec. 4.3 (the paper has no numbered equation here), says that the best look-back is the closest descriptor, and it is used only if it is close enough, which keeps false positives out.\n4. Output. At most w_loop = 1 triple (query frame, older submap, frame in that submap) and the retrieved frame appended to the image list of the submap.\n5. Connections. Runs after 3.1 and before the VGGT call of 3.2 (the appended frame is part of that call); its output feeds 3.6."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import numpy as np\n\ndef retrieve_loops(query_desc, db, cur_id, tau_desc=0.8, tau_interval=2, w_loop=1):\n    \"\"\"query_desc (S, D): descriptors of the new submap's keyframes.  db: {submap_id: (n_i, D)} older descriptors.\n    Returns up to w_loop matches (distance, query_frame, submap_id, frame_in_submap) with L2 distance < tau_desc.\"\"\"\n    cands = []\n    for q, qv in enumerate(query_desc):\n        best = (np.inf, None, None)\n        for sid, D in db.items():\n            if sid > cur_id - tau_interval:                     # skip the current and the previous submap\n                continue\n            d = np.linalg.norm(D - qv, axis=1)\n            j = int(d.argmin())\n            if d[j] < best[0]:\n                best = (float(d[j]), sid, j)\n        if best[1] is not None and best[0] < tau_desc:\n            cands.append((best[0], q, best[1], best[2]))\n    cands.sort()                                                # smallest distance = most similar\n    out = cands[:w_loop]\n    assert all(c[0] < tau_desc for c in out) and len(out) <= w_loop\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3"
+   },
+   "nodes": [
+    "ret"
+   ],
+   "output": {
+    "shape": [
+     "3"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-6",
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "w",
+    "width": "D",
+    "length_label": "query frames, descriptor"
+   },
+   "steps": [
+    {
+     "label": "SALAD descriptor per frame",
+     "shape": [
+      "w",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "L2 distance to older submaps",
+     "shape": [
+      "w"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "best, below 0.8",
+     "shape": [
+      "3"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Loop-closure homographies from the repeated frame",
+   "purpose": "Measures the relative homography between the newest submap and the older submap in which the loop frame was found, using the fact that both submaps contain that same frame [Stated, §4.3]; [Assumed, `vggt_slam/solver.py:L341–364`].",
+   "input": {
+    "md": "The 3D points of the loop frame in the new submap, `(P, 3)`, and the 3D points of the same frame in the old submap, `(P, 3)`, P = 203,056.",
+    "shape": [
+     "P",
+     "3"
+    ]
+   },
+   "operations": "After VGGT has produced the new submap with the appended loop frame, the points of that frame (index last non-loop frame + 1) are taken from the new submap, and the points of the identical image from the older submap; pixel (u, v) in one is the same physical point as pixel (u, v) in the other, so no correspondence search is needed and the 5-point RANSAC of stage 3.4 is run directly [Stated, §4.3]. The result is a between factor from the detected submap to the new submap [Assumed, `vggt_slam/solver.py:L350–358`].",
+   "plain": "The retrieved old frame is shown to VGGT again, this time together with the new group, so VGGT draws it in the new group's coordinates. The old group, meanwhile, has its own drawing of the same picture in its coordinates. The same point of the same picture therefore has two 3D positions, one per group, for every pixel, and the matrix relating those positions is exactly the relation between the two groups across the loop.",
+   "why": "The paper stresses that, as in 3.4, \"we again have the benefit of not requiring an estimate of correspondences\", unlike MASt3R-SLAM, which must match the two images [Stated, §4.3, §2]. Constraints between non-consecutive submaps are what lets the graph correct drift, including drift in the projective degrees of freedom: the limitations section says that \"long time between loop closures can cause not just drift in scale, rotation, and translation ... but also in scene perspective\" [Stated, §6], and the README of the repository adds that on the provided office loop the default mode \"will show significant drift in the projective degrees of freedom before the loop closure\" and that it is corrected afterwards [Assumed, repository README]. The evidence for loop closures in the paper is Fig. 3a and 3b (ATE with and without loop closure; no numeric values in the text), and Fig. 2 shows a 55 m corridor loop with 22 submaps closed by one loop factor. The paper gives no ablation of w_loop.",
+   "example": "Worked example (illustrative; the paper does not say which submaps the corridor loop joins). A 22-submap trajectory (w = 16, as in Fig. 2): when submap 21 is built, one frame from submap 0 is appended as the 18th frame; its 203,056 points in submap 21's frame and in submap 0's frame are paired pixel by pixel, 5-point RANSAC returns the 4x4 matrix, and one factor links node 0 and node 21.",
+   "pitfalls": [
+    "The loop-frame points are used without the confidence mask that the odometry homography uses (full frames are passed to RANSAC) [Assumed, `vggt_slam/solver.py:L353–355`].",
+    "The factor connects the detected submap to the query submap in that order; reversing it inverts the measurement and the graph then pulls the nodes apart [Assumed, `vggt_slam/solver.py:L358`].",
+    "The number of loop frames per submap is `--max_loops` (the paper's w_loop; default 1, and the evaluation scripts pass 1); the code places loop frame k at index last-non-loop + k + 1, so more than one is possible, but only w_loop = 1 is evaluated in the paper (Tables 7 and 8) [Assumed, `main.py:L29`, `vggt_slam/solver.py:L341–344`].",
+    "The Sim(3) variant does not use points here: it takes the relative pose between the two views of the loop frame from VGGT's poses and adds an SE(3) factor [Stated, §5.1]; [Assumed, `vggt_slam/solver.py:L346–351`]."
+   ],
+   "equations": [
+    {
+     "latex": "X^{\\mathcal{S}_i}_a=\\mathbf{H}_{ij}X^{\\mathcal{S}_j}_b \\ \\text{ for the pixels of } \\mathcal{I}_{\\text{loop}} \\ \\Rightarrow\\ \\text{use Eq. (2) directly, } A_k\\mathbf{h}=0",
+     "where": "The relation is that of stage 3.3: the loop frame appears in the old submap S_i and in the new submap S_j, and the homography from S_j to S_i is again found by the closed-form solve of Eq. (2); no matching is estimated [Stated, §4.3].\n4. Output. A 4x4 homography of determinant 1 as the measurement of a loop factor; w_loop = 1 factors per submap.\n5. Connections. Fed by 3.5 and by the new submap from 3.2; the factor goes to 3.7."
+    }
+   ],
+   "code": "import numpy as np\n\ndef loop_factor(pts_query_frame, pts_detected_frame, ransac):\n    \"\"\"The retrieved frame was re-sent to VGGT together with the new submap, so one pixel grid shows the SAME frame in two\n    coordinate systems: pts_query_frame (H*W, 3) in the new submap's frame, pts_detected_frame (H*W, 3) in the old submap's frame.\n    Pixels are already in correspondence; the 5-point RANSAC of stage 3.4 gives H with  X_old ~ H X_new.\"\"\"\n    assert pts_query_frame.shape == pts_detected_frame.shape and pts_query_frame.shape[1] == 3\n    H, n_inliers = ransac(pts_query_frame, pts_detected_frame)\n    assert H.shape == (4, 4)\n    return H, n_inliers            # measurement for BetweenFactor(detected_submap, query_submap)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3"
+   },
+   "nodes": [
+    "lc"
+   ],
+   "output": {
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-2"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "P",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "same frame, two submaps",
+     "shape": [
+      "P",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "5-point RANSAC (3.4)",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "SL(4) factor graph",
+   "purpose": "The backend model: one variable H_i in SL(4) per submap and one Gaussian relative-homography factor per overlap or loop closure, solved by MAP estimation; the paper calls it \"an extension of pose graph optimization\" [Stated, §4.4]; [Assumed, `vggt_slam/graph.py:L22–60`].",
+   "input": {
+    "md": "The relative homographies H_ij of 3.4 and 3.6, `(15,)`-dimensional residuals each; for n = 5 submaps, 4 odometry factors, 1 loop factor and 1 prior.",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "operations": "Every new submap adds a node initialised by the chain product of the previous node and the measurement (H_new = H_prev H_ij) [Assumed, `vggt_slam/solver.py:L308`], an odometry factor to the previous node and possibly a loop factor. The paper's cost is the sum over all constraints of the squared norm of the group logarithm of the discrepancy between the estimated and measured relative homography, with the information matrix set to the identity. The logarithm maps a group element into the 15-dimensional Lie algebra sl(4), the matrices with zero trace; a basis is given by 15 generators, 12 matrices E_ab with a single 1 off the diagonal and three diagonal matrices diag(1,-1,0,0), diag(0,1,-1,0), diag(0,0,1,-1) [Stated, §4.4, App. A].",
+   "plain": "Every group of frames is one unknown 4x4 matrix that says how to move its private coordinates into the common map. Every measurement says how two neighbouring (or loop-linked) groups should relate. When all measurements are perfectly consistent the matrices simply multiply along the chain; in reality they disagree, particularly across a loop, and the graph looks for the set of matrices that violates the fewest measurements. The first matrix is pinned so that the whole map is not free to float.",
+   "why": "Chaining the relative homographies alone would let errors accumulate along the video, in all 15 degrees of freedom; a factor graph with loop factors spreads them out. SL(4) is a Lie group, which is what lets the paper write the alignment problem as the same kind of factor graph as pose-graph SLAM, \"to globally align an arbitrary number of submaps\" [Stated, §1]. Other SL(n) work exists only for SL(3) image alignment, and this is stated to be the first on SL(4) [Stated, §2]. The paper compares the SL(4) graph with a Sim(3) one, built \"with similar structure\" but SE(3) factors and a scale correction [Stated, §5.1]: TUM 0.053 versus 0.074 (w = 32), tied on 7-Scenes at 0.067 (Tables 1 and 2); small submaps hurt SL(4) more (w = 8: 0.115 against 0.040 on TUM, Table 5), and for w = 1 the backend \"becomes numerically unstable for some TUM scenes (consistently floor and 360)\" [Stated, App. B.1]. The paper gives no ablation of the information matrix.",
+   "example": "Worked example (illustrative; the costs come from this page's toy test). n = 5 submaps: 5 × 15 = 75 unknown tangent coordinates; 4 odometry factors (chain 0-1, 1-2, 2-3, 3-4) and one loop factor (4-1, as in the toy test), each with a 15-dimensional residual, plus the prior on node 0. In the toy test of this page, starting from nodes perturbed by random tangent noise of scale 0.05 the total cost (sigma 0.05) is 57.0; after the first step it is 0.088 and after the second 0.0 (below 1e-6).",
+   "pitfalls": [
+    "The code uses a diagonal noise model with sigma 0.05 for all 15 coordinates of every between factor and sigma 1e-6 for the prior on the first node, instead of the identity information matrix of the paper [Assumed, `vggt_slam/graph.py:L28–29`]. With equal sigmas the minimiser is unchanged, but the weight against the anchor differs.",
+    "The SL(4) variables and factors come from a custom fork of GTSAM (\"gtsam_with_sl4\") that the repository imports as `SL4`, `PriorFactorSL4`, `BetweenFactorSL4`; the maths of its Jacobians is not part of the repository [Assumed, `vggt_slam/graph.py:L5–9`].",
+    "A node is created for the whole submap, not for each frame: all frames of a submap share one H_i, so their relative poses stay those of VGGT [Stated, §3]; [Assumed, `vggt_slam/solver.py:L335`].",
+    "Initial values should be in SL(4); the code prints `det(global_h)` when adding a node but does not renormalise it [Assumed, `vggt_slam/graph.py:L33–40`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{\\mathcal{H}}=\\arg\\min_{\\mathbf{H}\\in SL(4)}\\sum_{(i,j)\\in\\mathcal{L}}\\Big\\|\\mathrm{Log}\\big(\\mathbf{H}_i^{-1}\\mathbf{H}_j\\,(\\mathbf{H}_j^{\\,i})^{-1}\\big)\\Big\\|^2_{\\Omega^{\\mathbf{H}}_{ij}},\\qquad \\mathbf{H}=\\exp\\Big(\\sum_{k=1}^{15}\\xi_k\\mathbf{G}_k\\Big)",
+     "where": "Here L is the index set of all odometry and loop-closure constraints, H_i and H_j are the unknown absolute homographies of the two submaps, H_j^i (written H_ij in this page) the measured relative homography, Omega the information matrix (identity in the paper), xi the 15 tangent coordinates and G_k the generators of Appendix A, so that Eq. (6) maps tangent vectors to SL(4). The equation says that the estimate should reproduce every measured relative homography as closely as possible, and that the unknown lives on the manifold, so determinant 1 holds by construction [Stated, Eqs. 3 and 6].\n4. Output. The absolute homographies H_0 ... H_(n-1) after optimisation (3.8).\n5. Connections. Takes the factors of 3.4 and 3.6, is optimised by 3.8, and the result goes to the read-out of 3.9."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import numpy as np\nfrom scipy.linalg import expm, logm\n\ndef sl4_generators():\n    \"\"\"The 15 generators of sl(4) in the order of Appendix A: 12 off-diagonal E_ab, then B1, B2, B3.\"\"\"\n    G = []\n    for a, b in [(0,1),(0,2),(0,3),(1,0),(1,2),(1,3),(2,0),(2,1),(2,3),(3,0),(3,1),(3,2)]:\n        E = np.zeros((4, 4)); E[a, b] = 1; G.append(E)\n    for d in ([1,-1,0,0], [0,1,-1,0], [0,0,1,-1]):\n        G.append(np.diag(np.array(d, float)))\n    assert len(G) == 15 and all(abs(np.trace(g)) < 1e-12 for g in G)\n    return np.stack(G)\n\nG = sl4_generators()\nBmat = G.reshape(15, 16).T                                       # (16, 15), columns vec(G_k)  (row-major vec)\n\ndef Exp(xi):                                                     # R^15 -> SL(4):  exp(sum_k xi_k G_k)\n    return expm(np.tensordot(xi, G, axes=1))\n\ndef Log(H):                                                      # SL(4) -> R^15 (least-squares coordinates of logm(H) in the generator basis)\n    L = np.real(logm(H))\n    xi, *_ = np.linalg.lstsq(Bmat, L.reshape(16), rcond=None)\n    return xi\n\ndef between_error(Hi, Hj, Hij):\n    \"\"\"e_ij = Log( Hi^-1 Hj Hij^-1 )  (paper Eq. 3) -- zero when the absolute homographies agree with the measurement.\"\"\"\n    e = Log(np.linalg.inv(Hi) @ Hj @ np.linalg.inv(Hij))\n    assert e.shape == (15,)\n    return e\n\ndef total_cost(Hs, factors, sigma=0.05):\n    \"\"\"factors: list of (i, j, Hij).  The paper sets the information matrix to I; the code uses sigma = 0.05 per coordinate.\"\"\"\n    return sum(0.5 * np.sum((between_error(Hs[i], Hs[j], Hij) / sigma) ** 2) for i, j, Hij in factors)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.4"
+   },
+   "nodes": [
+    "fg"
+   ],
+   "output": {
+    "shape": [
+     "g"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-6"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "n",
+    "width": "g",
+    "length_label": "nodes, tangent dims"
+   },
+   "steps": [
+    {
+     "label": "node H_i per submap",
+     "shape": [
+      "n",
+      "4",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "residual Log(H_i^-1 H_j H_ij^-1)",
+     "shape": [
+      "g"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "anchor on node 0",
+     "shape": [
+      "g"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Linearisation and Levenberg-Marquardt on the manifold",
+   "purpose": "The solver of the factor graph: it linearises each residual in the tangent space with Lie-group Jacobians and updates the variables on the group, using Levenberg-Marquardt [Stated, §4.4]; [Assumed, `vggt_slam/graph.py:L68–74`].",
+   "input": {
+    "md": "The current absolute homographies `(n, 4, 4) = (5, 4, 4)` and the factors; for each factor, the 15-vector e_ij and two 15 × 15 Jacobians.",
+    "shape": [
+     "n",
+     "4",
+     "4"
+    ]
+   },
+   "operations": "For small increments delta the measurement function h(xi_i, xi_j) = Log(H_i^-1 H_j) is expanded to first order; the paper's Jacobians contain the adjoint map of the group, Ad_H = B^-1 (H kron H^-T) B, with B the 16 x 15 matrix whose columns are the flattened generators (so B^-1 is a pseudo-inverse) [Stated, §4.4, Eq. 4]. The local problem is a sum of squared linearised residuals, solved with Levenberg-Marquardt, and each iteration updates the variables on the group [Stated, Eq. 5].",
+   "plain": "A matrix of determinant 1 cannot simply be nudged entry by entry without leaving the set, so the solver works on small 15-number steps in a flat tangent space around the current matrix, finds the steps that reduce the total disagreement of all factors, and then maps each step back onto the set of valid matrices with the matrix exponential. Levenberg-Marquardt damps the steps when the linearisation is poor, which makes the iteration robust from the rough chain-product starting point.",
+   "why": "Optimising on the manifold with retraction is the standard way to keep the variables in the group, and LM is the standard solver for the resulting least-squares problem [Stated, §4.4]. Compared with MASt3R-SLAM, which uses Gauss-Newton on 7-dimensional Sim(3) poses with ray residuals, VGGT-SLAM works in 15 dimensions and its factors come from matrices rather than from rays [Stated, §2]. The paper gives no ablation of the optimiser (LM against Gauss-Newton) or of the number of iterations, and no run time. A check made for this page finds that the printed J_i has its adjoint argument inverted under the paper's own conventions (see the pitfalls and 6.3); the toy LM test below uses Jacobians verified by finite differences.",
+   "example": "Worked example (illustrative toy run of this page, not from the paper). n = 5 nodes give a 75-dimensional state; every factor contributes a 15 × 15 block to the diagonal of the normal equations and a 15 × 15 block between its two nodes, so the loop adds blocks (4, 1) and breaks the banded structure of a plain chain. Toy run of this page: with Jacobians -I and Ad_Hij the cost falls from 0.088 to below 1e-6 in two steps and the absolute homographies agree with the ground truth to 4e-16 in the maximum entry.",
+   "pitfalls": [
+    "The 16 × 15 matrix B has no inverse, only a pseudo-inverse; using a square matrix inverse of a (4x4) kron product gives a wrong adjoint [Stated, §4.4].",
+    "Jacobians must be taken with respect to the same perturbation convention as the update (right multiplication, H Exp(delta)); mixing left and right conventions makes the Jacobian wrong by an adjoint [Stated, Eq. 4].",
+    "The paper prints J_i = −Ad_{H_i^-1 H_j} and J_j = I. With the paper's own conventions (right perturbation H Exp(delta); Ad_H as defined with row-major vec, which equals H ξ^ H^-1; and J_j = I, which only holds if the increment is composed on the right of h), the derivation gives Exp(−δ_i) M Exp(δ_j) = M Exp(−Ad_{M^-1} δ_i + δ_j) for M = H_i^-1 H_j, so J_i = −Ad_{H_j^-1 H_i}: the printed argument is inverted. A finite-difference check in `sketch_test.py` agrees to about 5e-10 (the printed form is off by 0.25); no alternative convention tested (column-major vec, left composition, left perturbation) reproduces the printed pair, see 6.3.",
+    "The code calls GTSAM's `LevenbergMarquardtOptimizer` with default parameters after every submap on the whole graph, so cost grows with the number of submaps [Assumed, `vggt_slam/graph.py:L68–74`, `main.py:L94`]."
+   ],
+   "equations": [
+    {
+     "latex": "h(\\xi_i\\oplus\\delta_i,\\xi_j\\oplus\\delta_j)\\simeq h(\\xi_i,\\xi_j)\\oplus\\{\\mathbf{J}_i\\delta_i+\\mathbf{J}_j\\delta_j\\},\\ \\ \\xi\\oplus\\delta=\\mathbf{H}\\,\\mathrm{Exp}(\\delta),\\ \\ \\mathbf{J}_i=-\\mathrm{Ad}_{\\mathbf{H}_i^{-1}\\mathbf{H}_j},\\ \\mathbf{J}_j=I_{15}"
+    },
+    {
+     "latex": "\\hat{\\mathcal{D}}=\\arg\\min_{\\delta}\\sum_{(i,j)\\in\\mathcal{L}}\\big\\|e_{ij}+\\mathbf{J}_i\\delta_i+\\mathbf{J}_j\\delta_j\\big\\|^2_{\\Omega_{ij}},\\quad e_{ij}=\\mathrm{Log}\\big(\\mathbf{H}_i^{-1}\\mathbf{H}_j(\\mathbf{H}_j^{\\,i})^{-1}\\big);\\qquad \\mathbf{H}\\leftarrow\\mathbf{H}\\,\\mathrm{Exp}(\\hat\\delta)",
+     "where": "Here delta_i is the 15-dimensional increment of node i in its tangent space, J_i and J_j the Jacobians of the residual with respect to the two increments, Ad_H the adjoint, which converts a tangent vector at H into the equivalent vector after a change of group frame, and e_ij the current residual; J_i is shown as printed, and the pitfalls below give the corrected adjoint argument. The first equation says how a small change in the variables changes the residual; the second says that each step solves a damped linear least-squares problem and then moves every variable along the group by the matrix exponential of its increment, so the determinant stays 1 [Stated, Eqs. 4 and 5].\n4. Output. Updated absolute homographies; iterating drives the cost down to a local minimum.\n5. Connections. Takes the factors of 3.7; the optimised H_i go to 3.9 and to the initialisation of the next submap's node."
+    }
+   ],
+   "code": "import numpy as np\n# uses Exp, Log, Bmat, between_error from stage 3.7\n\ndef Ad(H):\n    \"\"\"Adjoint of SL(4) in the generator basis:  Ad_H = B^+ (H kron H^-T) B   (B is 16 x 15, so B^-1 means the pseudo-inverse).\"\"\"\n    A = np.linalg.pinv(Bmat) @ np.kron(H, np.linalg.inv(H).T) @ Bmat\n    assert A.shape == (15, 15)\n    return A\n\ndef jacobians(Hi, Hj, Hij):\n    \"\"\"Right-perturbation Jacobians (H <- H Exp(delta)) of the residual e_ij = Log(Hi^-1 Hj Hij^-1) of Eq. 3, valid for small e_ij\n    (the right Jacobian of the group is then close to the identity):  J_i = -I,  J_j = Ad_{Hij}.  Checked against finite differences.\n    The paper's Eq. 4 instead prints J_i = -Ad_{Hi^-1 Hj}, J_j = I, which belongs to the other residual ordering Log(Hij^-1 Hi^-1 Hj)\n    (and only with Ad of the inverse); see section 6.3.\"\"\"\n    Ji = -np.eye(15)\n    Jj = Ad(Hij)\n    return Ji, Jj\n\ndef jacobians_paper_form(Hi, Hj):\n    \"\"\"The Jacobians in the form of Eq. 4, with the inverse that makes them correct for h = Log(Hi^-1 Hj): J_i = -Ad_{Hj^-1 Hi}, J_j = I.\"\"\"\n    return -Ad(np.linalg.inv(Hj) @ Hi), np.eye(15)\n\ndef lm_step(Hs, factors, fixed=(0,), lam=1e-3):\n    \"\"\"One Levenberg-Marquardt step on the whole graph (dense normal equations; fine for tens of submaps).\"\"\"\n    n = len(Hs)\n    Hm = np.zeros((15 * n, 15 * n)); g = np.zeros(15 * n)\n    for i, j, Hij in factors:\n        e = between_error(Hs[i], Hs[j], Hij)\n        Ji, Jj = jacobians(Hs[i], Hs[j], Hij)\n        si, sj = slice(15 * i, 15 * i + 15), slice(15 * j, 15 * j + 15)\n        Hm[si, si] += Ji.T @ Ji; Hm[sj, sj] += Jj.T @ Jj; Hm[si, sj] += Ji.T @ Jj; Hm[sj, si] += Jj.T @ Ji\n        g[si] += Ji.T @ e; g[sj] += Jj.T @ e\n    for f in fixed:                                              # the prior factor anchors node 0\n        Hm[15 * f:15 * f + 15, 15 * f:15 * f + 15] += 1e12 * np.eye(15)\n    delta = np.linalg.solve(Hm + lam * np.diag(np.diag(Hm) + 1e-9), -g).reshape(n, 15)\n    return [H @ Exp(d) for H, d in zip(Hs, delta)]               # retraction on the group, det stays 1",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.4"
+   },
+   "nodes": [
+    "lm"
+   ],
+   "output": {
+    "shape": [
+     "n",
+     "4",
+     "4"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "n",
+    "width": "g",
+    "length_label": "nodes, tangent dims"
+   },
+   "steps": [
+    {
+     "label": "Jacobians via Ad_H",
+     "shape": [
+      "g",
+      "g"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "damped normal equations",
+     "shape": [
+      "n*g"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "H <- H Exp(delta)",
+     "shape": [
+      "n",
+      "4",
+      "4"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Map read-out: global points and camera poses",
+   "purpose": "Turns the optimised absolute homographies and the local submap data into one global dense point cloud and one trajectory [Stated, §4.2]; [Assumed, `vggt_slam/submap.py:L128–150`, `L60–73`, `vggt_slam/map.py:L78–89`].",
+   "input": {
+    "md": "Points of each submap `(S, H, W, 3)` and the confidence mask; the absolute homography `(4, 4)`; each frame's intrinsics `(3, 3)` and extrinsics `(3, 4)`.",
+    "shape": [
+     "P",
+     "3"
+    ]
+   },
+   "operations": "Points of submap i are multiplied by H_i in homogeneous coordinates and divided by the fourth coordinate (only points above the confidence threshold are kept). The camera matrix of each frame is corrected by the inverse homography, P_world = K [R | t] H_i^-1 (a 3x4 matrix), and decomposed into intrinsics, rotation and camera centre to give the pose; the code uses OpenCV's `decomposeProjectionMatrix` [Stated, §4.2]; [Assumed, `vggt_slam/submap.py:L61–72`]. Poses are written one per frame in TUM format (timestamp, position, quaternion) for the `evo` evaluation [Assumed, `vggt_slam/map.py:L78–89`].",
+   "plain": "After optimisation every group of frames has its own 4x4 matrix. Pushing the group's points through that matrix, with the division that perspective requires, places them in the common map; pushing the group's cameras through the inverse puts the viewpoints in the same map. Because the matrix may include perspective, the recovered camera matrix is no longer exactly a rotation plus a translation, and the code reads the position and orientation off its decomposition.",
+   "why": "A projective map is defined up to a homography, so the same homography has to act on points and on cameras to keep the projections consistent [Stated, §4.2]. The result is evaluated like MASt3R-SLAM: ATE by `evo` and dense accuracy, completion and Chamfer distance on 7-Scenes (Tables 1 to 3); the paper reports average ATE and does not give per-stage ablations for the read-out. Qualitative maps with colour-coded submaps show 8 submaps on 7-Scenes office and 22 submaps on a 55 m corridor loop (Fig. 2) and further scenes in App. C.2 and C.3. The paper does not state how trajectories are aligned before the ATE; the evaluation scripts of the repository call `evo_ape ... -as`, i.e. alignment with scale correction [Assumed, `evals/eval_7scenes.sh:L47`, `evals/eval_tum.sh:L48`].",
+   "example": "Worked example (illustrative; the camera numbers are a toy input of this page's sketch test). A submap's surviving points (about 2.74 million for S = 18 at 392 × 518) are multiplied by a 4x4 matrix: 2.74 million × 16 multiply-adds, then a division by the fourth coordinate. A camera with K = [[300, 0, 160], [0, 300, 120], [0, 0, 1]] and extrinsic [I | (0.1, 0, 0)] under H = I decomposes back to K itself and a camera centre at (-0.1, 0, 0), as in the sketch test.",
+   "pitfalls": [
+    "The fourth coordinate can be near zero for points close to the plane at infinity of the recovered projective frame; dividing then gives far-away or flipped points, and the code applies no guard [Assumed, `vggt_slam/submap.py:L136`, `L150`].",
+    "The decomposition returns a position as a homogeneous 4-vector that must be divided by its last entry, and the rotation is not guaranteed to be exactly orthonormal when the homography has perspective; the code divides the position and inverts the rotation block only [Assumed, `vggt_slam/submap.py:L65–70`].",
+    "The homographies used for read-out must be the optimised ones from the graph, refreshed after every optimisation (`update_submap_homographies`); stale matrices silently draw the old map [Assumed, `vggt_slam/map.py:L66–69`, `main.py:L95`].",
+    "Colours and the confidence mask must use the same indexing as the points; the filtering is `conf >= threshold` for both [Assumed, `vggt_slam/submap.py:L117–126`, `L138`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{bmatrix}X_w\\\\ w\\end{bmatrix}=\\mathbf{H}_i\\begin{bmatrix}X\\\\ 1\\end{bmatrix},\\ \\ X_{\\text{global}}=X_w/w ;\\qquad P_{\\text{global}}=K\\,[R\\,|\\,t]\\,\\mathbf{H}_i^{-1}",
+     "where": "Here X is a point of submap i in its local frame, H_i the optimised absolute homography, X_global the point in the global map, K the intrinsic matrix and [R | t] the extrinsic matrix of the frame as estimated by VGGT; the second relation says that cameras move by the inverse of the matrix that moves points, as for any projective change of coordinates [Stated, §4.2]. The paper prints the product as P_i = H_ij^-1 P_j with a 4x4 camera matrix; for a projection matrix acting on column vectors the inverse multiplies from the right, P H^-1, which is the order the code uses [Assumed, `vggt_slam/submap.py:L61`].\n4. Output. A global point cloud (the sum over submaps of the surviving points) and a trajectory with one pose per frame.\n5. Connections. Takes the optimised nodes of 3.8 and the data of 3.2; its poses are what the benchmarks (Tables 1 and 2) and its points what the dense evaluation (Table 3) measure."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import numpy as np\n\ndef to_global(points_local, H_world):\n    \"\"\"points_local (N, 3) in a submap's own frame -> global frame: multiply by the submap's absolute homography, then divide by the 4th coordinate.\"\"\"\n    Xh = np.hstack([points_local, np.ones((len(points_local), 1))]) @ H_world.T\n    out = Xh[:, :3] / Xh[:, 3:]\n    assert out.shape == points_local.shape\n    return out\n\ndef camera_in_global(K, E_cam_from_first, H_world):\n    \"\"\"Projection matrix of one frame in the global frame:  P = K [R | t] H_world^-1  (3 x 4); then P = K [R | -R c] decomposes into pose.\n    The code decomposes P with OpenCV's decomposeProjectionMatrix; here: RQ of the left 3x3 block.\"\"\"\n    from scipy.linalg import rq\n    P = K @ E_cam_from_first @ np.linalg.inv(H_world)\n    Kk, R = rq(P[:, :3])\n    sgn = np.diag(np.sign(np.diag(Kk)))\n    Kk, R = Kk @ sgn, sgn @ R\n    c = -np.linalg.solve(P[:, :3], P[:, 3])                      # camera centre\n    assert P.shape == (3, 4) and R.shape == (3, 3)\n    return Kk / Kk[2, 2], R, c",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "nodes": [
+    "map"
+   ],
+   "output": {
+    "shape": [
+     "P",
+     "3"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "P",
+    "width": "3",
+    "length_label": "points"
+   },
+   "steps": [
+    {
+     "label": "[X, 1] -> H_i [X, 1]",
+     "shape": [
+      "P",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "divide by 4th coordinate",
+     "shape": [
+      "P",
+      "3"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "P = K [R|t] H_i^-1, decompose",
+     "shape": [
+      "3",
+      "4"
+     ],
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "disparity threshold tau_disparity",
+   "value": "25 pixels (code default and evaluation scripts: 50)",
+   "group": "Keyframes",
+   "prov_text": "[Stated, §5.1]; [Assumed, `main.py:L30`, `evals/eval_7scenes.sh:L40`, `evals/eval_tum.sh:L40`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "submap size w",
+   "value": "8, 16, 32 (main tables w = 32)",
+   "group": "Keyframes",
+   "prov_text": "[Stated, §5.1, Tables 1–2, App. B]; [Assumed, `main.py:L26`] default 16",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1, Tables 1–2, App. B"
+   }
+  },
+  {
+   "name": "prune threshold tau_conf",
+   "value": "25 %",
+   "group": "Confidence",
+   "prov_text": "[Stated, §5.1]; [Assumed, `main.py:L32`, `vggt_slam/submap.py:L33`] percentile of the submap's confidences",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "RANSAC iterations, inlier threshold, sample size",
+   "value": "300, 0.01, 5",
+   "group": "Homography",
+   "prov_text": "[Stated, §4.2, §5.1]; [Assumed, `vggt_slam/h_solve.py:L132`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, §5.1"
+   }
+  },
+  {
+   "name": "similarity threshold tau_desc (code: maximum L2 distance between unit-length descriptors), interval tau_interval",
+   "value": "0.8, 2",
+   "group": "Loop closure",
+   "prov_text": "[Stated, §5.1]; [Assumed, `vggt_slam/loop_closure.py:L78`, `vggt_slam/map.py:L38`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "loop frames per submap w_loop",
+   "value": "1",
+   "group": "Loop closure",
+   "prov_text": "[Stated, §5.1]; [Assumed, `main.py:L29`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "information matrix of every factor",
+   "value": "identity (code: sigma 0.05 on each of the 15 coordinates)",
+   "group": "Graph",
+   "prov_text": "[Stated, §4.4]; [Assumed, `vggt_slam/graph.py:L28`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.4"
+   }
+  },
+  {
+   "name": "anchor prior on the first node",
+   "value": "not in the paper (code: sigma 1e-6 on 15 coordinates)",
+   "group": "Graph",
+   "prov_text": "[Assumed, `vggt_slam/graph.py:L29`, `vggt_slam/solver.py:L277`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`vggt_slam/graph.py:L29`, `vggt_slam/solver.py:L277`"
+   }
+  },
+  {
+   "name": "solver",
+   "value": "Levenberg-Marquardt, update H ← H Exp(delta)",
+   "group": "Optimiser",
+   "prov_text": "[Stated, §4.4]; [Assumed, `vggt_slam/graph.py:L71`] GTSAM default parameters",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.4"
+   }
+  },
+  {
+   "name": "repetitions reported",
+   "value": "average of 5 runs",
+   "group": "Runs",
+   "prov_text": "[Stated, §5.1]; [Assumed, `evals/eval_7scenes.sh:L11`] n=5",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "GPU, CPU",
+   "value": "NVIDIA GeForce RTX 4090, AMD Ryzen Threadripper 7960X",
+   "group": "Hardware",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "none: VGGT frozen, nothing learned in VGGT-SLAM",
+   "value": "n/a",
+   "group": "Training",
+   "prov_text": "[Stated, §1] \"without any additional training\"",
+   "prov": {
+    "label": "stated",
+    "cite": "§1"
+   }
+  }
+ ],
+ "config_note": "Symbols follow the paper where it names them; H_ij is the relative homography between submaps S_i and S_j, H_i the absolute homography of submap S_i, X^S the point cloud of submap S, and Exp/Log the group exponential and logarithm of SL(4) [Stated, §4.2, §4.4]. The paper writes the relative homography with a superscript; the page writes it H_ij. Tensors are written `(S, H, W, ...)` for S frames of one VGGT call. Image sizes are not given in the paper; the worked examples use 392 × 518, which is what VGGT's default preprocessing (`load_and_preprocess_images`, crop mode: width 518, height rounded to a multiple of 14) makes of the 640 × 480 frames of TUM RGB-D and 7-Scenes: 480 · 518 / 640 = 388.5, i.e. 27.75 patches of 14, rounded to 28, so 392 [Derived]; [Assumed, `vggt_slam/solver.py:L400`, VGGT `vggt/utils/load_fn.py:L162–166`].",
+ "stages_intro": "The page follows one pass of the system: keyframes become a submap (3.1), the frozen VGGT reconstructs it (3.2), the projective ambiguity explains why a 15-degree-of-freedom homography is needed (3.3) and how it is estimated between neighbours (3.4), loop closures are retrieved (3.5) and measured (3.6), the factor graph (3.7) is optimised on the SL(4) manifold (3.8), and the map is read out (3.9). The worked examples use w = 16 new keyframes per submap, one loop frame, frames of 392 × 518 pixels (so S = 18 frames per VGGT call and P = 203,056 pixels per frame) and float32. The paper trains nothing: the frozen VGGT and the retrieval network are inputs, and everything in 3.1 to 3.9 is hand-designed geometry and optimisation [Stated, §1]. All code facts come from the `version1.0` branch of the official repository (pinned commit `1c548f7`), which holds the code of this paper; the repository's default branch now holds the later VGGT-SLAM 2.0, which is a different system and is not used anywhere on this page.",
+ "interactions": {
+  "intro": "VGGT-SLAM is a pipeline around one frozen network, not a trained model. VGGT supplies depth, confidence, poses and intrinsics for every submap; SALAD supplies retrieval descriptors; everything else is hand-designed geometry (the homography estimator) and optimisation (the SL(4) factor graph). The paper states that the system \"achieves this without any additional training\" [Stated, §1].",
+  "roles": [
+   {
+    "component": "Keyframe selector (3.1)",
+    "text": "Lucas-Kanade disparity test; builds the overlapping image lists."
+   },
+   {
+    "component": "Frozen VGGT (3.2)",
+    "text": "depth, confidence, camera poses and intrinsics of each submap in the frame of its first camera."
+   },
+   {
+    "component": "Projective model (3.3)",
+    "text": "decides that two submaps differ by a 15-degree-of-freedom homography, not a similarity."
+   },
+   {
+    "component": "Homography estimator (3.4)",
+    "text": "5-point RANSAC on the shared frame, determinant normalised to 1; gives odometry factors."
+   },
+   {
+    "component": "Retrieval (3.5)",
+    "text": "SALAD descriptors, L2 search among submaps older than the previous one; appends a loop frame."
+   },
+   {
+    "component": "Loop homography (3.6)",
+    "text": "the same estimator on the repeated frame; gives loop factors."
+   },
+   {
+    "component": "Factor graph (3.7)",
+    "text": "one SL(4) node per submap, relative-homography factors, anchor on the first node."
+   },
+   {
+    "component": "Manifold optimiser (3.8)",
+    "text": "Levenberg-Marquardt in the 15-dimensional tangent space with the adjoint map."
+   },
+   {
+    "component": "Map read-out (3.9)",
+    "text": "points through H_i and the perspective divide, cameras through H_i^-1."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "There is no training in VGGT-SLAM: VGGT is loaded from the released checkpoint and used as is, and SALAD is a pretrained retrieval model [Stated, §1]; [Assumed, `main.py:L57–62`, `vggt_slam/loop_closure.py:L54–58`]."
+     },
+     {
+      "md": "The only choices made by hand are the hyperparameters of 2.2 (tau_disparity, w, tau_conf, RANSAC settings, tau_desc, tau_interval, w_loop); they are the same for all datasets in the paper [Stated, §5.1]."
+     },
+     {
+      "md": "The ablations of the paper vary w (8, 16, 32; and 1 in App. B.1), loop closure on or off, and tau_conf (Fig. 3, Tables 4 to 6); the results are averages over five runs because of RANSAC [Stated, §5.1, §5.5]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Read frames; for each frame, track the last keyframe's corners and keep the frame as a keyframe if the mean disparity exceeds tau_disparity (3.1)."
+     },
+     {
+      "md": "When w new keyframes are collected, compute their SALAD descriptors, search the older submaps (all but the last two) and, if a match has L2 distance below tau_desc, append that old frame (3.5)."
+     },
+     {
+      "md": "Run frozen VGGT on [M_prior, new keyframes, loop frame]; unproject the depth with the estimated cameras and prune the lowest 25% confidence (3.2)."
+     },
+     {
+      "md": "Estimate H_ij between this submap's first frame and the previous submap's last non-loop frame by 5-point RANSAC (3.4); initialise the new node as H_prev H_ij and add the odometry factor (3.7)."
+     },
+     {
+      "md": "If a loop frame was appended, estimate the loop homography from that frame in the two submaps (3.6) and add the loop factor (3.7)."
+     },
+     {
+      "md": "Optimise the whole graph with Levenberg-Marquardt on SL(4) (3.8)."
+     },
+     {
+      "md": "Read out points and poses with the optimised homographies (3.9); repeat for the next submap, whose first frame is the last frame of this one."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-8"
+  ]
+ },
+ "params": [
+  {
+   "name": "DINOv2 ViT-L/14 with registers (frozen VGGT)",
+   "value": 304372736,
+   "how": "from the vggt page (patch conv, cls, position table, registers, 24 blocks)",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page (patch conv, cls, position table, registers, 24 blocks)"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "AA frame-wise blocks (24) (frozen VGGT)",
+   "value": 302364672,
+   "how": "from the vggt page: L·(12·C² + 15·C + 4·d_h) with L = 24, C = 1024",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page: L·(12·C² + 15·C + 4·d_h) with L = 24, C = 1024"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "AA global blocks (24) (frozen VGGT)",
+   "value": 302364672,
+   "how": "from the vggt page, same layout, separate weights",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page, same layout, separate weights"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Camera and register tokens (frozen VGGT)",
+   "value": 10240,
+   "how": "from the vggt page: 2·(1 + n_r)·C",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page: 2·(1 + n_r)·C"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Camera head (frozen VGGT)",
+   "value": 216174610,
+   "how": "from the vggt page (trunk of 4 blocks at width 2048, MLP, adaLN)",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page (trunk of 4 blocks at width 2048, MLP, adaLN)"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Depth DPT head (frozen VGGT)",
+   "value": 32654562,
+   "how": "from the vggt page",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Point DPT head (frozen VGGT, loaded but not used)",
+   "value": 32654628,
+   "how": "from the vggt page",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Track feature DPT (frozen VGGT, loaded but not used)",
+   "value": 22834048,
+   "how": "from the vggt page",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "Tracker (frozen VGGT, loaded but not used)",
+   "value": 43107348,
+   "how": "from the vggt page",
+   "prov": {
+    "label": "derived",
+    "formula": "from the vggt page"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  },
+  {
+   "name": "DINOv2 ViT-B/14 backbone (frozen SALAD)",
+   "value": 86580480,
+   "how": "patch conv 3·14²·768 + 768 = 452,352; cls and mask tokens 2·768; positions 1370·768 = 1,052,160; 12 blocks of 12·768² + 15·768 = 7,089,408 (LayerNorms, qkv, projection, two LayerScales, MLP 768→3072→768); final LayerNorm 1,536",
+   "prov": {
+    "label": "derived",
+    "formula": "patch conv 3·14²·768 + 768 = 452,352; cls and mask tokens 2·768; positions 1370·768 = 1,052,160; 12 blocks of 12·768² + 15·768 = 7,089,408 (LayerNorms, qkv, projection, two LayerScales, MLP 768→3072→768); final LayerNorm 1,536"
+   },
+   "nodes": [
+    "ret"
+   ]
+  },
+  {
+   "name": "SALAD aggregation head (frozen SALAD)",
+   "value": 1411009,
+   "how": "token MLP 768·512+512 + 512·256+256 = 525,056; cluster MLP 768·512+512 + 512·128+128 = 459,392; score MLP 768·512+512 + 512·64+64 = 426,560; dust-bin scalar 1",
+   "prov": {
+    "label": "derived",
+    "formula": "token MLP 768·512+512 + 512·256+256 = 525,056; cluster MLP 768·512+512 + 512·128+128 = 459,392; score MLP 768·512+512 + 512·64+64 = 426,560; dust-bin scalar 1"
+   },
+   "nodes": [
+    "ret"
+   ]
+  },
+  {
+   "name": "VGGT-SLAM's own components (homography solver, factor graph, optimiser)",
+   "value": 0,
+   "how": "no weights: 15 tangent coordinates per submap node are variables, not parameters",
+   "prov": {
+    "label": "derived",
+    "formula": "no weights: 15 tangent coordinates per submap node are variables, not parameters"
+   },
+   "nodes": [
+    "vggt"
+   ]
+  }
+ ],
+ "params_note": "VGGT-SLAM adds no learned parameters: nothing is trained and nothing is fine-tuned. The only learned weights are those of two frozen networks, VGGT-1B (the paper does not state its size) and the SALAD retrieval network (size Not specified in the paper). The VGGT counts below are taken from the reviewed `vggt` page of this catalogue, whose skeleton and the official class gave identical counts (1,256,537,516 in total, the VGGT paper's \"approximately 1.2 billion\"); the checkpoint loaded by this repository is the full `VGGT()` class, with all heads, even though only the depth and camera heads are used [Assumed, `main.py:L57–59`]. The SALAD counts are arithmetic from SALAD's public configuration, which the repository loads through `torch.hub.load(\"serizba/salad\", \"dinov2_salad\")`: a DINOv2 ViT-B/14 backbone (width 768, 12 blocks, 1370 position embeddings for 518-pixel training images, no registers) and an aggregation head with 64 clusters of 128 dimensions and a 256-dimensional token [Assumed, `vggt_slam/loop_closure.py:L55–57`; SALAD `hubconf.py`]; nothing was downloaded or instantiated for these two rows. The SL(4) variables are optimisation variables, not weights: each submap node holds one 4x4 matrix with 15 degrees of freedom.\n\nThe new parameters of VGGT-SLAM are zero and the trained parameters are zero as well; all 1,344,529,005 counted weights are frozen and belong to the two pretrained networks, not to this paper. VGGT holds 1,256,537,516 of them (93.5%): its backbone (DINOv2, the two alternating-attention stacks and the special tokens) 909,112,320, the two heads that VGGT-SLAM actually uses (camera 216,174,610 and depth 32,654,562) 248,829,172, and the heads loaded but not used 98,596,024 [Derived]. SALAD holds 87,991,489 (6.5%); it only produces the 8448-dimensional retrieval descriptors of stage 3.5 and runs on 224 × 224 copies of the keyframes. The SALAD rows are computed from the upstream configuration; the repository installs a fork of SALAD (`setup.sh:L8–11`), but it loads the published `dino_salad.ckpt` checkpoint, which fixes these shapes. The paper states no parameter count of its own, so no reported value is checked.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Keyframes and submap assembly",
+    "input": "frames `(480, 640, 3)` (original), tracked corners `(n_pts, 2)`",
+    "ops": "mean disparity > 25 px, collect w keyframes, prepend M_prior, append I_loop",
+    "output": "image list of S = 18",
+    "prov": "[Stated, §4.1]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Frozen VGGT + unprojection",
+    "input": "`(18, 3, 392, 518)`",
+    "ops": "depth, confidence, cameras; unproject; prune lowest 25% (code)",
+    "output": "points `(18, 392, 518, 3)`, conf `(18, 392, 518)`",
+    "prov": "[Stated, §3, §5.1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Projective ambiguity model",
+    "input": "point sets of two submaps `(N, 3)`",
+    "ops": "H in SL(4), 15 DoF instead of 7",
+    "output": "decision: 4x4 homography",
+    "prov": "[Stated, §4.2]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Relative homography",
+    "input": "`(N, 3)` and `(N, 3)` of the shared frame",
+    "ops": "5-point DLT, 300 RANSAC iterations, threshold 0.01, det = 1",
+    "output": "`(4, 4)`",
+    "prov": "[Stated, §4.2, §5.1]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "SALAD retrieval",
+    "input": "descriptors `(17, 8448)` vs older `(n_i, 8448)`",
+    "ops": "L2 distance < 0.8, skip last 2 submaps",
+    "output": "1 frame index",
+    "prov": "[Stated, §4.3]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Loop homography",
+    "input": "loop frame points `(P, 3)` in two submaps",
+    "ops": "same solver, no matching",
+    "output": "`(4, 4)`",
+    "prov": "[Stated, §4.3]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "SL(4) factor graph",
+    "input": "n nodes, factors `(4, 4)`",
+    "ops": "Log residual `(15,)`, anchor on node 0",
+    "output": "graph of 5 nodes, 6 factors",
+    "prov": "[Stated, §4.4]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Levenberg-Marquardt",
+    "input": "`(5, 4, 4)`, factors",
+    "ops": "Ad_H Jacobians, H ← H Exp(delta)",
+    "output": "`(5, 4, 4)`",
+    "prov": "[Stated, §4.4]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Map read-out",
+    "input": "points `(S, H, W, 3)`, `(4, 4)`",
+    "ops": "H_i X then divide; K [R|t] H_i^-1",
+    "output": "global points, poses",
+    "prov": "[Stated, §4.2]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for one submap of w = 16 new keyframes, one shared frame and one loop frame (S = 18 frames of 392 × 518), n = 5 submaps in the graph."
+ },
+ "impl": {
+  "intro": "The official repository (MIT-SPARK/VGGT-SLAM, `version1.0` branch pinned at commit `1c548f7dd72e9ae418bbbd74e7f9c16a886405bc`) holds the system in `main.py` and `vggt_slam/` (`solver.py`, `submap.py`, `map.py`, `graph.py`, `graph_se3.py`, `h_solve.py`, `loop_closure.py`, `frame_overlap.py`), evaluation scripts in `evals/` and the optional Sim(3) graph; it depends on the official VGGT repository, the SALAD fork and a GTSAM build with SL(4) support [Assumed, `setup.sh`, `requirements.txt`, `vggt_slam/graph.py:L5–9`]. Nothing from the repository was installed or run for this page; the wiring below is a clean-room skeleton with a stand-in for VGGT.",
+  "full_code": "# Clean-room wiring of VGGT-SLAM (paper Sec. 4).  The functions of stages 3.1-3.9 (SubmapBuilder, unproject_depth, confidence_mask,\n# ransac_h, retrieve_loops, loop_factor, Exp, between_error, lm_step, to_global, ...) are assumed to be defined as in the sketches above.\nimport numpy as np\n\nclass FrozenVGGT:\n    \"\"\"Stand-in for the frozen VGGT-1B: images (S, 3, H, W) -> depth (S, H, W), depth_conf (S, H, W), extrinsic (S, 3, 4), intrinsic (S, 3, 3),\n    all expressed in the frame of the FIRST input image.  The real network (1,256,537,516 parameters, see 4.4) is never trained here.\"\"\"\n    def __init__(self, fn): self.fn = fn\n    def __call__(self, images):\n        out = self.fn(images)\n        S, _, H, W = images.shape\n        assert out[\"depth\"].shape == (S, H, W) and out[\"conf\"].shape == (S, H, W)\n        assert out[\"extrinsic\"].shape == (S, 3, 4) and out[\"intrinsic\"].shape == (S, 3, 3)\n        return out\n\nclass VGGTSLAM:\n    def __init__(self, vggt, describe, w=16, tau_conf=25.0, tau_desc=0.8, tau_interval=2, w_loop=1):\n        self.vggt, self.describe = vggt, describe             # describe(images) -> (S, D) retrieval descriptors (SALAD in the paper)\n        self.tau_conf, self.tau_desc, self.tau_interval, self.w_loop = tau_conf, tau_desc, tau_interval, w_loop\n        self.submaps = []                                      # dicts: pts (S,H,W,3), mask (S,H,W), desc (S,D), images, last (index of last non-loop frame)\n        self.H = []                                            # absolute homographies, one SL(4) node per submap\n        self.factors = []                                      # (i, j, H_ij) between factors: odometry and loop closures\n        self.n_new_learned_parameters = 0                      # nothing is trained: only VGGT (frozen) and the retrieval network are used\n\n    def add_submap(self, images):\n        \"\"\"images (S, 3, H, W): [M_prior, new keyframes ...] already chosen by SubmapBuilder (stage 3.1).\"\"\"\n        k = len(self.submaps)\n        desc = self.describe(images)                                                                      # 3.5\n        loops = retrieve_loops(desc, {i: s[\"desc\"] for i, s in enumerate(self.submaps)}, k, self.tau_desc, self.tau_interval, self.w_loop) if k else []\n        last = len(images) - 1\n        if loops:                                                                                          # append retrieved frames I_loop\n            images = np.concatenate([images] + [self.submaps[sid][\"images\"][j][None] for _, _, sid, j in loops], 0)\n        out = self.vggt(images)                                                                            # 3.2\n        pts = unproject_depth(out[\"depth\"], out[\"intrinsic\"], out[\"extrinsic\"])\n        mask, _ = confidence_mask(out[\"conf\"], self.tau_conf)\n        self.submaps.append(dict(pts=pts, mask=mask, desc=desc, images=images[:last + 1], last=last))\n        if k == 0:\n            self.H.append(np.eye(4))                                                                       # gauge: anchor of the first node\n        else:\n            prev = self.submaps[k - 1]\n            m = mask[0] & prev[\"mask\"][prev[\"last\"]]                                                       # the shared frame: identical pixels\n            H_rel, _ = ransac_h(pts[0][m], prev[\"pts\"][prev[\"last\"]][m])                                   # 3.4, maps new -> previous coordinates\n            self.H.append(self.H[k - 1] @ H_rel)\n            self.factors.append((k - 1, k, H_rel))\n        for _, q, sid, j in loops:                                                                         # 3.6\n            H_lc, _ = loop_factor(pts[last + 1].reshape(-1, 3), self.submaps[sid][\"pts\"][j].reshape(-1, 3), ransac_h)\n            self.factors.append((sid, k, H_lc))\n        for _ in range(5):                                                                                 # 3.7 + 3.8\n            self.H = lm_step(self.H, self.factors, fixed=(0,))\n        return loops\n\n    def global_points(self, k):                                                                            # 3.9\n        s = self.submaps[k]\n        return to_global(s[\"pts\"][:s[\"last\"] + 1][s[\"mask\"][:s[\"last\"] + 1]], self.H[k])",
+  "notes": [
+   "VGGT is loaded with `VGGT()` and the released checkpoint `model.pt`, put in evaluation mode and run under automatic mixed precision (bfloat16 on GPUs of compute capability 8 or higher) [Assumed, `main.py:L57–62`, `vggt_slam/solver.py:L404`, `L433`].",
+   "The first submap has node H_0 = I (the 4x4 identity), anchored by a prior factor with sigma 1e-6; later nodes start at the chain product H_prev H_ij [Assumed, `vggt_slam/solver.py:L275–277`, `L308`].",
+   "Images are loaded and preprocessed with the VGGT helper `load_and_preprocess_images`; the VGGT-SLAM paper gives no image size [Assumed, `vggt_slam/solver.py:L400`].",
+   "Positional encoding and normalisation layers live inside VGGT (2D rotary position embedding, QK-normalisation, as described on the vggt page); VGGT-SLAM adds none.",
+   "The confidence threshold is a percentile of the submap's own confidence values; the odometry mask of the shared frame uses the previous submap's threshold and, through the operator-precedence bug of 3.4, never removes the new frame's low-confidence points [Assumed, `vggt_slam/submap.py:L33`, `vggt_slam/solver.py:L285`].",
+   "Random numbers: RANSAC samples 5 indices per hypothesis with `torch.randint` and no fixed seed, hence the paper's average over five runs [Stated, §5.1]; [Assumed, `vggt_slam/h_solve.py:L141`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Image size (not stated)",
+    "md": "Image size (not stated). The paper does not state the image resolution fed to VGGT or the one used for disparity. The code reads full-resolution frames for disparity and lets VGGT's `load_and_preprocess_images` resize them for inference; for 640 × 480 frames this gives 392 × 518, the size used in the worked examples [Assumed, `vggt_slam/solver.py:L400–401`, `main.py:L78–80`]."
+   },
+   {
+    "title": "Disparity threshold (paper vs code)",
+    "md": "Disparity threshold (paper vs code). Paper §5.1: tau_disparity = 25 pixels. Code: default `--min_disparity 50` and all three evaluation scripts pass 50 [Assumed, `main.py:L30`, `evals/eval_7scenes.sh:L40`, `evals/eval_tum.sh:L40`, `evals/eval_euroc.sh:L23`]. The paper itself uses 50 for Figs. 4 and 5 and 25 for Fig. 6 (App. C.1). The page reports 25 as the paper's value for the tables and 50 as what the released code runs; which one produced Tables 1 to 6 is not stated. Test: rerun one TUM scene with both values."
+   },
+   {
+    "title": "Confidence threshold (paper vs code)",
+    "md": "Confidence threshold (paper vs code). Paper §3: points are pruned if their confidence is \"less than tau_conf of the average confidence\"; §5.1: tau_conf = 25 %. Code: the 25th percentile of the submap's confidences, kept with `>=` [Assumed, `vggt_slam/submap.py:L33`, `L119`]; the help text speaks of the \"initial percentage of low-confidence points to filter out\" [Assumed, `main.py:L32`]. The page follows the code, because the evaluation scripts run it and its help text matches the paper's \"%\" unit; Fig. 3c (more accuracy and less completion for larger tau_conf) is consistent with both readings. A threshold at 25 % of the mean would keep a different, larger set of points."
+   },
+   {
+    "title": "Similarity versus distance (paper wording)",
+    "md": "Similarity versus distance (paper wording). Paper §4.3: frames with \"the highest similarity (using the L2 norm)\" that \"exceed a user-defined similarity threshold tau_desc\" (0.8). Code: L2 distance below 0.8 [Assumed, `vggt_slam/loop_closure.py:L78`, `L83`]. The code's reading is the only one consistent with an L2 norm, so this is a wording issue, not a different algorithm; the page follows the code. SALAD descriptors have unit length, so the threshold equals a cosine similarity of 0.68 [Derived]."
+   },
+   {
+    "title": "Information matrix and gauge (paper vs code)",
+    "md": "Information matrix and gauge (paper vs code). Paper Eq. 3: Omega = identity, and no prior factor is mentioned. Code: diagonal sigmas 0.05 for every between factor (information 400 · I) and a prior with sigma 1e-6 on the first node [Assumed, `vggt_slam/graph.py:L28–29`]; the Sim(3) graph uses 0.1 on six coordinates [Assumed, `vggt_slam/graph_se3.py:L13`]. Scaling all between factors equally does not move the minimiser, and some gauge fix is needed in any case (the cost of Eq. 3 is unchanged if all H_i are multiplied on the left by the same matrix), so the practical effect is small."
+   },
+   {
+    "title": "Jacobians of Eq",
+    "md": "Jacobians of Eq. 4 (paper). As printed (arXiv v2), J_i = −Ad_{H_i^-1 H_j} and J_j = I, for h = Log(H_i^-1 H_j) with H ⊕ delta = H Exp(delta) and Ad_H = B^-1 (H ⊗ H^-T) B. Under these conventions (vec taken row by row, so that Ad_H ξ is the coordinate vector of H ξ^ H^-1; the increment composed on the right of h, which is what makes J_j = I), the derivation Exp(−δ_i) M Exp(δ_j) = M Exp(−Ad_{M^-1} δ_i + δ_j), M = H_i^-1 H_j, gives J_i = −Ad_{H_j^-1 H_i} = −Ad_{(H_i^-1 H_j)^-1}. A finite-difference check in `sketch_test.py` agrees with that to about 5e-10, while the printed form is off by 0.25 in the largest entry; column-major vec, composition on the left (which gives J_i = −I, J_j = Ad_M instead) and left perturbation of the variables do not reproduce the printed pair either. The printed adjoint argument is therefore inverted; the corrected form is the usual Jacobian of a between factor, as in GTSAM. Separately, the residual of Eqs. 3 and 5, Log(H_i^-1 H_j (H_j^i)^-1), composes the error on the other side, so its Jacobians at small residual are −I and Ad_{H_j^i}; both forms vanish at the same solution. This does not affect the paper's results, since the code uses the Jacobians inside the GTSAM SL(4) factor, whose source is not in this repository. Test: `work/vggt-slam/sketch_test.py`."
+   },
+   {
+    "title": "Trajectory alignment (code observation, not stated in the paper)",
+    "md": "Trajectory alignment (code observation, not stated in the paper). The paper reports ATE RMSE \"using evo\" without saying how the trajectories are aligned; the evaluation scripts call `evo_ape tum ... -as` (alignment with scale correction) [Assumed, `evals/eval_7scenes.sh:L47`, `evals/eval_tum.sh:L48`]. A similarity alignment removes a global scale error but not a residual projective distortion."
+   },
+   {
+    "title": "Homography solver details (code observations)",
+    "md": "Homography solver details (code observations). The paper gives a 5-point solver, 300 iterations, threshold 0.01 and fourth-root normalisation, and the code matches all four. Beyond that the code: replaces failed hypotheses (empty null space, zero (4,4) entry, determinant NaN or below 1e-4 after dividing by that entry) by the identity, which also hides negative determinants; returns the best minimal-sample hypothesis without refitting on its inliers; measures inliers in the raw units of the previous submap, so 0.01 means different things in submaps of different scale; and builds the odometry mask with an operator-precedence bug that never removes the new frame's low-confidence points (3.4) [Assumed, `vggt_slam/h_solve.py:L78–94`, `L132–164`, `vggt_slam/solver.py:L285`]. None of these contradicts the paper, which does not describe them; the page documents them as code behaviour."
+   },
+   {
+    "title": "Camera correction order (paper notation)",
+    "md": "Camera correction order (paper notation). §4.2 writes P_i = H_ij^-1 P_j. For projection matrices acting on column vectors, points that move by H move cameras by P H^-1 (right multiplication), which is what the code does with `intrinsics @ inv(pose)[:3] @ inv(H)` [Assumed, `vggt_slam/submap.py:L61`]. The page uses the code's order in 3.9."
+   },
+   {
+    "title": "\"Best overall\" on TUM (paper)",
+    "md": "\"Best overall\" on TUM (paper). §5.2: \"the SL(4) version of VGGT-SLAM performs the best overall with an average error of 0.053 m\". Table 2 shows calibrated methods below that (MASt3R-SLAM 0.030, GO-SLAM 0.035, DROID-SLAM 0.038), so the statement holds only among the uncalibrated methods (MASt3R-SLAM* 0.060, DROID-SLAM* 0.158); quoted as printed. Similarly, \"approximately the same average APE as the top performing baseline MASt3R-SLAM\" on 7-Scenes refers to the uncalibrated MASt3R-SLAM* (0.066 against 0.067), not to the calibrated one (0.047)."
+   },
+   {
+    "title": "Table 7 caption (paper)",
+    "md": "Table 7 caption (paper). It reads \"Sequences in 7-Scenes [63]\", but [63] is the TUM RGB-D benchmark (Sturm et al.) and 7-Scenes is [58] (Shotton et al.) everywhere else, including Tables 1, 3, 4 and 6; the counts are used as printed."
+   },
+   {
+    "title": "Reproducibility of the tables",
+    "md": "Reproducibility of the tables. RANSAC is unseeded and the paper averages five runs with a \"low spread\" shown in Fig. 3a; no standard deviations are given as numbers. The branch pinned here may differ from the code that produced the paper's numbers (item 2)."
+   }
+  ],
+  "extra": [
+   {
+    "heading": "6.3 Ambiguities and open questions",
+    "md": "Items are labelled: \"paper vs code\" where the paper states something and the code does something else, \"code observation\" where the code does something the paper does not describe (including bugs), and \"paper\" for issues inside the paper itself."
+   }
+  ],
+  "checklist": [
+   "Run `skeleton_run.py` (wires the stage functions with a stand-in VGGT; checks that H_0 = I, all determinants are 1, the shared frame is placed identically by both submaps, and that new learned parameters = 0).",
+   "Run `sketch_test.py`: keyframe rule, unprojection, similarity-versus-homography residual (0.40 against 0), 5-point RANSAC recovery (1.5e-12) and the planar null space (dimension 5), retrieval, loop factor, LM convergence on SL(4), Jacobian checks (item 6), read-out.",
+   "Compare 1,256,537,516 with the official `VGGT()` parameter count (done on the vggt page); confirm that VGGT-SLAM adds no `nn.Module` (the repository defines none).",
+   "On a real sequence, compare w = 8, 16, 32 against Tables 4 and 5 and check that the SL(4) average error falls with w; check that disabling loop closures (`--max_loops 0`) raises the error (Fig. 3a).",
+   "On the TUM floor scene, confirm that the homography is unstable (Table 2, 0.141 for SL(4) against 0.254 for Sim(3), both far from 0.056)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

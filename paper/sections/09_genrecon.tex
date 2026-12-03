@@ -1,0 +1,234 @@
+\section{Generative reconstruction: diffusion priors meet observations}\label{sec:09_genrecon}
+
+Fig.~\ref{fig:m-recon4d}(c--f) illustrates the designs of this section. Reconstruction from a few photographs is under-determined: regions that no input view sees have no photometric signal,
+and a deterministic model can only return an average of the plausible answers. Generative reconstruction uses a
+diffusion model to supply the missing content while the observations pin down what was seen. The design questions are
+where the prior acts (as a loss during per-scene optimization, as a generator of pseudo-observations, as a repair step
+on renders, or as the reconstructor itself) and how its outputs are kept consistent with the observed geometry. This
+section places its 29 papers along the generation--reconstruction axis (Sec.~\ref{sec:04_framework}, Fig.~\ref{fig:f6};
+Table~\ref{tab:09_genrecon-1}). Five are pure regression
+models, four are generative models whose output is itself 3D or geometry, and twenty use a generative prior inside a
+reconstruction pipeline; of these twenty, fourteen run per-scene optimization, four combine a feed-forward pass with a
+per-scene fit, and two are feed-forward. The family is also the least transformer-based in the corpus: the records
+count 21 U-Net denoisers against 2 DiTs and 1 other transformer, with 5 papers that have no generator. We return to the
+reasons after describing the designs.
+
+\subsection{Large reconstruction models: the regression end}
+
+Large reconstruction models (LRMs) regress a 3D representation from images in one forward pass and are trained only
+with rendering losses. \citet{lrm} encode one image with DINO ViT-B/16 (1,025 tokens) and let a 16-layer transformer
+decoder, modulated by the camera through adaLN, map 3,072 learnable queries to a triplane NeRF. It produces a shape in about
+5\,s and reaches PSNR 19.60 on 100 GSO objects. Its stated limitation motivates the rest of this section: occluded regions are
+blurry because the deterministic model averages the plausible modes. TripoSR \citep{triposr} keeps the design with curated data and extra
+supervision (about 0.5\,s per mesh), SF3D \citep{sf3d} enlarges the triplane and exports a UV-unwrapped PBR mesh, and
+InstantMesh \citep{instantmesh} puts a generator in front of the regressor: a fine-tuned Zero123++ produces 6 fixed-pose
+views that an LRM turns into a mesh in about 10\,s.
+Multi-view LRMs show how far regression goes when observations are dense enough. GS-LRM \citep{gs-lrm} is a plain
+24-layer transformer over $8\times8$ patches of 2--4 posed images (RGB plus Pl\"ucker rays) that regresses one Gaussian
+per pixel in about 0.23\,s; with 4 input views at 512 resolution it reaches PSNR 30.52 on GSO against 26.54 for a
+triplane LRM, and 28.10 on two-view RealEstate10K against 25.89 for pixelSplat.
+Long-LRM \citep{long-lrm} scales the input to 32 images at $960\times540$, about 250K tokens, and makes this affordable
+with a Mamba2/transformer hybrid that merges tokens. It reconstructs a
+DL3DV-140 scene in about 1\,s at PSNR 24.10, against 23.60 for 3DGS after 13 minutes of optimization, and 25.60 after
+10 extra optimization steps (37\,s). None of these models can invent content that no view constrains.
+
+In the notation of Sec.~\ref{sec:04_framework-formal}, an LRM is the amortized form of Eq.~\eqref{eq:recon}: one
+network maps observations and their cameras to a scene and is trained on many scenes,
+\begin{equation}
+  S = f_\theta(\mathcal{O}, \Pi), \qquad
+  \theta^\star = \arg\min_\theta \; \mathbb{E}_{\text{scenes}} \Big[ \sum_{j} \ell\big( \mathcal{R}(f_\theta(\mathcal{O}, \Pi), \pi_j), \, I_j \big) \Big],
+  \label{eq:09_genrecon-lrm}
+\end{equation}
+where $I_j$ are views of the training scene, including views not in $\mathcal{O}$, and $\ell$ combines MSE and a
+perceptual loss \citep{lrm,gs-lrm}. Since the loss is an expectation over scenes, wherever $\mathcal{O}$ leaves $S$
+undetermined the best $f_\theta$ under a squared error returns an average of the plausible renders, which is the blur in
+occluded regions that LRM reports; the generative methods below replace this average by a sample.
+
+\subsection{Diffusion priors inside per-scene optimization}
+
+Most papers of this section keep a per-scene NeRF or Gaussian optimization and use a pretrained image or video
+diffusion model to provide supervision at views where there is none. They differ in how the prior's output enters.
+\paragraph{Two forms of the prior term.} The oldest choice of $\mathcal{L}_{\mathrm{prior}}$ in
+Eq.~\eqref{eq:genrecon} is score distillation. A render $x = \mathcal{R}(S_\theta, \pi)$ of a scene with parameters
+$\theta$ is noised to $x_t = \alpha_t x + \sigma_t \epsilon$, and the frozen model's noise prediction
+$\hat{\epsilon}_\phi$ is used directly as a gradient,
+\begin{equation}
+  \nabla_\theta \mathcal{L}_{\mathrm{SDS}} = \mathbb{E}_{t, \epsilon} \Big[ w(t) \, \big( \hat{\epsilon}_\phi(x_t; y, t) - \epsilon \big) \, \frac{\partial x}{\partial \theta} \Big],
+  \label{eq:09_genrecon-sds}
+\end{equation}
+written in the $\epsilon$-parameterized form of Eq.~\eqref{eq:objectives}, with $y$ the condition (text, or a
+reference image and a relative camera) and $w(t)$ a weighting. The Jacobian of the denoiser is dropped, so each step
+costs one denoiser evaluation without backpropagation through it, but the signal is noisy and the optimization needs
+many steps; ZeroNVS distills into a NeRF this way, 4Real applies a video version, and Zero-1-to-3 uses the related
+Score Jacobian Chaining \citep{zeronvs,4real,zero-1-to-3}. Most papers of this section instead sample complete
+pseudo-views and treat them as data,
+\begin{equation}
+  \mathcal{L}_{\mathrm{prior}} = \sum_{j} \ell\big( \mathcal{R}(S, \tilde{\pi}_j), \, \tilde{I}_j \big), \qquad
+  \tilde{I}_j \sim p_\phi\big( I \mid \mathcal{O}, \tilde{\pi}_j, \mathcal{R}(S, \tilde{\pi}_j) \big),
+  \label{eq:09_genrecon-pseudo}
+\end{equation}
+an instance of Eq.~\eqref{eq:genrecon} in which the prior acts only through its samples $\tilde{I}_j$, which may
+depend on the current render, and $\ell$ is a photometric loss (L1 plus LPIPS in ReconFusion \citep{reconfusion}).
+Each sample costs a sampling run, but the loss is an ordinary reconstruction loss, so samples can be weighted by
+confidence, regenerated as $S$ improves, or replaced by repaired renders.
+
+
+\paragraph{The prior as a loss on renders.} ReconFusion \citep{reconfusion} fine-tunes a latent diffusion model to
+generate a novel view conditioned on CLIP embeddings of the inputs and on a PixelNeRF feature map rendered at the target
+pose. During Zip-NeRF optimization it noises the current render, runs $k=10$ DDIM steps, and penalizes the render's
+L1 and LPIPS distance to the sample. With 3 input views this gives PSNR 25.84 on RealEstate10K and 15.50 on Mip-NeRF
+360; the paper names the slow, heavyweight diffusion step as its limitation. GS-GS \citep{gs-gs} keeps SDXL frozen with
+a depth adapter, fits a per-scene LoRA, and alternates LoRA fine-tuning with Gaussian training; it reports PSNR 24.82 on
+3-view LLFF (FSGS: 20.31) and extends to dynamic scenes.
+
+\paragraph{The prior as a generator of pseudo-observations.} The more common design generates complete images at
+new poses and adds them to the training set. Deceptive-NeRF \citep{deceptive-nerf} repairs coarse renders with a
+ControlNet-tuned Stable Diffusion conditioned on depth and a warp-based uncertainty map, densifying the inputs 5 to 10
+times. SGD \citep{sgd} fine-tunes
+SD~1.5 with a depth ControlNet driven by LiDAR depth to produce guidance images for street scenes, raising KITTI PSNR
+with 25\% of the frames from 19.98 (3DGS) to 23.44. Gaussian-Scenes \citep{gaussian-scenes} starts pose-free from MASt3R
+and fine-tunes SD~2 to repair rendered RGB-D views, adding repaired views one by one. Video models give several consistent views per call. Scene-grounding guidance
+\citep{scene-grounding-3dgs} keeps ViewCrafter frozen and steers its sampling with renders of a first sparse-view 3DGS,
+raising 6-view Replica PSNR from 22.80 to 26.35. UAR-Scenes \citep{uar-scenes} refines Flash3D's single-image Gaussians
+with pseudo-views from a frozen camera-controlled video model (PSNR 27.81 against 24.93 on RealEstate10K).
+OracleGS \citep{oraclegs} proposes views with a frozen Stable Virtual Camera \citep{stable-virtual-camera} and uses VGGT
+global-attention maps as a 3D uncertainty oracle (Mip-NeRF 360, 12 views: PSNR 20.32 against 19.68 for CoMapGS).
+VidSplat \citep{vidsplat} is training-free: renders of the current 2DGS are inverted into noisy latents of a frozen
+Wan2.1 image-to-video model, and the generated frames complete the point cloud; on 5-view Tanks and Temples it lowers Chamfer distance from 0.84 (MAtCha) to 0.66. G4Splat \citep{g4splat} fits
+global planes for scale-accurate geometry and uses them to guide three rounds of See3D inpainting.
+A recurring pattern is that generated pixels are not trusted uniformly: uncertainty maps, confidence maps,
+segmentation entropy or VGGT attention weight them \citep{deceptive-nerf,gaussian-scenes,uar-scenes,oraclegs,3dgs-enhancer}.
+OracleGS states the consequence directly: the oracle cannot correct a collapsed prior, so the result is bounded by the
+generator \citep{oraclegs}.
+
+\paragraph{The prior as an inpainter.} When the missing region is known, an inpainting model suffices.
+NeRFiller \citep{nerfiller} uses the frozen SD~2 inpainter and obtains multi-view consistency from the image prior
+itself by tiling four views in a $2\times2$ grid and averaging noise predictions over random groupings;
+on its 10-scene completion benchmark the completed NeRF reaches PSNR 28.28 against 14.71 without inpainting.
+InFusion \citep{infusion} inpaints one reference view in RGB and completes its depth with a latent depth-inpainting
+model initialized from Marigold \citep{marigold}, then unprojects the result into new Gaussians and refines them for
+about 100 steps: 40\,s per SPIn-NeRF scene against 20 minutes for Gaussian Grouping, with LPIPS 0.421 against 0.454.
+Consistency here comes from geometry warping of a single completed view rather than from multi-view generation.
+
+\subsection{Render repair and feed-forward refinement}
+
+A third group conditions the diffusion model on renders of the current 3D reconstruction and asks it to output the
+clean image. The render carries the camera pose and the scene layout, so most of these models need no camera embedding
+at all, and the diffusion model learns an artifact-to-photo mapping rather than novel-view synthesis. Five papers of
+this section have ``rendered 3D features as conditioning'' as their primary consistency mechanism (Fig.~\ref{fig:f2}).
+3DGS-Enhancer \citep{3dgs-enhancer} fine-tunes SVD to restore 25-frame windows of renders between two reference views
+and weights
+them by confidence; restoring 50 views takes 2.0 minutes between two 3DGS fits. Difix3D+ \citep{difix3d} fine-tunes
+the single-step SD-Turbo with a reference-view mixing layer on 80,000 noisy--clean pairs, and uses it both to clean
+pseudo-views during progressive 3D updates and as a 76\,ms post-render pass; on Nerfbusters with a Nerfacto backbone
+FID falls from 134.65 to 49.44 while PSNR rises from 17.29 to 18.32. GenFusion \citep{genfusion} fine-tunes
+DynamiCrafter on artifact/ground-truth pairs from masked 2DGS reconstructions and cycles generated frames back into the
+2DGS. GSFix3D \citep{gsfix3d} conditions SD~2 on
+both a mesh and a 3DGS render and fine-tunes it per scene (2 to 4 hours), raising PSNR at extreme Replica views from
+22.10 to 26.49 after distillation into the Gaussians. GSFixer \citep{gsfixer} fine-tunes CogVideoX-5B-I2V for 49-frame
+restoration windows and adds DINOv2 and VGGT tokens of the two reference photos (17,550 view tokens plus 1,850 fusion
+tokens); on its DL3DV-Res benchmark it reaches PSNR 16.72 against 14.56 for GenFusion.
+FlowR \citep{flowr} changes the generative formulation: instead of denoising from noise, a 1.75B multi-view
+flow-matching DiT transports the latents of up to 45 renders directly to the latents of real images in one pass (91K
+tokens), keeping Pl\"ucker rays for the cameras. It is trained on 3.6M render/ground-truth pairs, generates 200 images in about 1.5 minutes, and raises 12-view
+DL3DV140 PSNR from 20.86 (initial reconstruction) to 22.43. MVSplat360 \citep{mvsplat360} removes the per-scene fit:
+feed-forward MVSplat Gaussians rasterize 4-channel features directly into SVD's latent space, and the fine-tuned SVD
+turns them into consistent views from 5 inputs. On its DL3DV benchmark PSNR is close to the best baseline (16.81
+against 16.68 for latentSplat) while FID falls from 37.68 to 17.01, so the gain is perceptual rather than pixel-wise.
+FlowR and Difix3D+ both state that they cannot recover regions where the initial reconstruction failed completely
+\citep{flowr,difix3d}.
+
+\subsection{Generating 3D directly from observations}
+
+Bolt3D \citep{bolt3d} moves the diffusion model to the reconstruction end of the axis without a per-scene fit. A
+widened CAT3D U-Net jointly denoises image latents and point-map latents (from a geometry VAE trained from scratch)
+for 16 views, 65,536 latent positions in total, and a Gaussian head converts the decoded colored points into 3D
+Gaussians. Pseudo ground-truth point maps come from MASt3R. On the CAT3D 3-view
+RealEstate10K benchmark it reaches PSNR 27.00 in 0.25 GPU-minutes, against 29.56 for CAT3D in 77.28 GPU-minutes; the
+gap in quality is the price of removing optimization. The paper's limitation is the 8$\times$ downsampling of the
+geometry VAE, which loses structures thinner than 8 pixels.
+
+\subsection{Diffusion priors for geometry estimation}
+
+The same image priors are also used to estimate geometry from a single image or video, and these estimators feed the
+pipelines above. Marigold \citep{marigold} fine-tunes the SD~2 U-Net to denoise a depth latent
+concatenated with the image latent, using only 74K synthetic samples; with a 10-member ensemble it reports AbsRel 5.5 on
+NYUv2. Lotus \citep{lotus} switches to single-step $x_0$-prediction
+and reports AbsRel 5.1 on NYUv2 for its deterministic variant. DepthCrafter
+\citep{depthcrafter} fine-tunes SVD to produce temporally consistent depth for up to 110 frames per segment, with
+Sintel AbsRel 0.270 against 0.325 for
+Depth Anything; on single-image NYUv2 Depth Anything remains better (0.042 against 0.072). These models are reused as
+components: InFusion initializes its depth inpainter from Marigold \citep{infusion}, GenFusion labels its training
+videos with DepthCrafter \citep{genfusion}, and TesserAct annotates robot videos with Marigold \citep{tesseract}.
+
+\begin{table*}[!htbp]
+\centering
+\caption{Representative generative-reconstruction methods along the generation--reconstruction axis. PSO = per-scene
+optimization; FF = feed-forward. Results follow each paper's own protocol and are not comparable across rows.}
+\label{tab:09_genrecon-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{lYYYYYY}
+\toprule
+Method & Inference & Denoiser (base model) & What the generator produces & Inputs & Cost & Reported result \\
+\midrule
+LRM \citep{lrm} & FF & none (DINO + transformer) & triplane NeRF, 3,072 queries & 1 image & $\sim$5\,s & GSO, 100 objects: PSNR 19.60 \\
+GS-LRM \citep{gs-lrm} & FF & none (24-layer transformer) & per-pixel Gaussians & 2--4 posed views & 0.23\,s & GSO, 4 views, 512: PSNR 30.52 \\
+Long-LRM \citep{long-lrm} & FF & none (Mamba2/ transformer) & per-pixel Gaussians, $\sim$250K tokens & 32 views & $\sim$1\,s & DL3DV-140, 32 views: PSNR 24.10 \\
+ReconFusion \citep{reconfusion} & PSO & U-Net (internal LDM) & one novel view per iteration & 3--9 views & not reported & Mip-NeRF 360, 3 views: PSNR 15.50 \\
+NeRFiller \citep{nerfiller} & PSO & U-Net (SD~2 inpainting, frozen) & inpainted $2\times2$ view grids & $\sim$60 views & not reported & 10-scene completion: PSNR 28.28 \\
+VidSplat \citep{vidsplat} & PSO & DiT (Wan2.1 I2V, frozen) & video along new camera paths & 5--10 views & not reported & Tanks and Temples, 5 views: CD 0.66 \\
+3DGS-Enhancer \citep{3dgs-enhancer} & FF + PSO & U-Net (SVD) & restored 25-frame render windows & 3--9 views & 2.0 min / 50 views & DL3DV, 9 views: PSNR 18.50 \\
+Difix3D+ \citep{difix3d} & FF + PSO & U-Net (SD-Turbo, 1 step) & repaired render & reference views & 76\,ms / view & Nerfbusters, Nerfacto: FID 49.44 \\
+GSFixer \citep{gsfixer} & PSO & transformer (CogVideoX-5B-I2V) & restored 49-frame window & 3--9 views & 50 steps & DL3DV, 3 views: PSNR 16.21 \\
+FlowR \citep{flowr} & FF + PSO & DiT (2.7B T2I init.) & flow from render to real latents, 45 views & 12--24 views & $\sim$1.5 min / 200 images & DL3DV140, 12 views: PSNR 22.43 \\
+MVSplat360 \citep{mvsplat360} & FF & U-Net (SVD) & views from rendered Gaussian features & 5 views & not reported & DL3DV, 5 views: FID 17.01 \\
+Bolt3D \citep{bolt3d} & FF & U-Net (CAT3D) & image + point-map latents, 16 views & 1--3 views & 6.25\,s (H100) & RE10K, 3 views: PSNR 27.00 \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\subsection{Why this family still runs on U-Nets}
+
+Across the corpus the transformer share of generative denoisers rises from 38\% in 2024 to 83\% in 2026
+(Fig.~\ref{fig:f1}), yet 21 of the 24 generators in this section are U-Nets. The records are consistent with one explanation: almost every method inherits a specific
+pretrained checkpoint because it needs a specific conditioning interface, and when these methods were built those
+interfaces existed as U-Nets. Ten build on the Stable Diffusion family, whose inpainting, ControlNet, single-step and
+image-to-image variants match ``repair this render'' or ``complete this hole''
+\citep{marigold,lotus,gaussian-scenes,gsfix3d,nerfiller,sgd,gs-gs,difix3d,deceptive-nerf,infusion}; four build on SVD
+image-to-video models (for UAR-Scenes in the released code; the paper names MotionCtrl)
+\citep{3dgs-enhancer,depthcrafter,mvsplat360,uar-scenes}; two on DynamiCrafter or its
+camera-controlled ViewCrafter \citep{genfusion,scene-grounding-3dgs}; and five on multi-view or novel-view U-Nets (Zero123++, CAT3D,
+See3D, Stable Virtual Camera, an internal LDM fine-tuned for novel views) \citep{instantmesh,bolt3d,g4splat,oraclegs,reconfusion}.
+%NUM-OK: 10 + 4 + 2 + 5 = 21 U-Net generators
+Several keep the prior frozen (NeRFiller, scene-grounding guidance, OracleGS, G4Splat, UAR-Scenes), which is only
+possible with a public checkpoint, and nearly all reuse the prior's VAE so that renders can be encoded into its latent
+space. The pattern persists into 2026 (G4Splat builds on See3D), which
+suggests that it reflects the available priors rather than the age of the papers. The three transformer exceptions arrive when video
+DiTs with image-to-video interfaces become available or when a lab has its own: VidSplat uses Wan2.1 I2V frozen,
+GSFixer fine-tunes CogVideoX-5B-I2V and adds VGGT geometry tokens, and FlowR initializes from a proprietary 2.7B
+SD3-like text-to-image DiT \citep{vidsplat,gsfixer,flowr,wan,cogvideox,sd3}. What the DiTs add is scale in the number
+of views per call: FlowR refines 45 views and GSFixer 49 frames in one pass, against one or two views per call for most
+image-prior methods \citep{flowr,gsfixer}. GSFixer notes that its 50 denoising steps limit efficiency.
+
+\subsection{Evaluation}
+
+Sparse-view protocols share dataset names but not settings: Mip-NeRF 360 is used with 3 to 24 input views on different
+splits, and DL3DV with test sets of 15 to 140 scenes at different resolutions, so single numbers are comparable only
+within a paper. As soon as a prior hallucinates content, pixel metrics and distribution metrics also diverge: MVSplat360
+and Difix3D+ show modest PSNR changes with much lower FID \citep{mvsplat360,difix3d}, and Gaussian-Scenes argues that
+PSNR favors blurry averages \citep{gaussian-scenes}. Sec.~\ref{sec:11_evaluation} gives the protocol variants and the
+headline statements of this family that disagree with the papers' own tables. In total the 29 papers carry 375
+open-question items, 116 of them paper versus code and 42 paper-internal inconsistencies (Sec.~\ref{sec:13_audit}).
+
+\paragraph{Takeaways.} (i) Regression models end where observations end: LRMs reach about 1\,s for 32 views
+\citep{long-lrm} but blur unobserved regions \citep{lrm}, which is the gap every other method in this section fills
+with a diffusion prior. (ii) The most common pattern in this section is to keep per-scene optimization and let the prior supply weighted
+pseudo-observations or repaired renders; conditioning on renders replaces camera embeddings and makes consistency
+depend on the current 3D state \citep{3dgs-enhancer,difix3d,genfusion,gsfixer,flowr}. (iii) The family is still built
+on U-Nets (21 of 24 generators) because it inherits specific SD, SVD and multi-view checkpoints with the right
+conditioning interfaces; the first DiT-based methods use video DiTs to refine tens of views per call
+\citep{flowr,gsfixer,vidsplat}. (iv) Generating the 3D output directly removes the per-scene fit: Bolt3D needs 0.25
+GPU-minutes against 77.28 for CAT3D's optimization-based pipeline, but is still behind it in PSNR (27.00 against
+29.56 on 3-view RealEstate10K) \citep{bolt3d,cat3d}.
+(v) Evaluation is unresolved: sparse-view protocols differ in view selection, resolution and test scenes, and pixel
+metrics penalize exactly the plausible hallucination these methods are designed to produce (Sec.~\ref{sec:11_evaluation}).

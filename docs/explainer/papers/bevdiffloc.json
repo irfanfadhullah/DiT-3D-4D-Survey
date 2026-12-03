@@ -1,0 +1,2734 @@
+{
+ "schema_version": 1,
+ "id": "bevdiffloc",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Completion added: symbol kinds (B, N, N_R inputs; K_s per config; H_b, M, D_pe, D_in, d_h derived), Oxford and NCLT configs (10 vs 15 DDIM steps), main graph with ViT blocks repeated L_v and denoiser layers repeated L, stage shapes/steps/track/links, attention panels for the ViT and the denoiser trunk, parameter expressions for the ten rows (match the §6.1 skeleton's counts, total 41,205,220), anchors for five SVG figures.",
+   "Built from the paper (arXiv 2503.11372 v1) and the official code nubot-nudt/BEVDiffLoc @ 2b072c9 (linked from the paper's abstract; the tracker had no code link), cloned depth 1. Written directly from paper + code, no Claude Doc. No checkpoint was downloaded and no repository code was executed; counts come from the page's own skeleton (torchvision ResNet34 + plain PyTorch).",
+   "Paper vs code (see §6.3): 50 m side vs ±50 m window (251 px); N_R unspecified vs 8; 5 stitched scans with variance τ vs 6 scans with data-dependent std; release training tuples carry 3 extra random stitched images (6 tokens); L1 loss vs L1 + consecutive-difference term; config lists more per-scan augmentations than the code applies; DDIM loop returns the previous step's clean estimate; 150 vs 151 epochs.",
+   "Shapes use B = 16 and N = 3 (Table/§IV-A); in release training the denoiser sees 2N tokens, which the N slider can emulate.",
+   "Graph: the stitched-map augmentation feeds the BEV renderer (training only); the DDIM loop back into the token assembly is described in stage 3.11 instead of drawn, to keep the layout acyclic; the denoiser nodes serve training and inference.",
+   "Venue IROS 2025 from the repository README; the tracker citation is 'Wang et al., 2025'.",
+   "Tags: new 'LiDAR localization' (task) and 'point cloud → pose' (modality); 'place recognition' reused from the sibling #139 page because the paper positions itself against retrieve-then-register place recognition; others are existing vocabulary."
+  ],
+  "paper_url": "https://arxiv.org/abs/2503.11372"
+ },
+ "meta": {
+  "title": "#140 BEVDiffLoc — End-to-End LiDAR Global Localization in BEV View based on Diffusion Model",
+  "catalog_no": "140",
+  "short_name": "BEVDiffLoc",
+  "byline": "Wang et al., 2025 · Paper: https://arxiv.org/abs/2503.11372 · Code: https://github.com/nubot-nudt/BEVDiffLoc",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2503.11372",
+   "pdf": "https://arxiv.org/pdf/2503.11372",
+   "code": "https://github.com/nubot-nudt/BEVDiffLoc/tree/2b072c95ceff3231492ef74debe3eaa07f9780cd"
+  },
+  "year": 2025,
+  "authors": [
+   "Wang et al."
+  ],
+  "summary": "A self-driving car or robot that has driven through an area before should be able to tell where it is from a single new laser scan, without GPS. The usual solution first searches a large stored database of earlier scans for the most similar one and then aligns the two scans, which is accurate but needs a lot of memory for the map and a slow alignment step; newer end-to-end networks instead learn the whole area in their weights and read the position straight from the scan, but they still make large errors, especially when the vehicle faces a direction it rarely faced during training. BEVDiffLoc turns each scan into a top-down density picture, describes that picture with a network built to respond in the same way whichever direction the vehicle faces, and then lets a diffusion model refine a random guess of the position and heading, step by step, into the answer, while training is enriched with extra top-down pictures cut from stitched maps at random places and headings. On the NCLT campus dataset the share of scans localized within two metres and five degrees, averaged over three test runs, rises from 87.1% for the previous best end-to-end method, DiffLoc, to 93.6%, and on the Oxford Radar RobotCar dataset from 46.8% to 63.5%, while running at 91 scans per second on Oxford.",
+  "overview": [
+   {
+    "md": "The task is LiDAR global localization with a prior map: the vehicle has a 3D laser scanner, the area has been driven before with known ground-truth poses, and for every new scan the system must output the vehicle pose in the map frame [Stated, §I]. BEVDiffLoc assumes a locally flat ground and therefore estimates a 3-degree-of-freedom pose: the position x, y on the ground plane and the heading angle (yaw) [Stated, §III-A].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The paper groups earlier work into three families and names the limitation of each [Stated, §I, §II]:"
+   },
+   {
+    "md": "- Retrieve-then-register. Place-recognition networks such as PointNetVLAD, Scan Context++, SALSA or BEVPlace++ first retrieve the most similar stored scan, and a registration step (for example ICP) then aligns query and retrieved scan. This is accurate, but the database of map points and descriptors needs significant memory and registration is computationally intensive; the cascade of separate modules is also hard to optimize jointly (paper Fig. 1).\n- Absolute pose regression (APR). The network stores the map implicitly in its weights and regresses the pose directly. PointLoc encodes the raw point cloud with PointNet++ and self-attention; PosePN, PosePN++, PoseMinkLoc and PoseSOE (Yu et al.) try four different encoders; HypLiLoc fuses features in hyperbolic and Euclidean space and uses a CNN on a single bird's-eye-view (BEV) image, without global context between images; DiffLoc, the previous state of the art, encodes range images with a foundation model and a static-object pool and recovers the pose with a diffusion model. Range images, however, come from a spherical projection that distorts object scale with distance, which limits accuracy, and CNN encoders are translation-equivariant but not rotation-equivariant, so a new heading looks like a new place.\n- Scene coordinate regression (SCR). SGLoc and LiSA regress the 3D world coordinate of every point and solve the pose with RANSAC; accuracy then depends on RANSAC, and in a BEV image several points collapse into one pixel, so the per-pixel 3D structure SCR needs is lost."
+   },
+   {
+    "md": "The gap: BEV images keep object scale and layout stable and generalize better than range images, yet BEV-based end-to-end localization has barely been studied; it needs an encoder that copes with large heading changes and enough training views to cover the area [Stated, §I]."
+   },
+   {
+    "md": "Core idea: a BEV image of a scan is just a map patch seen from above, so (a) heading changes are rotations of the image, which an encoder can be made to respond to consistently, (b) new training images can be cut from a stitched map at any position and heading, and (c) the pose can be recovered with DiffLoc's diffusion denoiser, which refines noisy poses iteratively instead of regressing them in one shot [Stated, §I, §III].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A BEV-based end-to-end localizer [Stated, §I, §III]. Each scan becomes a normalized point-density BEV image; the pose is (x, y, yaw). This addresses the scale distortion of the range images used by DiffLoc and the storage and registration cost of retrieve-then-register methods."
+   },
+   {
+    "md": "2. Maximum Feature Aggregation (MFA) followed by a Vision Transformer (ViT) [Stated, §III-B]. MFA runs a shared CNN on several rotated copies of the BEV image, rotates the features back and keeps the maximum, which makes the feature map rotate with the input (orientation-equivariant). A ViT with a convolutional stem then adds global context between regions of the image, and a learned gate plus average pooling gives one feature vector per scan. This addresses the CNN's lack of rotation handling and HypLiLoc's purely local BEV features."
+   },
+   {
+    "md": "3. BEV-specific data augmentation [Stated, §III-A]. Scans are stitched into a local map, and new BEV images with known poses are rendered from random positions and random headings. This addresses the limited coverage of headings and positions in the training trajectories."
+   },
+   {
+    "md": "4. Pose estimation as conditional denoising, adopted from DiffLoc [Stated, §III-C, §III-D], and open-source code [Stated, §I]."
+   },
+   {
+    "md": "Step 1, turn a scan into a picture. The 3D points of one LiDAR scan are thinned with a voxel grid of 0.4 m, so that dense areas near the sensor do not dominate. Looking straight down, the square from 50 m behind to 50 m ahead and 50 m left to 50 m right of the sensor is divided into 0.4 m cells. Every cell counts how many points fall into it; the count is capped at a normalization value and divided by the largest value in the image, so each pixel is a point density between 0 and 1 (paper Eq. 1). Height is ignored; the paper prefers density over the maximum height because density depends less on how the sensor is tilted [Stated, §III-A]. The result is a 251 × 251 grey image, copied into three channels in the code [Derived] 2 · 50 / 0.4 + 1; [Assumed, `datasets/projection.py:L42–71`].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, invent more training views. During training, five scans that are 20 frames apart are moved into the world frame with their ground-truth poses and merged into a local map. A new viewpoint is drawn: its position is shifted from the map centre by Gaussian noise and its heading is uniform over the full circle; the stitched map, seen from this viewpoint, is rendered into a BEV image whose label is the sampled pose [Stated, §III-A, §IV-A]. The network thereby sees each place from many headings, not only the one the car drove in."
+   },
+   {
+    "md": "Step 3, describe the picture in a way that turns with the car (MFA). A CNN recognises the same pattern anywhere in the image but not after the image is turned. MFA therefore rotates the BEV image by N_R evenly spaced angles (8 in the code: every 45°), passes every copy through the same CNN φ (the first stages of a ResNet34), rotates each resulting feature map back by the opposite angle, and keeps, for every position and channel, the largest of the eight values (paper Eq. 2). If the car turns by one of these angles, the eight copies are only reshuffled, so the output turns exactly with the input. The result is a 32 × 32 map with 128 channels [Stated, §III-B, §IV-A]."
+   },
+   {
+    "md": "Step 4, add global context (conv stem + ViT). A small convolutional network (the \"stem\") lifts the map to 256 channels and pools every 4 × 4 block into one token of width 384, giving 64 tokens; the paper replaces the usual linear patch embedding by this stem because the input is a feature map, not a photo, and convolutional stems make ViTs easier to train. A 12-block ViT-Small, initialized from DINOv2 weights in the code, lets every region of the BEV image look at every other region [Stated, §III-B]; [Assumed, `cfgs/oxford_bev.yaml:L43–53`]."
+   },
+   {
+    "md": "Step 5, squeeze to one vector per scan. A linear layer scores each of the 64 tokens, a sigmoid turns the score into a weight between 0 and 1, each token is amplified by its weight and kept through a residual sum, and the tokens are averaged. The resulting global feature F_P (384 numbers) is the condition for the pose denoiser (paper Eq. 3) [Stated, §III-B]."
+   },
+   {
+    "md": "Step 6, learn to clean noisy poses (diffusion). The pose of each scan, t₀ = (x, y, yaw) with x and y standardized by the training mean and standard deviation, is the variable the diffusion model generates. In training, Gaussian noise of a random strength (one of K = 100 levels) is mixed into the true pose (paper Eq. 4), and a transformer denoiser D_θ must predict that noise from the noisy pose, the noise level and the scan feature (paper Eq. 5); the loss is the absolute difference between predicted and true noise (paper Eq. 7). The denoiser looks at a short tuple of 3 consecutive scans (2 frames apart) at once, so it can use their mutual consistency [Stated, §III-C, §III-D, §IV-A]."
+   },
+   {
+    "md": "Step 7, localize a new scan. At test time the poses of the tuple start as pure random numbers; with the deterministic DDIM update (paper Eq. 6) the denoiser removes the predicted noise in 10 big steps on Oxford and 15 on NCLT, and the last estimate is the pose [Stated, §III-C, §IV-A]. x and y are converted back to metres with the stored mean and standard deviation."
+   },
+   {
+    "md": "Analogy: the MFA encoder is a person who studies an aerial photo after turning it to eight orientations and remembers the strongest impression of every spot; the diffusion model is a navigator who starts with a random pin on the map and, after looking at the photo again at each of ten steps, moves the pin closer to where the photo was taken."
+   },
+   {
+    "md": "Pose errors are mean position error (m) / mean yaw error (°); SR is the success rate within 2 m and 5°. \"Avg\" is the mean over the three test sequences.",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Oxford, avg of 3 test runs, vs DiffLoc (range image + diffusion) | SR ↑ | 46.8% | 63.5% | [Stated, Table I]; averages [Derived] |\n| Oxford, avg, vs DiffLoc | position / yaw error ↓ | 2.48 m / 0.48° | 2.69 m / 0.72° (worse) | [Stated, Table I, Table III]; [Derived] |\n| Oxford 17-14-03-00 vs HypLiLoc (BEV CNN regression) | SR, errors | 32.9%, 4.33 m / 0.91° | 57.0%, 2.80 m / 0.74° | [Stated, Table I] |\n| NCLT, avg of 3 test runs, vs DiffLoc | SR ↑ | 87.1% | 93.6% | [Stated, Table II]; [Derived] |\n| NCLT, avg, vs DiffLoc | position / yaw error ↓ | 0.96 m / 1.73° | 0.88 m / 1.41° (7.7% and 18.7% lower) | [Stated, Table II, §IV-B] |\n| Ablation: ResNet trunk → MFA (no augmentation), Oxford | SR; errors | 41.3%; 5.19 m / 1.34° | 53.9%; 3.28 m / 0.99° | [Stated, Table III] |\n| Ablation: ResNet trunk → MFA (no augmentation), NCLT | SR; errors | 40.2%; 4.56 m / 3.85° | 64.1%; 2.22 m / 2.57° | [Stated, Table III] |\n| Ablation: + local-map augmentation, Oxford | SR; errors | 53.9%; 3.28 m / 0.99° | 63.5%; 2.69 m / 0.72° | [Stated, Table III] |\n| Ablation: + local-map augmentation, NCLT | SR; errors | 64.1%; 2.22 m / 2.57° | 93.6%; 0.88 m / 1.41° | [Stated, Table III] |\n| Speed on one RTX 4090 vs LiDAR rate | scans per second | sensor 20 Hz (Oxford), 10 Hz (NCLT) | 91 Hz, 47 Hz | [Stated, §IV-D] |"
+   },
+   {
+    "md": "What the numbers show. The clearest gain is robustness: on Oxford the success rate rises by 35.7% relative to DiffLoc (paper's figure) and on NCLT almost every scan is localized (93.6% against 87.1%) [Stated, §IV-B, Table I, Table II]. Mean accuracy is not uniformly better: on Oxford BEVDiffLoc's average position and yaw errors (2.69 m, 0.72°) are higher than DiffLoc's (2.48 m, 0.48°), which the paper words as \"on-par accuracy\" [Stated, §IV-B]; [Derived]. The ablation attributes the gains to both components: MFA lowers the position error by 36.8% (Oxford) and 51.3% (NCLT), and the augmentation lowers it by a further 18.0% and 60.4% and raises NCLT's success rate by 46.0% relative, which the paper links to NCLT's larger heading variations [Stated, §IV-C, Table III]. Costs and limitations: MFA multiplies the CNN cost by the number of rotations (8 passes per scan); the pose is only 3-DoF and assumes locally flat ground; the stitched maps must be pre-rendered offline with ground-truth poses; the network must be trained per environment (the map lives in its 41.2 M weights), and the paper reports no ablation of the ViT, the gate, the number of rotations or the number of denoising steps [Stated, §III, §IV]; [Derived, §4.4]."
+   }
+  ],
+  "focus": "Pose, localization and mapping",
+  "venue": "IROS 2025",
+  "tags": {
+   "task": [
+    "LiDAR localization",
+    "place recognition"
+   ],
+   "family": [
+    "diffusion",
+    "transformer",
+    "ViT"
+   ],
+   "modality": [
+    "point cloud → pose"
+   ],
+   "representation": [
+    "BEV map",
+    "point cloud",
+    "DINOv2 features"
+   ]
+  },
+  "takeaways": [
+   "**BEV + MFA encoder**: each scan becomes a 251 × 251 density image; MFA runs a shared ResNet34 trunk on 8 rotated copies, rotates the features back and max-pools them (orientation-equivariant), then a conv stem, a DINOv2-initialized ViT-S and a sigmoid token gate give one 384-dim feature per scan [Stated, §III-A, §III-B, Eq. 1–3]; sizes [Assumed, code @ 2b072c9].",
+   "**Pose as conditional denoising**: (x, y, yaw) of a 3-scan tuple is denoised by DiffLoc's 8-layer transformer, trained with L1 noise prediction over K = 100 steps and sampled with 10 (Oxford) or 15 (NCLT) DDIM steps [Stated, §III-C, §III-D, §IV-A].",
+   "**Main result**: mean success rate (2 m, 5°) 63.5% vs 46.8% for DiffLoc on Oxford and 93.6% vs 87.1% on NCLT; Oxford mean errors stay slightly worse than DiffLoc's [Stated, Tables I–III]; averages [Derived].",
+   "**Ablations**: MFA raises SR 41.3 → 53.9% (Oxford) and 40.2 → 64.1% (NCLT); stitched-map augmentation adds 53.9 → 63.5% and 64.1 → 93.6% [Stated, Table III]."
+  ],
+  "bibtex": "@article{wang2025bevdiffloc,\n  title = {BEVDiffLoc: End-to-End LiDAR Global Localization in BEV View based on Diffusion Model},\n  author = {Wang, Ziyue and Shi, Chenghao and Wang, Neng and Yu, Qinghua and Chen, Xieyuanli and Lu, Huimin},\n  journal = {arXiv preprint arXiv:2503.11372},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 600\" role=\"img\" aria-label=\"BEVDiffLoc pipeline: LiDAR scans become bird's-eye-view density images, training adds BEV images sampled from stitched local maps, the maximum feature aggregation module rotates the image eight times through a shared ResNet trunk and max-pools the back-rotated features, a convolutional stem and a ViT-S encoder produce 64 tokens that are gated and averaged into one 384-dimensional feature per scan, and a transformer denoiser turns random poses into x, y, yaw poses with a few DDIM steps\" font-size=\"12\">\n<defs><marker id=\"f1-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">BEVDiffLoc: BEV encoder + pose diffusion (cf. paper Fig. 2)</text>\n<text x=\"20\" y=\"48\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Input generation and feature extraction, once per scan (paper §III-A, §III-B)</text>\n<text x=\"20\" y=\"318\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Pose denoiser over a tuple of N = 3 scans (paper §III-C, §III-D)</text>\n<g data-claude-anchor=\"bev\">\n<rect x=\"20\" y=\"58\" width=\"220\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"130.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">BEV density image [3.1]</text>\n<text x=\"130.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">voxel 0.4 m, window ±50 m</text>\n<text x=\"130.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">min(N_g, N_n) / N_m  (Eq. 1)</text>\n<text x=\"130.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(3, 251, 251)</text>\n</g>\n<g data-claude-anchor=\"aug\">\n<rect x=\"20\" y=\"176\" width=\"220\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"130.0\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Local-map augmentation [3.2]</text>\n<text x=\"130.0\" y=\"211\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stitch M scans, every S frames</text>\n<text x=\"130.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">random centre and yaw</text>\n<text x=\"130.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">training only</text>\n</g>\n<g data-claude-anchor=\"mfa\">\n<rect x=\"272\" y=\"58\" width=\"220\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"382.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">MFA module [3.3]</text>\n<text x=\"382.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rotate × N_R = 8, shared ResNet34</text>\n<text x=\"382.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rotate back, max over rotations</text>\n<text x=\"382.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(128, 32, 32)  (Eq. 2)</text>\n</g>\n<g data-claude-anchor=\"stem\">\n<rect x=\"524\" y=\"58\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"629.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Conv stem → tokens [3.4]</text>\n<text x=\"629.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SalsaNext blocks 128 → 256</text>\n<text x=\"629.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">avg-pool stride 4, 1×1 → 384</text>\n<text x=\"629.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(64, 384) + CLS</text>\n</g>\n<g data-claude-anchor=\"vit\">\n<rect x=\"766\" y=\"58\" width=\"214\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"873.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ViT-S encoder [3.5]</text>\n<text x=\"873.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">12 blocks, 6 heads, width 384</text>\n<text x=\"873.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">DINOv2 initialization</text>\n<text x=\"873.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_ViT: (64, 384)</text>\n</g>\n<g data-claude-anchor=\"gate\">\n<rect x=\"766\" y=\"176\" width=\"214\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"873.0\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Gate + GAP [3.6]</text>\n<text x=\"873.0\" y=\"211\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">σ(FC(F_ViT)) ⊙ F_ViT + F_ViT</text>\n<text x=\"873.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mean over 64 tokens</text>\n<text x=\"873.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_P: (384)  (Eq. 3)</text>\n</g>\n<g data-claude-anchor=\"noise\">\n<rect x=\"20\" y=\"330\" width=\"200\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"120.0\" y=\"348\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Forward noising [3.7]</text>\n<text x=\"120.0\" y=\"365\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t_k = √ᾱ_k t₀ + √(1−ᾱ_k) ε</text>\n<text x=\"120.0\" y=\"379\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">K = 100 steps  (Eq. 4)</text>\n<text x=\"120.0\" y=\"393\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">training only</text>\n</g>\n<g data-claude-anchor=\"tok\">\n<rect x=\"252\" y=\"330\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"357.0\" y=\"348\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Token assembly [3.8]</text>\n<text x=\"357.0\" y=\"365\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">harmonic(t_k) 63 + step 128</text>\n<text x=\"357.0\" y=\"379\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ F_P 384 + pivot flag 1</text>\n<text x=\"357.0\" y=\"393\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Linear 576 → 512</text>\n</g>\n<g data-claude-anchor=\"trunk\">\n<rect x=\"494\" y=\"330\" width=\"214\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"601.0\" y=\"348\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Transformer trunk [3.9]</text>\n<text x=\"601.0\" y=\"365\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">8 pre-norm layers, 4 heads</text>\n<text x=\"601.0\" y=\"379\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention across the N scans</text>\n<text x=\"601.0\" y=\"393\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, N, 512)</text>\n</g>\n<g data-claude-anchor=\"head\">\n<rect x=\"740\" y=\"330\" width=\"240\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"860.0\" y=\"348\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Head + L1 loss [3.10]</text>\n<text x=\"860.0\" y=\"365\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">MLP 512 → 128 → 3 = ε̂</text>\n<text x=\"860.0\" y=\"379\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">‖ε̂ − ε‖₁  (Eq. 7)</text>\n<text x=\"860.0\" y=\"393\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">release adds a VO term</text>\n</g>\n<g data-claude-anchor=\"ddim\">\n<rect x=\"494\" y=\"460\" width=\"486\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"737.0\" y=\"478\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDIM sampling [3.11]</text>\n<text x=\"737.0\" y=\"495\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">10 (Oxford) or 15 (NCLT) steps from pure noise, Eq. 6  →  pose (x, y, yaw) per scan</text>\n</g>\n<path d=\"M240 104 L272 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M130 176 L130 150\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M492 104 L524 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M734 104 L766 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M873 150 L873 176\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M766 222 L357 222 L357 330\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"400\" y=\"216\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">F_P per scan: (B, N, 384)</text>\n<path d=\"M220 376 L252 376\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M462 376 L494 376\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M708 376 L740 376\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M860 422 L860 460\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"866\" y=\"446\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">ε̂</text>\n<path d=\"M494 495 L300 495 L300 422\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"320\" y=\"489\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">t̂_{k−1}, repeat</text>\n<rect x=\"20\" y=\"548\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"52\" y=\"558\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">data / diffusion step</text>\n<rect x=\"240\" y=\"548\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"272\" y=\"558\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">conv / MLP</text>\n<rect x=\"460\" y=\"548\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"492\" y=\"558\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">attention</text>\n<rect x=\"680\" y=\"548\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"712\" y=\"558\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">training only</text>\n<text x=\"20\" y=\"588\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Shapes per scan for the release configuration (cfgs/oxford_bev.yaml); poses are (x, y, yaw) with x, y normalized by the training mean and std.</text>\n</svg>",
+   "caption": "Figure 1. BEVDiffLoc end to end (cf. paper Fig. 2). Feature path, once per scan: BEV density image [3.1] (plus stitched-map augmentation in training [3.2]), MFA [3.3], conv stem [3.4], ViT-S [3.5], gate and pooling [3.6]. Pose path, per tuple of N scans: forward noising in training [3.7], token assembly [3.8], transformer trunk [3.9], head and loss [3.10], DDIM sampling at inference [3.11].",
+   "number": "1",
+   "anchors": {
+    "bev": "s3-1",
+    "aug": "s3-2",
+    "mfa": "s3-3",
+    "stem": "s3-4",
+    "vit": "s3-5",
+    "gate": "s3-6",
+    "noise": "s3-7",
+    "tok": "s3-8",
+    "trunk": "s3-9",
+    "head": "s3-10",
+    "ddim": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 380\" role=\"img\" aria-label=\"Local-map augmentation: scans spaced S frames apart are transformed by their ground-truth poses and stitched into a local map; a new BEV centre is drawn from a Gaussian around the scan positions and a yaw from a uniform distribution; the map is cropped and rendered as a BEV image with the sampled pose as label\" font-size=\"12\">\n<defs><marker id=\"fa-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Local-map BEV augmentation (cf. paper Fig. 2 left, §III-A)</text>\n<g data-claude-anchor=\"stitch\">\n<circle cx=\"60\" cy=\"120.0\" r=\"38\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.07\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"3 3\"></circle>\n<circle cx=\"60\" cy=\"120.0\" r=\"3\" fill=\"var(--cds-text-primary)\"></circle>\n<circle cx=\"126\" cy=\"112.1\" r=\"38\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.07\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"3 3\"></circle>\n<circle cx=\"126\" cy=\"112.1\" r=\"3\" fill=\"var(--cds-text-primary)\"></circle>\n<circle cx=\"192\" cy=\"108.1\" r=\"38\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.07\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"3 3\"></circle>\n<circle cx=\"192\" cy=\"108.1\" r=\"3\" fill=\"var(--cds-text-primary)\"></circle>\n<circle cx=\"258\" cy=\"109.9\" r=\"38\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.07\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"3 3\"></circle>\n<circle cx=\"258\" cy=\"109.9\" r=\"3\" fill=\"var(--cds-text-primary)\"></circle>\n<circle cx=\"324\" cy=\"116.6\" r=\"38\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.07\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"3 3\"></circle>\n<circle cx=\"324\" cy=\"116.6\" r=\"3\" fill=\"var(--cds-text-primary)\"></circle>\n<path d=\"M60 120 Q 190 95 324 120\" stroke=\"var(--cds-text-primary)\" fill=\"none\" stroke-width=\"1.2\"></path>\n<text x=\"30\" y=\"190\" font-size=\"11\" fill=\"var(--cds-text-primary)\">stitch M = 5 scans, interval S = 20 frames [3.2]</text>\n<text x=\"30\" y=\"206\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">each scan moved into the world frame by its pose</text>\n<text x=\"30\" y=\"220\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(release: 6 scans from a 102-scan window)</text>\n</g>\n<g data-claude-anchor=\"sample\">\n<ellipse cx=\"560\" cy=\"120\" rx=\"110\" ry=\"50\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-categorical-1)\"></ellipse>\n<circle cx=\"600\" cy=\"110\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<path d=\"M600 110 L640 80\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"470\" y=\"190\" font-size=\"11\" fill=\"var(--cds-text-primary)\">sample centre (Δx, Δy) ~ N(0, τ), yaw ~ U[0°, 360°) [3.2]</text>\n<text x=\"470\" y=\"206\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">release: Gaussian with the mean and std of the window positions</text>\n</g>\n<g data-claude-anchor=\"crop\">\n<rect x=\"760\" y=\"70\" width=\"200\" height=\"100\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"860.0\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">render BEV [3.1]</text>\n<text x=\"860.0\" y=\"105\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rotate by −yaw, crop ±50 m</text>\n<text x=\"860.0\" y=\"119\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">density image (Eq. 1)</text>\n<text x=\"860.0\" y=\"133\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">label (x, y, yaw) normalized</text>\n</g>\n<path d=\"M360 120 L440 120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<path d=\"M680 120 L760 120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<g>\n<rect x=\"20\" y=\"250\" width=\"940\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"490.0\" y=\"268\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">how a training tuple is built in the release</text>\n<text x=\"490.0\" y=\"285\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">3 real scans (2 frames apart; random yaw ±45° with p = 0.5) + 1 random stitched BEV per scan = 6 tokens for the denoiser</text>\n<text x=\"490.0\" y=\"299\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">inference uses the 3 real scans only; the stitched BEVs are pre-rendered offline by merge_oxford.py / merge_nclt.py</text>\n</g>\n<rect x=\"20\" y=\"344\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"52\" y=\"354\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">scans in the local map</text>\n<rect x=\"250\" y=\"344\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"282\" y=\"354\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">sampled viewpoint</text>\n<rect x=\"480\" y=\"344\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"512\" y=\"354\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">BEV rendering</text>\n</svg>",
+   "caption": "Figure 2. Local-map augmentation (cf. paper Fig. 2 left, §III-A): scans spaced S frames apart are stitched, a viewpoint with random offset and heading is sampled, and the map is rendered as a BEV image with that pose as label.",
+   "number": "2",
+   "anchors": {
+    "stitch": "s3-2",
+    "sample": "s3-2",
+    "crop": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 2, §III-A"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 400\" role=\"img\" aria-label=\"Maximum feature aggregation: the BEV image is rotated by eight angles, each copy goes through the same ResNet34 trunk, each feature map is rotated back by the opposite angle, and an element-wise maximum over the eight maps gives a feature map that rotates with the input\" font-size=\"12\">\n<defs><marker id=\"fm-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Maximum Feature Aggregation, Eq. 2 (cf. paper Fig. 2 middle)</text>\n<g data-claude-anchor=\"in\">\n<rect x=\"20\" y=\"150\" width=\"140\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"90.0\" y=\"168\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">BEV image I</text>\n<text x=\"90.0\" y=\"185\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(3, 251, 251)</text>\n</g>\n<g data-claude-anchor=\"rot\">\n<rect x=\"200\" y=\"60\" width=\"120\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"260\" y=\"90\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_0: 0°</text>\n<rect x=\"200\" y=\"132\" width=\"120\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"260\" y=\"162\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_1: 45°</text>\n<rect x=\"200\" y=\"204\" width=\"120\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"260\" y=\"234\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_2: 90°</text>\n<rect x=\"200\" y=\"276\" width=\"120\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"260\" y=\"306\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">… R_7: 315°</text>\n<text x=\"200\" y=\"362\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rotate input [3.3]</text>\n</g>\n<g data-claude-anchor=\"cnn\">\n<rect x=\"360\" y=\"60\" width=\"190\" height=\"268\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"455.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">shared CNN φ [3.3]</text>\n<text x=\"455.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ResNet34 conv1 … layer2</text>\n<text x=\"455.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">stride 8, 128 channels</text>\n<text x=\"455.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">same weights for all</text>\n<text x=\"455.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">8 rotations</text>\n<text x=\"455.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\"></text>\n<text x=\"455.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">per copy:</text>\n<text x=\"455.0\" y=\"179\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(128, 32, 32)</text>\n</g>\n<g data-claude-anchor=\"back\">\n<rect x=\"590\" y=\"60\" width=\"110\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"645\" y=\"90\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_0⁻¹</text>\n<rect x=\"590\" y=\"132\" width=\"110\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"645\" y=\"162\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_1⁻¹</text>\n<rect x=\"590\" y=\"204\" width=\"110\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"645\" y=\"234\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">R_2⁻¹</text>\n<rect x=\"590\" y=\"276\" width=\"110\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"645\" y=\"306\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">… R_7⁻¹</text>\n<text x=\"590\" y=\"362\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rotate features back [3.3]</text>\n</g>\n<g data-claude-anchor=\"max\">\n<rect x=\"740\" y=\"130\" width=\"100\" height=\"120\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"790.0\" y=\"148\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">max over r [3.3]</text>\n<text x=\"790.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">element-wise</text>\n<text x=\"790.0\" y=\"179\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(128, 32, 32)</text>\n</g>\n<g data-claude-anchor=\"norm\">\n<rect x=\"860\" y=\"130\" width=\"100\" height=\"120\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"910.0\" y=\"148\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">L2 norm [3.3]</text>\n<text x=\"910.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">over channels</text>\n<text x=\"910.0\" y=\"179\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ stem [3.4]</text>\n</g>\n<path d=\"M160 190 L200 86\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M160 190 L200 158\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M160 190 L200 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M160 190 L200 302\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M320 86 L360 86\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M550 86 L590 86\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M700 86 L740 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M320 158 L360 158\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M550 158 L590 158\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M700 158 L740 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M320 230 L360 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M550 230 L590 230\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M700 230 L740 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M320 302 L360 302\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M550 302 L590 302\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M700 302 L740 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<path d=\"M840 190 L860 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fm-a)\"></path>\n<rect x=\"20\" y=\"374\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"52\" y=\"384\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">geometric warp (bicubic grid_sample)</text>\n<rect x=\"300\" y=\"374\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"332\" y=\"384\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">trainable CNN</text>\n<rect x=\"580\" y=\"374\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"612\" y=\"384\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">normalization</text>\n</svg>",
+   "caption": "Figure 3. MFA (cf. paper Fig. 2, Eq. 2): eight rotated copies through one shared ResNet34 trunk, rotated back and combined by an element-wise maximum, then L2-normalized per pixel.",
+   "number": "3",
+   "anchors": {
+    "in": "s3-1",
+    "rot": "s3-3",
+    "cnn": "s3-3",
+    "back": "s3-3",
+    "max": "s3-3",
+    "norm": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 2, Eq. 2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 360\" role=\"img\" aria-label=\"From MFA map to one global feature: a SalsaNext-style convolutional stem lifts 128 to 256 channels, average pooling with stride 4 and a 1 by 1 convolution give 64 tokens of width 384, a CLS token and position embeddings are added, a ViT-S encoder with twelve blocks processes them, and a learned sigmoid gate re-weights each token before global average pooling\" font-size=\"12\">\n<defs><marker id=\"fe-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Conv stem, ViT and global gating (cf. paper §III-B, Eq. 3)</text>\n<g data-claude-anchor=\"stem\">\n<rect x=\"20\" y=\"60\" width=\"220\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"130.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Conv stem [3.4]</text>\n<text x=\"130.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">3 × ResContext (128 → 32)</text>\n<text x=\"130.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ResBlock (32 → 256)</text>\n<text x=\"130.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">AvgPool 5×5, stride 4</text>\n<text x=\"130.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Conv 1×1: 256 → 384</text>\n</g>\n<g data-claude-anchor=\"tok\">\n<rect x=\"270\" y=\"60\" width=\"190\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"365.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">tokens [3.4]</text>\n<text x=\"365.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">flatten 8 × 8 = 64</text>\n<text x=\"365.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">prepend CLS</text>\n<text x=\"365.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ position embedding</text>\n<text x=\"365.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(65, 384)</text>\n</g>\n<g data-claude-anchor=\"vit\">\n<rect x=\"490\" y=\"60\" width=\"220\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"600.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ViT-S × 12 [3.5]</text>\n<text x=\"600.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LN → MHA (6 × 64) → LayerScale</text>\n<text x=\"600.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LN → MLP 384 → 1536 → 384</text>\n<text x=\"600.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">final LN, drop CLS</text>\n<text x=\"600.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_ViT: (64, 384)</text>\n</g>\n<g data-claude-anchor=\"gate\">\n<rect x=\"740\" y=\"60\" width=\"220\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"850.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">token gate [3.6]</text>\n<text x=\"850.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">w = σ(FC_384→1(F_ViT))</text>\n<text x=\"850.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_ViT + w ⊙ F_ViT</text>\n<text x=\"850.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(64, 384)</text>\n</g>\n<g data-claude-anchor=\"gap\">\n<rect x=\"740\" y=\"210\" width=\"220\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"850.0\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">GAP [3.6]</text>\n<text x=\"850.0\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mean over 64 tokens</text>\n<text x=\"850.0\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_P: (384) per scan</text>\n</g>\n<path d=\"M240 115 L270 115\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fe-a)\"></path>\n<path d=\"M460 115 L490 115\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fe-a)\"></path>\n<path d=\"M710 115 L740 115\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fe-a)\"></path>\n<path d=\"M850 170 L850 210\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fe-a)\"></path>\n<path d=\"M740 250 L560 250\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fe-a)\"></path>\n<text x=\"570\" y=\"244\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">to the denoiser [3.8]</text>\n<text x=\"20\" y=\"200\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">input: MFA map (128, 32, 32) from [3.3]</text>\n<text x=\"20\" y=\"216\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">patch 4 × 4 → 32 / 4 = 8 tokens per side</text>\n<rect x=\"20\" y=\"320\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"52\" y=\"330\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">conv / MLP</text>\n<rect x=\"220\" y=\"320\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"252\" y=\"330\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">attention</text>\n<rect x=\"420\" y=\"320\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-reference-tint)\"></rect>\n<text x=\"452\" y=\"330\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">tokenization</text>\n<rect x=\"620\" y=\"320\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"652\" y=\"330\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">pooling</text>\n</svg>",
+   "caption": "Figure 4. From the MFA map to the global feature (cf. paper §III-B, Eq. 3): conv stem and tokenization [3.4], 12 ViT-S blocks [3.5], sigmoid token gate and average pooling [3.6].",
+   "number": "4",
+   "anchors": {
+    "stem": "s3-4",
+    "tok": "s3-4",
+    "vit": "s3-5",
+    "gate": "s3-6",
+    "gap": "s3-6"
+   },
+   "paper_ref": "cf. paper §III-B, Eq. 3"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 420\" role=\"img\" aria-label=\"Pose denoiser: for each scan the noisy pose is expanded by a harmonic embedding, the diffusion step by a sinusoidal embedding and MLP, both concatenated with the scan feature and a pivot flag, projected to 512, processed by eight transformer encoder layers that attend across the scans, and mapped by an MLP to the predicted noise; DDIM uses the predicted noise to jump to the next, less noisy step\" font-size=\"12\">\n<defs><marker id=\"fd-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Pose denoiser and DDIM sampling (cf. paper Eq. 5–7)</text>\n<g data-claude-anchor=\"tok\">\n<rect x=\"20\" y=\"60\" width=\"260\" height=\"130\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"150.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">token per scan [3.8]</text>\n<text x=\"150.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">γ(t_k): 3 × (2·10 + 1) = 63</text>\n<text x=\"150.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">step embedding: 256 → 128</text>\n<text x=\"150.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F_P: 384, pivot flag: 1</text>\n<text x=\"150.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">concat 576 → Linear → 512</text>\n</g>\n<g data-claude-anchor=\"trunk\">\n<rect x=\"310\" y=\"60\" width=\"260\" height=\"130\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"440.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">8 encoder layers [3.9]</text>\n<text x=\"440.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LN → MHA 4 × 128 across N scans</text>\n<text x=\"440.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LN → FF 512 → 1024 → 512</text>\n<text x=\"440.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">pre-norm, dropout 0.1</text>\n<text x=\"440.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(B, N, 512)</text>\n</g>\n<g data-claude-anchor=\"head\">\n<rect x=\"600\" y=\"60\" width=\"170\" height=\"130\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"685.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">head [3.10]</text>\n<text x=\"685.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Linear 512 → 128</text>\n<text x=\"685.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LayerNorm, ReLU</text>\n<text x=\"685.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Linear 128 → 3</text>\n<text x=\"685.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ε̂: (B, N, 3)</text>\n</g>\n<g data-claude-anchor=\"ddim\">\n<rect x=\"800\" y=\"60\" width=\"160\" height=\"130\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"880.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDIM step [3.11]</text>\n<text x=\"880.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t̂₀ = (t̂_k − √(1−ᾱ_k) ε̂)/√ᾱ_k</text>\n<text x=\"880.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t̂_{k'} = √ᾱ_{k'} t̂₀</text>\n<text x=\"880.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">  + √(1−ᾱ_{k'}) ε̂</text>\n</g>\n<path d=\"M280 125 L310 125\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M570 125 L600 125\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M770 125 L800 125\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fd-a)\"></path>\n<path d=\"M880 190 L880 240 L150 240 L150 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#fd-a)\"></path>\n<text x=\"260\" y=\"258\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">t̂_{k'} for the next step: 99 → 89 → … → 9 → t̂₀ (Oxford, 10 steps)</text>\n<g data-claude-anchor=\"att\">\n<rect x=\"330\" y=\"300\" width=\"70\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"365\" y=\"319\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">scan 1 (pivot)</text>\n<rect x=\"410\" y=\"300\" width=\"70\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"445\" y=\"319\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">scan 2</text>\n<rect x=\"490\" y=\"300\" width=\"70\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"525\" y=\"319\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">scan 3</text>\n<path d=\"M365 300 C 390 280, 420 280, 445 300\" stroke=\"var(--cds-chart-categorical-1)\" fill=\"none\"></path>\n<path d=\"M445 300 C 470 280, 500 280, 525 300\" stroke=\"var(--cds-chart-categorical-1)\" fill=\"none\"></path>\n<path d=\"M365 300 C 410 266, 480 266, 525 300\" stroke=\"var(--cds-chart-categorical-1)\" fill=\"none\"></path>\n<text x=\"330\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">attention over the tuple of N = 3 scans, 2 frames apart [3.9]</text>\n</g>\n<text x=\"20\" y=\"300\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">training: one random k per tuple,</text>\n<text x=\"20\" y=\"316\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">target ε, loss ‖ε̂ − ε‖₁ (Eq. 7)</text>\n<text x=\"20\" y=\"332\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">+ release VO term on consecutive</text>\n<text x=\"20\" y=\"348\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">differences</text>\n<rect x=\"20\" y=\"386\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"52\" y=\"396\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">embedding / MLP</text>\n<rect x=\"240\" y=\"386\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"272\" y=\"396\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">attention</text>\n<rect x=\"460\" y=\"386\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"492\" y=\"396\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">sampler (no weights)</text>\n</svg>",
+   "caption": "Figure 5. Pose denoiser and DDIM loop (cf. paper Eq. 5–7): one token per scan [3.8], 8 encoder layers attending across the scans [3.9], MLP head predicting the noise [3.10], and the deterministic DDIM update over 10 or 15 steps [3.11].",
+   "number": "5",
+   "anchors": {
+    "tok": "s3-8",
+    "trunk": "s3-9",
+    "head": "s3-10",
+    "ddim": "s3-11",
+    "att": "s3-9"
+   },
+   "paper_ref": "cf. paper Eq. 5–7"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  SCAN[\"LiDAR scans (3 per tuple)\"] --> BEV[\"BEV images (3,251,251)\"]\n  BEV --> ENC[\"MFA + stem + ViT + gate\"]\n  ENC -->|\"F_P (B,3,384)\"| DEN[\"denoiser 3.8-3.10\"]\n  NOISE[\"random poses (B,3,3)\"] --> DEN\n  DEN -->|\"eps_hat\"| STEP[\"DDIM step, Eq. 6\"]\n  STEP -->|\"10 or 15 times\"| DEN\n  STEP -->|\"last step\"| OUT[\"poses x, y, yaw\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class ENC,DEN attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "SCAN",
+      "label": "LiDAR scans (3 per tuple)",
+      "type": "io"
+     },
+     {
+      "id": "BEV",
+      "label": "BEV images (3,251,251)",
+      "type": "preprocess"
+     },
+     {
+      "id": "ENC",
+      "label": "MFA + stem + ViT + gate",
+      "type": "conv"
+     },
+     {
+      "id": "DEN",
+      "label": "denoiser 3.8-3.10",
+      "type": "attention"
+     },
+     {
+      "id": "NOISE",
+      "label": "random poses (B,3,3)",
+      "type": "sample"
+     },
+     {
+      "id": "STEP",
+      "label": "DDIM step, Eq. 6",
+      "type": "sample"
+     },
+     {
+      "id": "OUT",
+      "label": "poses x, y, yaw",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "SCAN",
+      "to": "BEV",
+      "kind": "main"
+     },
+     {
+      "from": "BEV",
+      "to": "ENC",
+      "kind": "main"
+     },
+     {
+      "from": "ENC",
+      "to": "DEN",
+      "kind": "main",
+      "label": "F_P (B,3,384)"
+     },
+     {
+      "from": "NOISE",
+      "to": "DEN",
+      "kind": "main"
+     },
+     {
+      "from": "DEN",
+      "to": "STEP",
+      "kind": "main",
+      "label": "eps_hat"
+     },
+     {
+      "from": "STEP",
+      "to": "DEN",
+      "kind": "main",
+      "label": "10 or 15 times"
+     },
+     {
+      "from": "STEP",
+      "to": "OUT",
+      "kind": "main",
+      "label": "last step"
+     }
+    ]
+   },
+   "caption": "Figure 6. Information flow at inference (cf. paper Fig. 2): the encoder runs once per scan; only the denoiser is repeated.",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "tuples per batch",
+   "kind": "input",
+   "display": "16",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "scans per tuple (denoiser tokens)",
+   "kind": "input",
+   "display": "3",
+   "prov_text": "[Stated, §IV-A]; training adds one stitched BEV per scan, so 6 tokens [Assumed, `datasets/composition_bev.py:L68–73`]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   },
+   "min": 1,
+   "max": 12,
+   "step": 1
+  },
+  {
+   "id": "g",
+   "latex": "g",
+   "name": "voxel leaf size and BEV cell size (m)",
+   "kind": "const",
+   "display": "0.4",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 0.4,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "L_w",
+   "latex": "L_{\\text{w}}",
+   "name": "half side of the BEV window (m)",
+   "kind": "const",
+   "display": "50",
+   "prov_text": "[Assumed, `datasets/projection.py:L42–45`]; paper: \"side length 50 m\" (§6.3)",
+   "value": 50,
+   "prov": {
+    "label": "assumed",
+    "cite": "`datasets/projection.py:L42–45`"
+   }
+  },
+  {
+   "id": "H_b",
+   "latex": "H_{\\text{b}}",
+   "name": "BEV image side (pixels)",
+   "kind": "derived",
+   "display": "251",
+   "prov_text": "[Derived] 2 · L_w / g + 1",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*L_w/g+1"
+  },
+  {
+   "id": "C_b",
+   "latex": "C_{\\text{b}}",
+   "name": "BEV channels (grey tiled)",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Assumed, `datasets/oxford_bev.py:L223`]",
+   "value": 3,
+   "prov": {
+    "label": "assumed",
+    "cite": "`datasets/oxford_bev.py:L223`"
+   }
+  },
+  {
+   "id": "N_n",
+   "latex": "N_{\\text{n}}",
+   "name": "density cap per cell",
+   "kind": "const",
+   "display": "10",
+   "prov_text": "[Assumed, `datasets/projection.py:L62`]; symbol in Eq. 1 [Stated]",
+   "value": 10,
+   "prov": {
+    "label": "assumed",
+    "cite": "`datasets/projection.py:L62`"
+   }
+  },
+  {
+   "id": "M_m",
+   "latex": "M_{\\text{m}}",
+   "name": "scans stitched per local map",
+   "kind": "const",
+   "display": "5",
+   "prov_text": "[Stated, §IV-A]; release 6 (§6.3)",
+   "value": 5,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "S_m",
+   "latex": "S_{\\text{m}}",
+   "name": "frame interval between stitched scans",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 20,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "N_R",
+   "latex": "N_{\\text{R}}",
+   "name": "MFA rotations",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Assumed, `models/image_feature_extractor_bev.py:L230–231`]; paper: \"a small N_R\"",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/image_feature_extractor_bev.py:L230–231`"
+   },
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "C_r",
+   "latex": "C_{\\text{r}}",
+   "name": "MFA feature channels",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "H_f",
+   "latex": "H_{\\text{f}}",
+   "name": "MFA map side",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "C_s",
+   "latex": "C_{\\text{s}}",
+   "name": "conv-stem base channels",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, `cfgs/oxford_bev.yaml:L49`]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`cfgs/oxford_bev.yaml:L49`"
+   }
+  },
+  {
+   "id": "D_h",
+   "latex": "D_{\\text{h}}",
+   "name": "conv-stem hidden channels",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `cfgs/oxford_bev.yaml:L50`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`cfgs/oxford_bev.yaml:L50`"
+   }
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "patch stride",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "M",
+   "latex": "M",
+   "name": "ViT tokens without CLS",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] (H_f / P)² = 8²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(H_f/P)^2"
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "ViT width (feature dimension of F_ViT, F_P)",
+   "kind": "const",
+   "display": "384",
+   "prov_text": "[Assumed, `models/image_feature_extractor_bev.py:L346–352`] (ViT-S)",
+   "value": 384,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/image_feature_extractor_bev.py:L346–352`"
+   }
+  },
+  {
+   "id": "L_v",
+   "latex": "L_{\\text{v}}",
+   "name": "ViT blocks",
+   "kind": "const",
+   "display": "12",
+   "prov_text": "[Assumed, same lines]",
+   "value": 12,
+   "prov": {
+    "label": "assumed",
+    "cite": "same lines"
+   }
+  },
+  {
+   "id": "h_v",
+   "latex": "h_{\\text{v}}",
+   "name": "ViT heads",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Assumed, same lines]",
+   "value": 6,
+   "prov": {
+    "label": "assumed",
+    "cite": "same lines"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "harmonic frequencies of the pose embedding",
+   "kind": "const",
+   "display": "10",
+   "prov_text": "[Assumed, `utils/embedding.py:L45`]",
+   "value": 10,
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/embedding.py:L45`"
+   }
+  },
+  {
+   "id": "D_x",
+   "latex": "D_{\\text{x}}",
+   "name": "pose dimension (x, y, yaw)",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, §III-A]; [Assumed, `models/denoiser_bev.py:L24`]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   }
+  },
+  {
+   "id": "D_pe",
+   "latex": "D_{\\text{pe}}",
+   "name": "harmonic pose embedding",
+   "kind": "derived",
+   "display": "63",
+   "prov_text": "[Derived] D_x · (2 · n_h + 1) = 3 · 21",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D_x*(2*n_h+1)"
+  },
+  {
+   "id": "D_t",
+   "latex": "D_{\\text{t}}",
+   "name": "step embedding width",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Assumed, `utils/embedding.py:L9–20`]",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "`utils/embedding.py:L9–20`"
+   }
+  },
+  {
+   "id": "D_in",
+   "latex": "D_{\\text{in}}",
+   "name": "token input width",
+   "kind": "derived",
+   "display": "576",
+   "prov_text": "[Derived] D_pe + D_t + C + 1 = 63 + 128 + 384 + 1",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D_pe+D_t+C+1"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "denoiser width",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "denoiser heads",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "width per denoiser head",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] D / h",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/h"
+  },
+  {
+   "id": "D_ff",
+   "latex": "D_{\\text{ff}}",
+   "name": "denoiser feed-forward width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, `cfgs/oxford_bev.yaml:L65`]",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "`cfgs/oxford_bev.yaml:L65`"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "denoiser encoder layers",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "D_m",
+   "latex": "D_{\\text{m}}",
+   "name": "output MLP hidden width",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Assumed, `models/denoiser_bev.py:L27`]",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/denoiser_bev.py:L27`"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "diffusion steps",
+   "kind": "const",
+   "display": "100",
+   "prov_text": "[Stated, §IV-A]",
+   "value": 100,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "id": "K_s",
+   "latex": "K_{\\text{s}}",
+   "name": "DDIM sampling steps",
+   "kind": "config",
+   "display": "10 (Oxford), 15 (NCLT)",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "oxford",
+   "name": "Oxford Radar RobotCar (10 DDIM steps)",
+   "values": {
+    "K_s": {
+     "value": 10,
+     "prov": {
+      "label": "stated",
+      "cite": "§IV-A"
+     }
+    }
+   }
+  },
+  {
+   "id": "nclt",
+   "name": "NCLT (15 DDIM steps)",
+   "values": {
+    "K_s": {
+     "value": 15,
+     "prov": {
+      "label": "stated",
+      "cite": "§IV-A"
+     }
+    }
+   }
+  }
+ ],
+ "default_config": "oxford",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "bev",
+    "label": "BEV density image",
+    "type": "preprocess",
+    "stage": "s3-1",
+    "sublabel": "voxel 0.4 m, ±50 m, Eq. 1"
+   },
+   {
+    "id": "aug",
+    "label": "Local-map augmentation",
+    "type": "preprocess",
+    "stage": "s3-2",
+    "sublabel": "stitched scans, random pose",
+    "phase": "train"
+   },
+   {
+    "id": "mfa",
+    "label": "MFA (8 rotations)",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "shared ResNet34, max, Eq. 2"
+   },
+   {
+    "id": "stem",
+    "label": "Conv stem → tokens",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "SalsaNext blocks, /4, CLS + pos"
+   },
+   {
+    "id": "vit",
+    "label": "ViT-S block",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "6 heads, LayerScale"
+   },
+   {
+    "id": "gate",
+    "label": "Gate + GAP",
+    "type": "pool",
+    "stage": "s3-6",
+    "sublabel": "σ(FC) ⊙ F + F, Eq. 3"
+   },
+   {
+    "id": "noise",
+    "label": "Forward noising",
+    "type": "diffusion",
+    "stage": "s3-7",
+    "sublabel": "Eq. 4, K = 100",
+    "phase": "train"
+   },
+   {
+    "id": "tok",
+    "label": "Token assembly",
+    "type": "concat",
+    "stage": "s3-8",
+    "sublabel": "harmonic + step + F_P + flag"
+   },
+   {
+    "id": "trunk",
+    "label": "Transformer encoder layer",
+    "type": "attention",
+    "stage": "s3-9",
+    "sublabel": "4 heads, FF 1024"
+   },
+   {
+    "id": "head",
+    "label": "Output MLP head",
+    "type": "head",
+    "stage": "s3-10",
+    "sublabel": "512 → 128 → 3"
+   },
+   {
+    "id": "loss",
+    "label": "L1 noise loss",
+    "type": "loss",
+    "stage": "s3-10",
+    "sublabel": "Eq. 7",
+    "phase": "train"
+   },
+   {
+    "id": "ddim",
+    "label": "DDIM sampling",
+    "type": "sample",
+    "stage": "s3-11",
+    "sublabel": "10 / 15 steps, Eq. 6",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "aug",
+    "to": "bev",
+    "phase": "train",
+    "label": "extra views"
+   },
+   {
+    "from": "bev",
+    "to": "mfa",
+    "shape": [
+     "B*N",
+     "C_b",
+     "H_b",
+     "H_b"
+    ]
+   },
+   {
+    "from": "mfa",
+    "to": "stem",
+    "shape": [
+     "B*N",
+     "C_r",
+     "H_f",
+     "H_f"
+    ]
+   },
+   {
+    "from": "stem",
+    "to": "vit",
+    "shape": [
+     "B*N",
+     "M+1",
+     "C"
+    ]
+   },
+   {
+    "from": "vit",
+    "to": "gate"
+   },
+   {
+    "from": "gate",
+    "to": "tok",
+    "label": "F_P",
+    "kind": "cross"
+   },
+   {
+    "from": "noise",
+    "to": "tok",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "tok",
+    "to": "trunk",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "trunk",
+    "to": "head"
+   },
+   {
+    "from": "head",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "head",
+    "to": "ddim",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "vitblocks",
+    "label": "ViT blocks",
+    "nodes": [
+     "vit"
+    ],
+    "repeat": "L_v"
+   },
+   {
+    "id": "layers",
+    "label": "encoder layers",
+    "nodes": [
+     "trunk"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "BEV density image (Eq. 1)",
+   "purpose": "Input generation: projects a LiDAR scan onto the ground plane as a fixed-size density image that a 2D network can read, and defines the 3-DoF pose label [Stated, §III-A].",
+   "input": {
+    "md": "A point cloud P = {pᵢ} of N_p points in the sensor frame, `(N_p, 3)`; N_p varies per scan (data dependent).",
+    "shape": [
+     "'N_p'",
+     "3"
+    ]
+   },
+   "operations": "Voxel-grid filter with leaf g = 0.4 m; keep points inside the square window [−L_w, L_w] m; assign each point to a cell of size g; count points per cell N_g; cap at N_n and divide by the maximum N_m (Eq. 1). The release discards cells with only one point, multiplies by 10, clips at 255 and rescales the image so its maximum is 255, then tiles the grey image to three channels for the ImageNet ResNet [Assumed, `datasets/projection.py:L20, L42–71`, `datasets/oxford_bev.py:L217–224`]. The pose label is (x, y, yaw): x, y are standardized with the training mean and standard deviation, yaw is twice the z component of the logarithm of the rotation quaternion, which equals the heading angle for planar motion [Assumed, `datasets/oxford_bev.py:L120–122, L213–215`, `utils/pose_util.py:L217–235`].",
+   "output": {
+    "md": "`(C_b, H_b, H_b) = (3, 251, 251)` per scan, and the pose label `(D_x) = (3)`.",
+    "shape": [
+     "C_b",
+     "H_b",
+     "H_b"
+    ],
+    "extra": [
+     {
+      "name": "pose label",
+      "shape": [
+       "D_x"
+      ]
+     }
+    ]
+   },
+   "connections": "Feeds MFA (3.3); in training, stitched-map BEV images rendered by the same function (3.2) are added to the batch. The pose label feeds forward noising (3.7).",
+   "plain": "The scanner returns tens of thousands of 3D points per sweep, unevenly spread: dense near the car, sparse far away. Looking at them from above and counting how many fall into each 40 cm square turns the scan into a grey picture in which walls, kerbs, poles and parked cars appear as bright lines and blobs, always at their true size. Thinning the points first with a 40 cm voxel grid means a cell's brightness tells how much vertical structure stands there, not how close it is to the sensor. Dropping the height keeps the picture simple; using density rather than \"highest point per cell\" makes the picture less sensitive to the sensor's tilt, which the paper cites from earlier BEV work. Because the car mainly moves and turns on the ground plane, the pose reduces to two coordinates and one heading.",
+   "why": "The paper argues against the range images used by DiffLoc and earlier LiDAR regressors: their spherical projection shrinks distant objects and changes their shape with distance, which \"ultimately limits localization accuracy\", while a BEV keeps scale and spatial relations fixed [Stated, §I]. It also argues against storing the maximum height per pixel, following BEVPlace and Gupta et al., because density is more robust to viewpoint changes [Stated, §III-A]. There is no ablation of the BEV representation itself in the paper; the evidence is indirect: the whole BEV pipeline beats the range-image DiffLoc in success rate on both datasets (Table I, Table II), but the paper also admits that point stacking in a BEV loses information, which is why it rules out scene coordinate regression on BEV images [Stated, §I, §II-B]. The cost is the loss of height and of 3D roll and pitch, so the method assumes locally flat ground.",
+   "example": "Oxford scan: points with |x|, |y| < 50 m are kept; the window spans 100 m, so 100 / 0.4 = 250 cells, plus one because both edges are inclusive, gives 251 × 251 pixels [Derived]. Cell (u, v) with 7 points and a cap of 10: value min(7, 10) = 7; after the release's ×10 and rescaling, a cell with 10 or more points becomes 255. The tiled image is 3 × 251 × 251 = 189,003 numbers [Derived].",
+   "pitfalls": [
+    "The release normalizes nothing beyond 0–255: images enter the ImageNet ResNet with values up to 255 and no mean/std normalization.",
+    "The release window is ±50 m (100 m side) although the paper says \"side length 50 m\"; with a 50 m side and 0.4 m cells the image would be 125 pixels and the MFA map 16 × 16, not the stated 32 × 32 (§6.3).",
+    "Yaw labels of real scans come from 2 · log-quaternion z; labels of stitched images are stored directly in radians. Both live in [−π, π] but no wrap-around is handled in the loss."
+   ],
+   "equations": [
+    {
+     "latex": "I(u,v) = \\frac{\\min(N_g, N_n)}{N_m}, \\qquad \\text{image size } \\Big[\\tfrac{2L}{g}, \\tfrac{2L}{g}\\Big]",
+     "where": "I(u, v) is the value of pixel (u, v); N_g is the number of points in that cell after voxel filtering; N_n is a normalization cap so that a few very dense cells (walls close to the sensor) do not wash out the rest; N_m is the largest value in the image, so pixels lie in [0, 1]. L is the half side of the window and g the cell size, so the image has 2L / g cells per side (one more in the release because both window edges are included)."
+    }
+   ],
+   "code": "import numpy as np\n\ndef bev_image(points, half=50.0, g=0.4, n_n=10):\n    keep = (np.abs(points[:, 0]) < half) & (np.abs(points[:, 1]) < half)\n    p = np.unique(np.floor(points[keep, :3] / g), axis=0) * g + g / 2   # voxel filter\n    i_max = int(np.floor(half / g)); n = 2 * i_max + 1\n    img = np.zeros((n, n), np.float32)\n    u = i_max - np.floor(p[:, 1] / g).astype(int); v = i_max - np.floor(p[:, 0] / g).astype(int)\n    ok = (u >= 0) & (u < n) & (v >= 0) & (v < n)\n    np.add.at(img, (v[ok], u[ok]), 1)\n    img = np.minimum(img, n_n); img[img <= 1] = 0\n    img = img / max(img.max(), 1) * 255\n    assert img.shape == (251, 251)\n    return np.repeat(img[None], 3, 0)          # (3, 251, 251)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   },
+   "nodes": [
+    "bev"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-3",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "H_b*H_b",
+    "width": "C_b",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "voxel filter, leaf g",
+     "shape": [
+      "'N_v'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "crop |x|, |y| < L_w",
+     "shape": [
+      "'N_v'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "count per cell N_g",
+     "shape": [
+      "H_b",
+      "H_b"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "min(N_g, N_n) / N_m",
+     "shape": [
+      "H_b",
+      "H_b"
+     ],
+     "op": "Eq. 1",
+     "type": "norm"
+    },
+    {
+     "label": "tile to 3 channels",
+     "shape": [
+      "C_b",
+      "H_b",
+      "H_b"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "label (x, y) standardized, yaw",
+     "shape": [
+      "D_x"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Local-map BEV augmentation",
+   "purpose": "Data augmentation: creates new BEV images with known poses at positions and headings the vehicle never had, so the network sees each place from many directions [Stated, §III-A].",
+   "input": {
+    "md": "M_m = 5 consecutive point clouds with an interval of S_m = 20 frames and their ground-truth poses [Stated, §IV-A].",
+    "shape": [
+     "M_m",
+     "'N_p'",
+     "3"
+    ]
+   },
+   "operations": "Transform each scan into the world frame with its pose and merge them into a local map; voxel-filter the map; draw a new centre whose offsets (Δx, Δy) from the map centre are Gaussian with mean 0 and variance τ and a yaw uniform in [0°, 360°]; translate and rotate the map into the new viewpoint and render it with Eq. 1 (3.1); store the sampled (x, y, yaw) as the label [Stated, §III-A]. The release pre-renders these images offline: for each new scan it merges every 20th scan of a sliding window of 102 scans (6 scans), draws the centre from a Gaussian with the window's position mean and standard deviation, draws yaw from U[−3.14, 3.14], and writes one PNG and one pose line per window [Assumed, `merge_oxford.py:L132–190`]. During training each real scan of a tuple is accompanied by one random stitched image (merge_num = 1), and each real scan additionally gets a random yaw of up to ±45° with probability 0.5, applied to the points and to the label [Assumed, `datasets/oxford_bev.py:L186–209`, `datasets/augmentor.py:L209–218`].",
+   "output": {
+    "md": "One extra BEV image `(3, 251, 251)` and label `(3)` per real scan; a training tuple therefore has `(2N, 3, 251, 251) = (6, 3, 251, 251)` images in the release.",
+    "shape": [
+     "C_b",
+     "H_b",
+     "H_b"
+    ],
+    "extra": [
+     {
+      "name": "pose label",
+      "shape": [
+       "D_x"
+      ]
+     }
+    ]
+   },
+   "connections": "Training only; its images go through the same encoder (3.3–3.6) and their labels through forward noising (3.7). Not used at inference.",
+   "plain": "A training drive passes each street in one or two directions only, so a network trained on raw scans has never seen, say, a crossing from the side street. Because BEV images are map patches, one can build them for any viewpoint as long as a map of the area exists. Stitching a handful of scans spaced 20 frames apart gives a local map larger and denser than a single scan; cutting a 100 m square out of it at a random position near the drive and at a random heading gives a realistic new BEV image with an exactly known pose. The network then learns that the same set of walls and poles, seen rotated, belongs to the same place, which is what it needs for test drives in other directions.",
+   "why": "Ordinary per-scan augmentation (small rotations and shifts of one scan) cannot create views of areas the sensor did not see, and the stitched map fills those areas from neighbouring scans. Table III shows the effect: with MFA already in place, adding this augmentation raises the success rate from 53.9% to 63.5% on Oxford and from 64.1% to 93.6% on NCLT, and lowers the position error by 18.0% and 60.4% [Stated, Table III, §IV-C]. The paper attributes the larger NCLT gain to its larger heading variations. The costs: the stitched images must be rendered offline with ground-truth poses (one image per scan in the release), the stitched map is denser than a single scan, which shifts the density statistics, and moving objects of different times are merged into one map.",
+   "example": "Release, Oxford: at scan i the window holds scans i − 101 … i; scans 0, 20, 40, 60, 80 and 100 of the window are merged (6 scans), the map is voxel-filtered at 0.4 m, the centre is drawn from N(mean of the 102 positions, their std) per axis, yaw from U[−3.14, 3.14], and one 251 × 251 PNG is written. A training sample of 3 real scans therefore becomes 6 images and 6 labels; a batch of 16 tuples feeds 96 images through the encoder [Derived] 16 · 6.",
+   "pitfalls": [
+    "The stitched label's x, y must be standardized with the same mean and std as real poses (the release does this at load time, `datasets/oxford_bev.py:L136–138`).",
+    "The release picks a random stitched image from the whole training set for each real scan, so the 6 tokens of a training tuple are not spatially related, while the 3 test tokens are; the denoiser (3.9) sees different token statistics in training and test.",
+    "A random Gaussian centre can fall outside the stitched area; the rendered image is then mostly empty."
+   ],
+   "equations": [
+    {
+     "latex": "\\Delta x, \\Delta y \\sim \\mathcal N(0, \\tau), \\qquad \\psi \\sim \\mathcal U[0^\\circ, 360^\\circ], \\qquad\nI^{\\text{aug}} = \\mathrm{BEV}\\big(R(-\\psi)\\,(\\textstyle\\bigcup_{m=1}^{M} T_m P_m - c - \\Delta)\\big)",
+     "where": "T_m is the world pose of the m-th stitched scan P_m, c the map centre, Δ = (Δx, Δy, 0) the random offset, ψ the random heading and R(−ψ) the rotation that turns the map so that the new heading points along the image axis. τ is the variance of the offset (the release uses the spread of the scan positions in the window). BEV(·) is Eq. 1."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import numpy as np\n\ndef stitched_bev(scans, poses, rng, every=20):\n    # scans: list of (N_i, 3) arrays, poses: list of (4, 4) world poses of the scans\n    pts = np.concatenate([(T[:3, :3] @ s[:, :3].T).T + T[:3, 3] for s, T in zip(scans[::every], poses[::every])])\n    xy = np.stack([T[:2, 3] for T in poses])\n    cx, cy = rng.normal(xy.mean(0), xy.std(0))\n    yaw = rng.uniform(-np.pi, np.pi)\n    c, s = np.cos(-yaw), np.sin(-yaw)\n    local = pts - np.array([cx, cy, 0.0])\n    local[:, :2] = local[:, :2] @ np.array([[c, -s], [s, c]]).T\n    img = bev_image(local)                       # 3.1\n    assert img.shape == (3, 251, 251)\n    return img, np.array([cx, cy, yaw])",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   },
+   "nodes": [
+    "aug"
+   ],
+   "phase": "train",
+   "links": {
+    "to": [
+     "s3-1",
+     "s3-3",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "H_b*H_b",
+    "width": "C_b",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "M_m scans, every S_m frames",
+     "shape": [
+      "M_m",
+      "'N_p'",
+      "3"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "to world frame, merge",
+     "shape": [
+      "'N_map'",
+      "3"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "centre ~ N, yaw ~ U[0, 360°)",
+     "shape": [
+      "D_x"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "rotate by −yaw, render Eq. 1",
+     "shape": [
+      "C_b",
+      "H_b",
+      "H_b"
+     ],
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Maximum Feature Aggregation (Eq. 2)",
+   "purpose": "MFA: a CNN feature extractor whose output rotates with the input image, so that the same place seen at a different heading gives the same (rotated) features [Stated, §III-B].",
+   "input": {
+    "md": "BEV images `(B·2N, C_b, H_b, H_b) = (96, 3, 251, 251)` in training, `(B·N, 3, 251, 251)` at inference.",
+    "shape": [
+     "B*N",
+     "C_b",
+     "H_b",
+     "H_b"
+    ]
+   },
+   "operations": "For each angle in R = {0, 2π/N_R, …, (N_R − 1)2π/N_R}: rotate the image about its centre (bicubic `grid_sample`), apply the shared CNN φ, rotate the feature map back by the opposite angle; stack the N_R maps and take the element-wise maximum (Eq. 2). φ is the ImageNet ResNet34 up to layer2 (conv 7×7 stride 2, BatchNorm, ReLU, max-pool, layer1 with 3 basic blocks at 64 channels, layer2 with 4 basic blocks at 128 channels, stride 8 overall). The release then resamples the map to (H_b / 8 + 1)² = 32 × 32 with an identity grid and L2-normalizes each pixel's 128-vector [Stated, §III-B]; [Assumed, `models/image_feature_extractor_bev.py:L225–231, L246–303`].",
+   "output": {
+    "md": "F^MFA of shape `(B·2N, C_r, H_f, H_f) = (96, 128, 32, 32)`.",
+    "shape": [
+     "B*N",
+     "C_r",
+     "H_f",
+     "H_f"
+    ]
+   },
+   "connections": "From the BEV images (3.1, 3.2); to the conv stem (3.4).",
+   "plain": "A CNN slides the same small filters over the picture, so it recognises a lamp post or a corner anywhere in the image, but a corner turned by 45° activates different filters. MFA shows the network the same picture eight times, turned in 45° steps, and then turns each result back so that all eight feature maps line up with the original picture. For every location it keeps the strongest response among the eight. A structure is therefore detected at whichever of the eight orientations the filters like best, and the response no longer depends on which way the car was facing. When the car turns, the feature map simply turns with it instead of changing its content, which is what the later ViT and the pose head need to read off both position and heading.",
+   "why": "The paper's reason is that \"CNN backbone does not have orientation equivariant characteristic\", so headings not seen in training confuse the encoder; the design is adopted from BEVPlace++ (Luo et al.), which uses the same rotate-extract-rotate-back-max scheme for place recognition [Stated, §III-B]. Group-equivariant CNNs would be an alternative, but MFA reuses an ordinary pre-trained ResNet. Table III gives the evidence: replacing a plain ResNet trunk by MFA (both without augmentation) raises the success rate from 41.3% to 53.9% on Oxford and from 40.2% to 64.1% on NCLT; position errors fall by 36.8% and 51.3%, yaw errors by 26.1% and 33.2% [Stated, Table III, §IV-C]. The paper does not ablate the number of rotations (\"a small N_R is sufficient\"). The trade-off is compute: the ResNet runs N_R = 8 times per scan, and the maximum over rotations keeps the strongest response but discards which rotation produced it.",
+   "example": "Input 251 × 251: conv1 stride 2 → 126, max-pool stride 2 → 63, layer1 → 63, layer2 stride 2 → 32; so each rotated copy gives 128 × 32 × 32 [Derived]. Eight copies: 8 × 128 × 32 × 32 = 1,048,576 numbers per scan before the maximum, 131,072 after [Derived]. The trunk has 1,347,904 parameters (§4.4), used 8 times per scan.",
+   "pitfalls": [
+    "Rotating a square image cuts its corners and fills new corners with zeros; equivariance is exact only inside the inscribed circle and only for multiples of 90° on the pixel grid (45° steps need interpolation).",
+    "The release builds the affine grids with `.cuda()` and therefore runs only on a GPU; the rotation of the feature map must use the feature map's size, not the image's.",
+    "Max over rotations must be element-wise (per pixel and channel), not a max over whole maps."
+   ],
+   "equations": [
+    {
+     "latex": "F^{\\mathrm{MFA}} = \\max_{r\\in\\mathcal R}\\; R_r^{-1}\\circ\\varphi\\big(R_r\\circ I\\big) \\in \\mathbb R^{H\\times W\\times C}",
+     "where": "R_r ∘ I is the image rotated by angle r, φ the CNN backbone, R_r⁻¹ ∘ the inverse rotation applied to the feature map, and the maximum is taken separately for every pixel and channel over the N_R rotations. H, W, C are the height, width and channels of the MFA map (32, 32, 128). If the input is rotated by one of the angles in R, the set {R_r ∘ I} is only permuted, and the back-rotated maps are rotated copies of the original ones, so the maximum rotates with the input: the map is equivariant to these rotations (approximately for other angles)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import math, torch, torch.nn as nn, torch.nn.functional as F, torchvision\n\ndef rotate(x, ang, size=None):\n    c, s = math.cos(ang), math.sin(ang)\n    aff = torch.tensor([[c, s, 0.0], [-s, c, 0.0]], dtype=x.dtype).expand(x.shape[0], 2, 3)\n    return F.grid_sample(x, F.affine_grid(aff, size or x.shape, align_corners=True), mode=\"bicubic\", align_corners=True)\n\nclass MFA(nn.Module):\n    def __init__(self, n_r=8):\n        super().__init__()\n        r = torchvision.models.resnet34(weights=None)\n        self.trunk = nn.Sequential(*list(r.children())[:-4])       # conv1 .. layer2\n        self.angles = [-2 * math.pi * i / n_r for i in range(n_r)]\n\n    def forward(self, im):                                         # (B, 3, 251, 251)\n        maps = [rotate(self.trunk(rotate(im, a)), -a) for a in self.angles]\n        f = torch.stack(maps, -1).amax(-1)\n        f = F.normalize(F.interpolate(f, size=(32, 32), mode=\"bicubic\", align_corners=True), dim=1)\n        assert f.shape == (im.shape[0], 128, 32, 32)\n        return f",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B"
+   },
+   "nodes": [
+    "mfa"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "H_f*H_f",
+    "width": "C_r",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "rotate by r ∈ R",
+     "shape": [
+      "N_R",
+      "B*N",
+      "C_b",
+      "H_b",
+      "H_b"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "shared ResNet34 conv1..layer2",
+     "shape": [
+      "N_R",
+      "B*N",
+      "C_r",
+      "H_f",
+      "H_f"
+     ],
+     "op": "stride 8",
+     "type": "conv"
+    },
+    {
+     "label": "rotate back R_r⁻¹",
+     "shape": [
+      "N_R",
+      "B*N",
+      "C_r",
+      "H_f",
+      "H_f"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "max over rotations",
+     "shape": [
+      "B*N",
+      "C_r",
+      "H_f",
+      "H_f"
+     ],
+     "op": "Eq. 2",
+     "type": "pool"
+    },
+    {
+     "label": "L2 normalize per pixel",
+     "shape": [
+      "B*N",
+      "C_r",
+      "H_f",
+      "H_f"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Convolutional stem and tokens",
+   "purpose": "Non-linear convolutional stem: replaces the ViT's linear patch embedding to turn the 128-channel MFA map into tokens [Stated, §III-B].",
+   "input": {
+    "md": "F^MFA `(B·2N, C_r, H_f, H_f) = (96, 128, 32, 32)`.",
+    "shape": [
+     "B*N",
+     "C_r",
+     "H_f",
+     "H_f"
+    ]
+   },
+   "operations": "Three SalsaNext ResContext blocks (1×1 conv to C_s = 32, then 3×3 and dilated 3×3 convs with LeakyReLU and BatchNorm, residual sum), one ResBlock to D_h = 256 channels (three convolution branches concatenated, 1×1 fusion, residual), average pooling with a 5×5 kernel, stride P = 4 and padding 2, and a 1×1 convolution to C = 384; flatten to tokens, prepend a learned CLS token and add learned position embeddings for 8 × 8 + 1 positions (resized from the DINOv2 embeddings) [Stated, §III-B, §IV-A]; [Assumed, `models/stems.py:L561–612`, `models/image_feature_extractor_bev.py:L115–117, L135–155, L437–448`].",
+   "output": {
+    "md": "X₀ of shape `(B·2N, M+1, C) = (96, 65, 384)`.",
+    "shape": [
+     "B*N",
+     "M+1",
+     "C"
+    ]
+   },
+   "connections": "From MFA (3.3); to the ViT blocks (3.5).",
+   "plain": "A ViT expects a sequence of tokens, normally made by cutting a photo into patches and applying one linear map to each patch. The MFA map is not a photo: each pixel already holds 128 learned features, normalized to unit length. The stem first mixes neighbouring pixels with a few small convolutions (including dilated ones that see a wider area), then averages every 4 × 4 block into one cell and maps it to the ViT's 384-dimensional width. The 32 × 32 map thus becomes 64 tokens, each summarizing a 12.8 m square of the scene, plus one extra class token and a learned position code that tells the ViT where each token sits in the image.",
+   "why": "The paper replaces the linear embedding \"to bridge the potential domain gap between feature images and RGB images\", citing Xiao et al. (\"Early convolutions help transformers see better\"), who showed that convolutional stems improve ViT optimization stability and accuracy; the stem design comes from RangeViT, which uses it for LiDAR range images [Stated, §III-B]. The paper gives no ablation of the stem. The cost is modest: 1,294,624 parameters, 3.1% of the model (§4.4). Without the stem a linear 4 × 4 patch embedding of 128 channels would have 2048 inputs per token and no local mixing before attention.",
+   "example": "32 × 32 × 128 → ResContext 32 × 32 × 32 (three times) → ResBlock 32 × 32 × 256 → AvgPool (32 + 4 − 5) / 4 + 1 = 8 → 8 × 8 × 256 → 1×1 conv 8 × 8 × 384 → 64 tokens + CLS = 65 × 384 [Derived]. One token covers 4 MFA pixels = 32 BEV pixels = 12.8 m per side [Derived] 4 · 8 · 0.4.",
+   "pitfalls": [
+    "The release ViT reuses DINOv2 position embeddings resized to 8 × 8; DINOv2 ViT-S/14 was trained on 37 × 37 patch grids, so the interpolation is large.",
+    "The release pads the MFA map to a multiple of the patch size before the stem (`padding`), a no-op for 32 × 32.",
+    "BatchNorm in the stem is shared across real and stitched images in one batch."
+   ],
+   "equations": [
+    {
+     "latex": "X_0 = \\big[\\,x_{\\mathrm{cls}};\\; \\mathrm{flatten}\\big(W_{1\\times1} * \\mathrm{AvgPool}_{4}(\\mathrm{Stem}(F^{\\mathrm{MFA}}))\\big)\\big] + E_{\\mathrm{pos}} \\in \\mathbb R^{(M+1)\\times C}",
+     "where": "Stem(·) is the stack of convolution blocks (32 × 32 map, 256 channels); AvgPool₄ averages 5 × 5 neighbourhoods with stride 4 and gives 8 × 8 cells; W₁ₓ₁ maps 256 to 384 channels; flatten turns the 8 × 8 grid into M = 64 tokens; x_cls is the class token and E_pos the position embedding."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass ConvStemTokens(nn.Module):\n    def __init__(self, c_r=128, c_s=32, d_h=256, c=384, m=64, stem=None):\n        super().__init__()\n        self.stem = stem or nn.Sequential(nn.Conv2d(c_r, c_s, 1), nn.LeakyReLU(), nn.Conv2d(c_s, d_h, 3, padding=1))  # stand-in\n        self.pool, self.proj = nn.AvgPool2d(5, stride=4, padding=2), nn.Conv2d(d_h, c, 1)\n        self.cls, self.pos = nn.Parameter(torch.zeros(1, 1, c)), nn.Parameter(torch.zeros(1, m + 1, c))\n\n    def forward(self, f):                                    # (B, 128, 32, 32)\n        x = self.proj(self.pool(self.stem(f)))               # (B, 384, 8, 8)\n        x = x.flatten(2).transpose(1, 2)\n        x = torch.cat([self.cls.expand(len(x), -1, -1), x], 1) + self.pos\n        assert x.shape == (f.shape[0], 65, 384)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B"
+   },
+   "nodes": [
+    "stem"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "M+1",
+    "width": "C",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "3 × ResContext → C_s",
+     "shape": [
+      "B*N",
+      "C_s",
+      "H_f",
+      "H_f"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "ResBlock → D_h",
+     "shape": [
+      "B*N",
+      "D_h",
+      "H_f",
+      "H_f"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "AvgPool 5×5, stride P",
+     "shape": [
+      "B*N",
+      "D_h",
+      "H_f/P",
+      "H_f/P"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "Conv 1×1 → C, flatten",
+     "shape": [
+      "B*N",
+      "M",
+      "C"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "CLS + position embedding",
+     "shape": [
+      "B*N",
+      "M+1",
+      "C"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "ViT-S encoder",
+   "purpose": "Vision Transformer: lets every region of the BEV image attend to every other region, adding the global context that the CNN and MFA lack [Stated, §III-B].",
+   "input": {
+    "md": "X₀ `(B·2N, M+1, C) = (96, 65, 384)`.",
+    "shape": [
+     "B*N",
+     "M+1",
+     "C"
+    ]
+   },
+   "operations": "L_v = 12 pre-norm blocks of the DINOv2 type: LayerNorm (ε = 10⁻⁶) → multi-head self-attention with h_v = 6 heads of width 64 → LayerScale (learned per-channel factor, initialized to 1) → residual; LayerNorm → MLP 384 → 1536 → 384 with GELU → LayerScale → residual; stochastic depth up to 0.1; a final LayerNorm; the CLS token is dropped [Stated, §III-B]; [Assumed, `models/image_feature_extractor_bev.py:L86–126, L157–167, L311–315, L346–352`]. The weights are initialized from DINOv2 ViT-S/14 and fine-tuned [Assumed, `cfgs/oxford_bev.yaml:L44, L53`, README].",
+   "output": {
+    "md": "F^ViT of shape `(B·2N, M, C) = (96, 64, 384)`.",
+    "shape": [
+     "B*N",
+     "M",
+     "C"
+    ]
+   },
+   "connections": "From the stem (3.4); to the gate and pooling (3.6).",
+   "plain": "After MFA every token knows what is in its own 12.8 m square, but not how that square relates to the rest of the scene: a junction is recognised by the arrangement of several buildings, not by one wall. Self-attention lets each token compare itself with all other 63 tokens and pull in information from the related ones, so the features describe the layout of the whole 100 m window. Because MFA made the features rotate with the image, the ViT sees a rotated scene as the same layout in a different arrangement, which the paper says helps it handle large heading changes and capture position. Starting from DINOv2 weights gives the transformer a good initialization even though its input is not a photo.",
+   "why": "The paper's criticism of HypLiLoc is that its CNN encoder extracts only local BEV features \"without considering the global contextual relationship\", and it adds the ViT, following RangeViT and Dosovitskiy et al., \"to enhance feature representation and geometric perception\" [Stated, §II-A, §III-B]. The paper gives no ablation of the ViT alone: the MFA row of Table III keeps the ViT in both arms. The ViT is the largest part of the model (21,302,784 parameters in its blocks, 51.7% of the total, §4.4), but its 65-token sequence is short, so attention is cheap; the price of omitting it is untested.",
+   "example": "Per block and image: QKᵀ is 6 heads × 65 × 65 = 25,350 scores [Derived]; the MLP hidden layer has 65 × 1536 activations. For the 96 images of a training batch, 12 blocks process 96 × 65 = 6,240 tokens each [Derived].",
+   "pitfalls": [
+    "The release's `freeze` option refers to an attribute `feature_extractor` that does not exist; it is off in the configs.",
+    "The DINOv2 checkpoint has a 14-pixel patch embedding; it is discarded (`reuse_patch_emb: false`) and only blocks, CLS token and resized position embeddings are loaded.",
+    "Dropout is 0 but stochastic depth rises linearly to 0.1 over the 12 blocks."
+   ],
+   "equations": [
+    {
+     "latex": "X'_\\ell = X_{\\ell-1} + \\gamma_1 \\odot \\mathrm{MHSA}(\\mathrm{LN}(X_{\\ell-1})),\\qquad\nX_\\ell = X'_\\ell + \\gamma_2 \\odot \\mathrm{MLP}(\\mathrm{LN}(X'_\\ell)),\\qquad\nF^{\\mathrm{ViT}} = \\mathrm{LN}(X_{L_v})_{[1:]} \\in \\mathbb R^{M\\times C}",
+     "where": "X_ℓ is the token sequence after block ℓ; MHSA is multi-head self-attention, softmax(QKᵀ / √64) V per head; γ₁, γ₂ are the LayerScale vectors; the index [1:] removes the CLS token. M = 64 tokens and C = 384 features remain."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass Block(nn.Module):\n    def __init__(self, c=384, heads=6):\n        super().__init__()\n        self.h = heads\n        self.n1, self.n2 = nn.LayerNorm(c, eps=1e-6), nn.LayerNorm(c, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(c, 3 * c), nn.Linear(c, c)\n        self.fc1, self.fc2 = nn.Linear(c, 4 * c), nn.Linear(4 * c, c)\n        self.ls1, self.ls2 = nn.Parameter(torch.ones(c)), nn.Parameter(torch.ones(c))\n\n    def forward(self, x):                                   # (B, 65, 384)\n        B, T, C = x.shape\n        q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.h, C // self.h).permute(2, 0, 3, 1, 4)\n        x = x + self.ls1 * self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, T, C))\n        x = x + self.ls2 * self.fc2(F.gelu(self.fc1(self.n2(x))))\n        assert x.shape == (B, T, C)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B"
+   },
+   "nodes": [
+    "vit"
+   ],
+   "repeat": "L_v",
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "M+1",
+    "width": "C",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "h_v",
+    "queries": "M+1",
+    "keys": "M+1",
+    "toy_tokens": 9,
+    "note": "Self-attention among the 64 BEV tokens and the CLS token of one scan."
+   },
+   "steps": [
+    {
+     "label": "LayerNorm",
+     "shape": [
+      "B*N",
+      "M+1",
+      "C"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "MHSA 6 × 64",
+     "shape": [
+      "B*N",
+      "h_v",
+      "M+1",
+      "M+1"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "LayerScale + residual",
+     "shape": [
+      "B*N",
+      "M+1",
+      "C"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "LN → MLP C → 4C → C",
+     "shape": [
+      "B*N",
+      "M+1",
+      "4*C"
+     ],
+     "op": "GELU",
+     "type": "mlp"
+    },
+    {
+     "label": "LayerScale + residual",
+     "shape": [
+      "B*N",
+      "M+1",
+      "C"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "final LN, drop CLS",
+     "shape": [
+      "B*N",
+      "M",
+      "C"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Token gate and global average pooling (Eq. 3)",
+   "purpose": "Global feature head: weights the tokens by learned importance and pools them into one vector F_P per scan, the condition of the denoiser [Stated, §III-B].",
+   "input": {
+    "md": "F^ViT `(B·2N, M, C) = (96, 64, 384)`.",
+    "shape": [
+     "B*N",
+     "M",
+     "C"
+    ]
+   },
+   "operations": "A fully connected layer C → 1 per token; sigmoid; multiply each token by its weight and add the token itself; mean over the M tokens (Eq. 3). In the release the FC layer is the \"linear decoder\" of RangeViT with n_cls = 1 [Stated, §III-B]; [Assumed, `models/decoders.py:L52–73`, `models/image_feature_extractor_bev.py:L317–321`].",
+   "output": {
+    "md": "F_P of shape `(B·2N, C) = (96, 384)`, reshaped to `(B, 2N, C)` for the denoiser (release training) or `(B, N, C)` at inference.",
+    "shape": [
+     "B",
+     "N",
+     "C"
+    ]
+   },
+   "connections": "From the ViT (3.5); to the token assembly of the denoiser (3.8), where it is reused unchanged at every sampling step (3.11).",
+   "plain": "The denoiser needs one compact description per scan. Plain averaging of the 64 tokens would treat empty fields and distinctive buildings alike. The gate learns a score per token, squashes it to a weight between 0 and 1, and boosts informative tokens up to twice their size while leaving the rest at their original size, so nothing is thrown away. The average of the boosted tokens is a 384-number fingerprint of the place and orientation seen in the scan.",
+   "why": "The paper says the gate is used \"to weight key features and preserve the details of the original features\" [Stated, §III-B]; the residual form (1 + σ) keeps gradients flowing to every token even when a weight is near zero. There is no ablation of the gate in the paper (Table III covers only MFA and augmentation), and the release comments out a GeM pooling alternative [Assumed, `models/image_feature_extractor_bev.py:L233`]. The cost is negligible: 385 parameters. A single global vector discards where in the image each feature was; the pose must be inferred from what the pooled features contain, which is the usual limitation of absolute pose regression.",
+   "example": "For one scan: FC gives 64 scores, sigmoid 64 weights; (1 + w) ⊙ F^ViT is 64 × 384; the mean is 384 numbers. A training batch yields 96 such vectors, reshaped to 16 × 6 × 384 [Derived].",
+   "pitfalls": [
+    "The sum F^ViT + σ ⊙ F^ViT is not normalized; the scale of F_P therefore depends on the gate, and the denoiser's input projection must absorb it.",
+    "The reshape from `(B·2N, C)` to `(B, 2N, C)` must keep the scan order of the tuple, since the pivot flag (3.8) marks the first scan."
+   ],
+   "equations": [
+    {
+     "latex": "F^{P} = \\mathrm{GAP}\\Big(F^{\\mathrm{ViT}} + \\sigma\\big(\\mathrm{FC}(F^{\\mathrm{ViT}})\\big)\\odot F^{\\mathrm{ViT}}\\Big)\\in\\mathbb R^{C}",
+     "where": "FC maps each 384-dimensional token to one score; σ is the sigmoid, so each token gets a weight in (0, 1); ⊙ multiplies every channel of a token by its weight (the paper calls it a dot product; it is a broadcast element-wise product); adding F^ViT keeps the original details, so a token's total weight lies between 1 and 2; GAP averages over the 64 tokens."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass GlobalGate(nn.Module):\n    def __init__(self, c=384):\n        super().__init__()\n        self.fc = nn.Linear(c, 1)\n\n    def forward(self, x):                      # (B, 64, 384)\n        w = torch.sigmoid(self.fc(x))          # (B, 64, 1)\n        f = (x + w * x).mean(1)\n        assert f.shape == (x.shape[0], x.shape[2])\n        return f",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B"
+   },
+   "nodes": [
+    "gate"
+   ],
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-8",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "C",
+    "length_label": "vectors"
+   },
+   "steps": [
+    {
+     "label": "FC C → 1 per token",
+     "shape": [
+      "B*N",
+      "M",
+      "1"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "sigmoid",
+     "shape": [
+      "B*N",
+      "M",
+      "1"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "F + σ ⊙ F",
+     "shape": [
+      "B*N",
+      "M",
+      "C"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "mean over tokens",
+     "shape": [
+      "B*N",
+      "C"
+     ],
+     "op": "Eq. 3",
+     "type": "pool"
+    },
+    {
+     "label": "reshape per tuple",
+     "shape": [
+      "B",
+      "N",
+      "C"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Forward noising of the poses (Eq. 4)",
+   "purpose": "Diffusion forward process: corrupts the ground-truth poses with Gaussian noise of a random level k, giving the training input of the denoiser [Stated, §III-C].",
+   "input": {
+    "md": "Ground-truth poses t₀ `(B, 2N, D_x) = (16, 6, 3)` (standardized x, y and yaw in radians).",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ]
+   },
+   "operations": "Draw one step k ∈ {0, …, K − 1} per tuple (uniform), noise ε ~ N(0, I) of the pose shape, and mix with the cumulative schedule (Eq. 4). The release uses a linear β from 10⁻⁴ to 0.1 over K = 100 steps [Stated, Eq. 4, §IV-A]; [Assumed, `models/gaussian_diffuser.py:L120–153, L209–215, L397–400`].",
+   "output": {
+    "md": "Noisy poses t_k `(B, 2N, D_x) = (16, 6, 3)`, the noise ε (the target) and k `(B)`.",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ]
+   },
+   "connections": "From the pose labels (3.1, 3.2); to the token assembly (3.8) and, through ε, to the loss (3.10). Training only.",
+   "plain": "To teach a network to clean up a rough pose guess, one needs rough guesses whose error is known. The forward process makes them: it takes the true pose of every scan in the tuple and blends it with random numbers, using a weight that depends on a randomly chosen noise level. At level 0 the pose is nearly intact; at level 99 only 0.56% of its variance remains, i.e. about 7.5% of its amplitude, and the rest is noise. Because the blend formula is known, the exact noise that was added is also known and becomes the answer the network must predict.",
+   "why": "This is the standard DDPM forward process, adopted from DiffLoc, which itself followed PoseDiffusion [Stated, §III-C]. DiffLoc's analysis, which the paper cites as motivation, is that iterative denoising makes absolute pose regression more robust than one-shot regression [Stated, §II-A]. The paper has no ablation of diffusion versus direct regression or of the schedule (no ablation in the paper for this choice); DiffLoc's own tables are the evidence for the diffusion head. With β ending at 0.1, ᾱ_K ≈ 0.0056, so even the noisiest training input keeps a small trace of t₀ [Derived].",
+   "example": "k = 49: ᾱ ≈ 0.283, so t₄₉ = 0.532 · t₀ + 0.847 · ε [Derived]. A standardized position of (1.2, −0.4) with yaw 0.9 rad becomes, for ε = (0.5, 0.1, −1.0), (1.06, −0.13, −0.37).",
+   "pitfalls": [
+    "Yaw is noised as an unwrapped real number; ±π are far apart for the diffusion model although they are the same heading.",
+    "k is shared by all scans of a tuple; the noise ε is independent per scan and per coordinate."
+   ],
+   "equations": [
+    {
+     "latex": "q(t_k\\mid t_0)=\\mathcal N\\big(t_k;\\sqrt{\\bar\\alpha_k}\\,t_0,(1-\\bar\\alpha_k)I\\big),\\qquad\nt_k=\\sqrt{\\bar\\alpha_k}\\,t_0+\\sqrt{1-\\bar\\alpha_k}\\,\\epsilon,\\quad \\epsilon\\sim\\mathcal N(0,I),\\quad\n\\bar\\alpha_k=\\prod_{i=1}^{k}(1-\\beta_i)",
+     "where": "t₀ is the clean pose, t_k the noisy pose at step k, β_i the variance added at step i and ᾱ_k the fraction of the clean signal's variance that survives after k steps. Small k: t_k ≈ t₀; large k: t_k is almost pure noise."
+    }
+   ],
+   "code": "import torch\n\nbetas = torch.linspace(1e-4, 0.1, 100, dtype=torch.float64)\nabar = torch.cumprod(1 - betas, 0).float()\n\ndef q_sample(t0):                               # (B, N, 3)\n    B = t0.shape[0]\n    k = torch.randint(0, 100, (B,))\n    eps = torch.randn_like(t0)\n    a = abar[k].view(B, 1, 1)\n    tk = a.sqrt() * t0 + (1 - a).sqrt() * eps\n    assert tk.shape == t0.shape\n    return tk, eps, k",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C"
+   },
+   "nodes": [
+    "noise"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-8",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D_x",
+    "length_label": "scans"
+   },
+   "steps": [
+    {
+     "label": "k ~ U{0, …, K−1}",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "√ᾱ_k t₀ + √(1−ᾱ_k) ε",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "op": "Eq. 4",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Denoiser input: per-scan token assembly (Eq. 5)",
+   "purpose": "Builds one token per scan from its noisy pose, the diffusion step and its BEV feature, the sequence the transformer T of Eq. 5 processes [Stated, §III-C].",
+   "input": {
+    "md": "t_k `(B, N, D_x)`, step k `(B)`, F_P `(B, N, C)` (N = 6 in release training, 3 at inference).",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ],
+    "extra": [
+     {
+      "name": "k",
+      "shape": [
+       "B"
+      ]
+     },
+     {
+      "name": "F_P",
+      "shape": [
+       "B",
+       "N",
+       "C"
+      ]
+     }
+    ]
+   },
+   "operations": "Harmonic embedding of the pose: sin and cos of each coordinate at 10 frequencies 2⁰ … 2⁹ plus the raw value, D_pe = 63; sinusoidal step embedding of width 256 → Linear 256 → 128 → SiLU → Linear 128 → 128 (D_t), broadcast to every scan; a pivot flag that is 1 for the first scan of the tuple and 0 otherwise; concatenate [γ(t_k), F^D_k, F_P, flag] to D_in = 576 and project with a Linear layer to D = 512 [Stated, §III-C]; [Assumed, `models/denoiser_bev.py:L31–77`, `utils/embedding.py:L7–57`].",
+   "output": {
+    "md": "Tokens `(B, N, D) = (16, 6, 512)` in training.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "From forward noising (3.7) in training or the sampler (3.11) at inference, and from the global feature (3.6); to the trunk (3.9).",
+   "plain": "The denoiser must know three things per scan: the current guess of the pose, how noisy that guess is, and what the scan looks like. The pose has only three numbers, which a network uses poorly as raw input, so it is spread into 63 numbers of sines and cosines at different frequencies, which lets fine changes in position show up clearly. The noise level becomes a 128-number code, the same for every scan of the tuple. These are glued to the 384-number scan fingerprint and a flag marking the first scan, and a linear layer mixes the 576 numbers into a 512-wide token.",
+   "why": "The paper only states the concatenation of Eq. 5 and the sinusoidal step embedding; the harmonic pose embedding, the pivot flag and the dimensions come from the release, which inherits them from DiffLoc and PoseDiffusion [Stated, §III-C]; [Assumed, code]. The pivot flag is a PoseDiffusion leftover, where cameras are relative to a pivot frame; here poses are absolute, so it only marks the token order. The paper gives no ablation for the token design (no ablation in the paper). Concatenating the condition at the input, instead of cross-attention or adaptive normalization, keeps the denoiser a plain encoder, which is cheap because there are only 3–6 tokens.",
+   "example": "γ: 3 coordinates × (2 × 10 + 1) = 63; step: 128; feature 384 + flag 1; 63 + 128 + 385 = 576 → 512 [Derived]. Projection parameters 576 × 512 + 512 = 295,424 (§4.4). For B = 16, N = 6: 96 tokens of 512.",
+   "pitfalls": [
+    "The step embedding is computed from the integer step index (0 … 99), not a normalized time; DDIM at inference must pass the same integer indices.",
+    "The release concatenates in the order [γ(t_k), F^D_k, F_P, flag]; a checkpoint expects exactly this order.",
+    "Yaw near ±π gives very different harmonic features for nearly identical headings."
+   ],
+   "equations": [
+    {
+     "latex": "D_\\theta(t_k,k,\\mathcal P)=\\mathcal T\\big(\\{t^i_k,\\;F^{D}_k,\\;F^{P}_i\\}_{i=1}^{N}\\big),\\qquad\nh^i_0 = W_{\\mathrm{in}}\\big[\\gamma(t^i_k);\\,F^{D}_k;\\,F^{P}_i;\\,\\mathbb 1[i=1]\\big]+b_{\\mathrm{in}}",
+     "where": "{·} is the concatenation that forms token i; t^i_k is the noisy pose of scan i, F^D_k the embedding of step k (shared by the tuple), F^P_i the BEV feature of scan i; γ is the harmonic embedding; 𝟙[i = 1] the pivot flag; W_in (512 × 576) and b_in the input projection; h^i_0 the input token of the trunk."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\ndef harmonic(x, n_h=10):\n    e = (x[..., None] * 2.0 ** torch.arange(n_h)).flatten(-2)\n    return torch.cat([e.sin(), e.cos(), x], -1)          # 3 -> 63\n\nclass Tokens(nn.Module):\n    def __init__(self, c=384, d=512):\n        super().__init__()\n        self.t = nn.Sequential(nn.Linear(256, 128), nn.SiLU(), nn.Linear(128, 128))\n        self.first = nn.Linear(63 + 128 + c + 1, d)\n\n    def forward(self, tk, k, z):                          # (B,N,3), (B,), (B,N,384)\n        B, N, _ = tk.shape\n        fr = torch.exp(-math.log(10000) * torch.arange(128) / 128)\n        a = k[:, None].float() * fr\n        temb = self.t(torch.cat([a.cos(), a.sin()], -1))[:, None].expand(-1, N, -1)\n        flag = torch.zeros(B, N, 1); flag[:, 0] = 1\n        h = self.first(torch.cat([harmonic(tk), temb, z, flag], -1))\n        assert h.shape == (B, N, 512)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C"
+   },
+   "nodes": [
+    "tok"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7",
+     "s3-11"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D_in",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "harmonic γ(t_k)",
+     "shape": [
+      "B",
+      "N",
+      "D_pe"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "step sinusoid + MLP",
+     "shape": [
+      "B",
+      "N",
+      "D_t"
+     ],
+     "op": "256 → 128 → 128",
+     "type": "mlp"
+    },
+    {
+     "label": "F_P + pivot flag",
+     "shape": [
+      "B",
+      "N",
+      "C+1"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "concat",
+     "shape": [
+      "B",
+      "N",
+      "D_in"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "Linear D_in → D",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Transformer trunk over the scans of a tuple",
+   "purpose": "The transformer T of Eq. 5: lets the tokens of the scans in a tuple exchange information while refining their poses [Stated, §III-C, §IV-A].",
+   "input": {
+    "md": "Tokens `(B, N, D) = (16, 6, 512)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "L = 8 PyTorch `TransformerEncoderLayer`s, pre-norm (`norm_first`), each: LayerNorm → multi-head self-attention with h = 4 heads of width 128 → dropout 0.1 → residual; LayerNorm → Linear 512 → 1024 → ReLU → dropout → Linear 1024 → 512 → dropout → residual. No positional encoding, no mask, no final LayerNorm [Stated, §IV-A]; [Assumed, `models/denoiser_bev.py:L86–105`, `cfgs/oxford_bev.yaml:L61–68`].",
+   "output": {
+    "md": "`(B, N, D) = (16, 6, 512)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "From the token assembly (3.8); to the output head (3.10).",
+   "plain": "The three test scans of a tuple are taken two frames apart, so their poses differ by about a metre and a small turn. Attention lets each scan's token look at the others: if one scan is ambiguous (a repetitive street), its neighbours can pull its pose estimate towards a consistent trajectory. Eight layers of attention and small MLPs repeatedly mix these per-scan messages. Without positional encoding the order of scans plays no role except through the pivot flag.",
+   "why": "The trunk is DiffLoc's and PoseDiffusion's denoiser unchanged (8 layers, 4 heads, width 512) [Stated, §IV-A]; the paper credits sequence constraints in earlier APR work (NIDALoc, STCLoc) with \"significant improvements\" [Stated, §II-A]. The paper gives no ablation of the trunk, of the tuple length or of its depth (no ablation in the paper). With at most 6 tokens per tuple the attention cost is trivial; most of the 16,822,272 trunk parameters (40.8% of the model) sit in the projections. A side effect of the release's training recipe is that the 3 stitched tokens in a training tuple come from random places, so the trunk also learns to ignore unrelated neighbours.",
+   "example": "Per layer and tuple: 4 heads × 6 × 6 = 144 attention scores in training, 4 × 3 × 3 = 36 at inference [Derived]. Parameters per layer: 4 · 512² + 2 · 512 · 1024 + 1024 + 9 · 512 = 2,102,784 [Derived, skeleton].",
+   "pitfalls": [
+    "`nn.TransformerEncoder` with `norm_first=True` emits a nested-tensor warning; set `enable_nested_tensor=False`.",
+    "With only 3–6 tokens, dropout 0.1 in attention removes a large share of the context; it is active only in training."
+   ],
+   "equations": [
+    {
+     "latex": "h'_\\ell = h_{\\ell-1} + \\mathrm{MHA}(\\mathrm{LN}(h_{\\ell-1})),\\qquad\nh_\\ell = h'_\\ell + W_2\\,\\mathrm{ReLU}(W_1\\,\\mathrm{LN}(h'_\\ell)),\\qquad \\ell = 1,\\dots,8",
+     "where": "h_ℓ holds the N tokens after layer ℓ; MHA attends from each scan's token to all tokens of its tuple with 4 heads; W₁ (1024 × 512) and W₂ (512 × 1024) are the feed-forward weights."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nlayer = nn.TransformerEncoderLayer(512, 4, 1024, 0.1, batch_first=True, norm_first=True)\ntrunk = nn.TransformerEncoder(layer, 8, enable_nested_tensor=False)\nh = trunk(torch.randn(16, 6, 512))\nassert h.shape == (16, 6, 512)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, §IV-A"
+   },
+   "nodes": [
+    "trunk"
+   ],
+   "repeat": "L",
+   "links": {
+    "from": [
+     "s3-8"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 7,
+    "note": "Self-attention across the scans of one tuple (3 at inference, 6 in release training); no positional encoding."
+   },
+   "steps": [
+    {
+     "label": "LayerNorm",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "MHA 4 × 128 over scans",
+     "shape": [
+      "B",
+      "h",
+      "N",
+      "N"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "+ residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "LN → FF D → D_ff → D",
+     "shape": [
+      "B",
+      "N",
+      "D_ff"
+     ],
+     "op": "ReLU, dropout 0.1",
+     "type": "mlp"
+    },
+    {
+     "label": "+ residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Output head and denoising loss (Eq. 7)",
+   "purpose": "Maps each token to the predicted noise ε̂ of its pose and defines the training loss [Stated, §III-C, §III-D].",
+   "input": {
+    "md": "Trunk output `(B, N, D) = (16, 6, 512)`; target noise ε `(B, N, D_x)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "ε target",
+      "shape": [
+       "B",
+       "N",
+       "D_x"
+      ]
+     }
+    ]
+   },
+   "operations": "MLP: Linear 512 → 128, LayerNorm, ReLU, Linear 128 → 3. Loss: mean absolute error between ε̂ and ε (Eq. 7). The release's default criterion (`AtLocPlus`) adds the mean absolute error between consecutive differences ε̂_{i+1} − ε̂_i and ε_{i+1} − ε_i along the tuple [Stated, Eq. 7]; [Assumed, `models/denoiser_bev.py:L50–54, L108–173`, `models/gaussian_diffuser.py:L70, L174–179, L365–395, L414–435`].",
+   "output": {
+    "md": "ε̂ `(B, N, D_x) = (16, 6, 3)` and a scalar loss.",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ],
+    "extra": [
+     {
+      "name": "loss",
+      "shape": [
+       "1"
+      ]
+     }
+    ]
+   },
+   "connections": "From the trunk (3.9) and the target of 3.7; ε̂ is used by the sampler (3.11) at inference; the loss trains all modules 3.3–3.10 end to end.",
+   "plain": "The last small network turns each 512-number token into three numbers: its estimate of the noise that was mixed into that scan's x, y and yaw. Training compares this estimate with the true noise and penalizes the absolute difference, which is less sensitive to occasional large errors than a squared difference. Because predicting the noise is equivalent to predicting the clean pose once the noise level is known, the same network can later remove noise step by step. The release additionally asks that the difference between neighbouring scans' noise estimates be right, nudging the tuple to be consistent.",
+   "why": "The paper follows DiffLoc for the loss [Stated, §III-D]; noise prediction with an L1 norm is DiffLoc's choice, whereas PoseDiffusion predicted the clean pose with a squared error. The paper gives no ablation of the loss, of noise versus clean-pose prediction, or of the release's extra term (no ablation in the paper). The head is tiny (66,307 parameters). The extra consecutive-difference term costs nothing at inference but is not described in the paper (§6.3).",
+   "example": "ε̂ and ε of shape 16 × 6 × 3: L1 averages 288 absolute differences; the release's difference term averages 16 × 5 × 3 = 240 [Derived].",
+   "pitfalls": [
+    "`loss_type` is not set in the configs, so the default `AtLocPlus` (with the difference term) is used, not the plain L1 of Eq. 7.",
+    "The LayerNorm sits after the first Linear (not before it), `norm_first=False` in the MLP helper."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_1=\\big\\lVert D_\\theta(t_k,k,\\mathcal P)-\\epsilon\\big\\rVert_1,\\qquad\n\\mathcal L_{\\text{release}}=\\mathcal L_1+\\big\\lVert \\Delta D_\\theta-\\Delta\\epsilon\\big\\rVert_1,\\quad (\\Delta x)_i=x_{i+1}-x_i",
+     "where": "D_θ(t_k, k, 𝒫) is the predicted noise for the noisy poses t_k at step k given the BEV inputs 𝒫; ε the noise actually added in 3.7; ‖·‖₁ the mean absolute error over scans and coordinates. The release term Δ compares differences between consecutive tokens, a relative-pose (\"visual odometry\") constraint borrowed from AtLoc+ and DiffLoc."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nhead = nn.Sequential(nn.Linear(512, 128), nn.LayerNorm(128), nn.ReLU(), nn.Linear(128, 3))\n\ndef loss_fn(h, eps, vo=True):                  # h (B,N,512), eps (B,N,3)\n    e = head(h)\n    assert e.shape == eps.shape\n    l = (e - eps).abs().mean()\n    if vo:\n        l = l + ((e[:, 1:] - e[:, :-1]) - (eps[:, 1:] - eps[:, :-1])).abs().mean()\n    return l",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, §III-D"
+   },
+   "nodes": [
+    "head",
+    "loss"
+   ],
+   "links": {
+    "from": [
+     "s3-9",
+     "s3-7"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D_x",
+    "length_label": "scans"
+   },
+   "steps": [
+    {
+     "label": "Linear D → D_m",
+     "shape": [
+      "B",
+      "N",
+      "D_m"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "LayerNorm, ReLU",
+     "shape": [
+      "B",
+      "N",
+      "D_m"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear D_m → D_x = ε̂",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "‖ε̂ − ε‖₁ (+ release VO term)",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 7, train only",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "DDIM sampling and pose read-out (Eq. 6)",
+   "purpose": "Inference: starts from random poses and applies the denoiser K_s times with the deterministic DDIM update to obtain the poses of the tuple [Stated, §III-C].",
+   "input": {
+    "md": "F_P `(B, N, C) = (B, 3, 384)` from 3.6, computed once; initial noise t̂_K ~ N(0, I) `(B, N, D_x)`.",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ],
+    "extra": [
+     {
+      "name": "F_P",
+      "shape": [
+       "B",
+       "N",
+       "C"
+      ]
+     }
+    ]
+   },
+   "operations": "Choose K_s + 1 evenly spaced step indices from −1 to K − 1 (Oxford: 99, 89, …, 9, −1; NCLT: 99, 92, 85, …, 5, −1); for each pair (k, k′): ε̂ = D_θ(t̂_k, k, 𝒫); t̂₀ = (t̂_k − √(1 − ᾱ_k) ε̂) / √ᾱ_k; t̂_k′ = √ᾱ_k′ t̂₀ + √(1 − ᾱ_k′) ε̂ (Eq. 6, η = 0, no added noise); at k′ = −1 return the clean estimate. Then x, y are de-standardized with the training mean and standard deviation; errors are the Euclidean position error and the absolute yaw error; a scan is a success if it is below 2 m and 5° [Stated, §III-C, §IV-A, §IV-B]; [Assumed, `models/gaussian_diffuser.py:L328–363`, `models/difussion_loc_model_bev.py:L82–101`, `train_bev.py:L201–232`].",
+   "output": {
+    "md": "Poses `(B, N, D_x) = (B, 3, 3)`: x, y in metres after de-standardization, yaw in radians.",
+    "shape": [
+     "B",
+     "N",
+     "D_x"
+    ]
+   },
+   "connections": "Uses the denoiser 3.8–3.10 at every step and the features of 3.6; final output of the system.",
+   "plain": "At test time no pose is known, so the sampler starts with random numbers for every scan in the tuple. At each step the denoiser says which part of the current guess is noise; subtracting it gives a guess of the true pose, and DDIM moves to a slightly less noisy version of that guess, consistent with the schedule the network was trained on. Ten such jumps are enough to go from pure noise to the final pose on Oxford, fifteen on NCLT. The scan features are computed once and reused at every step, so each extra step costs only a pass of the small denoiser.",
+   "why": "DDIM (Song et al.) skips most of the 100 training steps, which the paper uses \"to accelerate the inference process\" [Stated, §III-C]. The denoising iterations are what DiffLoc showed to improve robustness over direct regression [Stated, §II-A]. The paper gives no ablation of the number of sampling steps; it only states 10 for Oxford and 15 for NCLT, and the runtime of 91 Hz on Oxford and 47 Hz on NCLT on an RTX 4090 (§IV-D), above the sensors' 20 Hz and 10 Hz. Because η = 0 and only the start is random, results are reproducible with a fixed seed; the method returns one pose per scan, not a distribution.",
+   "example": "Oxford, first step k = 99 → 89: ᾱ₉₉ ≈ 0.0056 and the implied t̂₀ is dominated by the denoiser's prediction; last step k = 9 → −1: ᾱ₉ ≈ 0.955, t̂₀ = (t̂₉ − 0.213 ε̂) / 0.977 is returned [Derived]. The encoder runs once per scan, the denoiser 10 times per tuple.",
+   "pitfalls": [
+    "In the release loop the clean estimate `x_start` is updated only after the check for the last step, so the returned pose is the clean estimate of the previous step (k = 19 on Oxford) and the last denoiser call is unused (§6.3).",
+    "`torch.linspace(-1, 99, 16).int()` truncates toward zero, giving uneven gaps (7 and 6) for NCLT.",
+    "Translation errors must be computed after de-standardization with the training statistics; yaw differences should be wrapped to [−π, π]."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat t_{k-1}=\\sqrt{\\bar\\alpha_{k-1}}\\;\\frac{\\hat t_k-\\sqrt{1-\\bar\\alpha_k}\\,D_\\theta}{\\sqrt{\\bar\\alpha_k}}+\\sqrt{1-\\bar\\alpha_{k-1}}\\;D_\\theta",
+     "where": "t̂_k is the current estimate at noise level k; D_θ the predicted noise; the fraction is the implied clean pose t̂₀; the update re-noises t̂₀ to the next, lower level k − 1 using the predicted noise itself (no fresh randomness), so the path is deterministic given the start. In practice k − 1 is the next index of the skipped schedule (10 or 15 steps instead of 100)."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef ddim(den, z, abar, steps=10, K=100):          # z (B, N, 384)\n    B, N, _ = z.shape\n    x = torch.randn(B, N, 3)\n    ts = list(reversed(torch.linspace(-1, K - 1, steps + 1).int().tolist()))\n    for k, kn in zip(ts[:-1], ts[1:]):\n        e = den(x, torch.full((B,), k), z)\n        x0 = (x - (1 - abar[k]).sqrt() * e) / abar[k].sqrt()\n        x = x0 if kn < 0 else abar[kn].sqrt() * x0 + (1 - abar[kn]).sqrt() * e\n    assert x.shape == (B, N, 3)\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C"
+   },
+   "nodes": [
+    "ddim"
+   ],
+   "phase": "infer",
+   "repeat": "K_s",
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-10"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D_x",
+    "length_label": "scans"
+   },
+   "steps": [
+    {
+     "label": "t̂_K ~ N(0, I)",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "ε̂ = D_θ(t̂_k, k, P)",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "op": "3.8–3.10",
+     "type": "attention"
+    },
+    {
+     "label": "t̂₀ = (t̂_k − √(1−ᾱ_k) ε̂)/√ᾱ_k",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "t̂_k' = √ᾱ_k' t̂₀ + √(1−ᾱ_k') ε̂",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "op": "Eq. 6, η = 0",
+     "type": "sample"
+    },
+    {
+     "label": "de-standardize x, y",
+     "shape": [
+      "B",
+      "N",
+      "D_x"
+     ],
+     "type": "io"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "density normalization",
+   "value": "min(N_g, N_n) / N_m; release also zeroes cells with ≤ 1 point and scales to 0–255",
+   "group": "BEV",
+   "prov_text": "[Stated, Eq. 1]; [Assumed, `datasets/projection.py:L57–71`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 1"
+   }
+  },
+  {
+   "name": "local map",
+   "value": "M_m = 5 scans, interval S_m = 20; centre ~ Gaussian(mean 0, variance τ), yaw ~ U[0°, 360°]",
+   "group": "Augmentation",
+   "prov_text": "[Stated, §III-A, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A, §IV-A"
+   }
+  },
+  {
+   "name": "release local map",
+   "value": "6 scans (every 20th of a 102-scan window); centre ~ Gaussian with the window's position mean and std; yaw ~ U[−3.14, 3.14]",
+   "group": "Augmentation",
+   "prov_text": "[Assumed, `merge_oxford.py:L160–190`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`merge_oxford.py:L160–190`"
+   }
+  },
+  {
+   "name": "release per-scan",
+   "value": "random yaw ±45° with probability 0.5 (pose label rotated); flips, translations, roll and pitch disabled",
+   "group": "Augmentation",
+   "prov_text": "[Assumed, `datasets/augmentor.py:L157–218`, `cfgs/oxford_bev.yaml:L76–103`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`datasets/augmentor.py:L157–218`, `cfgs/oxford_bev.yaml:L76–103`"
+   }
+  },
+  {
+   "name": "frames",
+   "value": "3 scans, 2 frames apart",
+   "group": "Tuple",
+   "prov_text": "[Stated, §IV-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "ViT initialization",
+   "value": "DINOv2 ViT-S/14 weights, position embeddings resized to 8 × 8 + 1",
+   "group": "Encoder",
+   "prov_text": "[Assumed, `cfgs/oxford_bev.yaml:L53–54`, README]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`cfgs/oxford_bev.yaml:L53–54`, README"
+   }
+  },
+  {
+   "name": "MFA trunk",
+   "value": "ResNet34 conv1 … layer2, ImageNet-pretrained",
+   "group": "Encoder",
+   "prov_text": "[Assumed, `models/image_feature_extractor_bev.py:L225–227`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/image_feature_extractor_bev.py:L225–227`"
+   }
+  },
+  {
+   "name": "schedule",
+   "value": "β linear from 10⁻⁴ to 0.1 over K = 100 steps",
+   "group": "Diffusion",
+   "prov_text": "[Assumed, `models/gaussian_diffuser.py:L66–69, L124–125`]; K [Stated]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/gaussian_diffuser.py:L66–69, L124–125`"
+   }
+  },
+  {
+   "name": "objective, loss",
+   "value": "noise prediction, L1 (Eq. 7); release adds an L1 term on consecutive differences",
+   "group": "Diffusion",
+   "prov_text": "[Stated, Eq. 7]; [Assumed, `models/gaussian_diffuser.py:L414–435`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 7"
+   }
+  },
+  {
+   "name": "optimizer",
+   "value": "AdamW, peak learning rate 5 · 10⁻⁴, weight decay 0.01, linear warm-up 5 epochs, cosine decay, 150 epochs (release 151), batch 16, gradient norm ≤ 1.0, fp16",
+   "group": "Training",
+   "prov_text": "[Stated, §IV-A]; [Assumed, `train_bev.py:L126–131, L255–256`, `cfgs/oxford_bev.yaml:L16–27`, README]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "DDIM, η = 0, 10 steps (Oxford), 15 (NCLT)",
+   "group": "Inference",
+   "prov_text": "[Stated, §III-C, §IV-A]; [Assumed, `models/gaussian_diffuser.py:L329–363`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C, §IV-A"
+   }
+  },
+  {
+   "name": "success",
+   "value": "position error < 2 m and yaw error < 5°",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §IV-B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-B"
+   }
+  }
+ ],
+ "config_note": "Shapes follow the release configuration for Oxford (`cfgs/oxford_bev.yaml`) and a training batch of B = 16 tuples. Values found only in the released code are [Assumed] with file and line at commit `2b072c9` of nubot-nudt/BEVDiffLoc.",
+ "stages_intro": "The walkthrough follows one training batch of B = 16 tuples of N = 3 scans on Oxford and, at inference, the same tuples without stitched images. Stages 3.1–3.6 run once per scan and produce the condition F_P; stages 3.7–3.10 are the denoiser and its training loss; 3.11 is the sampling loop at inference. Everything is trained end to end; the ResNet34 trunk and the ViT start from ImageNet and DINOv2 weights in the release.",
+ "interactions": {
+  "intro": "BEVDiffLoc is a conditional diffusion model whose condition is a per-scan BEV fingerprint. The feature path (3.1–3.6) runs once per scan and is the expensive part: eight ResNet passes for MFA, a stem and a 12-block ViT. The pose path (3.7–3.11) is a small transformer over the 3 scans of a tuple, trained with the denoising loss and applied 10–15 times at inference. Both are trained together from the single L1 noise loss; the stitched-map augmentation enters only through extra (image, pose) pairs in the batch. Nothing stores a map at test time: the environment is encoded in the 41.2 million weights.",
+  "roles": [
+   {
+    "component": "BEV density image (3.1)",
+    "text": "scale-preserving 2D view of a scan and the 3-DoF label."
+   },
+   {
+    "component": "Local-map augmentation (3.2)",
+    "text": "extra training views at random positions and headings."
+   },
+   {
+    "component": "MFA (3.3)",
+    "text": "orientation-equivariant local features from a shared ResNet34 trunk."
+   },
+   {
+    "component": "Conv stem (3.4)",
+    "text": "tokenizes the 128-channel feature map for the ViT."
+   },
+   {
+    "component": "ViT-S encoder (3.5)",
+    "text": "global context between regions of the BEV image."
+   },
+   {
+    "component": "Gate and GAP (3.6)",
+    "text": "one 384-dimensional condition per scan."
+   },
+   {
+    "component": "Forward noising (3.7)",
+    "text": "training inputs at random noise levels."
+   },
+   {
+    "component": "Token assembly (3.8)",
+    "text": "noisy pose, step and condition per scan."
+   },
+   {
+    "component": "Transformer trunk (3.9)",
+    "text": "joint reasoning over the scans of a tuple."
+   },
+   {
+    "component": "Head and loss (3.10)",
+    "text": "predicted noise; L1 denoising objective."
+   },
+   {
+    "component": "DDIM sampler (3.11)",
+    "text": "iterative pose recovery at inference."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample a tuple of 3 scans, 2 frames apart; apply a random yaw (±45°, p = 0.5) to each scan and its label; render BEV images (3.1)."
+     },
+     {
+      "md": "Add one pre-rendered stitched-map BEV image with its pose per scan (3.2); the tuple has 6 images and 6 labels in the release."
+     },
+     {
+      "md": "Encode all images: MFA → stem → ViT → gate and GAP (3.3–3.6), F_P `(16, 6, 384)`."
+     },
+     {
+      "md": "Draw k and ε; form t_k (3.7)."
+     },
+     {
+      "md": "Assemble tokens, run the trunk and head (3.8–3.10); loss L1 (plus the release's difference term)."
+     },
+     {
+      "md": "Backpropagate into all modules; AdamW, peak learning rate 5 · 10⁻⁴, 5 warm-up epochs then cosine decay, gradient norm ≤ 1.0, 150 epochs on one RTX 4090.",
+      "equations": [
+       {
+        "latex": "\\theta \\leftarrow \\theta - \\eta\\,\\nabla_\\theta\\,\\big\\lVert D_\\theta\\big(\\sqrt{\\bar\\alpha_k}t_0+\\sqrt{1-\\bar\\alpha_k}\\,\\epsilon,\\;k,\\;\\mathcal P\\big)-\\epsilon\\big\\rVert_1"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "For each test scan, form the tuple with the scans 2 frames before and after (indices clamped at the sequence ends); render BEV images (3.1)."
+     },
+     {
+      "md": "Encode the 3 images once: F_P `(B, 3, 384)` (3.3–3.6)."
+     },
+     {
+      "md": "Draw t̂_K ~ N(0, I) `(B, 3, 3)`."
+     },
+     {
+      "md": "For 10 (Oxford) or 15 (NCLT) DDIM steps: ε̂ = D_θ(t̂_k, k, 𝒫); update with Eq. 6 (3.8–3.11)."
+     },
+     {
+      "md": "De-standardize x, y; report the pose of every scan; compute errors and the success rate against ground truth."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-6"
+  ]
+ },
+ "params": [
+  {
+   "name": "MFA ResNet34 trunk (conv1..layer2)",
+   "value": 1347904,
+   "how": "conv1 3·64·49 + bn 2·64 + layer1 3·(2·64·64·9 + 4·64) + layer2 (64·C_r·9 + C_r²·9 + 4·C_r + 64·C_r + 2·C_r) + 3·(2·C_r²·9 + 4·C_r)",
+   "nodes": [
+    "mfa"
+   ],
+   "expr": "3*64*49+2*64+3*(2*64*64*9+4*64)+64*C_r*9+C_r*C_r*9+4*C_r+64*C_r+2*C_r+3*(2*C_r*C_r*9+4*C_r)",
+   "prov": {
+    "label": "derived",
+    "formula": "conv1 3·64·49 + bn 2·64 + layer1 3·(2·64·64·9 + 4·64) + layer2 (64·C_r·9 + C_r²·9 + 4·C_r + 64·C_r + 2·C_r) + 3·(2·C_r²·9 + 4·C_r)"
+   }
+  },
+  {
+   "name": "Conv stem",
+   "value": 1294624,
+   "how": "ResContext(C_r → C_s) 22,752 + 2 · ResContext(C_s) 19,680 + ResBlock(C_s → D_h) 10·C_s·D_h + 16·D_h² + 13·D_h + 1×1 conv D_h·C + C",
+   "nodes": [
+    "stem"
+   ],
+   "expr": "C_r*C_s+C_s+2*(9*C_s^2+C_s)+4*C_s+2*(C_s^2+C_s+2*(9*C_s^2+C_s)+4*C_s)+10*C_s*D_h+16*D_h^2+13*D_h+D_h*C+C",
+   "prov": {
+    "label": "derived",
+    "formula": "ResContext(C_r → C_s) 22,752 + 2 · ResContext(C_s) 19,680 + ResBlock(C_s → D_h) 10·C_s·D_h + 16·D_h² + 13·D_h + 1×1 conv D_h·C + C"
+   }
+  },
+  {
+   "name": "ViT CLS + position embeddings",
+   "value": 25344,
+   "how": "C + (M + 1) · C = 384 + 65 · 384",
+   "nodes": [
+    "stem"
+   ],
+   "expr": "C+(M+1)*C",
+   "prov": {
+    "label": "derived",
+    "formula": "C + (M + 1) · C = 384 + 65 · 384"
+   }
+  },
+  {
+   "name": "ViT-S 12 blocks",
+   "value": 21302784,
+   "how": "L_v · (12 · C² + 15 · C) = 12 · 1,775,232",
+   "nodes": [
+    "vit"
+   ],
+   "expr": "L_v*(12*C^2+15*C)",
+   "prov": {
+    "label": "derived",
+    "formula": "L_v · (12 · C² + 15 · C) = 12 · 1,775,232"
+   }
+  },
+  {
+   "name": "ViT final LayerNorm",
+   "value": 768,
+   "how": "2 · C",
+   "nodes": [
+    "vit"
+   ],
+   "expr": "2*C",
+   "prov": {
+    "label": "derived",
+    "formula": "2 · C"
+   }
+  },
+  {
+   "name": "Gating FC",
+   "value": 385,
+   "how": "C + 1",
+   "nodes": [
+    "gate"
+   ],
+   "expr": "C+1",
+   "prov": {
+    "label": "derived",
+    "formula": "C + 1"
+   }
+  },
+  {
+   "name": "Time-step embedding MLP",
+   "value": 49408,
+   "how": "256 · 128 + 128 + 128 · 128 + 128",
+   "nodes": [
+    "tok"
+   ],
+   "expr": "2*D_t*D_t+D_t+D_t*D_t+D_t",
+   "prov": {
+    "label": "derived",
+    "formula": "256 · 128 + 128 + 128 · 128 + 128"
+   }
+  },
+  {
+   "name": "Input projection",
+   "value": 295424,
+   "how": "D_in · D + D = 576 · 512 + 512",
+   "nodes": [
+    "tok"
+   ],
+   "expr": "D_in*D+D",
+   "prov": {
+    "label": "derived",
+    "formula": "D_in · D + D = 576 · 512 + 512"
+   }
+  },
+  {
+   "name": "Transformer trunk (8 layers)",
+   "value": 16822272,
+   "how": "L · (4 · D² + 2 · D · D_ff + D_ff + 9 · D) = 8 · 2,102,784",
+   "nodes": [
+    "trunk"
+   ],
+   "expr": "L*(4*D^2+2*D*D_ff+D_ff+9*D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L · (4 · D² + 2 · D · D_ff + D_ff + 9 · D) = 8 · 2,102,784"
+   }
+  },
+  {
+   "name": "Output MLP head",
+   "value": 66307,
+   "how": "D · D_m + D_m + 2 · D_m + D_m · D_x + D_x",
+   "nodes": [
+    "head"
+   ],
+   "expr": "D*D_m+D_m+2*D_m+D_m*D_x+D_x",
+   "prov": {
+    "label": "derived",
+    "formula": "D · D_m + D_m + 2 · D_m + D_m · D_x + D_x"
+   }
+  }
+ ],
+ "params_note": "Counts come from the §6.1 skeleton, which rebuilds the release configuration (`cfgs/oxford_bev.yaml`) in plain PyTorch with torchvision's ResNet34 and counts `numel()`; no repository code was executed. The paper reports no parameter count.\n\nThe total, 41,205,220, is encoder 23,971,809 + denoiser 17,233,411. The ViT blocks and the denoiser trunk hold 92.5% of the parameters [Derived]; MFA is small in parameters but dominates the convolution compute because it runs 8 times per scan.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "BEV density image",
+    "input": "`(N_p, 3)` points",
+    "ops": "voxel 0.4 m, ±50 m, min(N_g, N_n)/N_m",
+    "output": "`(3, 251, 251)`",
+    "prov": "[Stated, Eq. 1]; window [Assumed, code]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Local-map augmentation",
+    "input": "5 scans, interval 20",
+    "ops": "stitch, random centre and yaw, render",
+    "output": "`(3, 251, 251)` + label `(3)`",
+    "prov": "[Stated, §III-A, §IV-A]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "MFA",
+    "input": "`(96, 3, 251, 251)`",
+    "ops": "8 rotations, shared ResNet34, back-rotate, max, L2",
+    "output": "`(96, 128, 32, 32)`",
+    "prov": "[Stated, Eq. 2, §IV-A]; N_R [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Conv stem + tokens",
+    "input": "`(96, 128, 32, 32)`",
+    "ops": "SalsaNext blocks, AvgPool /4, 1×1 → 384, CLS + pos",
+    "output": "`(96, 65, 384)`",
+    "prov": "[Stated, §III-B]; sizes [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "ViT-S encoder",
+    "input": "`(96, 65, 384)`",
+    "ops": "12 pre-norm blocks, 6 heads, LayerScale",
+    "output": "`(96, 64, 384)`",
+    "prov": "[Assumed, code]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Gate + GAP",
+    "input": "`(96, 64, 384)`",
+    "ops": "σ(FC) ⊙ F + F, mean",
+    "output": "`(16, 6, 384)`",
+    "prov": "[Stated, Eq. 3]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Forward noising",
+    "input": "`(16, 6, 3)`",
+    "ops": "√ᾱ_k t₀ + √(1−ᾱ_k) ε, K = 100",
+    "output": "`(16, 6, 3)`",
+    "prov": "[Stated, Eq. 4]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Token assembly",
+    "input": "`(16, 6, 3)`, k, `(16, 6, 384)`",
+    "ops": "harmonic 63 + step 128 + F_P 384 + flag → 512",
+    "output": "`(16, 6, 512)`",
+    "prov": "[Stated, Eq. 5]; widths [Assumed]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Transformer trunk",
+    "input": "`(16, 6, 512)`",
+    "ops": "8 pre-norm layers, 4 heads, FF 1024",
+    "output": "`(16, 6, 512)`",
+    "prov": "[Stated, §IV-A]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Head + loss",
+    "input": "`(16, 6, 512)`",
+    "ops": "MLP 512 → 128 → 3; L1 to ε",
+    "output": "`(16, 6, 3)`, scalar",
+    "prov": "[Stated, Eq. 7]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "DDIM sampling",
+    "input": "`(B, 3, 3)` noise",
+    "ops": "10 / 15 deterministic steps, de-standardize",
+    "output": "`(B, 3, 3)` poses",
+    "prov": "[Stated, Eq. 6, §IV-A]",
+    "stage": "s3-11"
+   }
+  ],
+  "intro": "Shapes for one Oxford training batch, B = 16, N = 3 real scans (6 tokens with the release's stitched images)."
+ },
+ "impl": {
+  "intro": "The official repository (nubot-nudt/BEVDiffLoc, commit `2b072c9`) contains the model (`models/`), the diffusion process adapted from PoseDiffusion and DiffLoc, the Oxford and NCLT loaders, the offline stitched-map renderers (`merge_oxford.py`, `merge_nclt.py`) and Hydra configs; it depends on Hydra, PyTorch3D, Open3D and accelerate. No checkpoint was downloaded and no repository code was executed. The skeleton below rebuilds the release architecture in plain PyTorch (torchvision ResNet34 with random weights, the stem, a DINOv2-style ViT-S, the gate, and the denoiser with `nn.TransformerEncoder`), renders a BEV image from random points, runs a training loss with backward pass and a 10-step DDIM sampling pass on random BEV images, and counts parameters.",
+  "full_code": "\"\"\"BEVDiffLoc skeleton (Wang et al., 2025): BEV image -> MFA -> conv stem + ViT -> gated global feature -> pose diffusion.\nPlain-PyTorch rebuild of the release configuration (nubot-nudt/BEVDiffLoc @ 2b072c9, cfgs/oxford_bev.yaml); no repo code is imported.\nRun: python3 -I skeleton.py  (CPU, random weights, a few seconds).\"\"\"\nimport math\nimport numpy as np\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\nimport torchvision\n\n# ---------------------------------------------------------------- sizes (§2)\nH_B = 251          # BEV side: 2 * 50 m / 0.4 m + 1 pixels\nC_B = 3            # grey BEV tiled to 3 channels for the ResNet trunk\nN_R = 8            # MFA rotations (release)\nC_R = 128          # MFA channels, ResNet34 conv1..layer2\nH_F = 32           # MFA map side\nC_S, D_H = 32, 256 # conv-stem base and hidden channels\nP = 4              # patch stride\nC = 384            # ViT-S width\nL_V, H_V = 12, 6   # ViT blocks, heads\nN_H = 10           # harmonic frequencies for the pose\nD_X = 3            # pose (x, y, yaw)\nD_T = 128          # time-embedding width\nD, NHEAD, D_FF, L, D_M = 512, 4, 1024, 8, 128\nK = 100            # diffusion steps\nM_TOK = (H_F // P) ** 2            # 64 tokens\nD_PE = D_X * (2 * N_H + 1)         # 63\nD_IN = D_PE + D_T + C + 1          # 576\n\n\n# ---------------------------------------------------------------- 3.1 BEV image (Eq. 1), numpy\ndef bev_image(points, half=50.0, g=0.4, n_n=10):\n    \"\"\"points (N_p, 3) in the sensor frame -> (H_B, H_B) density image in [0, 255] (release rule).\"\"\"\n    keep = (np.abs(points[:, 0]) < half) & (np.abs(points[:, 1]) < half)\n    p = np.unique(np.floor(points[keep, :3] / g), axis=0) * g + g / 2   # voxel filter, one point per cell\n    i_max = int(np.floor(half / g))\n    n = 2 * i_max + 1\n    img = np.zeros((n, n), np.float32)\n    u = i_max - np.floor(p[:, 1] / g).astype(int)\n    v = i_max - np.floor(p[:, 0] / g).astype(int)\n    ok = (u >= 0) & (u < n) & (v >= 0) & (v < n)\n    np.add.at(img, (v[ok], u[ok]), 1)\n    img = np.minimum(img, n_n)            # min(N_g, N_n)\n    img[img <= 1] = 0                     # release: drop single-point cells\n    img = img / max(img.max(), 1) * 255   # / N_m, scaled to 8 bit\n    assert img.shape == (H_B, H_B)\n    return img\n\n\n# ---------------------------------------------------------------- 3.3 MFA (Eq. 2)\ndef rotate(x, ang, size=None):\n    B = x.shape[0]\n    c, s = math.cos(ang), math.sin(ang)\n    aff = torch.tensor([[c, s, 0.0], [-s, c, 0.0]], dtype=x.dtype).expand(B, 2, 3)\n    grid = F.affine_grid(aff, size or x.shape, align_corners=True)\n    return F.grid_sample(x, grid, mode=\"bicubic\", align_corners=True)\n\n\nclass MFA(nn.Module):\n    def __init__(self):\n        super().__init__()\n        r = torchvision.models.resnet34(weights=None)        # release loads ImageNet weights\n        self.trunk = nn.Sequential(*list(r.children())[:-4])  # conv1, bn1, relu, maxpool, layer1, layer2: stride 8, 128 ch\n        self.angles = [-2 * math.pi * i / N_R for i in range(N_R)]\n\n    def forward(self, im):\n        B = im.shape[0]\n        assert im.shape == (B, C_B, H_B, H_B)\n        feats = []\n        for a in self.angles:\n            f = self.trunk(rotate(im, a))                    # phi(R_r o I)\n            assert f.shape == (B, C_R, H_F, H_F)\n            feats.append(rotate(f, -a))                      # R_r^-1 o phi(.)\n        f = torch.stack(feats, -1).amax(-1)                  # max over rotations\n        f = F.interpolate(f, size=(H_B // 8 + 1,) * 2, mode=\"bicubic\", align_corners=True)  # identity grid resample, 32 x 32\n        f = F.normalize(f, dim=1)\n        assert f.shape == (B, C_R, H_F, H_F)\n        return f\n\n\n# ---------------------------------------------------------------- 3.4 conv stem\nclass ResContext(nn.Module):\n    def __init__(self, i, o):\n        super().__init__()\n        self.c1, self.c2, self.c3 = nn.Conv2d(i, o, 1), nn.Conv2d(o, o, 3, padding=1), nn.Conv2d(o, o, 3, dilation=2, padding=2)\n        self.b1, self.b2 = nn.BatchNorm2d(o), nn.BatchNorm2d(o)\n\n    def forward(self, x):\n        s = F.leaky_relu(self.c1(x))\n        a = self.b1(F.leaky_relu(self.c2(s)))\n        return s + self.b2(F.leaky_relu(self.c3(a)))\n\n\nclass ResBlk(nn.Module):\n    def __init__(self, i, o):\n        super().__init__()\n        self.c1, self.c2 = nn.Conv2d(i, o, 1), nn.Conv2d(i, o, 3, padding=1)\n        self.c3, self.c4 = nn.Conv2d(o, o, 3, dilation=2, padding=2), nn.Conv2d(o, o, 2, dilation=2, padding=1)\n        self.c5 = nn.Conv2d(3 * o, o, 1)\n        self.b = nn.ModuleList(nn.BatchNorm2d(o) for _ in range(4))\n\n    def forward(self, x):\n        s = F.leaky_relu(self.c1(x))\n        a1 = self.b[0](F.leaky_relu(self.c2(x)))\n        a2 = self.b[1](F.leaky_relu(self.c3(a1)))\n        a3 = self.b[2](F.leaky_relu(self.c4(a2)))\n        return s + self.b[3](F.leaky_relu(self.c5(torch.cat([a1, a2, a3], 1))))\n\n\nclass ConvStem(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.conv = nn.Sequential(ResContext(C_R, C_S), ResContext(C_S, C_S), ResContext(C_S, C_S), ResBlk(C_S, D_H))\n        self.pool = nn.AvgPool2d(P + 1, stride=P, padding=P // 2)\n        self.proj = nn.Conv2d(D_H, C, 1)\n\n    def forward(self, f):\n        B = f.shape[0]\n        x = self.proj(self.pool(self.conv(f)))\n        assert x.shape == (B, C, H_F // P, H_F // P)\n        return x.flatten(2).transpose(1, 2)                  # (B, M, C)\n\n\n# ---------------------------------------------------------------- 3.5 ViT-S encoder (DINOv2 block with LayerScale)\nclass Block(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.n1, self.n2 = nn.LayerNorm(C, eps=1e-6), nn.LayerNorm(C, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(C, 3 * C), nn.Linear(C, C)\n        self.fc1, self.fc2 = nn.Linear(C, 4 * C), nn.Linear(4 * C, C)\n        self.ls1, self.ls2 = nn.Parameter(torch.ones(C)), nn.Parameter(torch.ones(C))\n\n    def forward(self, x):\n        B, T, _ = x.shape\n        q, k, v = self.qkv(self.n1(x)).view(B, T, 3, H_V, C // H_V).permute(2, 0, 3, 1, 4)\n        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, T, C)\n        x = x + self.ls1 * self.proj(a)\n        return x + self.ls2 * self.fc2(F.gelu(self.fc1(self.n2(x))))\n\n\nclass ViT(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.cls = nn.Parameter(torch.zeros(1, 1, C))\n        self.pos = nn.Parameter(torch.randn(1, M_TOK + 1, C) * 0.02)\n        self.blocks = nn.ModuleList(Block() for _ in range(L_V))\n        self.norm = nn.LayerNorm(C, eps=1e-6)\n\n    def forward(self, tok):\n        B = tok.shape[0]\n        x = torch.cat([self.cls.expand(B, -1, -1), tok], 1) + self.pos\n        for b in self.blocks:\n            x = b(x)\n        x = self.norm(x)[:, 1:]                              # drop CLS\n        assert x.shape == (B, M_TOK, C)\n        return x\n\n\n# ---------------------------------------------------------------- 3.6 gating + GAP (Eq. 3)\nclass GlobalGate(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.fc = nn.Linear(C, 1)\n\n    def forward(self, x):\n        w = torch.sigmoid(self.fc(x))                        # (B, M, 1)\n        return (x + w * x).mean(1)                           # (B, C)\n\n\nclass BEVEncoder(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.mfa, self.stem, self.vit, self.gate = MFA(), ConvStem(), ViT(), GlobalGate()\n\n    def forward(self, im):\n        z = self.gate(self.vit(self.stem(self.mfa(im))))\n        assert z.shape == (im.shape[0], C)\n        return z\n\n\n# ---------------------------------------------------------------- 3.8-3.10 denoiser\ndef harmonic(x):\n    f = 2.0 ** torch.arange(N_H, dtype=x.dtype)\n    e = (x[..., None] * f).flatten(-2)\n    return torch.cat([e.sin(), e.cos(), x], -1)              # (.., D_X * (2 N_H + 1))\n\n\nclass TimeEmbed(nn.Module):\n    def __init__(self, dim=256):\n        super().__init__()\n        self.dim = dim\n        self.mlp = nn.Sequential(nn.Linear(dim, dim // 2), nn.SiLU(), nn.Linear(dim // 2, D_T))\n\n    def forward(self, k):\n        half = self.dim // 2\n        fr = torch.exp(-math.log(10000) * torch.arange(half) / half)\n        a = k[:, None].float() * fr[None]\n        return self.mlp(torch.cat([a.cos(), a.sin()], -1))\n\n\nclass Denoiser(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.temb = TimeEmbed()\n        self.first = nn.Linear(D_IN, D)\n        layer = nn.TransformerEncoderLayer(D, NHEAD, D_FF, 0.1, batch_first=True, norm_first=True)\n        self.trunk = nn.TransformerEncoder(layer, L, enable_nested_tensor=False)\n        self.last = nn.Sequential(nn.Linear(D, D_M), nn.LayerNorm(D_M), nn.ReLU(), nn.Linear(D_M, D_X))\n\n    def forward(self, x, k, z):\n        B, N, _ = x.shape\n        assert z.shape == (B, N, C)\n        t = self.temb(k)[:, None].expand(-1, N, -1)\n        pivot = torch.zeros_like(z[..., :1]); pivot[:, 0] = 1.0\n        tok = torch.cat([harmonic(x), t, z, pivot], -1)\n        assert tok.shape == (B, N, D_IN)\n        eps = self.last(self.trunk(self.first(tok)))\n        assert eps.shape == (B, N, D_X)\n        return eps\n\n\n# ---------------------------------------------------------------- diffusion (Eq. 4, 6, 7)\nclass PoseDiffusion(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.enc, self.den = BEVEncoder(), Denoiser()\n        betas = torch.linspace(1e-4, 0.1, K, dtype=torch.float64)\n        self.register_buffer(\"abar\", torch.cumprod(1 - betas, 0).float())\n\n    def features(self, im):\n        B, N = im.shape[:2]\n        return self.enc(im.flatten(0, 1)).view(B, N, C)\n\n    def loss(self, im, x0):\n        z = self.features(im)\n        B, N, _ = x0.shape\n        k = torch.randint(0, K, (B,))\n        eps = torch.randn_like(x0)\n        a = self.abar[k].view(B, 1, 1)\n        xk = a.sqrt() * x0 + (1 - a).sqrt() * eps                         # Eq. 4\n        e = self.den(xk, k, z)\n        l_abs = (e - eps).abs().mean()                                    # Eq. 7\n        l_vo = ((e[:, 1:] - e[:, :-1]) - (eps[:, 1:] - eps[:, :-1])).abs().mean()  # release adds this term\n        return l_abs + l_vo\n\n    @torch.no_grad()\n    def sample(self, im, steps=10):\n        z = self.features(im)\n        B, N = im.shape[:2]\n        x = torch.randn(B, N, D_X)\n        ts = list(reversed(torch.linspace(-1, K - 1, steps + 1).int().tolist()))\n        x0 = x\n        for k, k_next in zip(ts[:-1], ts[1:]):\n            e = self.den(x, torch.full((B,), k), z)\n            x0 = (x - (1 - self.abar[k]).sqrt() * e) / self.abar[k].sqrt()\n            if k_next < 0:\n                x = x0                                                     # final clean estimate\n                break\n            x = self.abar[k_next].sqrt() * x0 + (1 - self.abar[k_next]).sqrt() * e   # Eq. 6, DDIM eta = 0\n        assert x.shape == (B, N, D_X)\n        return x\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    pts = np.random.randn(20000, 3) * np.array([20.0, 20.0, 1.0])\n    img = bev_image(pts)\n    print(\"BEV image\", img.shape, \"max\", img.max())\n    model = PoseDiffusion()\n    B, N = 2, 3\n    im = torch.rand(B, N, C_B, H_B, H_B)\n    x0 = torch.randn(B, N, D_X)\n    loss = model.loss(im, x0)\n    loss.backward()\n    print(\"train loss\", round(loss.item(), 4))\n    model.eval()\n    pose = model.sample(im, steps=10)\n    print(\"sampled poses\", tuple(pose.shape))\n    e, d = model.enc, model.den\n    rows = {\n        \"MFA ResNet34 trunk (conv1..layer2)\": count(e.mfa),\n        \"Conv stem\": count(e.stem),\n        \"ViT CLS + position embeddings\": e.vit.cls.numel() + e.vit.pos.numel(),\n        \"ViT-S 12 blocks\": count(e.vit.blocks),\n        \"ViT final LayerNorm\": count(e.vit.norm),\n        \"Gating FC\": count(e.gate),\n        \"Time-step embedding MLP\": count(d.temb),\n        \"Input projection\": count(d.first),\n        \"Transformer trunk (8 layers)\": count(d.trunk),\n        \"Output MLP head\": count(d.last),\n    }\n    tot = count(model)\n    assert tot == sum(rows.values())\n    for k_, v in rows.items():\n        print(f\"{k_:40s} {v:>12,d} {100 * v / tot:6.2f}%\")\n    print(f\"{'encoder':40s} {count(e):>12,d}\")\n    print(f\"{'denoiser':40s} {count(d):>12,d}\")\n    print(f\"{'total':40s} {tot:>12,d}\")",
+  "notes": [
+   "MFA trunk: ImageNet-pretrained ResNet34 (`pretrained=True`) [Assumed, `models/image_feature_extractor_bev.py:L225`]; ViT blocks, CLS token and position embeddings from DINOv2 ViT-S/14, position embeddings bilinearly resized to 8 × 8 + 1 [Assumed, same file L437–448]; LayerScale initialized to 1.0; stem, gate and denoiser use PyTorch defaults (the release calls no custom initializer for them).",
+   "Normalization: BatchNorm in the ResNet trunk and stem; L2 normalization of MFA features per pixel; pre-norm LayerNorm (ε = 10⁻⁶) in the ViT and a final LayerNorm; pre-norm LayerNorm in the denoiser trunk and a LayerNorm in its head. Pose x, y standardized with the training mean and std; yaw in radians, not normalized. BEV images enter in 0–255 without mean/std normalization.",
+   "Positional encoding: learned 2D position embeddings for the 64 ViT tokens; none over the scans of a tuple (only the pivot flag); 10-frequency harmonic embedding of the pose values; 256-dimensional sinusoidal embedding of the diffusion step followed by an MLP.",
+   "Diffusion: linear β from 10⁻⁴ to 0.1, K = 100, noise prediction, DDIM η = 0."
+  ],
+  "ambiguities": [
+   {
+    "title": "BEV window",
+    "md": "BEV window. The paper sets \"the side length of the square window to 50 m\" with 0.4 m cells, which would give 125-pixel images and a 16 × 16 MFA map; the release uses a ±50 m window (100 m side, 251 pixels), which matches the stated 32 × 32 MFA size. The page follows the release. Test: a 50 m side with the stated stride-8 trunk cannot produce 32 × 32."
+   },
+   {
+    "title": "Number of rotations",
+    "md": "Number of rotations. The paper says only that \"a small N_R is sufficient\"; the release hard-codes 8. Test: train with N_R ∈ {4, 8, 16} and compare success rates."
+   },
+   {
+    "title": "Stitched map",
+    "md": "Stitched map. The paper: M = 5 scans with an interval of S = 20, centre offsets with mean 0 and variance τ (τ not given); the release: every 20th scan of a 102-scan window (6 scans), centre drawn with the window's position mean and std, so τ is data dependent. Test: count the scans in `merge_oxford.py`'s inner loop."
+   },
+   {
+    "title": "Training tuple",
+    "md": "Training tuple. The paper describes tuples of 3 scans; in the release each training tuple also carries 3 random stitched images, so the denoiser sees 6 tokens in training and 3 at test, and the stitched tokens are unrelated to the real ones. Not discussed in the paper; it may weaken the benefit of attention across scans."
+   },
+   {
+    "title": "Loss",
+    "md": "Loss. Eq. 7 is a plain L1 on the noise; the release's default criterion adds an L1 on consecutive differences. The page shows both and follows the release in the skeleton. Test: set `loss_type: l1` and compare."
+   },
+   {
+    "title": "Per-scan augmentation",
+    "md": "Per-scan augmentation. The configs list flips, translations, roll, pitch and yaw augmentations; only a random yaw (±45°, p = 0.5) is applied in the code; the paper does not mention per-scan augmentation."
+   },
+   {
+    "title": "DDIM final step",
+    "md": "DDIM final step. The release returns the clean estimate of the second-to-last step (the `x_start` of the final iteration is never recomputed), so with 10 steps the output is the k = 19 estimate and the last denoiser call is wasted. Eq. 6 implies the final estimate. The skeleton returns the final estimate. Test: compare the two on the test set."
+   },
+   {
+    "title": "Epochs and weight decay",
+    "md": "Epochs and weight decay. The paper: 150 epochs, AdamW; the release: 151 epochs, weight decay only as AdamW's default 0.01 in the warm-up branch (equal to the configured value)."
+   },
+   {
+    "title": "Feature dimension C",
+    "md": "Feature dimension C. The paper names C without a value for F^ViT; the release's ViT-S gives 384, while the MFA map's C is 128; the paper reuses the letter for both, and M for both the token count and the number of stitched scans."
+   },
+   {
+    "title": "Ablation baseline",
+    "md": "Ablation baseline. Table III's \"without MFA\" row uses \"ResNet\"; the release keeps a commented-out single-pass ResNet34 trunk at the same place, which the page assumes is that baseline."
+   },
+   {
+    "title": "Averages",
+    "md": "Averages. The paper's \"35.7%\" SR improvement on Oxford does not match the ratio of the mean SRs (63.5 / 46.8 gives about 35.6%, [Derived]) nor the mean of per-sequence ratios (about 37.1%, [Derived]); the 7.7% and 18.7% NCLT error reductions do match the means of Table II."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 -I skeleton.py` renders a 251 × 251 BEV image, runs the training loss with backward on a `(2, 3, 3, 251, 251)` batch and a 10-step DDIM pass, all asserts passing.",
+   "Parameter counts match §4.4: encoder 23,971,809; denoiser 17,233,411; total 41,205,220.",
+   "MFA equivariance: rotating the input by 90° rotates F^MFA by 90° up to interpolation error.",
+   "Shapes: MFA `(·, 128, 32, 32)`; tokens `(·, 65, 384)`; F_P `(B, N, 384)`; denoiser tokens `(B, N, 576)` → `(B, N, 512)`; ε̂ `(B, N, 3)`.",
+   "DDIM schedule: Oxford indices 99, 89, …, 9, −1; NCLT 99, 92, …, 5, −1.",
+   "Main result: Oxford mean SR ≈ 63.5%, NCLT ≈ 93.6% (Table I, Table II, Table III)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

@@ -1,0 +1,2684 @@
+{
+ "schema_version": 1,
+ "id": "shortcut-models",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper (arXiv 2410.12557 v3, 23 June 2025, full text including the appendix read). Review pass: the ICLR 2025 camera-ready (OpenReview HTTP 403) was fetched from proceedings.iclr.cc and compared word by word: tables, numbers and hyperparameters identical; it prints Eq. 5 with t + d (v3: t) and omits v3's Boffi et al. 2024 sentence and the official JAX code; doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + py/*.py by build_doc.py. Completion added: symbol kinds/expressions (T = (I/p)², d_h = D/n_h, D_mlp = 4D), two configs (DiT-B default; DiT-XL with Table 2's 676M), main graph (11 nodes, DiT block group repeated L), stage shapes/steps/attention/track/links, parameter expressions, figure anchors, Mermaid node types.",
+   "Code: kvfrans/shortcut-models pinned at 6010043 (official, the tracker's link; cloned depth 1). Nothing from the repository was run, installed or downloaded; parameter counts come from a clean-room PyTorch skeleton (work/shortcut-models/py/run_skeleton.py) that mirrors model.py and was checked by hand arithmetic. The skeleton counts DiT-B (ImageNet, 1001-row label table) 131,091,728, of which the step-size embedder is 787,968, and DiT-XL 676,440,848 against Table 2's 676M. Code facts are tagged Assumed with file:line.",
+   "Paper vs code (the page follows the paper unless stated): (1) self-consistency share 1/4 (§3.1, Table 3) vs code default bootstrap_every = 8 (train.py:L63); (2) d = 0 for flow rows vs the same step index 7 (d = 1/128) in the code; the page follows the code, which agrees with §3.1; (3) arXiv v3 Eq. 5 prints the second query at time t (a typo: the camera-ready, Eq. 4, Algorithm 1 and the code use t + d); (4) Table 3 EMA for evaluation = yes vs code default use_ema = 0; (5) code-only: 1e-5 noise floor, [−4, 4] clipping, 128-point t grid for flow rows, flow rows drawn from the first B − nb images (overlapping the bootstrap images; nb images per batch unused), class dropout only on flow rows, CFG only on the first bootstrap_batch // 7 rows and only with bootstrap_cfg = 1 (default 0), t fed to the sinusoid unscaled in [0, 1], block modulation not zero-initialised, attention scale 1/d_head, learned log-variance table unused; (6) Table 2 lists 250 epochs for XL while Fig. 9's caption says 800k iterations (≈ 160 epochs at batch 256 if ImageNet has about 1.28M images, a figure not in the paper). See doc §6.3.",
+   "Not specified: the robot-policy architecture sizes, chunk lengths and the Fig. 7 metric (no robot code in the repository); a DiT-B parameter count; the learning-rate schedule beyond 'constant'; FLOPs. The DiT-XL config values come from the README command, not the paper.",
+   "Parameter check: Σ rows = 131,091,728 for DiT-B/2 with the 1000-class label table; the learned log-variance table (256 values, unused by the loss) is listed without a formula (a constant). The position table is a fixed constant and is not counted.",
+   "Tags: task 'robot policy learning' and family 'few-step generation' are new (nothing in the catalog vocabulary describes a policy task or a non-distillation few-step method; 'few-step distillation' exists but the paper explicitly is not distillation, and 'consistency model' is the baseline family the paper contrasts itself with, so neither is used). 'unconditional image generation' (CelebA-HQ) and the other tags reuse the existing vocabulary."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2410.12557"
+ },
+ "meta": {
+  "title": "Shortcut Models — One Step Diffusion via Shortcuts",
+  "short_name": "Shortcut Models",
+  "byline": "Frans, Hafner, Levine & Abbeel, ICLR 2025 · Paper: https://arxiv.org/abs/2410.12557 · Code: https://github.com/kvfrans/shortcut-models/tree/601004348667094e1b71f30942199759412d4432",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2410.12557",
+   "pdf": "https://arxiv.org/pdf/2410.12557",
+   "code": "https://github.com/kvfrans/shortcut-models/tree/601004348667094e1b71f30942199759412d4432"
+  },
+  "summary": "Image generators built on diffusion or flow matching make a picture by removing noise in many small steps, often a hundred or more passes through a large network, so generation is slow and expensive. Earlier ways of speeding this up either distil a finished slow model into a fast one in a second training phase, or need several networks, or depend on a fragile schedule that has to be tuned while training runs; progressive distillation, reflow and consistency models all fall into these groups. Shortcut models keep one network and one training run. The network is told not only how noisy the current image is but also how large a step it is asked to take, so it can learn to jump straight ahead along the denoising path. Most of every batch trains the ordinary small step against real data, and the remaining part teaches the network that one big step must equal two half-size steps, using an averaged copy of itself to produce the targets. On ImageNet-256 with a DiT-B network, one sampling step gives an FID of 40.3 and four steps give 28.3, against 324.8 and 108.2 for a flow-matching model of the same size, while 128 steps still reach 15.5 (flow matching: 17.3). Training costs only about 16% more compute than the base diffusion model.",
+  "overview": [
+   {
+    "md": "The task is unconditional (CelebA-HQ) or class-conditional (ImageNet) image generation in the latent space of a variational autoencoder, with a transformer as the denoiser. Diffusion and flow-matching models are the dominant way to do this, and they also work for video, audio and proteins, but the paper's starting point is their weakness: \"iterative inference procedure — often requiring dozens to hundreds of forward passes of the neural network\" [Stated, §1]. Cutting the number of passes is therefore the problem.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Why can a normal flow model not simply take fewer, bigger steps? The paper calls this the few-step ambiguity [Stated, §2, Fig. 2]. During training a noise point and a data point are paired at random, so from a single noisy input many different directions toward data are plausible. The network can only learn the average of those directions. With many small steps the average is corrected again and again and the path stays close to the true curved path. With one big step the network points toward the mean of the whole dataset, so \"even at the optimum of the flow matching objective, one step generation will fail for any multi-modal data distribution\" [Stated, §2]. Table 1 shows it: a flow-matching DiT-B has FID 280.5 on CelebA-HQ and 324.8 on ImageNet with one step."
+   },
+   {
+    "md": "The earlier remedies, and what the paper says is wrong with each:"
+   },
+   {
+    "md": "- Knowledge distillation (Luhman & Luhman, 2021) and reflow / rectified flow (Liu et al., 2022) simulate a trained teacher over the full ODE to create a synthetic data set of noise-image pairs and train a student on it. This needs a finished teacher, a large generated data set (50k examples for CelebA-HQ and 1M for ImageNet, 128 forward passes each in the paper's reflow baseline) and a second training phase [Stated, §1, §5.1]. Reflow reaches 23.2 (CelebA-HQ) and 44.8 (ImageNet) one-step FID.\n- Progressive distillation (Salimans & Ho, 2022) halves the step count stage by stage with a chain of teacher and student networks. Halving keeps each bootstrap path short and avoids full ODE simulation (§4), but it needs a separate pretraining phase and a chain of distillation phases (eight phases of 50k steps each in the paper's baseline, App. B.2), and the resulting models lose many-step sampling: Table 1 prints its 128-step FIDs, 302.9 and 201.9, in parentheses as conditions the method was not built for.\n- Consistency models (Song et al., 2023) map any noisy point to the final image. Consistency training enforces agreement between empirical pairs of noisy points, which \"accumulates irreducible bias at each discretization step due to ambiguity\", needs as many bootstraps as steps, and relies on a strict discretisation schedule [Stated, §4]. Consistency distillation needs a teacher. In Table 1 the end-to-end consistency training obtains one-step FIDs of 33.2 and 69.7, and consistency distillation 38.2 and 136.5.\n- Adversarial and distribution-matching distillation (Sauer et al., 2023; Yin et al., 2024) replace the regression target with a different objective but are still distillation of a pretrained model [Stated, §4]."
+   },
+   {
+    "md": "All of these are two-stage or tightly scheduled, which raises the question of when to stop pretraining and start distilling. The gap the paper closes: a single network, trained in one run without schedules, that works at one step, a few steps and many steps, and can be trained for as long as one likes."
+   },
+   {
+    "md": "Key idea: \"condition the neural network not only on the noise level but also the desired step size, enabling it to accurately jump ahead in the denoising process\" [Stated, §1]. The jump is called a shortcut. Because one shortcut over a step of size 2d must equal two consecutive shortcuts of size d, the network can generate its own training targets for big steps from its own small-step predictions.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Shortcut models, a generative-model family that takes an extra step-size input and is trained with one loss in one run, without a second distillation phase or discretisation schedule. This fixes the multi-phase and scheduling complaints of 1.1 [Stated, §1, §3]. Evidence: Table 1."
+   },
+   {
+    "md": "2. A training recipe that makes the self-bootstrapping stable: a large share of ordinary flow-matching rows next to a small share of self-consistency rows (about 16% extra compute), EMA weights for the targets, weight decay, discrete time sampling, and classifier-free guidance only on the finest step [Stated, §3.1]. Weight decay in particular is what lets the paper drop the discretisation schedules and warm-ups that consistency training relies on [Stated, §3.1 \"Weight decay\"]."
+   },
+   {
+    "md": "3. A comparison under fixed architecture (DiT-B), codebase and compute against seven other objectives (diffusion, flow matching, reflow, progressive distillation, consistency distillation, consistency training, and the authors' own Live Reflow) on CelebA-HQ-256 and ImageNet-256, plus a DiT-XL scaling result (one-step FID 10.6, 128-step 3.8 on ImageNet) [Stated, §5.1, §5.3, Tables 1–2]."
+   },
+   {
+    "md": "4. A demonstration beyond images: replacing a 100-step diffusion policy with a one-step shortcut policy on Push-T and Transport [Stated, §5.5]."
+   },
+   {
+    "md": "5. Released checkpoints and training code [Stated, §1]."
+   },
+   {
+    "md": "Think of a flow model as turn-by-turn navigation: at every position it tells you the direction of the very next metre, and it is only right if you follow it in tiny increments. A shortcut model is a navigation system that is also told how far you will drive before looking again, and answers with the direction that lands you on the route after that distance.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "1. Pick a straight-line path. A data point (an image latent) and a random noise point are joined by a straight line. Position along it is the noise level, a number from 0 (pure noise) to 1 (data). The velocity is simply data minus noise."
+   },
+   {
+    "md": "2. Learn the average velocity at each point. The base training problem, called flow matching, shows the network a noisy point and its noise level and asks for the velocity. Since many pairs share the same noisy point, the network learns their average."
+   },
+   {
+    "md": "3. Add the step size. The network gets a second number, the step size d, and its output is now the direction such that moving along it for a distance d lands on the correct next point of the learned path. For a vanishing d this is the ordinary flow velocity; for d equal to 1 it should jump from noise to the finished image."
+   },
+   {
+    "md": "4. Use the consistency property for targets. One shortcut of size 2d must equal the average of two shortcuts of size d, the second one taken from the point reached by the first. So a target for a big step can be built from two small-step predictions of the network itself."
+   },
+   {
+    "md": "5. Mix the two kinds of training rows in one batch. Roughly three quarters of each batch are ordinary flow-matching rows (step size at its finest level, target = data minus noise). The other quarter are self-consistency rows: a random step size from 1 down to 1/64 is picked, the time is chosen on the grid of multiples of that step size, and the target is the average of two half-step predictions."
+   },
+   {
+    "md": "6. Use a slowly moving copy for the targets. The two half-step predictions are made by an exponential moving average (EMA) copy of the weights, because the flow-matching rows are noisy and would otherwise make the largest step wobble."
+   },
+   {
+    "md": "7. Handle guidance and stability. Class-conditional ImageNet uses classifier-free guidance only when the finest step is queried to build targets; the guidance scale is therefore fixed before training. A fairly large weight decay (0.1) keeps the early, meaningless self-targets from being memorised."
+   },
+   {
+    "md": "8. Sample with any budget. To generate, start from noise and repeat x ← x + s·d with the chosen step size d = 1/n for n steps. The same network serves n = 1, 4, 128 or any power of two up to 128; only the step-size input changes."
+   },
+   {
+    "md": "Why it works, in one sentence: the flow-matching rows tie the smallest step to real data, and the self-consistency rows carry that accuracy upward, doubling the step size at each level, so the large steps are never trained against ambiguous empirical pairs."
+   },
+   {
+    "md": "Figure 1. End-to-end view of shortcut-model training and sampling: the batch is split into empirical flow-matching rows and self-consistency rows built with an EMA copy; one DiT-B network conditioned on t, d and the class receives both kinds of rows in a single forward pass; the same weights then sample with 1, 4 or 128 steps (cf. paper Fig. 3, Algorithms 1 and 2)."
+   },
+   {
+    "md": "All FID values are FID-50k, lower is better. Setting names a data set and the number of sampling steps; DiT-B, equal architecture and compute unless stated. Parentheses in Table 1 mean conditions the objective is not meant to support.",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n|---|---|---|---|---|\n| CelebA-HQ-256, 1 step | FID | Flow Matching (280.5) | Shortcut 20.5 | Table 1 |\n| CelebA-HQ-256, 4 steps | FID | Flow Matching (63.3) | Shortcut 13.8 | Table 1 |\n| CelebA-HQ-256, 128 steps | FID | Flow Matching 7.3 | Shortcut 6.9 | Table 1 |\n| ImageNet-256, 1 step | FID | Flow Matching (324.8) | Shortcut 40.3 | Table 1 |\n| ImageNet-256, 4 steps | FID | Flow Matching (108.2) | Shortcut 28.3 | Table 1 |\n| ImageNet-256, 128 steps | FID | Flow Matching 17.3 | Shortcut 15.5 | Table 1 |\n| ImageNet-256, 1 step vs end-to-end consistency training | FID | Consistency Training 69.7 | Shortcut 40.3 | Table 1 |\n| CelebA-HQ-256, 1 step vs two-phase reflow | FID | Reflow 23.2 | Shortcut 20.5 | Table 1 |\n| ImageNet-256, 1 step vs two-phase reflow | FID | Reflow 44.8 | Shortcut 40.3 | Table 1 |\n| CelebA-HQ-256, 1 step vs progressive distillation (shortcut is worse) | FID | Progressive Distillation 14.8 | Shortcut 20.5 | Table 1 |\n| ImageNet-256, 1 step vs progressive distillation (shortcut is worse) | FID | Progressive Distillation 35.6 | Shortcut 40.3 | Table 1 |\n| Alternative self-generated targets (authors' Live Reflow: full 8-step denoising, over 4x compute), CelebA-HQ 1 step | FID | Live Reflow 43.3 | Shortcut 20.5 | Table 1, App. B.2 |\n| Scale: ImageNet 1 step, DiT-B to DiT-XL | FID | Shortcut DiT-B 40.3 | Shortcut DiT-XL 10.6 | Table 1, Table 2 |\n| Scale: ImageNet 128 steps, DiT-B to DiT-XL | FID | Shortcut DiT-B 15.5 | Shortcut DiT-XL 3.8 | Table 1, Table 2 |\n| Robot Push-T, 1 step | score | Diffusion Policy 0.12 | Shortcut Policy 0.87 | Fig. 7 |\n| Robot Transport, 1 step | score | Diffusion Policy 0.00 | Shortcut Policy 0.80 | Fig. 7 |\n| Training compute per update | units | diffusion update 3 units | shortcut update 3.5 units, about 16% more | §3.1, footnote 2 |"
+   },
+   {
+    "md": "What the numbers show. With one and four steps the shortcut model is far better than the flow baseline, and at 128 steps it is not worse (6.9 vs 7.3 and 15.5 vs 17.3); the authors call the small gain a \"blind hypothesis\" of implicit regularisation and leave it open. Among prior methods it beats the end-to-end baseline (consistency training) and reflow at one step, but progressive distillation, a two-phase method, is better at one step on both data sets (14.8 vs 20.5 and 35.6 vs 40.3) while losing all many-step ability. DiT-XL brings the one-step FID to 10.6 with 676M parameters, but its 128-step 3.8 stays behind DiT-XL's 2.27 at 500 steps in Table 2, and the paper notes the compared models use different architectures and compute. The robot policy keeps most of the 100-step diffusion-policy score at one step. The paper has no ablation table that switches EMA targets, weight decay, CFG handling or the batch share on and off; those choices are supported only by sentences in §3.1 and the best-practice paragraph. Admitted limitations: the noise-to-data mapping depends entirely on an expectation over the data set, there is still a gap between one-step and many-step quality, and the CFG scale must be chosen before training [Stated, §3.1, §6]."
+   }
+  ],
+  "catalog_no": "262",
+  "focus": "DiT survey: Fast sampling and inference",
+  "authors": [
+   "Frans et al."
+  ],
+  "venue": "ICLR 2025",
+  "year": 2025,
+  "tags": {
+   "task": [
+    "class-conditional image generation",
+    "unconditional image generation",
+    "robot policy learning"
+   ],
+   "family": [
+    "flow matching",
+    "DiT",
+    "transformer",
+    "latent diffusion",
+    "few-step generation"
+   ],
+   "modality": [
+    "class label → image",
+    "noise → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens"
+   ]
+  },
+  "takeaways": [
+   "**One network, any step budget**: the DiT-B is conditioned on noise level and step size; a single run gives ImageNet-256 FID 40.3 / 28.3 / 15.5 at 1 / 4 / 128 steps, against 324.8 / 108.2 / 17.3 for flow matching [Stated, Table 1].",
+   "**Self-consistency target**: one shortcut of size 2d must equal two shortcuts of size d, so big-step targets are the average of two EMA-model half-steps; the batch holds 3/4 empirical flow-matching rows and 1/4 such rows, costing about 16% more than a diffusion update [Stated, §3.1, Eqs. 4–5, Table 3].",
+   "**Cheap architecture change**: the only addition to DiT-B is a second timestep embedder for the step size, 787,968 of 131,091,728 parameters (0.6%); DiT-XL (676M by my count 676,440,848) reaches one-step FID 10.6 [Derived, §4.4; Stated, Table 2].",
+   "**Not a free lunch**: progressive distillation is still better at one step (14.8 vs 20.5, 35.6 vs 40.3), CFG scale must be fixed before training, and a one-step/many-step gap remains; a one-step shortcut policy scores 0.87 on Push-T vs 0.12 for a one-step diffusion policy [Stated, Table 1, §6, Fig. 7]."
+  ],
+  "bibtex": "@inproceedings{frans2025shortcut,\n  title = {One Step Diffusion via Shortcut Models},\n  author = {Frans, Kevin and Hafner, Danijar and Levine, Sergey and Abbeel, Pieter},\n  booktitle = {International Conference on Learning Representations (ICLR)},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-s1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 690\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Shortcut model training and sampling: one DiT-B network conditioned on noise level t AND step size d</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Latent 32 x 32 x 4 (SD-VAE), patch 2 -&gt; 256 tokens of width 768. Numbers in brackets are walkthrough stages; cf. paper Fig. 3, Algorithms 1-2.</text>\n  <g data-claude-anchor=\"setup\">\n    <rect x=\"20\" y=\"80\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"125.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Straight-line setup [3.1]</text>\n    <text x=\"125.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t = (1-t)x0 + t x1</text>\n    <text x=\"125.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">s(x_t,t,d) -&gt; x1 - x0 as d -&gt; 0</text>\n  </g>\n  <g data-claude-anchor=\"batch\">\n    <rect x=\"280\" y=\"80\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"385.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Batch split: (t, d) [3.5]</text>\n    <text x=\"385.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">3/4 rows flow level (d = 0),</text>\n    <text x=\"385.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">1/4 rows d in {1 ... 1/64}</text>\n  </g>\n  <g data-claude-anchor=\"flow\">\n    <rect x=\"540\" y=\"80\" width=\"230\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"655.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Flow-matching rows [3.6]</text>\n    <text x=\"655.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">target = x1 - x0 (noisy)</text>\n    <text x=\"655.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">label dropped w.p. 0.1</text>\n  </g>\n  <g data-claude-anchor=\"selfcons\">\n    <rect x=\"820\" y=\"80\" width=\"260\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"950.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Self-consistency rows [3.7]</text>\n    <text x=\"950.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">two d/2 steps of the EMA model,</text>\n    <text x=\"950.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">averaged = target for step d</text>\n  </g>\n  <g data-claude-anchor=\"cfg\">\n    <rect x=\"820\" y=\"200\" width=\"260\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"950.0\" y=\"224.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">CFG on the d/2 queries [3.8]</text>\n    <text x=\"950.0\" y=\"239.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">v_u + w (v_c - v_u), w = 1.5</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"280\" y=\"200\" width=\"210\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"385.0\" y=\"224.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Conditioning c [3.3]</text>\n    <text x=\"385.0\" y=\"239.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">emb(t) + emb(d) + emb(y)</text>\n  </g>\n  <g data-claude-anchor=\"patch\">\n    <rect x=\"20\" y=\"310\" width=\"210\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"125.0\" y=\"334.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Patch embed + pos [3.2]</text>\n    <text x=\"125.0\" y=\"349.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">conv 2x2 / 2, sin-cos 2D</text>\n  </g>\n  <g data-claude-anchor=\"dit\">\n    <rect x=\"540\" y=\"300\" width=\"230\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"655.0\" y=\"324.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DiT-B stack, 12 blocks [3.4]</text>\n    <text x=\"655.0\" y=\"339.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">adaLN, 12 heads</text>\n    <text x=\"655.0\" y=\"354.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">output head -&gt; s_theta</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"540\" y=\"430\" width=\"230\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"655.0\" y=\"454.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loss + EMA [3.9]</text>\n    <text x=\"655.0\" y=\"469.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">L2(pred, target); EMA 0.999</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"280\" y=\"550\" width=\"330\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"445.0\" y=\"569.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Variable-step sampler [3.10]</text>\n    <text x=\"445.0\" y=\"584.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x &lt;- x + s(x, t, d) d, n steps in {1, 4, 128}</text>\n    <text x=\"445.0\" y=\"599.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d = 1/n, step-size index = log2 n</text>\n  </g>\n  <g data-claude-anchor=\"policy\">\n    <rect x=\"680\" y=\"550\" width=\"400\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"880.0\" y=\"569.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Robot policy [3.11]</text>\n    <text x=\"880.0\" y=\"584.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">diffusion-policy denoiser + d embedding</text>\n    <text x=\"880.0\" y=\"599.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">1 step: Push-T 0.87, Transport 0.80</text>\n  </g>\n  <line x1=\"230\" y1=\"115\" x2=\"280\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"261.0\" y=\"108\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_t</text>\n  <line x1=\"490\" y1=\"105\" x2=\"540\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"500\" y=\"98\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">3/4</text>\n  <path d=\"M385,80 L385,62 L950,62 L950,80\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"670\" y=\"58\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1/4 of the batch</text>\n  <line x1=\"120\" y1=\"150\" x2=\"120\" y2=\"310\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"128\" y=\"235\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_t (B,4,32,32)</text>\n  <line x1=\"385\" y1=\"150\" x2=\"385\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"393\" y=\"180\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">t, d, y</text>\n  <path d=\"M385,256 L385,325 L540,325\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"396\" y=\"285\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">c (B,768)</text>\n  <line x1=\"230\" y1=\"345\" x2=\"540\" y2=\"345\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"300\" y=\"339\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tokens (B,256,768)</text>\n  <line x1=\"655\" y1=\"370\" x2=\"655\" y2=\"430\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"663\" y=\"403\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">pred s (B,4,32,32)</text>\n  <path d=\"M770,115 L795,115 L795,458 L770,458\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#s1)\"/>\n  <line x1=\"820\" y1=\"115\" x2=\"795\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\"/>\n  <text x=\"803\" y=\"330\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">targets (B,4,32,32)</text>\n  <line x1=\"950\" y1=\"200\" x2=\"950\" y2=\"150\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"958\" y=\"180\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">guided velocity</text>\n  <line x1=\"655\" y1=\"486\" x2=\"520\" y2=\"550\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s1)\"/>\n  <text x=\"600\" y=\"520\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">trained weights</text>\n  <path d=\"M770,458 L1000,458 L1000,550\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#s1)\"/>\n  <text x=\"880\" y=\"452\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">policy training reuses the same loss</text>\n  <rect x=\"20\" y=\"635\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"646\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">network / batch plan</text>\n  <rect x=\"210\" y=\"635\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"230\" y=\"646\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">conv / sampler</text>\n  <rect x=\"400\" y=\"635\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"420\" y=\"646\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">empirical branch</text>\n  <rect x=\"590\" y=\"635\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"610\" y=\"646\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">bootstrap branch</text>\n  <rect x=\"20\" y=\"660\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"40\" y=\"671\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">conditioning / CFG</text>\n  <rect x=\"210\" y=\"660\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"230\" y=\"671\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">data / loss</text>\n</svg>",
+   "anchors": {
+    "setup": "s3-1",
+    "batch": "s3-5",
+    "flow": "s3-6",
+    "selfcons": "s3-7",
+    "cfg": "s3-8",
+    "cond": "s3-3",
+    "patch": "s3-2",
+    "dit": "s3-4",
+    "loss": "s3-9",
+    "sampler": "s3-10",
+    "policy": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 3, Algorithms 1–2"
+  },
+  {
+   "id": "fig-s2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 415\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Why one flow step fails and a shortcut does not (illustration of paper Fig. 2/3, not data)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">x-axis: time t from noise (0) to data (1); y-axis: one latent coordinate. The true ODE path is curved; a tangent step leaves it.</text>\n  <path d=\"M80,300 L140,285 L210,235 L290,175 L370,140 L440,128 L520,126\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"2.5\"/>\n  <text x=\"500\" y=\"112\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">learned ODE path</text>\n  <g data-claude-anchor=\"flow-tangent\">\n    <line x1=\"80\" y1=\"300\" x2=\"520\" y2=\"215\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2.5\" stroke-dasharray=\"7 4\" marker-end=\"url(#s2)\"/>\n    <circle cx=\"520\" cy=\"215\" r=\"6\" fill=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"528\" y=\"232\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">flow step with d = 1 [3.1]</text>\n    <text x=\"528\" y=\"247\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">tangent: lands off the path (mean of data)</text>\n  </g>\n  <g data-claude-anchor=\"shortcut-jump\">\n    <line x1=\"80\" y1=\"300\" x2=\"520\" y2=\"126\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.5\" marker-end=\"url(#s2)\"/>\n    <circle cx=\"520\" cy=\"126\" r=\"6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"528\" y=\"146\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">shortcut s(x_t, t, d = 1) [3.1]</text>\n    <text x=\"528\" y=\"161\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">direction chosen so that x_t + s d lands on the path</text>\n  </g>\n  <g data-claude-anchor=\"two-half-steps\">\n    <line x1=\"80\" y1=\"300\" x2=\"300\" y2=\"168\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"2\" marker-end=\"url(#s2)\"/>\n    <line x1=\"300\" y1=\"168\" x2=\"520\" y2=\"126\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"2\" marker-end=\"url(#s2)\"/>\n    <circle cx=\"300\" cy=\"168\" r=\"5\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"262\" y=\"156\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x'_{t+d}</text>\n    <text x=\"150\" y=\"262\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">two half steps (d/2 each) [3.1]</text>\n    <text x=\"150\" y=\"277\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">their average is the target for the one big step</text>\n  </g>\n  <line x1=\"80\" y1=\"320\" x2=\"520\" y2=\"320\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"80\" y=\"338\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">t = 0 (noise)</text>\n  <text x=\"520\" y=\"338\" font-size=\"10.5\" text-anchor=\"end\" fill=\"var(--cds-text-secondary)\">t = 1 (data)</text>\n  <text x=\"80\" y=\"362\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Self-consistency (paper Eq. 4): s(x_t, t, 2d) = s(x_t, t, d)/2 + s(x'_{t+d}, t+d, d)/2</text>\n  <rect x=\"20\" y=\"385\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"40\" y=\"396\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">flow-matching tangent</text>\n  <rect x=\"210\" y=\"385\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"230\" y=\"396\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">shortcut, one jump</text>\n  <rect x=\"400\" y=\"385\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"420\" y=\"396\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">two half-size shortcuts</text>\n</svg>",
+   "anchors": {
+    "flow-tangent": "s3-1",
+    "shortcut-jump": "s3-1",
+    "two-half-steps": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 2, Fig. 3"
+  },
+  {
+   "id": "fig-s3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1020 375\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Conditioning vector: the step-size embedding is a second copy of the timestep embedder</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">DiT-B: D = 768; sinusoid width 256; the embedder is Linear(256,768)-SiLU-Linear(768,768). cf. model.py DiT.__call__ and paper Sec. 3.</text>\n  <g data-claude-anchor=\"t-in\">\n    <rect x=\"20\" y=\"70\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">noise level t [3.3]</text>\n    <text x=\"105.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B,) in [0,1]</text>\n  </g>\n  <g data-claude-anchor=\"d-in\">\n    <rect x=\"20\" y=\"150\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"105.0\" y=\"174.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">step-size index [3.3]</text>\n    <text x=\"105.0\" y=\"189.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B,) in {0..7}, d = 2^-index</text>\n  </g>\n  <g data-claude-anchor=\"y-in\">\n    <rect x=\"20\" y=\"230\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"254.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">class label y [3.3]</text>\n    <text x=\"105.0\" y=\"269.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B,) 0..999, 1000 = null</text>\n  </g>\n  <g data-claude-anchor=\"t-emb\">\n    <rect x=\"260\" y=\"70\" width=\"220\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"370.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">TimestepEmbedder (t) [3.3]</text>\n    <text x=\"370.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">787,968 params</text>\n  </g>\n  <g data-claude-anchor=\"d-emb\">\n    <rect x=\"260\" y=\"150\" width=\"220\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"370.0\" y=\"174.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">TimestepEmbedder (d) [3.3]</text>\n    <text x=\"370.0\" y=\"189.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">787,968 params: THE addition</text>\n  </g>\n  <g data-claude-anchor=\"y-emb\">\n    <rect x=\"260\" y=\"230\" width=\"220\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"370.0\" y=\"254.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LabelEmbedder [3.3]</text>\n    <text x=\"370.0\" y=\"269.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">1001 x 768 = 768,768</text>\n  </g>\n  <g data-claude-anchor=\"c-sum\">\n    <rect x=\"550\" y=\"140\" width=\"130\" height=\"76\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"615.0\" y=\"174.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">c = sum [3.3]</text>\n    <text x=\"615.0\" y=\"189.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B,768)</text>\n  </g>\n  <g data-claude-anchor=\"ada\">\n    <rect x=\"740\" y=\"70\" width=\"250\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"865.0\" y=\"94.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">every DiT block [3.4]</text>\n    <text x=\"865.0\" y=\"109.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">SiLU -&gt; Linear(768, 6*768): shift/scale/gate</text>\n  </g>\n  <g data-claude-anchor=\"ada-final\">\n    <rect x=\"740\" y=\"230\" width=\"250\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"865.0\" y=\"254.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">final layer [3.4]</text>\n    <text x=\"865.0\" y=\"269.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">SiLU -&gt; Linear(768, 2*768)</text>\n  </g>\n  <line x1=\"190\" y1=\"98\" x2=\"260\" y2=\"98\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"190\" y1=\"178\" x2=\"260\" y2=\"178\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"190\" y1=\"258\" x2=\"260\" y2=\"258\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"480\" y1=\"98\" x2=\"550\" y2=\"165\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"480\" y1=\"178\" x2=\"550\" y2=\"178\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"480\" y1=\"258\" x2=\"550\" y2=\"192\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <line x1=\"680\" y1=\"165\" x2=\"740\" y2=\"98\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <text x=\"672\" y=\"150\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">12 blocks</text>\n  <line x1=\"680\" y1=\"192\" x2=\"740\" y2=\"258\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s3)\"/>\n  <text x=\"700\" y=\"236\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">head</text>\n  <text x=\"20\" y=\"320\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">The 8 step-size indices 0..7 mean d = 1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64, 1/128; index 7 doubles as the paper's d = 0 (flow) level.</text>\n  <rect x=\"20\" y=\"345\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"40\" y=\"356\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">embedder</text>\n  <rect x=\"210\" y=\"345\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"230\" y=\"356\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">new in shortcut models</text>\n  <rect x=\"400\" y=\"345\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"420\" y=\"356\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">network</text>\n</svg>",
+   "anchors": {
+    "t-in": "s3-3",
+    "d-in": "s3-3",
+    "y-in": "s3-3",
+    "t-emb": "s3-3",
+    "d-emb": "s3-3",
+    "y-emb": "s3-3",
+    "c-sum": "s3-3",
+    "ada": "s3-4",
+    "ada-final": "s3-4"
+   },
+   "paper_ref": "cf. paper §3 (step-size conditioning)"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  H[\"h (B, 256, 768)\"] -->|\"LN, shift/scale from c\"| A[\"self-attention 12 heads\"]\n  A -->|\"gate, + residual\"| R[\"h (B, 256, 768)\"]\n  R -->|\"LN, shift/scale from c\"| F[\"MLP 768-3072-768 GELU\"]\n  F -->|\"gate, + residual\"| O[\"h (B, 256, 768) to next block\"]\n  C[\"c (B, 768)\"] -->|\"SiLU, Linear 6x768\"| A\n  C --> F\n  O -->|\"after block 12: final layer\"| S[\"s (B, 4, 32, 32)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class A attn\n  class F mlp\n  class H,R,O,C,S norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "H",
+      "label": "h (B, 256, 768)",
+      "type": "io",
+      "stage": "s3-4"
+     },
+     {
+      "id": "A",
+      "label": "self-attention 12 heads",
+      "type": "attention",
+      "stage": "s3-4"
+     },
+     {
+      "id": "R",
+      "label": "h (B, 256, 768)",
+      "type": "add",
+      "stage": "s3-4"
+     },
+     {
+      "id": "F",
+      "label": "MLP 768-3072-768 GELU",
+      "type": "mlp",
+      "stage": "s3-4"
+     },
+     {
+      "id": "O",
+      "label": "h (B, 256, 768) to next block",
+      "type": "io",
+      "stage": "s3-4"
+     },
+     {
+      "id": "C",
+      "label": "c (B, 768)",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "S",
+      "label": "s (B, 4, 32, 32)",
+      "type": "head",
+      "stage": "s3-4"
+     }
+    ],
+    "edges": [
+     {
+      "from": "H",
+      "to": "A",
+      "kind": "main",
+      "label": "LN, shift/scale from c"
+     },
+     {
+      "from": "A",
+      "to": "R",
+      "kind": "main",
+      "label": "gate, + residual"
+     },
+     {
+      "from": "R",
+      "to": "F",
+      "kind": "main",
+      "label": "LN, shift/scale from c"
+     },
+     {
+      "from": "F",
+      "to": "O",
+      "kind": "main",
+      "label": "gate, + residual"
+     },
+     {
+      "from": "C",
+      "to": "A",
+      "kind": "main",
+      "label": "SiLU, Linear 6x768"
+     },
+     {
+      "from": "C",
+      "to": "F",
+      "kind": "main"
+     },
+     {
+      "from": "O",
+      "to": "S",
+      "kind": "main",
+      "label": "after block 12: final layer"
+     }
+    ]
+   },
+   "caption": "Figure 4. One DiT-B block with adaLN conditioning, repeated 12 times, then the final layer that unpatchifies to the shortcut (cf. Peebles & Xie, DiT; the paper uses it unchanged).",
+   "number": "4",
+   "paper_ref": "cf. Peebles & Xie (DiT); paper §5.1"
+  },
+  {
+   "id": "fig-s5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 980 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Composition of one ImageNet training batch of 256 rows (paper k = 1/4)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Left to right = row index. The code puts the self-consistency rows FIRST (rows 0-63), then the flow-matching rows; its default is 1/8, see section 6.3.</text>\n  <g data-claude-anchor=\"sc-rows\">\n    <rect x=\"40\" y=\"70\" width=\"225.0\" height=\"50\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"152.5\" y=\"92\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">64 self-consistency rows [3.5]</text>\n    <text x=\"152.5\" y=\"108\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">k = 1/4 [Stated, Table 3]</text>\n  </g>\n  <g data-claude-anchor=\"flow-rows\">\n    <rect x=\"265.0\" y=\"70\" width=\"675.0\" height=\"50\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"602.5\" y=\"92\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">192 flow-matching rows [3.5]</text>\n    <text x=\"602.5\" y=\"108\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">d = 0 (index 7), t on the 1/128 grid, target x1 - x0</text>\n  </g>\n  <g data-claude-anchor=\"d-levels\">\n    <rect x=\"40.0\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"55.8\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/64</text>\n    <text x=\"55.8\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"71.6\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16999999999999998\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"87.5\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/32</text>\n    <text x=\"87.5\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"103.3\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.22\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"119.1\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/16</text>\n    <text x=\"119.1\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"134.9\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.27\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"150.7\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/8</text>\n    <text x=\"150.7\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"166.6\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.32\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"182.4\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/4</text>\n    <text x=\"182.4\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"198.2\" y=\"170\" width=\"31.6\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.37\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"214.0\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/2</text>\n    <text x=\"214.0\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">9 rows</text>\n    <rect x=\"229.8\" y=\"170\" width=\"35.2\" height=\"44\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.42000000000000004\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"247.4\" y=\"190\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1/1</text>\n    <text x=\"247.4\" y=\"205\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">10 rows</text>\n  </g>\n  <line x1=\"40\" y1=\"120\" x2=\"40\" y2=\"170\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n  <line x1=\"265.0\" y1=\"120\" x2=\"265.0\" y2=\"170\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"40\" y=\"158\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">zoom on the 64 rows: the step size that each row is trained to take (index 6 .. 0), 9 rows each, remainder at d = 1 [3.5]</text>\n  <g data-claude-anchor=\"t-grid\">\n    <line x1=\"40\" y1=\"290\" x2=\"540\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\"/>\n    <circle cx=\"40\" cy=\"290\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"312\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">0/4</text>\n    <circle cx=\"165\" cy=\"290\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"165\" y=\"312\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1/4</text>\n    <circle cx=\"290\" cy=\"290\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"290\" y=\"312\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">2/4</text>\n    <circle cx=\"415\" cy=\"290\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"415\" y=\"312\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">3/4</text>\n    <circle cx=\"540\" cy=\"290\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"540\" y=\"312\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">4/4</text>\n    <text x=\"40\" y=\"270\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">t grid for d = 1/4 (index 2) [3.5]: t is a multiple of d = {0, 1/4, 1/2, 3/4}</text>\n  </g>\n  <text x=\"40\" y=\"345\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Only the points the sampler will actually visit are trained (paper 'Discrete time sampling'); the four dots 0..3/4 are the starts, 1 is only an end.</text>\n  <rect x=\"20\" y=\"370\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"40\" y=\"381\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">self-consistency (bootstrap)</text>\n  <rect x=\"210\" y=\"370\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"381\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">empirical flow-matching</text>\n  <rect x=\"400\" y=\"370\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"420\" y=\"381\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">t grid point</text>\n</svg>",
+   "anchors": {
+    "sc-rows": "s3-7",
+    "flow-rows": "s3-6",
+    "d-levels": "s3-5",
+    "t-grid": "s3-5"
+   },
+   "paper_ref": "cf. paper §3.1"
+  },
+  {
+   "id": "fig-s6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Building the self-consistency target for one row (code targets_shortcut.py:L36-L71)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">The EMA copy is queried twice at the finer step-size index; the student is then trained to give the average in a single query at the coarser index.</text>\n  <g data-claude-anchor=\"xt\">\n    <rect x=\"20\" y=\"70\" width=\"160\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"100.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x_t [3.7]</text>\n    <text x=\"100.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t = (1-t)x0 + t x1</text>\n    <text x=\"100.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B,4,32,32)</text>\n  </g>\n  <g data-claude-anchor=\"call1\">\n    <rect x=\"230\" y=\"70\" width=\"190\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"325.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">EMA call 1 [3.7]</text>\n    <text x=\"325.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">s1 = s_ema(x_t, t, d/2)</text>\n    <text x=\"325.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">index i+1</text>\n  </g>\n  <g data-claude-anchor=\"step\">\n    <rect x=\"470\" y=\"70\" width=\"190\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"565.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">follow the learned ODE [3.7]</text>\n    <text x=\"565.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_mid = x_t + (d/2) s1</text>\n    <text x=\"565.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">clip to [-4, 4]</text>\n  </g>\n  <g data-claude-anchor=\"call2\">\n    <rect x=\"710\" y=\"70\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"810.0\" y=\"90.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">EMA call 2 [3.7]</text>\n    <text x=\"810.0\" y=\"105.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">s2 = s_ema(x_mid, t + d/2, d/2)</text>\n    <text x=\"810.0\" y=\"120.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">index i+1</text>\n  </g>\n  <g data-claude-anchor=\"target\">\n    <rect x=\"470\" y=\"190\" width=\"190\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"565.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">target [3.7]</text>\n    <text x=\"565.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(s1 + s2) / 2, clipped</text>\n    <text x=\"565.0\" y=\"240.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">no gradient</text>\n  </g>\n  <g data-claude-anchor=\"student\">\n    <rect x=\"230\" y=\"190\" width=\"190\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"325.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">student call [3.9]</text>\n    <text x=\"325.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">s_theta(x_t, t, d)</text>\n    <text x=\"325.0\" y=\"240.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">index i (one query)</text>\n  </g>\n  <g data-claude-anchor=\"loss5\">\n    <rect x=\"230\" y=\"310\" width=\"430\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"445.0\" y=\"339.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">loss [3.9]: || s_theta(x_t, t, d) - target ||^2</text>\n  </g>\n  <line x1=\"180\" y1=\"101\" x2=\"230\" y2=\"101\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"211.0\" y=\"94\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_t</text>\n  <line x1=\"420\" y1=\"101\" x2=\"470\" y2=\"101\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"451.0\" y=\"94\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">s1</text>\n  <line x1=\"660\" y1=\"101\" x2=\"710\" y2=\"101\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"662\" y=\"88\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_mid</text>\n  <line x1=\"810\" y1=\"132\" x2=\"600\" y2=\"190\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"740\" y=\"168\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">s2</text>\n\n  <line x1=\"350\" y1=\"132\" x2=\"520\" y2=\"190\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"440\" y=\"160\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">s1</text>\n  <line x1=\"565\" y1=\"252\" x2=\"520\" y2=\"310\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <line x1=\"325\" y1=\"252\" x2=\"325\" y2=\"310\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"333\" y=\"285\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">prediction</text>\n  <path d=\"M100,132 L100,221 L230,221\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#s5)\"/>\n  <text x=\"106\" y=\"190\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">same x_t, t</text>\n  <rect x=\"20\" y=\"390\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"40\" y=\"401\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">EMA model, no gradient</text>\n  <rect x=\"210\" y=\"390\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"230\" y=\"401\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">target</text>\n  <rect x=\"400\" y=\"390\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420\" y=\"401\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">trained network</text>\n</svg>",
+   "anchors": {
+    "xt": "s3-7",
+    "call1": "s3-7",
+    "step": "s3-7",
+    "call2": "s3-7",
+    "target": "s3-7",
+    "student": "s3-9",
+    "loss5": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 3, Algorithm 1"
+  },
+  {
+   "id": "fig-s7",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"s6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One trained network, any step budget (paper Algorithm 2)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Each row is a sampler run with n steps, step size d = 1/n and step-size index log2 n. Dots are the network calls (NFE = n); arrows are the jumps.</text>\n  <g data-claude-anchor=\"sampler-1\">\n    <text x=\"60\" y=\"86\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">1 step: d = 1, index 0 [3.10]</text>\n    <line x1=\"60\" y1=\"100\" x2=\"860\" y2=\"100\" stroke=\"var(--cds-chart-axis)\"/>\n    <line x1=\"60.0\" y1=\"100\" x2=\"856.0\" y2=\"100\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"3\" marker-end=\"url(#s6)\"/>\n    <circle cx=\"60.0\" cy=\"100\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"60\" y=\"120\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 0 noise</text>\n    <text x=\"860\" y=\"120\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 1 image</text>\n  </g>\n  <g data-claude-anchor=\"sampler-4\">\n    <text x=\"60\" y=\"196\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">4 steps: d = 1/4, index 2 [3.10]</text>\n    <line x1=\"60\" y1=\"210\" x2=\"860\" y2=\"210\" stroke=\"var(--cds-chart-axis)\"/>\n    <line x1=\"60.0\" y1=\"210\" x2=\"256.0\" y2=\"210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"3\" marker-end=\"url(#s6)\"/>\n    <circle cx=\"60.0\" cy=\"210\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <line x1=\"260.0\" y1=\"210\" x2=\"456.0\" y2=\"210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"3\" marker-end=\"url(#s6)\"/>\n    <circle cx=\"260.0\" cy=\"210\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <line x1=\"460.0\" y1=\"210\" x2=\"656.0\" y2=\"210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"3\" marker-end=\"url(#s6)\"/>\n    <circle cx=\"460.0\" cy=\"210\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <line x1=\"660.0\" y1=\"210\" x2=\"856.0\" y2=\"210\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"3\" marker-end=\"url(#s6)\"/>\n    <circle cx=\"660.0\" cy=\"210\" r=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"60\" y=\"230\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 0 noise</text>\n    <text x=\"860\" y=\"230\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 1 image</text>\n  </g>\n  <g data-claude-anchor=\"sampler-128\">\n    <text x=\"60\" y=\"306\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">128 steps: d = 1/128, index 7 (= flow level) [3.10]</text>\n    <line x1=\"60\" y1=\"320\" x2=\"860\" y2=\"320\" stroke=\"var(--cds-chart-axis)\"/>\n    <circle cx=\"60.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"66.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"72.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"78.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"85.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"91.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"97.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"103.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"110.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"116.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"122.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"128.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"135.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"141.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"147.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"153.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"160.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"166.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"172.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"178.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"185.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"191.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"197.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"203.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"210.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"216.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"222.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"228.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"235.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"241.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"247.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"253.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"260.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"266.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"272.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"278.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"285.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"291.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"297.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"303.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"310.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"316.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"322.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"328.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"335.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"341.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"347.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"353.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"360.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"366.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"372.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"378.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"385.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"391.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"397.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"403.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"410.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"416.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"422.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"428.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"435.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"441.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"447.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"453.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"460.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"466.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"472.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"478.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"485.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"491.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"497.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"503.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"510.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"516.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"522.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"528.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"535.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"541.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"547.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"553.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"560.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"566.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"572.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"578.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"585.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"591.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"597.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"603.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"610.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"616.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"622.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"628.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"635.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"641.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"647.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"653.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"660.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"666.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"672.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"678.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"685.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"691.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"697.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"703.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"710.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"716.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"722.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"728.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"735.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"741.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"747.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"753.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"760.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"766.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"772.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"778.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"785.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"791.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"797.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"803.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"810.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"816.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"822.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"828.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"835.0\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"841.2\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"847.5\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <circle cx=\"853.8\" cy=\"320\" r=\"1.6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460.0\" y=\"340\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">128 tiny Euler steps: the same calls a flow-matching model makes</text>\n    <text x=\"60\" y=\"358\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 0 noise</text>\n    <text x=\"860\" y=\"358\" text-anchor=\"end\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">t = 1 image</text>\n  </g>\n  <text x=\"60\" y=\"420\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Reported FID-50k, ImageNet-256 DiT-B (Table 1): 40.3 at 1 step, 28.3 at 4 steps, 15.5 at 128 steps.</text>\n  <rect x=\"20\" y=\"440\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"451\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">network call / jump</text>\n</svg>",
+   "anchors": {
+    "sampler-1": "s3-10",
+    "sampler-4": "s3-10",
+    "sampler-128": "s3-10"
+   },
+   "paper_ref": "cf. paper Algorithm 2, Fig. 4"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  D[\"data latent x1 and class y\"] --> SPLIT[\"batch split 3.5: 3/4 flow rows, 1/4 self-consistency rows\"]\n  SPLIT -->|\"flow rows\"| FM[\"target x1 - x0, index 7 (3.6)\"]\n  SPLIT -->|\"self-consistency rows\"| EMA[\"2 EMA queries at index i+1 (3.7)\"]\n  CFG[\"CFG on d/2 queries (3.8)\"] -.-> EMA\n  EMA --> TGT[\"target (s1 + s2)/2\"]\n  FM --> NET[\"DiT-B s_theta(x_t, t, d, y) (3.4)\"]\n  TGT --> NET\n  NET --> LOSS[\"L2 loss, AdamW, EMA update (3.9)\"]\n  LOSS -->|\"EMA weights\"| EMA\n  LOSS -->|\"trained weights\"| SAMP[\"Euler sampler, any n (3.10)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class NET attn\n  class SAMP,FM mlp\n  class D,SPLIT,EMA,TGT,CFG,LOSS norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "data latent x1 and class y",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "SPLIT",
+      "label": "batch split 3.5: 3/4 flow rows, 1/4 self-consistency rows",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "FM",
+      "label": "target x1 - x0, index 7 (3.6)",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "EMA",
+      "label": "2 EMA queries at index i+1 (3.7)",
+      "type": "diffusion",
+      "stage": "s3-7"
+     },
+     {
+      "id": "CFG",
+      "label": "CFG on d/2 queries (3.8)",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "TGT",
+      "label": "target (s1 + s2)/2",
+      "type": "loss",
+      "stage": "s3-7"
+     },
+     {
+      "id": "NET",
+      "label": "DiT-B s_theta(x_t, t, d, y) (3.4)",
+      "type": "attention",
+      "stage": "s3-4"
+     },
+     {
+      "id": "LOSS",
+      "label": "L2 loss, AdamW, EMA update (3.9)",
+      "type": "loss",
+      "stage": "s3-9"
+     },
+     {
+      "id": "SAMP",
+      "label": "Euler sampler, any n (3.10)",
+      "type": "sample",
+      "stage": "s3-10"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "SPLIT",
+      "kind": "main"
+     },
+     {
+      "from": "SPLIT",
+      "to": "FM",
+      "kind": "main",
+      "label": "flow rows"
+     },
+     {
+      "from": "SPLIT",
+      "to": "EMA",
+      "kind": "main",
+      "label": "self-consistency rows"
+     },
+     {
+      "from": "CFG",
+      "to": "EMA",
+      "kind": "residual"
+     },
+     {
+      "from": "EMA",
+      "to": "TGT",
+      "kind": "main"
+     },
+     {
+      "from": "FM",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "TGT",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "LOSS",
+      "kind": "main"
+     },
+     {
+      "from": "LOSS",
+      "to": "EMA",
+      "kind": "main",
+      "label": "EMA weights"
+     },
+     {
+      "from": "LOSS",
+      "to": "SAMP",
+      "kind": "main",
+      "label": "trained weights"
+     }
+    ]
+   },
+   "caption": "Figure 8. Information flow of training (left and middle) and sampling (right) for shortcut models; the EMA weights feed back into the target builder.",
+   "number": "8",
+   "paper_ref": "cf. paper Fig. 3, Algorithms 1–2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "64 (CelebA-HQ), 256 (ImageNet)",
+   "prov_text": "[Stated, Table 3]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "I",
+   "latex": "I",
+   "name": "latent side",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Stated, Table 3] 256x256x3 to 32x32x4",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, Table 3]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "patch size",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, Table 3]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "tokens per image",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] (32/2)^2 = 256",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(I/p)^2"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "hidden size",
+   "kind": "config",
+   "display": "768 (DiT-B)",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "transformer blocks",
+   "kind": "config",
+   "display": "12 (DiT-B)",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "config",
+   "display": "12",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 768/12 = 64",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "D_mlp",
+   "latex": "D_{\\text{mlp}}",
+   "name": "MLP hidden width",
+   "kind": "derived",
+   "display": "3072",
+   "prov_text": "[Derived] 4 x 768, ratio [Stated, Table 3]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "4*D"
+  },
+  {
+   "id": "d_f",
+   "latex": "d_{\\text{f}}",
+   "name": "sinusoidal feature width of a scalar embedder",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `model.py:L59`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`model.py:L59`"
+   }
+  },
+  {
+   "id": "n_cls",
+   "latex": "n_{\\text{cls}}",
+   "name": "number of classes (plus one null label)",
+   "kind": "const",
+   "display": "1000 (ImageNet), 1 (CelebA-HQ)",
+   "prov_text": "[Assumed, `train.py:L53`; README CelebA command]",
+   "value": 1000,
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L53`; README CelebA command"
+   }
+  },
+  {
+   "id": "M",
+   "latex": "M",
+   "name": "smallest time unit, number of fine steps",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, §3.1, Table 3]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Table 3"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "number of bootstrap levels, log2 M",
+   "kind": "const",
+   "display": "7",
+   "prov_text": "[Derived] log2(128) = 7; 8 step sizes with the flow level [Stated, §3.1]",
+   "value": 7,
+   "prov": {
+    "label": "derived"
+   }
+  },
+  {
+   "id": "k",
+   "latex": "k",
+   "name": "share of self-consistency rows in a batch",
+   "kind": "const",
+   "display": "1/4",
+   "prov_text": "[Stated, §3.1, Table 3: empirical ratio 0.75]",
+   "value": 0.25,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Table 3: empirical ratio 0.75"
+   }
+  },
+  {
+   "id": "tau",
+   "latex": "tau",
+   "name": "EMA decay",
+   "kind": "const",
+   "display": "0.999",
+   "prov_text": "[Stated, Table 3]",
+   "value": 0.999,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "CFG scale used while building targets",
+   "kind": "const",
+   "display": "1.5 (ImageNet), 0 / none (CelebA-HQ)",
+   "prov_text": "[Stated, Table 3]",
+   "value": 1.5,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "b",
+   "name": "DiT-B/2: 12 blocks, width 768, 12 heads (Table 1 comparison)",
+   "values": {
+    "D": {
+     "value": 768,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 3"
+     }
+    },
+    "L": {
+     "value": 12,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 3"
+     }
+    },
+    "n_h": {
+     "value": 12,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 3"
+     }
+    }
+   }
+  },
+  {
+   "id": "xl",
+   "name": "DiT-XL/2: 28 blocks, width 1152, 16 heads (Table 2 scaling run)",
+   "values": {
+    "D": {
+     "value": 1152,
+     "prov": {
+      "label": "assumed",
+      "cite": "README XL command; paper: 'DiT-XL size'"
+     }
+    },
+    "L": {
+     "value": 28,
+     "prov": {
+      "label": "assumed",
+      "cite": "README XL command; paper: 'DiT-XL size'"
+     }
+    },
+    "n_h": {
+     "value": 16,
+     "prov": {
+      "label": "assumed",
+      "cite": "README XL command; paper: 'DiT-XL size'"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 676000000.0,
+    "display": "676M",
+    "tolerance": 0.01,
+    "prov": {
+     "label": "stated",
+     "cite": "Table 2"
+    }
+   }
+  }
+ ],
+ "default_config": "b",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "x1",
+    "label": "Data latent x1 + noise x0",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "x_t = (1 − t)x0 + t x1"
+   },
+   {
+    "id": "batch",
+    "label": "Batch split: (t, d)",
+    "type": "other",
+    "stage": "s3-5",
+    "sublabel": "3/4 flow rows, 1/4 self-consistency",
+    "phase": "train"
+   },
+   {
+    "id": "fm",
+    "label": "Flow rows (d = 0)",
+    "type": "loss",
+    "stage": "s3-6",
+    "sublabel": "target x1 − x0",
+    "phase": "train"
+   },
+   {
+    "id": "sc",
+    "label": "Self-consistency rows",
+    "type": "diffusion",
+    "stage": "s3-7",
+    "sublabel": "2 EMA half-steps, averaged",
+    "phase": "train"
+   },
+   {
+    "id": "cfg",
+    "label": "CFG on EMA queries",
+    "type": "other",
+    "stage": "s3-8",
+    "sublabel": "w = 1.5 (ImageNet)",
+    "phase": "train"
+   },
+   {
+    "id": "emb",
+    "label": "Patch embed + pos",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "conv 2×2, sin-cos"
+   },
+   {
+    "id": "cond",
+    "label": "Conditioning c",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "emb(t) + emb(d) + emb(y)"
+   },
+   {
+    "id": "dit",
+    "label": "DiT block (adaLN)",
+    "type": "attention",
+    "stage": "s3-4",
+    "sublabel": "12 heads, MLP 4×"
+   },
+   {
+    "id": "final",
+    "label": "Final layer + unpatchify",
+    "type": "head",
+    "stage": "s3-4",
+    "sublabel": "Linear D → p²C"
+   },
+   {
+    "id": "loss",
+    "label": "L2 loss + EMA update",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "AdamW 1e-4, wd 0.1",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "Euler sampler, n steps",
+    "type": "sample",
+    "stage": "s3-10",
+    "sublabel": "x ← x + s·d, d = 1/n",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "x1",
+    "to": "batch",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "batch",
+    "to": "fm",
+    "phase": "train"
+   },
+   {
+    "from": "batch",
+    "to": "sc",
+    "phase": "train"
+   },
+   {
+    "from": "cfg",
+    "to": "sc",
+    "phase": "train"
+   },
+   {
+    "from": "batch",
+    "to": "cond",
+    "label": "t, d",
+    "kind": "cross",
+    "phase": "train"
+   },
+   {
+    "from": "fm",
+    "to": "emb",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "sc",
+    "to": "emb",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "emb",
+    "to": "dit",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "dit",
+    "kind": "cross"
+   },
+   {
+    "from": "dit",
+    "to": "final",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "final",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "fm",
+    "to": "loss",
+    "label": "target",
+    "phase": "train"
+   },
+   {
+    "from": "final",
+    "to": "samp",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "blocks",
+    "label": "Blocks 1 … L",
+    "nodes": [
+     "dit"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Straight-line path, shortcut and self-consistency",
+   "purpose": "Defines what the network must learn: the shortcut s(x_t, t, d), the direction that moves a noisy latent a distance d along the learned denoising path [Stated, §3, Eq. 3]. It generalises the flow velocity, which is the case d tends to 0.",
+   "input": {
+    "md": "A data latent `x1` of shape `(B, C, I, I) = (256, 4, 32, 32)`, a noise sample `x0` of the same shape, and a time `t` of shape `(B,)` in [0, 1]. Step size d is a `(B,)` vector chosen in 3.5.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "noise x0",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     },
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Interpolate linearly between noise and data to get x_t; define the velocity as data minus noise; then define the shortcut as the direction that reaches the correct next point after a step d, and require that one shortcut over 2d equals the mean of two shortcuts over d (the second one evaluated where the first one arrives).",
+   "plain": "A flow model is trained to say, at every noisy point, which way the data lies. Followed in small steps that works, because the guesses are corrected often. A shortcut model is asked a harder question: if I move for a given distance, in which direction should I set off so that I end up where the exact curved path would have taken me? For very small distances the answer is the usual flow direction. For distance 1 the answer carries you from pure noise to a finished image in one move. The extra consistency rule is the key trick: a big jump should agree with two half-size jumps in a row, which means the network can teach its own big jumps using its own smaller ones.",
+   "why": "A flow-matching network trained on random noise-data pairs learns the average velocity, so a large step lands near the dataset mean and one-step generation fails (§2, Fig. 2; Table 1 shows flow matching at 280.5 and 324.8 FID with one step). Earlier fixes computed big-step targets by simulating a teacher (reflow, knowledge distillation) or by taking empirical pairs that carry bias (consistency training, §4). Defining the target through the network's own two smaller steps avoids the teacher and the bias because the second step starts from the point the learned path reaches, not from an empirical interpolation (§4). The paper gives no ablation for the straight-line choice itself: it adopts the optimal-transport flow-matching objective \"for simplicity\" (§2). The code mixes in a tiny noise floor (see 6.3).",
+   "example": "Let x_1 be a latent and x_0 noise, t = 0.5 and a step of 1/2 (t is a multiple of the step, as in 3.5). The plain flow step lands at x_t + 0.5 v̄(x_t, 0.5), while the shortcut is trained so that x_t + 0.5 s lands where the learned path is at t = 1; by Equation 4 its target is the mean of a first quarter-step s(x_t, 0.5, 1/4) and a second s(x'_{0.75}, 0.75, 1/4). With d = 1 and t = 0 one jump should reach a sample.",
+   "pitfalls": [
+    "Time runs from noise (0) to data (1) here, so sampling steps add s·d and the interpolation weight of the data is t. A code ported from a convention where t = 1 is noise will invert the sign.",
+    "The second half-step must be queried at the point x'_{t+d} reached by the model itself, not at an empirical interpolation between x_0 and x_1; otherwise it degenerates to consistency training with its bias (paper §3.1: \"the second step is queried at x'_{t+d} under the denoising ODE\").",
+    "The arXiv v3 text of Equation 5 prints the second query at time t; the ICLR 2025 camera-ready, Equation 4, Algorithm 1 and the code all use t + d, so t + d is correct (6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "x_t = (1-t)\\,x_0 + t\\,x_1, \\qquad v_t = x_1 - x_0 \\quad (1)\nx'_{t+d} = x_t + s(x_t,t,d)\\,d \\quad (3)\ns(x_t,t,2d) = \\tfrac12\\, s(x_t,t,d) + \\tfrac12\\, s(x'_{t+d},\\,t+d,\\,d) \\quad (4)",
+     "where": "x_0 is Gaussian noise, x_1 a data point, t the noise level, d the step size. x'_{t+d} is the point reached after one shortcut of size d. The first line says: the noisy input is a blend of noise and data and its ideal velocity (if the pair were known) is data minus noise. The second line defines the shortcut as the normalised direction to the correct next point. The third line is the self-consistency property: going 2d in one jump equals going d, then d again, and averaging the two directions. Equation 4 is what lets the model make its own training targets.\n4. Output. Definitions only; the quantities that move on are `x_t` and the velocity target `(B, 4, 32, 32)`, and the 2d-versus-d rule used in 3.7.\n5. Connections. Feeds 3.5 to 3.7 (what the loss regresses on) and 3.10 (the sampler repeats Equation 3)."
+    }
+   ],
+   "figures": [
+    "fig-s2"
+   ],
+   "code": "import torch\n\ndef make_pair(x1, t, sigma_min=1e-5):\n    \"\"\"Noisy point x_t and empirical velocity v_t on the straight noise->data path (Eq. 1; code adds sigma_min).\"\"\"\n    B = x1.shape[0]\n    assert x1.shape == (B, 4, 32, 32) and t.shape == (B,)\n    x0 = torch.randn_like(x1)                      # noise\n    tt = t[:, None, None, None]\n    x_t = (1 - (1 - sigma_min) * tt) * x0 + tt * x1  # code: targets_shortcut.py:L94\n    v_t = x1 - (1 - sigma_min) * x0                 # code: targets_shortcut.py:L95 (paper: x1 - x0)\n    assert x_t.shape == v_t.shape == x1.shape\n    return x_t, v_t\n\ndef jump(x_t, s, d):\n    \"\"\"Shortcut step of Eq. 3: x'_{t+d} = x_t + s(x_t, t, d) * d, with d a (B,) tensor of step sizes.\"\"\"\n    assert x_t.shape == s.shape\n    return x_t + s * d[:, None, None, None]",
+   "extra": [
+    {
+     "md": "Figure 2. A tangent flow step with d = 1 leaves the curved path while a shortcut lands on it; the two-half-step average is the target (illustration; cf. paper Fig. 2 and Fig. 3)."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Eq. 3"
+   },
+   "nodes": [
+    "x1"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "velocity x1 − x0",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-7",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "data latent x1 (SD-VAE)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "noise x0 ~ N(0, I)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "x_t = (1 − t)x0 + t x1",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "flow target x1 − x0 (d → 0)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "shortcut: x_t + s·d lands on the path",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Latent tokens: VAE latent, patch embedding, position encoding",
+   "purpose": "Turns a 32x32x4 latent into 256 tokens of width 768 for the transformer; identical to DiT's front end [Stated, §5.1: DiT-B architecture of Peebles & Xie; sd-vae-ft-mse latent space].",
+   "input": {
+    "md": "Noisy latent `x_t` of shape `(B, C, I, I) = (B, 4, 32, 32)`.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "Images are first encoded by the frozen sd-vae-ft-mse autoencoder (downsampling 8, 256x256x3 to 32x32x4) [Stated, Table 3]; in the code, latents are multiplied by the VAE's scaling factor after encoding [Assumed, `utils/stable_vae.py:L41-L42`]. A convolution with kernel and stride p = 2 cuts the latent into 16x16 patches and projects each to D = 768; the patches are flattened row by row and a fixed 2D sine-cosine table is added [Assumed, `model.py:L119-L123`, `L254-L259`].",
+   "plain": "A transformer cannot read a grid of numbers directly, so the latent picture is cut into small squares, each square is turned into one vector, and each vector is stamped with its position. After this step the image is a sequence of 256 tokens, which is the same representation a diffusion transformer would use for any image. Nothing here is specific to shortcut models; the novelty enters in the conditioning (3.3).",
+   "why": "Working in the latent space of an autoencoder makes images 48 times smaller in element count (256x256x3 = 196,608 against 32x32x4 = 4,096) so many training runs are affordable, and the transformer needs only 256 tokens. The paper simply \"utilize[s] the DiT-B diffusion transformer architecture\" with patch size 2 (§5.1, Table 3) and gives no ablation of patch size or the latent space. The cost is the VAE's reconstruction ceiling, which the paper does not discuss. Reusing DiT unchanged also means the comparison with consistency, reflow and distillation baselines is architecture-matched, which is the paper's stated goal (§5.1).",
+   "example": "`(B, 4, 32, 32)` goes through a conv with 4·2·2 = 16 inputs per patch to 768 channels: 13,056 parameters (16·768 + 768 bias). Output of the conv `(B, 768, 16, 16)` flattens to `(B, 256, 768)`; for B = 256 that is 256·256·768 ≈ 50.3M activations per tensor (about 201 MB in fp32).",
+   "pitfalls": [
+    "The JAX code is channel-last `(B, H, W, C)`; a channel-first PyTorch port must reorder the patch flattening consistently with the final unpatchify (3.4) or the image comes out transposed.",
+    "The position table is a constant, not a trained parameter, so it is absent from the parameter count (the code builds it inside `__call__` at `model.py:L254`).",
+    "With latents not scaled by the VAE factor, the \"unit variance\" advice of the paper's best-practice paragraph fails and the noise level mixes incorrectly."
+   ],
+   "equations": [
+    {
+     "latex": "H^{(0)} = \\mathrm{flatten}\\big(\\mathrm{Conv}_{p\\times p,\\,p}(x_t)\\big) + P, \\qquad P \\in \\mathbb{R}^{T\\times D}\\ \\text{(fixed sin-cos)}",
+     "where": "H^(0) is the token sequence entering the first block, T = (I/p)^2 = 256 tokens, D = 768 their width, P the position table that tells the network where each patch sits. The equation says: patchify, project, add position.\n4. Output. Tokens `(B, T, D) = (B, 256, 768)`.\n5. Connections. Fed by the interpolation of 3.1 (or by 3.7's `x_mid`); output goes into the first DiT block (3.4). The position table is a constant computed at call time."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\nimport torch.nn.functional as F\n\nclass PatchEmbed(nn.Module):\n    def __init__(self, in_ch=4, D=768, p=2, size=32):\n        super().__init__()\n        self.D = D\n        self.proj = nn.Conv2d(in_ch, D, kernel_size=p, stride=p)  # code: model.py:L119 (conv, stride p)\n        self.register_buffer(\"pos\", self.sincos_2d(D, size // p))  # fixed, not trained (model.py:L254)\n    @staticmethod\n    def sincos_2d(D, g):\n        def one(dim, pos):\n            om = 1.0 / 10000 ** (torch.arange(dim // 2, dtype=torch.float32) / (dim / 2))\n            out = pos.reshape(-1)[:, None] * om[None]\n            return torch.cat([out.sin(), out.cos()], 1)\n        gh, gw = torch.meshgrid(torch.arange(g, dtype=torch.float32), torch.arange(g, dtype=torch.float32), indexing=\"ij\")\n        return torch.cat([one(D // 2, gh), one(D // 2, gw)], 1)[None]  # (1, g*g, D)\n    def forward(self, x):\n        B, C, H, W = x.shape\n        assert (C, H, W) == (4, 32, 32)\n        x = self.proj(x).flatten(2).transpose(1, 2)           # (B, T, D)\n        x = x + self.pos\n        assert x.shape == (B, (H // 2) * (W // 2), self.D)   # (B, 256, 768) at DiT-B\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1: DiT-B architecture of Peebles & Xie; sd-vae-ft-mse latent space"
+   },
+   "nodes": [
+    "emb"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "conv p×p, stride p",
+     "shape": [
+      "B",
+      "D",
+      "I/p",
+      "I/p"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "flatten row-major",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "+ fixed 2D sin-cos",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Conditioning: noise level, step size and class",
+   "purpose": "Builds the vector `c` that steers every block. It is where shortcut models differ from a DiT: a second timestep-style embedder takes the step size [Stated, §3: \"conditioning the model not only on the timestep t but also on a desired step size d\"; Assumed, `model.py:L261-L264` for the form].",
+   "input": {
+    "md": "Noise level `t` `(B,)` in [0, 1]; step-size index `d_idx` `(B,)` in {0, ..., 7}; class label `y` `(B,)` (value 1000 = null label for ImageNet, 1 for the one-class CelebA-HQ setup).",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "step-size index",
+      "shape": [
+       "B"
+      ]
+     },
+     {
+      "name": "class y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Each scalar is turned into 256 sine and cosine features at geometrically spaced frequencies (frequencies 1 down to 1/10000; t is fed as the raw value in [0, 1], not multiplied by 1000 as in DiT, and the step size as its integer index, `model.py:L82-L88`), passed through Linear(256, 768), SiLU, Linear(768, 768). The class goes through an embedding table with one extra null row. The three vectors are added.",
+   "plain": "The network needs to know three things besides the picture: how noisy it is, how big a jump to make, and (for ImageNet) which class to draw. Each is turned into a vector and the vectors are added. The step-size vector is the paper's one architectural change: a second, separate copy of the timestep embedder fed with the step size instead of the time.",
+   "why": "A flow model is a function of (x_t, t). A shortcut is a function of (x_t, t, d), so something has to carry d. Re-using DiT's existing conditioning route (adaptive layer-norm) means no change to the blocks and only 787,968 new parameters, 0.6% of DiT-B's total (4.4). The paper does not compare alternatives such as concatenating d to t, nor ablate the embedding choice: \"the paper gives no ablation for this choice\". For the robot policy the paper likewise only says that \"a conditioning term for d\" is added to the diffusion-policy network [Stated, §5.5]. The cost is that the network must learn to read an eight-valued index in addition to t, which is cheap.",
+   "example": "For ImageNet: t = 0.5, d = 1/4 (index 2), y = 207. The sinusoid of t gives `(256,)`, the MLP `(768,)`; the d embedder starts from the single number 2 (the code embeds the index, not d, model.py:L262), also `(768,)`; the class row `(768,)`; c is their sum. The step-size embedder has 256·768 + 768 + 768·768 + 768 = 787,968 parameters.",
+   "pitfalls": [
+    "The step-size input is an integer index, not the value d itself, in the official code; feeding d = 0.25 directly into the sinusoid gives frequencies the network was never trained on.",
+    "Index 7 (d = 1/128) is used for the empirical flow rows and for a 128-step sampler, the paper's \"d = 0\" level; do not add a separate ninth level.",
+    "For unconditional CelebA-HQ the code still has a label embedding table with two rows (one class plus null) and always passes the null label."
+   ],
+   "equations": [
+    {
+     "latex": "c = \\mathrm{MLP}_t(t) + \\mathrm{MLP}_d(\\mathrm{idx}(d)) + E_y(y), \\qquad \\mathrm{idx}(d) = \\log_2(1/d)",
+     "where": "c is the conditioning vector of width D, MLP_t and MLP_d the two embedders with separate weights, E_y the class table, idx(d) the integer step-size index: 0 for d = 1 up to 7 for d = 1/128. The sum means the three pieces of information are blended into one summary that every block can read.\n4. Output. `c` of shape `(B, D) = (B, 768)`.\n5. Connections. Inputs come from 3.5 (t, d) and from the data loader (y). Output feeds every DiT block's modulation and the final layer (3.4)."
+    }
+   ],
+   "figures": [
+    "fig-s3"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass ScalarEmbedder(nn.Module):\n    \"\"\"Sinusoidal features of a scalar -> Linear -> SiLU -> Linear. Used twice: once for t, once for the step-size index.\"\"\"\n    def __init__(self, D=768, freq=256):\n        super().__init__()\n        self.freq = freq\n        self.mlp = nn.Sequential(nn.Linear(freq, D), nn.SiLU(), nn.Linear(D, D))\n    def forward(self, s):                                       # s: (B,)\n        half = self.freq // 2\n        f = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n        a = s.float()[:, None] * f[None]\n        return self.mlp(torch.cat([a.cos(), a.sin()], -1))      # (B, D)\n\nclass Conditioning(nn.Module):\n    def __init__(self, D=768, n_classes=1000):\n        super().__init__()\n        self.D = D\n        self.t_emb = ScalarEmbedder(D)\n        self.d_emb = ScalarEmbedder(D)                          # the ONLY addition shortcut models make to DiT\n        self.y_emb = nn.Embedding(n_classes + 1, D)             # last row = null label (CFG / unconditional)\n    def forward(self, t, d_idx, y):\n        c = self.t_emb(t) + self.d_emb(d_idx) + self.y_emb(y)   # model.py:L264  c = te + ye + dte\n        assert c.shape == (t.shape[0], self.D)\n        return c",
+   "extra": [
+    {
+     "md": "Figure 3. The conditioning vector is the sum of three embeddings; the step-size embedder (pink) is the only thing added to a standard DiT (cf. paper §3 and `model.py`)."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3: \"conditioning the model not only on the timestep t but also on a desired step size d\"; Assumed, `model.py:L261-L264` for the form"
+   },
+   "nodes": [
+    "cond"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "D",
+    "length_label": "vectors"
+   },
+   "steps": [
+    {
+     "label": "sinusoid of t",
+     "shape": [
+      "B",
+      "d_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear, SiLU, Linear (t)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "sinusoid + MLP of step-size index",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "class table (null label = n_cls)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "sum → c",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "DiT-B transformer stack and shortcut head",
+   "purpose": "Twelve diffusion-transformer blocks with adaptive layer norm turn the tokens into the predicted shortcut `s_theta(x_t, t, d)` [Stated, §5.1, Table 3: DiT-B, hidden 768, 12 layers, 12 heads, MLP ratio 4; Assumed, `model.py:L152-L218`].",
+   "input": {
+    "md": "Tokens `(B, 256, 768)` from 3.2 and `c` `(B, 768)` from 3.3.",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "In each block: `c` goes through SiLU and a linear layer to six vectors (shift, scale and gate for attention, and again for the MLP); the tokens are layer-normalised without learned parameters, modulated, passed through multi-head self-attention (12 heads of width 64, all tokens attend to all), and added back through the gate; then the same for a 4x-wide GELU MLP. After the 12 blocks, a final layer with its own shift and scale projects every token to 2·2·4 = 16 numbers, which are rearranged into the `(B, 4, 32, 32)` shortcut.",
+   "plain": "This is a standard image transformer: every patch looks at every other patch, then each patch is processed on its own, twelve times. The conditioning vector decides how each layer behaves, so the same weights can act as a fine step at one setting and a huge jump at another. At the end each token is turned back into a little 2x2 patch of the latent, and the patches are put together into the full-size prediction.",
+   "why": "Keeping an unmodified DiT lets the paper isolate the training objective: all baselines (flow matching, reflow, progressive distillation, consistency models, live reflow) use the same architecture and codebase [Stated, §5.1]. Bigger networks help even in the one-step setting: DiT-XL reaches 10.6 FID one-step and 3.8 at 128 steps on ImageNet (Table 2, Fig. 5), against 40.3 and 15.5 for DiT-B (Table 1), which the paper uses to argue bootstrapping does not collapse with scale. The trade-off: 12 blocks and all-pairs attention over 256 tokens are paid on every network call, so a 128-step sample costs 128 calls (a single step is the saving). The paper gives no ablation on depth, width or patch size apart from the DiT-B versus DiT-XL comparison.",
+   "example": "One block holds adaLN 768·4608 + 4608 = 3,543,552 parameters, attention 4·(768·768 + 768) = 2,362,368, and MLP 768·3072 + 3072 + 3072·768 + 768 = 4,722,432, i.e. 10,628,352 per block and 127,540,224 for twelve (see 4.4). Attention scores per head and image: 256x256 = 65,536.",
+   "pitfalls": [
+    "The official block applies the attention scale as `q / d_head` (not the usual `1/sqrt(d_head)`, `model.py:L181`); a port with the usual scale trains but is not numerically identical (6.3).",
+    "DiT's adaLN-Zero zero-initialises the modulation layer; in this code only the final layer is zero-initialised (`model.py:L210-L217`), while the block modulation uses the Xavier-style init (`L168`). The paper does not specify it.",
+    "The model returns 4 channels, not DiT's 8 with learned variance; the code's `out_channels` equals the latent's channel count (`train.py:L136`)."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde h = \\mathrm{LN}(h)\\,(1+\\gamma) + \\beta, \\qquad h \\leftarrow h + \\alpha \\odot f(\\tilde h), \\qquad (\\beta,\\gamma,\\alpha) = W\\,\\mathrm{SiLU}(c)",
+     "where": "h is the token tensor, LN a layer norm with no learned scale or bias, (beta, gamma, alpha) the shift, scale and gate computed from the conditioning vector, f the attention or the MLP. In words: the conditioning vector decides, per channel, how to shift and scale the normalised tokens before each sub-layer and how strongly to add its result back. This is DiT's adaLN rule; the paper reproduces it by naming the architecture, not by an equation.\n4. Output. Predicted shortcut `s` of shape `(B, 4, 32, 32)`, the same shape as the input latent.\n5. Connections. Input from 3.2 and 3.3; output goes to the loss (3.9) in training, to the EMA target builder (3.7, where the EMA copy is used) and to the Euler update in sampling (3.10)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\ndef modulate(x, shift, scale):\n    return x * (1 + scale[:, None]) + shift[:, None]\n\nclass DiTBlock(nn.Module):\n    def __init__(self, D=768, heads=12, mlp_ratio=4):\n        super().__init__()\n        self.heads = heads\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        self.norm1 = nn.LayerNorm(D, elementwise_affine=False)\n        self.norm2 = nn.LayerNorm(D, elementwise_affine=False)\n        self.q, self.k, self.v, self.o = (nn.Linear(D, D) for _ in range(4))\n        self.mlp = nn.Sequential(nn.Linear(D, mlp_ratio * D), nn.GELU(), nn.Linear(mlp_ratio * D, D))\n    def forward(self, x, c):\n        B, T, D = x.shape\n        assert c.shape == (B, D)\n        s1, sc1, g1, s2, sc2, g2 = self.ada(c).chunk(6, dim=-1)\n        h = modulate(self.norm1(x), s1, sc1)\n        q, k, v = (f(h).view(B, T, self.heads, D // self.heads).transpose(1, 2) for f in (self.q, self.k, self.v))\n        y = torch.nn.functional.scaled_dot_product_attention(q, k, v)   # code scales q by 1/d_head, see 6.3\n        x = x + g1[:, None] * self.o(y.transpose(1, 2).reshape(B, T, D))\n        x = x + g2[:, None] * self.mlp(modulate(self.norm2(x), s2, sc2))\n        assert x.shape == (B, T, D)\n        return x\n\nclass FinalLayer(nn.Module):\n    def __init__(self, D=768, p=2, out_ch=4):\n        super().__init__()\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n        self.norm = nn.LayerNorm(D, elementwise_affine=False)\n        self.out = nn.Linear(D, p * p * out_ch)\n        self.p, self.out_ch = p, out_ch\n    def forward(self, x, c):\n        B, T, D = x.shape\n        shift, scale = self.ada(c).chunk(2, dim=-1)\n        x = self.out(modulate(self.norm(x), shift, scale))                    # (B, T, p*p*C)\n        g = int(T ** 0.5)\n        x = x.view(B, g, g, self.p, self.p, self.out_ch).permute(0, 5, 1, 3, 2, 4)\n        x = x.reshape(B, self.out_ch, g * self.p, g * self.p)                 # (B, C, 32, 32)\n        assert x.shape == (B, 4, 32, 32)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1, Table 3: DiT-B, hidden 768, 12 layers, 12 heads, MLP ratio 4; Assumed, `model.py:L152-L218`"
+   },
+   "nodes": [
+    "dit",
+    "final"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3"
+    ],
+    "to": [
+     "s3-9",
+     "s3-10",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "T",
+    "keys": "T",
+    "toy_tokens": 8,
+    "note": "Global self-attention over all T patch tokens in every block; all conditioning enters through adaLN, not through attention. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "adaLN: SiLU(c) → 6 × D",
+     "shape": [
+      "B",
+      "6*D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "LN, modulate",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "q, k, v per head",
+     "shape": [
+      "B",
+      "n_h",
+      "T",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(QKᵀ) V, proj, gate, + residual",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "LN, modulate, MLP 4D (GELU), gate, + residual",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "final layer: Linear D → p²C",
+     "shape": [
+      "B",
+      "T",
+      "p*p*C"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "unpatchify",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Composing a training batch: which rows get which step size and time",
+   "purpose": "Decides, for every row of the batch, whether it is an empirical flow-matching row or a self-consistency row, and which step size d and time t it uses [Stated, §3.1: \"we split the batch into a fraction that is trained with d = 0 and another fraction with randomly sampled d > 0 targets\"; Assumed, `targets_shortcut.py:L9-L31`].",
+   "input": {
+    "md": "Batch size `B = 256` (ImageNet), a share `k` of self-consistency rows (paper 1/4), and M = 128.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "A fraction k of rows (64 of 256) receive a step size from the 7 levels d = 1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64, with equal counts per level (9 rows each, the 1 left over getting d = 1). For each such row, t is drawn only from the grid of multiples of d, t in {0, d, 2d, ...} below 1. The other 192 rows are flow rows with the finest step index and t on the 1/128 grid.",
+   "plain": "Each training batch is a mixture. Most rows are ordinary denoising practice at the finest scale. A smaller group practises jumps of every size from the whole way to one sixty-fourth of the way. For a jump of a given size, only starting times that a real sampler would use are trained, so the model does not waste capacity on points it never needs.",
+   "why": "The empirical rows are noisy because they regress on random pairings, whereas bootstrap targets are deterministic, so \"it is helpful to construct a batch with significantly more empirical targets than self-consistency targets\" and self-consistency targets are also costlier (two extra forward passes each) [Stated, §3.1]. With k = 1/4 the cost per update becomes 1 + 2 + 0.5 = 3.5 units against 3 for a diffusion update: about 16% more compute (footnote 2). Equal counts per level cover all jump sizes evenly. The paper reports no ablation over k; its best-practice advice is to lower k if the self-consistency loss misbehaves (§6). The code's default is not 1/4 (6.3).",
+   "example": "B = 256, k = 1/4: 64 self-consistency rows = 7 levels x 9 rows + 1 extra at d = 1; 192 flow rows. For d = 1/4 the t grid is {0, 1/4, 1/2, 3/4}, so a row at this level has t = 0.5 with probability 1/4. Cost: (1 + 2 + (1/4)·2) / 3 = 3.5/3 = 1.167.",
+   "pitfalls": [
+    "The official code shuffles the batch (`train.py:L208-L212`) and then builds the self-consistency rows from images `[:nb]` but the flow rows from images `[:B - nb]` (`targets_shortcut.py:L36`, `L102-L106`): the first nb images appear in both groups and the last nb images of every batch are never used. A port that takes the flow rows from `[nb:]` (as the sketch below does) uses every image once; the paper does not say which is intended (6.3).",
+    "The remainder rows (here 1) are assigned d = 1, the hardest level, because the zero vector is concatenated (`targets_shortcut.py:L14`).",
+    "t must be a multiple of d: if t is drawn continuously the second half-step would start between grid points the sampler never uses, and the first bootstrap target would not be what the sampler needs."
+   ],
+   "equations": [
+    {
+     "latex": "(d, t):\\ d \\in \\{2^{-j}\\}_{j=0}^{K-1},\\ t \\in \\{0, d, 2d, \\dots, 1-d\\},\\quad K=\\log_2 M=7;\\qquad \\text{flow rows: } d \\to 0",
+     "where": "j indexes the step-size level, K = log2 M = 7 the number of bootstrap levels, the t-grid says that t is always a multiple of d, because those are the only positions a sampler with step size d ever visits. Rows for flow matching use the finest level (the paper writes d = 0).\n4. Output. Per-row vectors `t (B,)`, `d_idx (B,)` and a boolean which kind of row it is; the first 64 rows (code order) are self-consistency rows.\n5. Connections. Feeds 3.6 (rows 64 to 255) and 3.7 (rows 0 to 63); the same t and d_idx go to the network in 3.9."
+    }
+   ],
+   "figures": [
+    "fig-s5"
+   ],
+   "code": "import torch\n\nLOG2M = 7            # M = 128 smallest time unit -> log2(128) = 7 bootstrap levels (d = 1 ... 1/64) + the flow level\nFLOW_IDX = 7         # step-size index used for the empirical flow-matching samples (the paper's \"d = 0\")\n\ndef split_batch(B, bootstrap_every=4):\n    \"\"\"Per-example (t, d_idx, is_bootstrap) for one batch. Code: targets_shortcut.py:L10-L31, L85-L103.\"\"\"\n    nb = B // bootstrap_every                                   # self-consistency examples (first nb rows)\n    per = nb // LOG2M\n    d_idx = torch.cat([torch.full((per,), LOG2M - 1 - i) for i in range(LOG2M)])   # 6,6,..,5,5,..,0,0\n    d_idx = torch.cat([d_idx, torch.zeros(nb - d_idx.numel(), dtype=torch.long)])  # remainder -> index 0 (d = 1)\n    sections = 2 ** d_idx                                       # grid size at that step size\n    t = torch.randint(0, 10**9, (nb,)) % sections / sections    # t only on the grid of multiples of d\n    d_flow = torch.full((B - nb,), FLOW_IDX)\n    t_flow = torch.randint(0, 128, (B - nb,)).float() / 128     # flow rows: t on the 1/128 grid\n    out_d = torch.cat([d_idx, d_flow]); out_t = torch.cat([t, t_flow])\n    assert out_d.shape == out_t.shape == (B,)\n    return out_t, out_d, nb",
+   "extra": [
+    {
+     "md": "Figure 5. Composition of one ImageNet batch: 64 self-consistency rows spread over seven step sizes and 192 flow rows, and the t grid for d = 1/4 (cf. paper §3.1 \"Enforcing self-consistency\" and \"Discrete time sampling\")."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1: \"we split the batch into a fraction that is trained with d = 0 and another fraction with randomly sampled d > 0 targets\"; Assumed, `targets_shortcut.py:L9-L31`"
+   },
+   "nodes": [
+    "batch"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "step-size index",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-6",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "1",
+    "length_label": "scalars"
+   },
+   "steps": [
+    {
+     "label": "first B/4 rows: self-consistency",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "7 step-size levels, equal counts",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "t on the grid of multiples of d",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "other rows: flow level (index 7)",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Empirical flow-matching rows (the d = 0 base case)",
+   "purpose": "Grounds the model at the smallest step: it regresses the ordinary flow-matching target, so that small steps match the data-denoising ODE [Stated, §3.1 \"Regressing onto empirical samples\"; Assumed, `targets_shortcut.py:L78-L97`].",
+   "input": {
+    "md": "Data latents `x1` `(192, 4, 32, 32)`, labels `(192,)`, times from the 1/128 grid, step index 7.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "Draw noise `x0`, form `x_t`, set the target to the empirical velocity `x1 - x0`; drop the class label to the null label with probability 0.1; the step index is the finest (7).",
+   "plain": "This is exactly the standard flow-matching job: given a noisy picture and the noise level, point toward the data. It is the only part of the loss that sees real images and real noise together, so it is what keeps the whole model anchored in reality. Without it the self-generated targets would have nothing true to build on.",
+   "why": "The raw velocity is a noisy estimate of the average one, and its variance is the reason these rows are the majority of the batch (3.5). Sampling t uniformly \"is the simplest and works as well as any other sampling scheme\" (§3.1; no numbers given, so effectively no ablation). The result that matters is Table 1: at 128 steps, where the model effectively runs on these rows, shortcut models obtain 6.9 and 15.5 FID against 7.3 and 17.3 for plain flow matching, so the self-consistency rows do not harm the base capability. Cost: none beyond a normal flow-matching step for these rows.",
+   "example": "For one row: t = 37/128 = 0.289, `x_t` = 0.711·noise + 0.289·x1, target = x1 - noise; the network input is step index 7. For CelebA-HQ the label is always the null label.",
+   "pitfalls": [
+    "The paper's d = 0 corresponds to the step index 7 (d = 1/128) in the code, the same input used for 128-step sampling; training a separate \"zero\" input would break the link between flow rows and the finest bootstrap level.",
+    "Label dropout happens only for the flow rows in the official code; bootstrap rows use the raw labels (`targets_shortcut.py:L39`, `L80-L81`).",
+    "With the null-label dropout the unconditional model is learned jointly, which 3.8 needs for guidance."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_F(\\theta)=\\mathbb E_{x_0,x_1,t}\\,\\big\\|\\,s_\\theta(x_t,t,d{=}0)-(x_1-x_0)\\big\\|^2 \\quad (2,5)",
+     "where": "This is the flow-matching loss of Equation 2, written with the shortcut network at step size 0 as in Equation 5. E is the average over noise, data and time; the double bars are a squared L2 distance. The network is told \"d = 0\" and pushed toward the direct velocity of the random pair, which in expectation equals the average velocity at x_t.\n4. Output. Inputs `x_t` `(192, 4, 32, 32)`, targets `v_t` of the same shape, labels `(192,)` with 10% null.\n5. Connections. Concatenated with 3.7's rows in 3.9."
+    }
+   ],
+   "code": "import torch\n# uses make_pair from s1; rows nb: of the batch carry the empirical flow-matching target\ndef flow_rows(x1_flow, t_flow, y_flow, p_drop=0.1, null_label=1000):\n    \"\"\"Empirical branch (paper's d = 0): target is the raw velocity x1 - x0; labels dropped w.p. 0.1 (code targets_shortcut.py:L80-L97).\"\"\"\n    n = x1_flow.shape[0]\n    x_t, v_t = make_pair(x1_flow, t_flow)\n    drop = torch.rand(n) < p_drop\n    y = torch.where(drop, torch.full_like(y_flow, null_label), y_flow)\n    assert x_t.shape == v_t.shape == (n, 4, 32, 32) and y.shape == (n,)\n    return x_t, v_t, y",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1 \"Regressing onto empirical samples\"; Assumed, `targets_shortcut.py:L78-L97`"
+   },
+   "nodes": [
+    "fm"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "target v",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-1"
+    ],
+    "to": [
+     "s3-2",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "noise x0, x_t",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "label → null w.p. 0.1",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "target v = x1 − x0",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Self-consistency rows: building the two-step target with the EMA model",
+   "purpose": "Produces the training target for step size d by taking two sequential steps of size d/2 with the model itself and averaging them [Stated, §3, Eq. 4–5, Algorithm 1; Assumed, `targets_shortcut.py:L36-L71`].",
+   "input": {
+    "md": "Data latents `x1` `(64, 4, 32, 32)`, times `t` on the d-grid, step index `i` (0..6), labels `(64,)`, and the EMA copy of the network.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "Form x_t from a fresh noise sample (the data point is used only to place x_t). Query the EMA model at (x_t, t) with the finer step index i+1 to get the first small shortcut s1. Move x_t by s1 times d/2 (clipped to [-4, 4] in the code) to get the intermediate point. Query the EMA model again at (that point, t + d/2) with index i+1 to get s2. The target is (s1 + s2)/2 (clipped). The student network is then queried once at (x_t, t) with index i; no gradient flows through the target.",
+   "plain": "To teach the network a big jump, ask it twice for a small jump: once from where the image is now, once from where the first jump ends up. Average those two directions. That average is, by the consistency rule, the direction of the big jump, so it becomes the training answer for the big step. The twice-queried copy is a slow-moving average of the network's weights, so the answers are stable rather than jittering with every update.",
+   "why": "Consistency training builds its targets from empirical points, which carries a bias at every discretisation step and needs a schedule; reflow needs a trained teacher and a synthetic data set; progressive distillation needs a chain of networks. Here the targets come from the model's own learned ODE, one halving at a time, so \"shortcut models require only log2(T) bootstraps, whereas consistency models require T\" (§4). Table 1 supports it: end-to-end consistency training gets 33.2 and 69.7 one-step FID against 20.5 and 40.3, and Live Reflow, which self-generates targets by full denoising (8 steps) at over 4x the compute, gets 43.3 on CelebA-HQ (App. B.2). The paper states that EMA targets remove \"large oscillations in the output at d = 1\" and that weight decay stops the model latching onto incoherent early targets, but gives no numbers for either.",
+   "example": "i = 3 (d = 1/8 trained): half-steps use index 4 (d/2 = 1/16); t is a multiple of 1/8, say 3/8; first query at (x_t, 3/8), move by 1/16 of s1 to the point at time 7/16, second query at (point, 7/16), average. Two EMA forward passes per row: for 64 rows, 128 extra network passes with B = 256, and they need no backward pass.",
+   "pitfalls": [
+    "The EMA model must be called in inference mode (no dropout) and without gradients; the code sets `train=False` and uses the EMA params (`targets_shortcut.py:L40-L47`).",
+    "Both small steps are queried at the finer index i+1, while the student is trained at index i; mixing the two indices trains the wrong shortcut.",
+    "The code clips the intermediate point and the target to [-4, 4] (`L45`, `L61`, `L71`); this is not in the paper, and a port without it can differ on rare large values."
+   ],
+   "equations": [
+    {
+     "latex": "s_{\\text{target}} = \\tfrac12\\,s_\\theta(x_t,t,d) + \\tfrac12\\,s_\\theta(x'_{t+d},t+d,d),\\quad x'_{t+d}=x_t+s_\\theta(x_t,t,d)\\,d,\\qquad \\mathcal L_{SC}=\\big\\|s_\\theta(x_t,t,2d)-\\text{stopgrad}(s_{\\text{target}})\\big\\|^2",
+     "where": "Here d is the smaller step and 2d the one being trained, as in Algorithm 1. s_theta on the right is evaluated by the EMA weights in practice. The first term of the target is the direction after the first small step, the second the direction after moving there. The loss makes one big step match their average. stopgrad means the target is treated as a constant.\n4. Output. `x_t` `(64, 4, 32, 32)`, target `s_target` `(64, 4, 32, 32)`.\n5. Connections. Rows are concatenated with 3.6's in 3.9; the CFG option of 3.8 modifies the two EMA queries; the EMA weights are the moving average updated in 3.9."
+    }
+   ],
+   "figures": [
+    "fig-s6"
+   ],
+   "code": "import torch\n# uses make_pair (s1); `ema_model` is the EMA copy of the network; returns the self-consistency target of Eq. 5\n\n@torch.no_grad()\ndef bootstrap_targets(ema_model, x1, t, d_idx, y, clip=4.0):\n    \"\"\"Two half-steps of size d/2 with the EMA model, averaged -> target for the step of size d (index d_idx).\"\"\"\n    B = x1.shape[0]\n    assert x1.shape == (B, 4, 32, 32) and t.shape == d_idx.shape == y.shape == (B,)\n    d = 2.0 ** (-d_idx.float())                           # trained step size, 1 ... 1/64\n    half = d / 2                                          # the two small steps\n    x_t, _ = make_pair(x1, t)\n    s1 = ema_model(x_t, t, d_idx + 1, y)                  # first small step, queried at the finer level\n    x_mid = (x_t + half[:, None, None, None] * s1).clamp(-clip, clip)   # follow the LEARNED ODE (code targets_shortcut.py:L44-L45)\n    s2 = ema_model(x_mid, t + half, d_idx + 1, y)         # second small step from x'_{t+d/2}\n    s_target = ((s1 + s2) / 2).clamp(-clip, clip)\n    assert s_target.shape == x_t.shape\n    return x_t, s_target",
+   "extra": [
+    {
+     "md": "Figure 6. Building one self-consistency target: two EMA queries at the finer step-size index, the average as the target, one student query at the coarser index (cf. paper Fig. 3 and Algorithm 1)."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Eq. 4–5, Algorithm 1; Assumed, `targets_shortcut.py:L36-L71`"
+   },
+   "nodes": [
+    "sc",
+    "cfg"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "target s",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-8"
+    ],
+    "to": [
+     "s3-2",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "x_t from fresh noise",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "EMA query 1 at (x_t, t, d/2)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "x_mid = x_t + (d/2) s1, clip",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "EMA query 2 at (x_mid, t + d/2, d/2)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "target = (s1 + s2)/2, no gradient",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Classifier-free guidance handling",
+   "purpose": "Makes class-conditional ImageNet targets sharper through classifier-free guidance, applied only at the finest step size [Stated, §3.1 \"Guidance\", Table 3; Assumed, `targets_shortcut.py:L49-L69`].",
+   "input": {
+    "md": "The two EMA queries of 3.7 with conditional label y and with the null label; guidance scale w = 1.5 (ImageNet), none for CelebA-HQ.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "For selected rows, each of the two small-step EMA queries is repeated with the null label. The guided velocity is the unconditional output plus w times the difference between the conditional and unconditional output; the guided velocity replaces the plain one, in the first step (which also moves x) and the second step.",
+   "plain": "Classifier-free guidance usually sharpens each sampling step by contrasting \"with the class\" and \"without the class\". Doing that at every jump size would be both expensive and wrong for big jumps, so the paper applies it only when the smallest step is evaluated while building targets, and lets the network inherit the guided behaviour for larger jumps through the self-consistency rule.",
+   "why": "The paper says: \"CFG helps at small step sizes but is error-prone at larger steps when linear approximation is not appropriate\" (§3.1). It adopts guidance only at d = 0, gives no ablation numbers for it, and admits its main limitation: the scale must be fixed before training. At inference the paper does not use CFG: \"CFG of 1.5 is used during the training process (not during generation)\" (Fig. 9). Table 1's ImageNet numbers are therefore with guidance built into the weights; CelebA-HQ is unconditional and uses none. In the code, guidance is applied only to the first seventh of the bootstrap rows, those whose two half-steps are queried at the finest index (6.3).",
+   "example": "ImageNet, 64 bootstrap rows: 9 rows (64 // 7) get the extra unconditional queries, 2 per row, so 18 more EMA forward passes, which is 128 + 18 = 146 EMA passes per step; with scale 1.5: v = v_null + 1.5 (v_y - v_null).",
+   "pitfalls": [
+    "The null label is index `num_classes` (1000), not 0; class 0 is a real class.",
+    "The CFG scale is baked into the large-step shortcuts at training time (the paper's stated limitation). The sampler can still apply ordinary CFG per step (`helper_inference.py:L111-L118`), but its flag defaults to 1.0, i.e. no extra guidance (`L14`), which matches \"not during generation\" in Fig. 9.",
+    "Guided targets need `--model.bootstrap_cfg 1`; the config default is 0 (`train.py:L62`), and only the README's ImageNet commands set it.",
+    "Guidance is applied on x_{t+d/2} too; only guiding the first query leaves the second step unguided."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde v = v_{\\varnothing} + w\\,(v_{y} - v_{\\varnothing})",
+     "where": "v_y is the conditional prediction, v_null the prediction with the null label, w the scale. At w = 1 this is the conditional prediction; larger w pushes samples toward the class.\n4. Output. Guided small-step velocities used in the targets of 3.7.\n5. Connections. Modifies 3.7; the null label comes from the class dropout of 3.6, which taught the network its unconditional behaviour."
+    }
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef cfg_velocity(model, x, t, d_idx, y, scale, null_label=1000):\n    \"\"\"Guided shortcut at the finest level (index 7 = d->0): v_uncond + w (v_cond - v_uncond).\"\"\"\n    B = x.shape[0]\n    assert x.shape[0] == t.shape[0] == d_idx.shape[0] == y.shape[0]\n    v_c = model(x, t, d_idx, y)\n    v_u = model(x, t, d_idx, torch.full_like(y, null_label))\n    v = v_u + scale * (v_c - v_u)\n    assert v.shape == x.shape\n    return v\n\n# In the code, CFG is applied only to the first num_dt_cfg = nb // 7 bootstrap rows (the d = 1/64 group, whose two\n# half-steps are queried at index 7); larger-d targets inherit it through the learned shortcut (targets_shortcut.py:L49-L69).",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1 \"Guidance\", Table 3; Assumed, `targets_shortcut.py:L49-L69`"
+   },
+   "nodes": [
+    "cfg"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "conditional EMA query",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "null-label EMA query",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "v_null + w (v_y − v_null)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Joint loss, optimiser, EMA and weight decay",
+   "purpose": "Merges both kinds of rows into one batch, runs one network forward and backward pass, updates the weights with AdamW and updates the EMA copy [Stated, §3, Eq. 5, Table 3; Assumed, `train.py:L203-L266`].",
+   "input": {
+    "md": "Concatenated rows: `x_t` `(256, 4, 32, 32)`, targets `(256, 4, 32, 32)`, `t`, `d_idx`, labels `(256,)`.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "targets",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     }
+    ]
+   },
+   "operations": "One call of the network on the 256 rows (no separate forward pass for the two groups), a mean squared error per row averaged over the batch, an AdamW step with constant learning rate 1e-4 and weight decay 0.1, and EMA update with decay 0.999.",
+   "plain": "The whole thing is just regression: predict a target with squared error. A single network sees noisy flow targets and averaged self-made targets in the same batch and learns both together. The EMA copy lags behind the live weights and is what builds the next round of targets and what is used to produce final images.",
+   "why": "The paper stresses simplicity: standard L2 loss, no perceptual loss, no schedule, no warm-up (\"No schedules or careful warmups are necessary\", §1). The non-obvious ingredients are weight decay and EMA. Weight decay is \"crucial for enabling stability, especially early on in training\", because near initialisation the self-generated targets are close to noise and the model can latch onto them; EMA targets damp the oscillation caused by the variance of the d = 0 loss (§3.1). Neither has a numerical ablation in the paper. The overhead is the two EMA passes per bootstrap row, which is what makes the update about 16% more expensive than a diffusion update (§3.1, footnote 2).",
+   "example": "ImageNet: 800,000 updates at batch 256 means about 204.8M row-presentations; the EMA copy doubles the stored weights (131.1M extra values for DiT-B). The paper reports one training run of 1-2 days on TPUv3 nodes (App. B.1).",
+   "pitfalls": [
+    "In the code the EMA update is `p*(1-tau) + tp*tau` with tau 0.999 (`utils/train_state.py:L57`); the paper's \"EMA ratio 0.999\" is the weight on the old average.",
+    "The model also computes a learned log-variance table (`model.py:L286-L287`) that the loss never uses; it adds 256 parameters but does not change training.",
+    "The EMA is used for the targets by default (`bootstrap_ema = 1`) but for evaluation only if the `use_ema` flag is set, whose default is 0 (6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_S(\\theta)=\\mathbb E\\Big[\\,\\|s_\\theta(x_t,t,0)-(x_1-x_0)\\|^2+\\|s_\\theta(x_t,t,2d)-s_{\\text{target}}\\|^2\\Big],\\qquad \\theta_{\\text{ema}}\\leftarrow \\tau\\,\\theta_{\\text{ema}}+(1-\\tau)\\,\\theta",
+     "where": "The first term is the flow-matching loss (3.6), the second the self-consistency loss (3.7); in a batch each row contributes only to one of them. tau = 0.999 is the EMA decay and theta the trained weights.\n4. Output. Scalar loss; updated weights and EMA weights.\n5. Connections. Takes rows from 3.6 and 3.7; the EMA weights go back to 3.7 and are used for evaluation in 3.10."
+    }
+   ],
+   "code": "import copy, torch\n# uses split_batch (s6), flow_rows (s7), bootstrap_targets (s8)\n\ndef train_step(model, ema_model, opt, x1, y, bootstrap_every=4, ema_tau=0.999):\n    B = x1.shape[0]\n    t, d_idx, nb = split_batch(B, bootstrap_every)\n    # rows [:nb] self-consistency, rows [nb:] empirical flow-matching\n    x_b, s_b = bootstrap_targets(ema_model, x1[:nb], t[:nb], d_idx[:nb], y[:nb])\n    x_f, v_f, y_f = flow_rows(x1[nb:], t[nb:], y[nb:])  # official code uses x1[:B-nb] (overlaps; 6.3 item 5)\n    x_t = torch.cat([x_b, x_f]); target = torch.cat([s_b, v_f]); y_all = torch.cat([y[:nb], y_f])\n    pred = model(x_t, t, d_idx, y_all)                    # ONE forward pass over the merged batch\n    loss = ((pred - target) ** 2).mean(dim=(1, 2, 3)).mean()   # plain L2 (train.py:L238-L239)\n    opt.zero_grad(); loss.backward(); opt.step()          # AdamW(lr 1e-4, wd 0.1)\n    with torch.no_grad():                                 # EMA of the weights (tau = 0.999)\n        for pe, p in zip(ema_model.parameters(), model.parameters()):\n            pe.mul_(ema_tau).add_(p, alpha=1 - ema_tau)\n    assert loss.ndim == 0\n    return loss.item()",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Eq. 5, Table 3; Assumed, `train.py:L203-L266`"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-6",
+     "s3-7"
+    ],
+    "to": [
+     "s3-7",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "concat flow + self-consistency rows",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "one network pass over the batch",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "mean squared error per row",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "AdamW step, EMA update 0.999",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Sampling with any step budget",
+   "purpose": "Generates images by Euler steps of the shortcut model; the number of steps is chosen at inference time [Stated, §3, Algorithm 2; Assumed, `helper_inference.py:L99-L125`].",
+   "input": {
+    "md": "Gaussian noise latent `(B, 4, 32, 32)`, a class label, the number of steps `n` in {1, 2, 4, ..., 128}, EMA weights.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "Set d = 1/n and the step-size index to log2 n. For each of the n steps at t = i/n: query the network at (x, t, d, y), update x ← x + s·d. After the last step the latent is decoded by the VAE decoder after division by its scale factor.",
+   "plain": "Generation starts with pure noise and moves toward the picture in n equal jumps. With 128 jumps the network behaves like an ordinary flow model. With four jumps each move is a learned shortcut; with one jump, the single shortcut goes from noise to image. Because the same network answers every budget, a user can look at the one-step image and, if it needs refining, rerun the same noise with more steps: \"One-step shortcut models can therefore be used as a proxy\" (§5.2).",
+   "why": "Plain Euler stepping keeps sampling as simple as for flow matching, with no stochastic correction. A flow model degrades sharply when it is given few steps: its predictions point at the dataset mean (Fig. 2), giving blur and mode collapse (§5.2). The shortcut model's few-step artefacts are errors in fine detail instead, and its images \"globally match\" the many-step image for the same noise (§5.2, Fig. 1). Table 1 gives the numbers (CelebA-HQ 20.5, 13.8, 6.9 at 1, 4, 128 steps; ImageNet 40.3, 28.3, 15.5). The paper also shows that interpolating between two noise samples gives smooth, plausible images in one step (§5.4, Fig. 6, Eq. 6). Trade-off: a gap between one-step and many-step quality remains (§6).",
+   "example": "n = 4: d = 1/4, index 2; calls at t = 0, 0.25, 0.5, 0.75; four network passes in total against 128 for the flow-model default (the speed-up the paper quotes is up to 128x, Fig. 1). With n = 1: one call at t = 0 with index 0.",
+   "pitfalls": [
+    "The step-size index for n steps is log2 n (index 7 for 128), not the number of steps; `helper_inference.py:L107` computes it from the requested step count.",
+    "Evaluation must use the EMA weights (Table 3); the official script only uses them if `--model.use_ema 1` is passed (6.3).",
+    "The decoded image must be clipped to the valid range and resized to 299x299 with bilinear interpolation before FID, per §5.1."
+   ],
+   "equations": [
+    {
+     "latex": "x \\leftarrow x + s_\\theta(x, t, d)\\,d,\\qquad t\\leftarrow t+d,\\qquad d = 1/n",
+     "where": "The line is Equation 3 applied n times. x is the current latent, t the running time from 0 to 1, d the fixed step size.\n4. Output. Latent `(B, 4, 32, 32)` and, after the VAE decoder, an image `(B, 256, 256, 3)`.\n5. Connections. Uses the weights trained in 3.9; for the FID protocol (§5.1) the generated images are resized to 299x299 and compared with dataset statistics."
+    }
+   ],
+   "figures": [
+    "fig-s7"
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef sample(model, n_steps, y, shape=(4, 32, 32), cfg=1.0, null_label=1000):\n    \"\"\"Algorithm 2: n_steps in {1,2,4,...,128}; the step-size index is log2(n_steps) (helper_inference.py:L107).\"\"\"\n    B = y.shape[0]\n    assert n_steps in (1, 2, 4, 8, 16, 32, 64, 128)\n    x = torch.randn(B, *shape)\n    d = 1.0 / n_steps\n    d_idx = torch.full((B,), int(torch.log2(torch.tensor(float(n_steps)))))\n    for i in range(n_steps):\n        t = torch.full((B,), i * d)\n        s = model(x, t, d_idx, y)\n        if cfg != 1.0:                                     # inference CFG (default off; ImageNet CFG is baked in during training)\n            su = model(x, t, d_idx, torch.full_like(y, null_label))\n            s = su + cfg * (s - su)\n        x = x + s * d\n    assert x.shape == (B, *shape)\n    return x                                               # still a latent: divide by VAE scale and decode",
+   "extra": [
+    {
+     "md": "Figure 7. One network, three budgets: 1, 4 and 128 Euler steps differ only in the step-size input (cf. paper Algorithm 2 and Fig. 4)."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3, Algorithm 2; Assumed, `helper_inference.py:L99-L125`"
+   },
+   "nodes": [
+    "samp"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "8*I",
+     "8*I"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "64*I*I",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "x ~ N(0, I)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "d = 1/n, index log2 n",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Euler step x + s·d, n times",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "÷ scale, SD-VAE decode",
+     "shape": [
+      "B",
+      "3",
+      "8*I",
+      "8*I"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Shortcut policy for robot control",
+   "purpose": "Replaces the 100-step denoising of a diffusion policy with a one-step shortcut model, to test generality beyond images [Stated, §5.5].",
+   "input": {
+    "md": "A short chunk of past observations (the conditioning), a noisy action chunk, noise level t and step size d. The paper does not state the chunk lengths or action dimensions.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "The authors \"build off the methodology presented by Chi et al. (2023)\": the same network structure and hyperparameters as the original diffusion policy, except that AdamW weight decay is changed from 0.001 to 0.1, a conditioning term for d is added, and a flow-matching target replaces the epsilon-prediction target. Training uses the shortcut objective of 3.5 to 3.9; inference takes a single step.",
+   "plain": "A robot policy is also a generative model: given what the robot has seen, it samples what to do next, and demonstrations are multi-modal (several ways to push an object). A diffusion policy needs a hundred network calls per decision, which is slow for control. A shortcut policy is trained the same way as the image model but reads one extra number, the step size, so it can produce the action chunk in one call.",
+   "why": "Results in Fig. 7: on Push-T a one-step shortcut policy scores 0.87 and the one-step diffusion policy 0.12; on Transport 0.80 against 0.00, with the 100-step diffusion policy at 0.95 and 1.00 and the one-step LSTM-GMM and BET baselines at 0.67 / 0.76 and 0.79 / 0.38. The paper says \"one-step diffusion policies catastrophically fail\", and that shortcut models \"maintain comparable performance under an order-of-magnitude lower inference cost\" (§1, §5.5). The robot results compare against IBC at 100 steps (0.90, 0.00). The text does not define the table's metric (presumably task score or success), reports no ablation and no variance, and the repository contains no robot code, so the policy's backbone details are not in the paper (6.3).",
+   "example": "At execution time: observation features in, one network call, one action chunk out; against 100 calls for the diffusion policy, which is the order-of-magnitude saving.",
+   "pitfalls": [
+    "The target must be a velocity (flow-matching), not epsilon; keeping the epsilon head with a d input produces a different objective than Eq. 5.",
+    "The weight decay changes from 0.001 to 0.1 in the paper; leaving it small reproduces the instability the paper attributes to self-generated targets.",
+    "The shortcut policy needs the same index convention for d as the image model; the paper does not state it for the policy."
+   ],
+   "equations": [
+    {
+     "latex": "a \\leftarrow a + s_\\theta(a, 0, d{=}1\\,\\mid\\, o)\\cdot 1",
+     "where": "a is the noisy action sequence, o the observation, s_theta the shortcut policy; one network call with step size 1 from pure noise. This line follows the sampler of 3.10 with n = 1; the paper does not print a separate equation.\n4. Output. An action chunk with the same shape as the input noise.\n5. Connections. Same training and sampling stages as the image model; the only architectural difference is the d input next to the timestep input."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass ShortcutPolicyHead(nn.Module):\n    \"\"\"Chi et al. diffusion-policy denoiser + a step-size embedding added next to the timestep embedding (paper 5.5).\n    `backbone` stands for their (unchanged) network: (noisy action chunk, conditioning vector) -> velocity.\"\"\"\n    def __init__(self, backbone, act_dim=2, horizon=16, cond_dim=128):\n        super().__init__()\n        self.backbone, self.act_dim, self.horizon = backbone, act_dim, horizon\n        self.t_proj = nn.Linear(64, cond_dim); self.d_proj = nn.Linear(64, cond_dim)   # the d-term is the only addition\n    @staticmethod\n    def sin(v, dim=64):\n        f = torch.exp(-math.log(10000) * torch.arange(dim // 2) / (dim // 2))\n        a = v[:, None] * f[None]\n        return torch.cat([a.sin(), a.cos()], -1)\n    def forward(self, a_t, t, d_idx, obs_feat):\n        B = a_t.shape[0]\n        assert a_t.shape == (B, self.horizon, self.act_dim) and obs_feat.shape[0] == B\n        cond = obs_feat + self.t_proj(self.sin(t)) + self.d_proj(self.sin(d_idx.float()))\n        out = self.backbone(a_t, cond)                       # flow-matching target: velocity, not epsilon\n        assert out.shape == a_t.shape\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.5"
+   },
+   "nodes": [],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-9",
+     "s3-10"
+    ]
+   },
+   "steps": [
+    {
+     "label": "observation features",
+     "shape": [
+      "B"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "noise action chunk",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "one network call, step size 1",
+     "shape": [
+      "B"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "action chunk = noise + s",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "Data sets",
+   "value": "CelebA-HQ 256 (unconditional), ImageNet 256 (class conditional)",
+   "group": "Data",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "Latent encoder",
+   "value": "sd-vae-ft-mse, downsampling 8",
+   "group": "Data",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Optimiser",
+   "value": "AdamW",
+   "group": "Optimiser",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Learning rate",
+   "value": "1e-4, constant",
+   "group": "Optimiser",
+   "prov_text": "[Stated, §5.1, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1, Table 3"
+   }
+  },
+  {
+   "name": "Weight decay",
+   "value": "0.1",
+   "group": "Optimiser",
+   "prov_text": "[Stated, §5.1, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1, Table 3"
+   }
+  },
+  {
+   "name": "Adam betas",
+   "value": "(0.9, 0.999)",
+   "group": "Optimiser",
+   "prov_text": "[Assumed, `train.py:L41-L42`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L41-L42`"
+   }
+  },
+  {
+   "name": "Batch size",
+   "value": "64 (CelebA-HQ), 256 (ImageNet)",
+   "group": "Training",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Training steps",
+   "value": "400,000 (CelebA-HQ), 800,000 (ImageNet)",
+   "group": "Training",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Share of empirical : bootstrap targets",
+   "value": "0.75 : 0.25",
+   "group": "Training",
+   "prov_text": "[Stated, Table 3, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3, §3.1"
+   }
+  },
+  {
+   "name": "Total denoising steps M",
+   "value": "128",
+   "group": "Training",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Class dropout",
+   "value": "0.1",
+   "group": "Training",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "CFG scale during target building",
+   "value": "0 (CelebA-HQ), 1.5 (ImageNet)",
+   "group": "Guidance",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "EMA used for bootstrap targets / for evaluation",
+   "value": "yes / yes, decay 0.999",
+   "group": "EMA",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "Hidden size / layers / heads / patch / MLP ratio",
+   "value": "768 / 12 / 12 / 2 / 4 (DiT-B)",
+   "group": "Model",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "DiT-XL (scaling run)",
+   "value": "1152 / 28 / 16 / 2 / 4",
+   "group": "Model",
+   "prov_text": "[Assumed, README XL command; paper: \"DiT-XL size\"]",
+   "prov": {
+    "label": "assumed",
+    "cite": "README XL command; paper: \"DiT-XL size\""
+   }
+  },
+  {
+   "name": "FID",
+   "value": "FID-50k, EMA weights, 128 / 4 / 1 steps",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  },
+  {
+   "name": "Compute",
+   "value": "TPUv3, JAX, 1-2 days per run",
+   "group": "Hardware",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  }
+ ],
+ "config_note": "Images are channel-first in the page's PyTorch sketches, `(B, C, I, I)`; the JAX code is channel-last. The paper's time runs from t = 0 (noise) to t = 1 (data), the opposite of the convention used by several other flow papers [Stated, §2, Eq. 1].",
+ "notation_extra": [
+  {
+   "md": "Also used throughout: t is the noise level in [0, 1] with 0 = noise and 1 = data [Stated, Eq. 1]; d is the step size, from 1/128 up to 1, passed to the network as the integer index log2(1/d) [Assumed, `targets_shortcut.py:L13`, `L23`; the paper only lists the 8 values of d, §3.1]; x_t is the noisy latent `(B, 4, 32, 32)` of Eq. 1; s(x_t, t, d) is the shortcut, the network output, with the same shape [Stated, Eq. 3]."
+  }
+ ],
+ "stages_intro": "The walkthrough follows the order in which information is used. Stages 3.1 to 3.4 define the model: the straight-line path and the shortcut it learns (3.1), the latent tokens (3.2), the conditioning vector with the new step-size embedding (3.3) and the DiT-B stack that outputs the shortcut (3.4). Stages 3.5 to 3.9 are training: how a batch is composed (3.5), the empirical flow-matching rows (3.6), the self-consistency rows (3.7), guidance (3.8) and the joint loss with optimiser and EMA (3.9). Stage 3.10 is sampling with any step budget and 3.11 is the robot-policy variant.",
+ "interactions": {
+  "intro": "Shortcut models have one network and one loss. All the machinery is in how a batch is turned into (input, target) pairs, and in the EMA copy that helps to make the targets. Inference needs only the network and the chosen step size.",
+  "roles": [
+   {
+    "component": "Shortcut network (DiT-B, 3.2-3.4)",
+    "text": "maps (noisy latent, noise level, step size, class) to a direction; the only added component is the step-size embedder."
+   },
+   {
+    "component": "Flow-matching rows (3.6)",
+    "text": "anchor the smallest step to real data and noise pairs; three quarters of each batch."
+   },
+   {
+    "component": "Self-consistency rows (3.5, 3.7)",
+    "text": "carry accuracy from small steps to large ones; a quarter of the batch (paper); each needs two EMA forward passes."
+   },
+   {
+    "component": "EMA copy (3.9)",
+    "text": "provides stable bootstrap targets and the weights used for evaluation."
+   },
+   {
+    "component": "CFG (3.8)",
+    "text": "applied at the finest step during target building for ImageNet only."
+   },
+   {
+    "component": "Sampler (3.10)",
+    "text": "Euler stepping with a freely chosen step count."
+   },
+   {
+    "component": "Robot policy (3.11)",
+    "text": "the same objective applied to action sequences."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Draw a batch of data latents and labels, shuffle, and assign nb = B/4 rows to self-consistency and B - nb rows to flow matching, with d and t per row (3.5; the official code takes the flow rows from the first B - nb images, so they overlap the self-consistency images, 6.3)."
+     },
+     {
+      "md": "For flow rows: draw noise, set x_t = (1 - t) x0 + t x1, target = x1 - x0, step index 7, and drop 10% of labels (3.6)."
+     },
+     {
+      "md": "For self-consistency rows: draw noise, form x_t, query the EMA model twice at index i + 1 (with CFG for some rows) and average to get the target for index i (3.7, 3.8)."
+     },
+     {
+      "md": "Concatenate all 256 rows, run the DiT-B once, compute the mean squared error to the targets: L = ||s_theta(x_t, t, d) - target||^2 averaged (3.9)."
+     },
+     {
+      "md": "Update the weights with AdamW (lr 1e-4, weight decay 0.1) and the EMA copy with decay 0.999 (3.9)."
+     },
+     {
+      "md": "Repeat for 400,000 (CelebA-HQ) or 800,000 (ImageNet) updates (Table 3)."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose the budget n (1, 4, 128 or any power of two up to 128), set d = 1/n and the step-size index log2 n."
+     },
+     {
+      "md": "Sample noise x with the latent's shape and (for ImageNet) the class label."
+     },
+     {
+      "md": "For i = 0 .. n-1: t = i/n, s = s_theta(x, t, d, y), x = x + s d (3.10)."
+     },
+     {
+      "md": "Decode the latent with the sd-vae-ft-mse decoder after dividing by the scale factor."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-8"
+  ]
+ },
+ "params": [
+  {
+   "name": "Patch embedding (conv 2x2, 4 to 768)",
+   "value": 13056,
+   "how": "p^2·C·D + D = 4·4·768 + 768 = 13,056",
+   "expr": "p^2*C*D + D",
+   "nodes": [
+    "emb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "p^2·C·D + D = 4·4·768 + 768 = 13,056"
+   }
+  },
+  {
+   "name": "Timestep embedder for t",
+   "value": 787968,
+   "how": "d_f·D + D + D^2 + D = 256·768 + 768 + 768^2 + 768",
+   "expr": "d_f*D + D + D^2 + D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "d_f·D + D + D^2 + D = 256·768 + 768 + 768^2 + 768"
+   }
+  },
+  {
+   "name": "Step-size embedder for d (the addition)",
+   "value": 787968,
+   "how": "identical structure, separate weights",
+   "expr": "d_f*D + D + D^2 + D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "identical structure, separate weights"
+   }
+  },
+  {
+   "name": "Label embedder (1000 classes + null)",
+   "value": 768768,
+   "how": "(n_cls + 1)·D = 1001·768",
+   "expr": "(n_cls + 1)*D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(n_cls + 1)·D = 1001·768"
+   }
+  },
+  {
+   "name": "12 DiT blocks",
+   "value": 127540224,
+   "how": "L·(18·D^2 + 15·D) = 12·10,628,352",
+   "expr": "L*(18*D^2 + 15*D)",
+   "nodes": [
+    "dit"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(18·D^2 + 15·D) = 12·10,628,352"
+   }
+  },
+  {
+   "name": "Final layer (adaLN + linear)",
+   "value": 1193488,
+   "how": "2·D^2 + 2·D + D·p^2·C + p^2·C = 1,181,184 + 12,304",
+   "expr": "2*D^2 + 2*D + D*p^2*C + p^2*C",
+   "nodes": [
+    "final"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·D^2 + 2·D + D·p^2·C + p^2·C = 1,181,184 + 12,304"
+   }
+  },
+  {
+   "name": "Learned log-variance table (unused by the loss)",
+   "value": 256,
+   "how": "256 x 1 embedding"
+  }
+ ],
+ "params_note": "Counts are from my own clean-room PyTorch skeleton of the official JAX architecture (`work/shortcut-models/py/run_skeleton.py`), checked by hand against the arithmetic below. ImageNet DiT-B/2 with 1000 classes plus the null label.\n\nThe total for DiT-B with the extra step-size embedder is 131,091,728 trainable values for ImageNet (130,324,496 for the one-class CelebA-HQ setup, where the label table has 2 rows). Without the step-size embedder it would be 130,303,760. The paper states no DiT-B count. For DiT-XL (1152 / 28 / 16) the same arithmetic gives 676,440,848, which matches the 676M of Table 2; it includes 1,624,320 for the step-size embedder. The position table is a fixed constant, not counted. The EMA copy doubles stored values but adds no trainable ones. The robot policy's count is not specified by the paper.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Straight-line path and shortcut",
+    "input": "x0, x1 (B, 4, 32, 32), t (B,)",
+    "ops": "interpolate, define s, Eq. 3-4",
+    "output": "x_t, target (B, 4, 32, 32)",
+    "prov": "[Stated, §2-3, Eqs. 1, 3, 4]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Latent tokens",
+    "input": "x_t (B, 4, 32, 32)",
+    "ops": "conv 2x2/2, flatten, + sin-cos",
+    "output": "(B, 256, 768)",
+    "prov": "[Stated, Table 3]; [Assumed, model.py:L119-L259]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Conditioning c",
+    "input": "t (B,), d_idx (B,), y (B,)",
+    "ops": "2 sinusoid MLPs + class table, sum",
+    "output": "(B, 768)",
+    "prov": "[Stated, §3]; [Assumed, model.py:L261-L264]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "DiT-B stack + head",
+    "input": "(B, 256, 768), c",
+    "ops": "12 adaLN blocks, final layer, unpatchify",
+    "output": "s (B, 4, 32, 32)",
+    "prov": "[Stated, Table 3]; [Assumed, model.py:L152-L283]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Batch composition",
+    "input": "B = 256, k = 1/4",
+    "ops": "7 step-size levels, t on d-grid",
+    "output": "t, d_idx (B,)",
+    "prov": "[Stated, §3.1]; [Assumed, targets_shortcut.py:L9-L31]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Flow-matching rows",
+    "input": "x1 (192, 4, 32, 32)",
+    "ops": "x1 - x0 target, label dropout",
+    "output": "x_t, v_t, y",
+    "prov": "[Stated, §3.1, Eq. 2]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Self-consistency target",
+    "input": "x1 (64, ...), EMA model",
+    "ops": "2 half-steps, average, stop gradient",
+    "output": "x_t, target (64, 4, 32, 32)",
+    "prov": "[Stated, Eqs. 4-5, Alg. 1]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "CFG",
+    "input": "two EMA queries",
+    "ops": "v_null + w (v_y - v_null)",
+    "output": "guided velocities",
+    "prov": "[Stated, §3.1, Table 3]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Joint loss and EMA",
+    "input": "256 rows",
+    "ops": "L2, AdamW, EMA 0.999",
+    "output": "loss, new weights",
+    "prov": "[Stated, Eq. 5, Table 3]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Sampler",
+    "input": "noise (B, 4, 32, 32), n",
+    "ops": "x <- x + s d, n times",
+    "output": "latent, image",
+    "prov": "[Stated, Alg. 2]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Robot shortcut policy",
+    "input": "observations, noise actions",
+    "ops": "diffusion policy + d input, 1 step",
+    "output": "action chunk",
+    "prov": "[Stated, §5.5]",
+    "stage": "s3-11"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "import math, copy\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n# ===== stage 3.1 =====\ndef make_pair(x1, t, sigma_min=1e-5):\n    \"\"\"Noisy point x_t and empirical velocity v_t on the straight noise->data path (Eq. 1; code adds sigma_min).\"\"\"\n    B = x1.shape[0]\n    assert x1.shape == (B, 4, 32, 32) and t.shape == (B,)\n    x0 = torch.randn_like(x1)                      # noise\n    tt = t[:, None, None, None]\n    x_t = (1 - (1 - sigma_min) * tt) * x0 + tt * x1  # code: targets_shortcut.py:L94\n    v_t = x1 - (1 - sigma_min) * x0                 # code: targets_shortcut.py:L95 (paper: x1 - x0)\n    assert x_t.shape == v_t.shape == x1.shape\n    return x_t, v_t\n\ndef jump(x_t, s, d):\n    \"\"\"Shortcut step of Eq. 3: x'_{t+d} = x_t + s(x_t, t, d) * d, with d a (B,) tensor of step sizes.\"\"\"\n    assert x_t.shape == s.shape\n    return x_t + s * d[:, None, None, None]\n\n# ===== stage 3.2 =====\nclass PatchEmbed(nn.Module):\n    def __init__(self, in_ch=4, D=768, p=2, size=32):\n        super().__init__()\n        self.D = D\n        self.proj = nn.Conv2d(in_ch, D, kernel_size=p, stride=p)  # code: model.py:L119 (conv, stride p)\n        self.register_buffer(\"pos\", self.sincos_2d(D, size // p))  # fixed, not trained (model.py:L254)\n    @staticmethod\n    def sincos_2d(D, g):\n        def one(dim, pos):\n            om = 1.0 / 10000 ** (torch.arange(dim // 2, dtype=torch.float32) / (dim / 2))\n            out = pos.reshape(-1)[:, None] * om[None]\n            return torch.cat([out.sin(), out.cos()], 1)\n        gh, gw = torch.meshgrid(torch.arange(g, dtype=torch.float32), torch.arange(g, dtype=torch.float32), indexing=\"ij\")\n        return torch.cat([one(D // 2, gh), one(D // 2, gw)], 1)[None]  # (1, g*g, D)\n    def forward(self, x):\n        B, C, H, W = x.shape\n        assert (C, H, W) == (4, 32, 32)\n        x = self.proj(x).flatten(2).transpose(1, 2)           # (B, T, D)\n        x = x + self.pos\n        assert x.shape == (B, (H // 2) * (W // 2), self.D)   # (B, 256, 768) at DiT-B\n        return x\n\n# ===== stage 3.3 =====\nclass ScalarEmbedder(nn.Module):\n    \"\"\"Sinusoidal features of a scalar -> Linear -> SiLU -> Linear. Used twice: once for t, once for the step-size index.\"\"\"\n    def __init__(self, D=768, freq=256):\n        super().__init__()\n        self.freq = freq\n        self.mlp = nn.Sequential(nn.Linear(freq, D), nn.SiLU(), nn.Linear(D, D))\n    def forward(self, s):                                       # s: (B,)\n        half = self.freq // 2\n        f = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n        a = s.float()[:, None] * f[None]\n        return self.mlp(torch.cat([a.cos(), a.sin()], -1))      # (B, D)\n\nclass Conditioning(nn.Module):\n    def __init__(self, D=768, n_classes=1000):\n        super().__init__()\n        self.D = D\n        self.t_emb = ScalarEmbedder(D)\n        self.d_emb = ScalarEmbedder(D)                          # the ONLY addition shortcut models make to DiT\n        self.y_emb = nn.Embedding(n_classes + 1, D)             # last row = null label (CFG / unconditional)\n    def forward(self, t, d_idx, y):\n        c = self.t_emb(t) + self.d_emb(d_idx) + self.y_emb(y)   # model.py:L264  c = te + ye + dte\n        assert c.shape == (t.shape[0], self.D)\n        return c\n\n# ===== stage 3.4 =====\ndef modulate(x, shift, scale):\n    return x * (1 + scale[:, None]) + shift[:, None]\n\nclass DiTBlock(nn.Module):\n    def __init__(self, D=768, heads=12, mlp_ratio=4):\n        super().__init__()\n        self.heads = heads\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        self.norm1 = nn.LayerNorm(D, elementwise_affine=False)\n        self.norm2 = nn.LayerNorm(D, elementwise_affine=False)\n        self.q, self.k, self.v, self.o = (nn.Linear(D, D) for _ in range(4))\n        self.mlp = nn.Sequential(nn.Linear(D, mlp_ratio * D), nn.GELU(), nn.Linear(mlp_ratio * D, D))\n    def forward(self, x, c):\n        B, T, D = x.shape\n        assert c.shape == (B, D)\n        s1, sc1, g1, s2, sc2, g2 = self.ada(c).chunk(6, dim=-1)\n        h = modulate(self.norm1(x), s1, sc1)\n        q, k, v = (f(h).view(B, T, self.heads, D // self.heads).transpose(1, 2) for f in (self.q, self.k, self.v))\n        y = torch.nn.functional.scaled_dot_product_attention(q, k, v)   # code scales q by 1/d_head, see 6.3\n        x = x + g1[:, None] * self.o(y.transpose(1, 2).reshape(B, T, D))\n        x = x + g2[:, None] * self.mlp(modulate(self.norm2(x), s2, sc2))\n        assert x.shape == (B, T, D)\n        return x\n\nclass FinalLayer(nn.Module):\n    def __init__(self, D=768, p=2, out_ch=4):\n        super().__init__()\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n        self.norm = nn.LayerNorm(D, elementwise_affine=False)\n        self.out = nn.Linear(D, p * p * out_ch)\n        self.p, self.out_ch = p, out_ch\n    def forward(self, x, c):\n        B, T, D = x.shape\n        shift, scale = self.ada(c).chunk(2, dim=-1)\n        x = self.out(modulate(self.norm(x), shift, scale))                    # (B, T, p*p*C)\n        g = int(T ** 0.5)\n        x = x.view(B, g, g, self.p, self.p, self.out_ch).permute(0, 5, 1, 3, 2, 4)\n        x = x.reshape(B, self.out_ch, g * self.p, g * self.p)                 # (B, C, 32, 32)\n        assert x.shape == (B, 4, 32, 32)\n        return x\n\n# ===== stage 3.4 (whole network) =====\nclass ShortcutDiT(nn.Module):\n    \"\"\"DiT-B/2 on 32x32x4 SD-VAE latents with a second scalar embedder for the step size.\"\"\"\n    def __init__(self, D=768, depth=12, heads=12, p=2, in_ch=4, n_classes=1000):\n        super().__init__()\n        self.patch = PatchEmbed(in_ch, D, p)\n        self.cond = Conditioning(D, n_classes)\n        self.blocks = nn.ModuleList(DiTBlock(D, heads) for _ in range(depth))\n        self.final = FinalLayer(D, p, in_ch)\n        self.logvar = nn.Embedding(256, 1)       # model.py:L286-287; computed but unused by the loss (see 6.3)\n        nn.init.zeros_(self.logvar.weight)\n    def forward(self, x, t, d_idx, y):\n        B = x.shape[0]\n        assert x.shape == (B, 4, 32, 32) and t.shape == d_idx.shape == y.shape == (B,)\n        h = self.patch(x)\n        c = self.cond(t, d_idx, y)\n        for blk in self.blocks:\n            h = blk(h, c)\n        s = self.final(h, c)\n        assert s.shape == x.shape\n        return s\n\n# ===== stage 3.5 =====\nLOG2M = 7            # M = 128 smallest time unit -> log2(128) = 7 bootstrap levels (d = 1 ... 1/64) + the flow level\nFLOW_IDX = 7         # step-size index used for the empirical flow-matching samples (the paper's \"d = 0\")\n\ndef split_batch(B, bootstrap_every=4):\n    \"\"\"Per-example (t, d_idx, is_bootstrap) for one batch. Code: targets_shortcut.py:L10-L31, L85-L103.\"\"\"\n    nb = B // bootstrap_every                                   # self-consistency examples (first nb rows)\n    per = nb // LOG2M\n    d_idx = torch.cat([torch.full((per,), LOG2M - 1 - i) for i in range(LOG2M)])   # 6,6,..,5,5,..,0,0\n    d_idx = torch.cat([d_idx, torch.zeros(nb - d_idx.numel(), dtype=torch.long)])  # remainder -> index 0 (d = 1)\n    sections = 2 ** d_idx                                       # grid size at that step size\n    t = torch.randint(0, 10**9, (nb,)) % sections / sections    # t only on the grid of multiples of d\n    d_flow = torch.full((B - nb,), FLOW_IDX)\n    t_flow = torch.randint(0, 128, (B - nb,)).float() / 128     # flow rows: t on the 1/128 grid\n    out_d = torch.cat([d_idx, d_flow]); out_t = torch.cat([t, t_flow])\n    assert out_d.shape == out_t.shape == (B,)\n    return out_t, out_d, nb\n\n# ===== stage 3.6 =====\ndef flow_rows(x1_flow, t_flow, y_flow, p_drop=0.1, null_label=1000):\n    \"\"\"Empirical branch (paper's d = 0): target is the raw velocity x1 - x0; labels dropped w.p. 0.1 (code targets_shortcut.py:L80-L97).\"\"\"\n    n = x1_flow.shape[0]\n    x_t, v_t = make_pair(x1_flow, t_flow)\n    drop = torch.rand(n) < p_drop\n    y = torch.where(drop, torch.full_like(y_flow, null_label), y_flow)\n    assert x_t.shape == v_t.shape == (n, 4, 32, 32) and y.shape == (n,)\n    return x_t, v_t, y\n\n# ===== stage 3.7 =====\n@torch.no_grad()\ndef bootstrap_targets(ema_model, x1, t, d_idx, y, clip=4.0):\n    \"\"\"Two half-steps of size d/2 with the EMA model, averaged -> target for the step of size d (index d_idx).\"\"\"\n    B = x1.shape[0]\n    assert x1.shape == (B, 4, 32, 32) and t.shape == d_idx.shape == y.shape == (B,)\n    d = 2.0 ** (-d_idx.float())                           # trained step size, 1 ... 1/64\n    half = d / 2                                          # the two small steps\n    x_t, _ = make_pair(x1, t)\n    s1 = ema_model(x_t, t, d_idx + 1, y)                  # first small step, queried at the finer level\n    x_mid = (x_t + half[:, None, None, None] * s1).clamp(-clip, clip)   # follow the LEARNED ODE (code targets_shortcut.py:L44-L45)\n    s2 = ema_model(x_mid, t + half, d_idx + 1, y)         # second small step from x'_{t+d/2}\n    s_target = ((s1 + s2) / 2).clamp(-clip, clip)\n    assert s_target.shape == x_t.shape\n    return x_t, s_target\n\n# ===== stage 3.8 =====\n@torch.no_grad()\ndef cfg_velocity(model, x, t, d_idx, y, scale, null_label=1000):\n    \"\"\"Guided shortcut at the finest level (index 7 = d->0): v_uncond + w (v_cond - v_uncond).\"\"\"\n    B = x.shape[0]\n    assert x.shape[0] == t.shape[0] == d_idx.shape[0] == y.shape[0]\n    v_c = model(x, t, d_idx, y)\n    v_u = model(x, t, d_idx, torch.full_like(y, null_label))\n    v = v_u + scale * (v_c - v_u)\n    assert v.shape == x.shape\n    return v\n\n# In the code, CFG is applied only to the first num_dt_cfg = nb // 7 bootstrap rows (the d = 1/64 group, whose two\n# half-steps are queried at index 7); larger-d targets inherit it through the learned shortcut (targets_shortcut.py:L49-L69).\n\n# ===== stage 3.9 =====\ndef train_step(model, ema_model, opt, x1, y, bootstrap_every=4, ema_tau=0.999):\n    B = x1.shape[0]\n    t, d_idx, nb = split_batch(B, bootstrap_every)\n    # rows [:nb] self-consistency, rows [nb:] empirical flow-matching\n    x_b, s_b = bootstrap_targets(ema_model, x1[:nb], t[:nb], d_idx[:nb], y[:nb])\n    x_f, v_f, y_f = flow_rows(x1[nb:], t[nb:], y[nb:])  # official code uses x1[:B-nb] (overlaps; 6.3 item 5)\n    x_t = torch.cat([x_b, x_f]); target = torch.cat([s_b, v_f]); y_all = torch.cat([y[:nb], y_f])\n    pred = model(x_t, t, d_idx, y_all)                    # ONE forward pass over the merged batch\n    loss = ((pred - target) ** 2).mean(dim=(1, 2, 3)).mean()   # plain L2 (train.py:L238-L239)\n    opt.zero_grad(); loss.backward(); opt.step()          # AdamW(lr 1e-4, wd 0.1)\n    with torch.no_grad():                                 # EMA of the weights (tau = 0.999)\n        for pe, p in zip(ema_model.parameters(), model.parameters()):\n            pe.mul_(ema_tau).add_(p, alpha=1 - ema_tau)\n    assert loss.ndim == 0\n    return loss.item()\n\n# ===== stage 3.10 =====\n@torch.no_grad()\ndef sample(model, n_steps, y, shape=(4, 32, 32), cfg=1.0, null_label=1000):\n    \"\"\"Algorithm 2: n_steps in {1,2,4,...,128}; the step-size index is log2(n_steps) (helper_inference.py:L107).\"\"\"\n    B = y.shape[0]\n    assert n_steps in (1, 2, 4, 8, 16, 32, 64, 128)\n    x = torch.randn(B, *shape)\n    d = 1.0 / n_steps\n    d_idx = torch.full((B,), int(torch.log2(torch.tensor(float(n_steps)))))\n    for i in range(n_steps):\n        t = torch.full((B,), i * d)\n        s = model(x, t, d_idx, y)\n        if cfg != 1.0:                                     # inference CFG (default off; ImageNet CFG is baked in during training)\n            su = model(x, t, d_idx, torch.full_like(y, null_label))\n            s = su + cfg * (s - su)\n        x = x + s * d\n    assert x.shape == (B, *shape)\n    return x                                               # still a latent: divide by VAE scale and decode\n\n# ===== stage 3.11 =====\nclass ShortcutPolicyHead(nn.Module):\n    \"\"\"Chi et al. diffusion-policy denoiser + a step-size embedding added next to the timestep embedding (paper 5.5).\n    `backbone` stands for their (unchanged) network: (noisy action chunk, conditioning vector) -> velocity.\"\"\"\n    def __init__(self, backbone, act_dim=2, horizon=16, cond_dim=128):\n        super().__init__()\n        self.backbone, self.act_dim, self.horizon = backbone, act_dim, horizon\n        self.t_proj = nn.Linear(64, cond_dim); self.d_proj = nn.Linear(64, cond_dim)   # the d-term is the only addition\n    @staticmethod\n    def sin(v, dim=64):\n        f = torch.exp(-math.log(10000) * torch.arange(dim // 2) / (dim // 2))\n        a = v[:, None] * f[None]\n        return torch.cat([a.sin(), a.cos()], -1)\n    def forward(self, a_t, t, d_idx, obs_feat):\n        B = a_t.shape[0]\n        assert a_t.shape == (B, self.horizon, self.act_dim) and obs_feat.shape[0] == B\n        cond = obs_feat + self.t_proj(self.sin(t)) + self.d_proj(self.sin(d_idx.float()))\n        out = self.backbone(a_t, cond)                       # flow-matching target: velocity, not epsilon\n        assert out.shape == a_t.shape\n        return out\n\n# ===== smoke test: tiny config, same code =====\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    model = ShortcutDiT(D=64, depth=2, heads=2); ema = copy.deepcopy(model)\n    opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.1)\n    x1, y = torch.randn(64, 4, 32, 32), torch.randint(0, 1000, (64,))\n    print(\"loss\", train_step(model, ema, opt, x1, y, bootstrap_every=4))\n    print(\"1-step\", sample(model, 1, y[:2]).shape, \"4-step\", sample(model, 4, y[:2]).shape)",
+  "notes": [
+   "Weights: the code initialises linear layers with a Xavier-uniform variant (`model.py:L18-L36`), biases and the final layer with zeros (`L210-L217`), the timestep MLPs and the label table with N(0, 0.02) (`L64`, `L102`). The paper does not specify initialisation.",
+   "Normalisation: layer norm without learned scale or bias in every block and before the final layer, with adaLN shift and scale from the conditioning vector [Assumed, `model.py:L172`, `L213`].",
+   "Position encoding: fixed 2D sine-cosine table over the 16x16 token grid, not trained [Assumed, `math_utils.py:L31-L49`, `model.py:L254`]. No rotary embedding.",
+   "Precision: the code defaults to bfloat16 activations (`model.py:L234`); attention logits are cast to float32 before the softmax (`L183`).",
+   "Data: latents are multiplied by the VAE scale; the paper recommends normalising the data set to unit variance (\"best practices\", §6).",
+   "Optimiser: AdamW with betas (0.9, 0.999), constant lr 1e-4, weight decay 0.1, no warm-up, no cosine decay (defaults `use_cosine = 0`, `warmup = 0`, `train.py:L41-L45`).",
+   "Time and step size: t is a float in [0, 1] and enters the sinusoid unscaled (`model.py:L82-L88`); d enters as the integer index log2(1/d) in {0, ..., 7}."
+  ],
+  "ambiguities": [
+   {
+    "title": "Share of self-consistency rows",
+    "md": "Share of self-consistency rows. The paper says 1/4 in §3.1 and 0.75 empirical in Table 3. The code's config default is `bootstrap_every = 8` (`train.py:L63`), a share of 1/8, and the README commands do not override it. The page follows the paper in the text and flags the code default. Consequence: the 16% extra compute becomes (3 + 2/8)/3 = 8.3% at 1/8. Test: run with `--model.bootstrap_every 4` and with 8, compare one-step FID."
+   },
+   {
+    "title": "d = 0 versus index 7",
+    "md": "d = 0 versus index 7. The paper writes d = 0 for flow rows (Algorithm 1) and d = 1/128 for the smallest bootstrap step; the code gives both the same input, index 7 (`targets_shortcut.py:L96-L97`, `helper_inference.py:L107`). The page follows the code (one input), which agrees with §3.1: \"When d is at the smallest value (e.g. 1/128), we instead query the model at d = 0\". Test: train with a separate d = 0 input."
+   },
+   {
+    "title": "Time argument in Equation 5",
+    "md": "Time argument in Equation 5. The arXiv v3 PDF (checked in the rendered page, not an extraction artifact) writes the second term of s_target as s_theta(x'_{t+d}, t, d). The ICLR 2025 camera-ready prints t + d, as do Equation 4, Algorithm 1 and the code (`targets_shortcut.py:L43`, `L46`, `L59-L64`). The v3 form is a typo; the page uses t + d."
+   },
+   {
+    "title": "EMA for evaluation",
+    "md": "EMA for evaluation. Table 3 lists \"EMA Parameters Used For Evaluation? Yes\", but the code's evaluation and inference helpers use the EMA copy only if `model.use_ema` is set and its default is 0 (`train.py:L57`, `helper_eval.py:L53`, `helper_inference.py:L54`); the README commands do not set it. The page follows the paper. Test: evaluate with and without the flag."
+   },
+   {
+    "title": "Code-only numerical details",
+    "md": "Code-only numerical details: the interpolant keeps a 1e-5 residual of the noise (`targets_shortcut.py:L38`, `L94-L95`); the intermediate point and the target are clipped to [-4, 4] (`L45`, `L61`, `L71`); flow rows draw t from the 128-point grid whereas the paper says uniform on (0, 1) (`L85`); the flow rows are taken from the first B - nb images of the shuffled batch, the same images that feed the self-consistency rows, so nb images per batch are unused (`L36`, `L102-L106`). None is in the paper. Test: switch each off and compare."
+   },
+   {
+    "title": "CFG scope",
+    "md": "CFG scope. The paper says guidance is used when the model is evaluated at d = 0. In the code it is applied only to the first `bootstrap_batch // 7` bootstrap rows, the group trained at step index 6 whose half-steps are queried at index 7 (`targets_shortcut.py:L15`, `L49-L69`); larger steps inherit it by bootstrapping and flow rows get no guidance. This path is active only with `bootstrap_cfg = 1` (config default 0, `train.py:L62`; set in the README ImageNet commands). Whether the guided behaviour reaches the 128-step sampler, which uses the unguided flow-level index, is not discussed in the paper."
+   },
+   {
+    "title": "Class dropout",
+    "md": "Class dropout. Table 3 lists a class dropout of 0.1, but the code applies it only to the flow rows; bootstrap rows use the labels as given (`targets_shortcut.py:L39`, `L80-L81`)."
+   },
+   {
+    "title": "Backbone details not in the paper",
+    "md": "Backbone details not in the paper: the block modulation layer is not zero-initialised in the code although DiT's adaLN-Zero is (`model.py:L168` versus `L210-L217`); the attention scaling is `q / d_head`, not `q / sqrt(d_head)` (`model.py:L181`); the modulation clip in `math_utils.py` is shadowed by the unclipped `modulate` defined in `model.py:L144`; the timestep sinusoid takes t in [0, 1] unscaled rather than DiT's t in [0, 1000] (`model.py:L82-L88`). The page follows the code and marks these [Assumed, DiT code; not in the paper]."
+   },
+   {
+    "title": "Training length versus epochs",
+    "md": "Training length versus epochs. Table 2 gives 250 epochs for the XL model while the Fig. 9 caption says 800k iterations; with batch 256 that is about 160 epochs if ImageNet has about 1.28M training images (a number from outside the paper, not stated in it). The paper does not reconcile them; the README commands use 810,000 steps. The page quotes both as printed."
+   },
+   {
+    "title": "Robotics",
+    "md": "Robotics. The paper gives no policy architecture sizes, chunk lengths or metric definition for Fig. 7, and the repository has no robot code. The §3.11 sketch is generic; reported numbers are quoted as printed."
+   },
+   {
+    "title": "Table 1 parentheses",
+    "md": "Table 1 parentheses. Entries in parentheses are conditions an objective is not meant to support, e.g. flow matching with 1 step; they are quoted as printed. Progressive distillation 128-step 302.9 and 201.9 are likewise printed in parentheses."
+   },
+   {
+    "title": "Version used",
+    "md": "Version used. This page is built from the arXiv v3 PDF (23 June 2025) and was compared word by word with the ICLR 2025 camera-ready from proceedings.iclr.cc (OpenReview returned HTTP 403). All tables, numbers and hyperparameters are identical. The only differences are the Equation 5 time argument (item 3, correct in the camera-ready) and one sentence plus reference on flow map matching (Boffi et al., 2024) that v3 adds to the related-work section."
+   }
+  ],
+  "checklist": [
+   "Dummy forward pass of the §6.1 skeleton: input `(2, 4, 32, 32)`, output `(2, 4, 32, 32)`; all shape asserts pass.",
+   "Parameter count: DiT-B ImageNet 131,091,728, step-size embedder 787,968; DiT-XL 676,440,848 against Table 2's 676M.",
+   "Step-size indices: 8 values, 0 (d = 1) to 7 (d = 1/128); sampler uses log2 n.",
+   "Batch split: with B = 256 and k = 1/4, exactly 64 self-consistency rows, 9 per level 6..1 and 10 at level 0.",
+   "Self-consistency target built with EMA weights, no gradient, queried at index i + 1.",
+   "One-step and four-step samples from an untrained model run without error; FID against the table is checked only with trained weights (not run here)."
+  ]
+ }
+}

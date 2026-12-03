@@ -1,0 +1,3049 @@
+{
+ "schema_version": 1,
+ "id": "infusion",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Completion added: symbol kinds/expressions (h = H/8, C_in = 3 C_z + 1, d_t = 4 c_0), helper symbols n_lat, P_px, main graph, stage shapes/steps/attention/track/links, parameter expressions (match the §6.1 skeleton: U-Net 865,936,644, total 1,289,978,347), anchors for Figures 1, 2, 5, 6.",
+   "Built from the paper (arXiv 2404.11613 v1, including the supplement) and the official code ali-vilab/infusion @ 788da7f (found via the paper's project page; the tracker has no code link), cloned depth 1. Written directly from paper + code, no Claude Doc. The checkpoint Johanan0528/Infusion @ 83c7eb6 was not downloaded; only its config JSON files (unet, vae, text_encoder, scheduler) were read, kept in work/infusion/src/hf_configs/.",
+   "Parameter counts come from the page's own skeleton (work/infusion/skeleton.py, meta device): U-Net 865,936,644 = the Hugging Face API's safetensors parameter count for the released checkpoint; the same code gives 859,520,964 (SD v1.5) and 865,910,724 (SD-2) for 4-channel U-Nets and 83,653,863 for the SD VAE, the published sizes. The official classes were not executed (diffusers not installed). The paper reports no parameter counts, so configs carry no reported_params.",
+   "Paper vs code: SD v1.5 (supp. §1.1) vs SD-2 layout in the checkpoint; ε-prediction (Eq. 4) vs v_prediction scheduler; depth with 2/98 percentiles (Eq. 1) vs disparity min–max over known pixels; channel order (z_t, z_m, z_I, m′) vs (z_I, z_t, m′, z_m); pure-noise start vs noised known latent + Blended-Diffusion replacement; Gaussian segmentation vs masked 3DGS training; 9 px vs 10×10 dilation. Mechanics of 3.4–3.10 follow the code; see §6.3.",
+   "Graph: fan-in / fan-out edges (into normalization, out of the U-Net and the incomplete Gaussians) carry no shape labels to avoid midpoint collisions; shapes are in the stage cards. The colour path from the reference view to the unprojection is described in 3.9 but not drawn, because the skip edge crossed other nodes. The progressive loop back to the reference view is described in stage 3.12 rather than drawn as an edge.",
+   "Tag added: none new; 'image → 3D' is the closest existing modality (one inpainted image drives the 3D completion)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2404.11613"
+ },
+ "meta": {
+  "title": "#117 InFusion — Inpainting 3D Gaussians via Learning Depth Completion from Diffusion Prior (Baseline)",
+  "catalog_no": "117",
+  "focus": "Generative reconstruction with diffusion priors",
+  "short_name": "InFusion",
+  "byline": "Liu et al., 2024 · Paper: https://arxiv.org/abs/2404.11613 · Code: https://github.com/ali-vilab/infusion · Project: https://johanan528.github.io/Infusion/",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2404.11613",
+   "pdf": "https://arxiv.org/pdf/2404.11613",
+   "code": "https://github.com/ali-vilab/infusion/tree/788da7f40cad4314831a053b7419df277d7814c4",
+   "project": "https://johanan528.github.io/Infusion/"
+  },
+  "year": 2024,
+  "authors": [
+   "Liu et al."
+  ],
+  "summary": "InFusion fills holes in a 3D Gaussian splatting scene, for example the empty region left after an object has been removed, so that every viewpoint shows a plausible and sharp completion. Earlier methods inpaint many 2D views independently and then optimize the 3D scene towards all of them; because the 2D completions disagree with each other, the result is blurry, and the optimization takes from twenty minutes to hours. InFusion inpaints only one reference image, and then predicts the depth of the filled region with a depth-completion model fine-tuned from an image diffusion model: it sees the inpainted image, the depth that is still known around the hole and the hole mask, so the new depth lines up with the existing geometry. The completed depth is lifted into 3D as new, well-placed Gaussians, which need only about a hundred refinement steps. On the SPIn-NeRF benchmark it reaches the best perceptual error (0.421 against 0.454 for Gaussian Grouping) and the best image-statistics distance (92.62 against 123.48), in 40 seconds instead of 20 minutes.",
+  "overview": [
+   {
+    "md": "The task is 3D scene inpainting with 3D Gaussian splatting (3DGS, Kerbl et al., 2023): a scene is reconstructed from posed photos as millions of small, coloured, semi-transparent Gaussians; the user masks a region in the photos (an object to delete, or an area to re-texture), and the system must fill the region in 3D so that it looks right and stays consistent from every viewpoint [Stated, §1, §3.1]. It matters because removal is the basic operation behind most 3D editing (moving, replacing or inserting objects) in VR / AR content, and 3DGS is attractive for editing because it is explicit and renders in real time [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits [Stated, §1, §2.2, §4.1]:"
+   },
+   {
+    "md": "- Multi-view 2D inpainting plus optimization. SPIn-NeRF (Mirzaei et al., 2023) inpaints every training view with a 2D model (LaMa) and fits a NeRF to the inpainted images with a depth prior; Gaussian Grouping (Ye et al., 2023) does the same for Gaussians and, like InstructNeRF2NeRF, repeatedly refines with a diffusion model. The 2D completions differ from view to view, so the optimization averages them and the texture becomes blurry; growing Gaussians from the boundary of the hole is also slow (5 h for SPIn-NeRF, 20 min for Gaussian Grouping in Table 1).\n- Depth for the hole from a 2D image inpainter. Some NeRF methods inpaint the depth map as if it were an image, coloured with the Jet colour map, using LaMa. The colour map quantizes depth and LaMa was never trained on depth, so the filled depth is imprecise and does not join the surrounding surface (Fig. 1b, Fig. 5).\n- Depth for the hole from monocular depth estimation plus alignment. A monocular estimator such as Marigold (Ke et al., 2024) predicts the depth of the inpainted image up to an unknown scale and shift, which is then aligned to the known depth. The predicted depth does not know the existing geometry, so a step appears at the hole border even after alignment (Fig. 5, supp. Fig. 2)."
+   },
+   {
+    "md": "The gap: 3DGS optimization depends strongly on where the Gaussians start, especially when only one inpainted view can be trusted; no existing method could predict, for the hole, a depth that is both semantically plausible (it completes objects, not only flat background) and in the same scale and position as the surrounding depth [Stated, §1, §3.1]."
+   },
+   {
+    "md": "Core insight: if the new Gaussians start at the right 3D positions, inpainting a 3D scene reduces to inpainting one image well, and a short fit to that image is enough. The right positions come from depth completion conditioned on the known depth, so a learned depth inpainter with a strong image prior is the missing piece [Stated, §1, §3.1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A diffusion-based depth-completion model. A latent diffusion U-Net, initialized from the Marigold depth estimator (itself fine-tuned from Stable Diffusion), takes the latent of the inpainted colour image, the latent of the depth map with the hole blanked out, the downsampled mask and the noisy depth latent (13 channels in total), and denoises the depth of the hole [Stated, §3.2, Eq. 3; supp. §1.1]. This addresses both earlier depth sources: unlike LaMa on Jet-coloured depth it works directly on (normalized) depth with a prior learned from images, and unlike monocular estimation plus alignment it sees the known depth, so its output is already in the same scale and joins the border (Fig. 5)."
+   },
+   {
+    "md": "2. Depth-guided initialization of the new Gaussians. One reference view is inpainted in 2D (SDXL inpainting), its depth is completed, and the hole pixels are unprojected into a coloured point cloud that becomes new Gaussians, merged with the incomplete scene after removing floaters at the mask edge [Stated, §3.3; supp. §1.2]. This addresses the blur and slowness of multi-view 2D inpainting: only one completion is used, so there is nothing inconsistent to average."
+   },
+   {
+    "md": "3. Fast refinement. Because the initialization is already close, the merged Gaussians are fine-tuned on the single inpainted view for 50–150 iterations with the usual L1 + D-SSIM loss, about 40 s for the whole pipeline in Table 1 [Stated, §3.3, Eq. 7, Table 1]. This addresses the cost of the earlier methods (20 min to 5 h)."
+   },
+   {
+    "md": "4. Progressive inpainting. For 360° scenes where one view cannot see the whole hole, the procedure is repeated from further reference views, each time on the scene completed so far [Stated, §3.4, Fig. 6]. This addresses occlusions that a single reference view cannot resolve."
+   },
+   {
+    "md": "5. Applications. Because everything flows from one reference image, a user can edit that image (draw a texture, write text, paste an object) and the edit appears in 3D with correct depth [Stated, §4.4, Fig. 7–8]."
+   },
+   {
+    "md": "Step 0, the incomplete scene. Start from a 3DGS scene and per-view masks of the region to remove. The Gaussians belonging to the region are removed (the paper segments and discards them; the released code instead trains the scene from scratch with the masked pixels left out of the loss), leaving an incomplete set of Gaussians called Θ (theta) [Stated, §3.1]; [Assumed, `gaussian_splatting/train.py:L95–105`].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, pick and inpaint a reference view. One training camera is chosen as the reference. The incomplete scene is rendered from it, and the hole in this image is filled by an off-the-shelf 2D inpainting model (SDXL inpainting), giving the inpainted image Ĩ (\"I tilde\") [Stated, §3.3]. Everything that follows trusts this one picture; it decides the appearance of the filled region."
+   },
+   {
+    "md": "Step 2, render the depth that is still known. The incomplete Gaussians are rendered as depth from the same camera: each pixel's depth d is the opacity-weighted average of the depths of the Gaussians it sees, front to back, exactly like colour rendering (Eq. 5) [Stated, §3.3]. Outside the hole d is good; inside the hole it is meaningless (background seen through the removed object, or nothing)."
+   },
+   {
+    "md": "Step 3, prepare the depth for an image model. The diffusion model expects an image-like input in [−1, 1] with three channels. The depth is therefore rescaled per image so that most values fall in [−1, 1] (the paper uses the 2nd and 98th percentiles, Eq. 1; the code uses the minimum and maximum of the known pixels and works with inverse depth, called disparity) and copied into three channels [Stated, §3.2, Eq. 1]; [Assumed, `depth_inpainting/inference/depth_inpainting_pipeline_half.py:L297–305`]. Rescaling per image means the model only has to complete the shape of the depth, not guess its absolute scale; the scale is put back at the end."
+   },
+   {
+    "md": "Step 4, encode everything into one latent stack. The frozen Stable Diffusion variational auto-encoder (VAE) compresses an image eight times in each direction into 4 channels. It encodes the inpainted image (z_I), the depth with the hole blanked out (z_m, \"what is known\"), and, during the process, the noisy depth latent being denoised (z_t). The mask is shrunk eight times (m′). The four pieces are stacked along the channel axis: 4 + 4 + 4 + 1 = 13 channels (Eq. 3) [Stated, §3.2]."
+   },
+   {
+    "md": "Step 5, denoise the depth. A U-Net with the Stable Diffusion / Marigold architecture, whose first convolution was widened to accept 13 channels, starts from a noisy depth latent and removes noise in 20 DDIM steps [Stated, §3.2]; [Assumed, README, `run_inference_inpainting.py:L77–80`]. The text input is always the empty prompt. The released code additionally re-imposes the known depth latent outside the hole after every step (Blended Diffusion, Avrahami et al., 2022), so only the hole is generated [Assumed, `depth_inpainting_pipeline_half.py:L346–360`]. The final latent is decoded by the VAE into a three-channel image whose channel mean is the completed, normalized depth; undoing the normalization gives the completed depth d̃ (\"d tilde\") in the scene's own units."
+   },
+   {
+    "md": "Step 6, training of this model (done once). On SceneFlow, a synthetic dataset of over 100,000 frames with exact depth, random square or stroke masks are drawn (in 30% of the cases everything is masked), and the U-Net is trained with the standard diffusion denoising loss (Eq. 4) for 200 epochs on 8 A100 GPUs in about a day [Stated, §4.1; supp. §1.1]. None of the test scenes is in the training set."
+   },
+   {
+    "md": "Step 7, lift to 3D. Every hole pixel of the reference view is shot back along its camera ray to the completed depth, giving a 3D point with the colour of Ĩ at that pixel. These points become new Gaussians (small, nearly opaque, coloured, sized by the distance to their neighbours); old Gaussians that float near the new surface and have few neighbours are deleted; the two sets are merged into Θ′ (theta prime) [Stated, §3.3; supp. §1.2]; [Assumed, `compose.py:L197–251`]."
+   },
+   {
+    "md": "Step 8, polish. The merged scene is fine-tuned only on the reference view, comparing its rendering with Ĩ by L1 and structural-similarity losses (Eq. 7), for 50–150 iterations. This sharpens colours and sizes; the positions were already right, so the other views stay consistent [Stated, §3.3]."
+   },
+   {
+    "md": "Step 9, more views if needed. If parts of the hole are invisible from the reference view (typical in 360° scenes with several objects), the completed scene is rendered from a second chosen view, whose remaining hole is inpainted the same way, and so on (progressive inpainting) [Stated, §3.4]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| SPIn-NeRF dataset, inpainted region of held-out views | LPIPS ↓ | Masked Gaussians 0.594; SPIn-NeRF 0.465; Gaussian Grouping 0.454 | 0.421 | [Stated, Table 1] |\n| SPIn-NeRF dataset, inpainted region of held-out views | FID ↓ | Masked Gaussians 278.32; SPIn-NeRF 156.64; Gaussian Grouping 123.48 | 92.62 | [Stated, Table 1] |\n| SPIn-NeRF dataset | optimization time ↓ | SPIn-NeRF 5h; Gaussian Grouping 20min; Masked Gaussians 20min | 40s | [Stated, Table 1] |\n| Fine-tuning after initialization | iterations | Gaussian Grouping and SPIn-NeRF optimize full scenes from the boundary | 50–150 (about 100), ~10s in Fig. 2 | [Stated, §3.3, §4.2, Fig. 2] |\n| Ablation: depth source for the new points | point cloud alignment | LaMa on depth: shapes wrong; Marigold + alignment: step at the hole border | completed depth continues the existing surface | [Stated, Fig. 5, §4.3]; qualitative only |\n| Ablation (supp.): more depth sources | point cloud alignment | SDXL inpainting: inaccurate geometry; Depth Anything + alignment: discontinuities | aligned, continuous | [Stated, supp. Fig. 2, supp. §2.2]; qualitative only |\n| Ablation (supp.): initial weights of the depth U-Net | depth completion quality | Stable Diffusion v1.5 weights: struggles on complex scenes | Marigold weights: better completion and alignment | [Stated, supp. Fig. 1, supp. §2.1]; qualitative only |\n| Ablation: progressive inpainting | occluded regions in far views | one reference view: occluded parts stay unfilled | several reference views fill them, at more inference time | [Stated, Fig. 6, §4.3]; qualitative only |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The numbers show a clear gain over the multi-view baselines on both perceptual metrics: LPIPS falls by 0.033 and FID by 30.86 relative to Gaussian Grouping, the strongest baseline, while the run time falls from 20 minutes to 40 seconds (30 times; the text speaks of about 20 times) and from 5 hours for SPIn-NeRF [Stated, Table 1; Derived]. The \"Masked Gaussians\" column is the critical baseline that skips depth inpainting and optimizes the scene directly towards the SDXL-inpainted reference image (§4.1); its LPIPS of 0.594 shows that the inpainted image alone is not enough, and that the gain comes from placing the new Gaussians with completed depth. All component ablations (depth source, initial weights, progressive views) are qualitative figures without numbers. Costs and limitations the paper admits: the filled region takes its lighting from the single reference image, so it does not adapt when lighting changes strongly with viewpoint (Fig. 9); text-guided inpainting of highly complex objects in 360° scenes is limited by the consistency of 2D inpainting models; the progressive scheme costs extra inference time [Stated, §4.3, §4.5]. The depth model needs a one-day training run on 8 A100 GPUs [Stated, §4.1]. From the release: the user selects the reference view, draws the mask and runs the 2D inpainting by hand, and the training code of the depth model is not released [Assumed, `README.md`]."
+   }
+  ],
+  "venue": "arXiv 2024",
+  "tags": {
+   "task": [
+    "3D editing",
+    "depth estimation",
+    "novel view synthesis"
+   ],
+   "family": [
+    "latent diffusion",
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "image → 3D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "depth",
+    "VAE latent",
+    "point cloud"
+   ]
+  },
+  "takeaways": [
+   "**Inpaint one view, complete its depth, lift to 3D**: one SDXL-inpainted reference image plus diffusion depth completion places the new Gaussians, so 50–150 fine-tuning iterations suffice [Stated, §3.3].",
+   "**Depth completion from a diffusion prior**: a Marigold-initialized U-Net takes image latent, known-depth latent, mask and noisy depth latent (13 channels) and completes the hole in the scene's own scale [Stated, §3.2, Eq. 3].",
+   "**Main result**: SPIn-NeRF dataset LPIPS 0.421 / FID 92.62 vs 0.454 / 123.48 for Gaussian Grouping, in 40 s instead of 20 min [Stated, Table 1].",
+   "**Release differs from the text**: SD-2 layout and v-prediction in the checkpoint, disparity min–max normalization over known pixels, and Blended-Diffusion latent replacement during DDIM sampling [Assumed, code + checkpoint config].",
+   "**Weights**: 865.9 M trainable U-Net parameters (equal to the released safetensors count); frozen VAE 83.7 M and text encoder 340.4 M [Derived, §4.4]."
+  ],
+  "bibtex": "@article{liu2024infusion,\n  title={InFusion: Inpainting 3D Gaussians via Learning Depth Completion from Diffusion Prior},\n  author={Liu, Zhiheng and Ouyang, Hao and Wang, Qiuyu and Cheng, Ka Leong and Xiao, Jie and Zhu, Kai and Xue, Nan and Liu, Yu and Shen, Yujun and Cao, Yang},\n  journal={arXiv preprint arXiv:2404.11613},\n  year={2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 600\" role=\"img\" aria-label=\"InFusion pipeline: incomplete Gaussians, reference-view image inpainting, depth rendering, diffusion depth completion, unprojection, merging and short fine-tuning, repeated for further views\" font-size=\"12\">\n<defs><marker id=\"f1-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">InFusion end to end (cf. paper Fig. 2)</text>\n<g data-claude-anchor=\"gaussians\">\n<rect x=\"20\" y=\"45\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"125.0\" y=\"63\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Incomplete Gaussians [3.1]</text>\n<text x=\"125.0\" y=\"80\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">object region removed</text>\n<text x=\"125.0\" y=\"94\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(code: trained with masked loss)</text>\n</g>\n<g data-claude-anchor=\"ref-inpaint\">\n<rect x=\"290\" y=\"45\" width=\"230\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"405.0\" y=\"63\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Reference view + 2D inpaint [3.2]</text>\n<text x=\"405.0\" y=\"80\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">render view, SDXL-inpaint hole</text>\n<text x=\"405.0\" y=\"94\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Ĩ (3, H, W)</text>\n</g>\n<g data-claude-anchor=\"depth-render\">\n<rect x=\"580\" y=\"45\" width=\"200\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"680.0\" y=\"63\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Depth rendering [3.3]</text>\n<text x=\"680.0\" y=\"80\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">alpha-blended z (Eq. 5)</text>\n<text x=\"680.0\" y=\"94\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ disparity 1/d (code)</text>\n</g>\n<g data-claude-anchor=\"normalize\">\n<rect x=\"20\" y=\"190\" width=\"200\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"120.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Normalize [3.4]</text>\n<text x=\"120.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 1: 2–98 % → [−1, 1]</text>\n<text x=\"120.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">code: min–max of known</text>\n</g>\n<g data-claude-anchor=\"encode\">\n<rect x=\"270\" y=\"190\" width=\"220\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"380.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VAE encode + concat [3.5]</text>\n<text x=\"380.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">image, depth ×3, mask ↓8</text>\n<text x=\"380.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">13 = 4 + 4 + 4 + 1 channels</text>\n</g>\n<g data-claude-anchor=\"unet\">\n<rect x=\"540\" y=\"190\" width=\"190\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"635.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Depth U-Net [3.6]</text>\n<text x=\"635.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SD-2 / Marigold layout</text>\n<text x=\"635.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">866 M params, empty text</text>\n</g>\n<g data-claude-anchor=\"sampler\">\n<rect x=\"770\" y=\"190\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"875.0\" y=\"208\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDIM + blending [3.8]</text>\n<text x=\"875.0\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">20 steps, known latent kept</text>\n<text x=\"875.0\" y=\"239\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">decode, mean of 3 ch</text>\n</g>\n<g data-claude-anchor=\"train\">\n<rect x=\"540\" y=\"300\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\" stroke-dasharray=\"5 4\"></rect>\n<text x=\"635.0\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Training [3.7]</text>\n<text x=\"635.0\" y=\"335\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SceneFlow, random masks</text>\n<text x=\"635.0\" y=\"349\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 4 (code: v-target)</text>\n</g>\n<g data-claude-anchor=\"unproject\">\n<rect x=\"770\" y=\"420\" width=\"210\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"875.0\" y=\"438\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Unproject [3.9]</text>\n<text x=\"875.0\" y=\"455\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">d̃ → K⁻¹, c2w</text>\n<text x=\"875.0\" y=\"469\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">hole pixels only</text>\n</g>\n<g data-claude-anchor=\"merge\">\n<rect x=\"500\" y=\"420\" width=\"220\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"610.0\" y=\"438\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Merge + outlier removal [3.10]</text>\n<text x=\"610.0\" y=\"455\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">new Gaussians from points</text>\n<text x=\"610.0\" y=\"469\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">floaters at mask edge dropped</text>\n</g>\n<g data-claude-anchor=\"finetune\">\n<rect x=\"250\" y=\"420\" width=\"200\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"350.0\" y=\"438\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Fine-tune [3.11]</text>\n<text x=\"350.0\" y=\"455\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 7 on the reference view</text>\n<text x=\"350.0\" y=\"469\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">50–150 iterations</text>\n</g>\n<g data-claude-anchor=\"progressive\">\n<rect x=\"20\" y=\"300\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"></rect>\n<text x=\"120.0\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Progressive [3.12]</text>\n<text x=\"120.0\" y=\"335\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">next reference view</text>\n<text x=\"120.0\" y=\"349\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">if holes remain (r &gt; 1)</text>\n</g>\n<rect x=\"20\" y=\"420\" width=\"180\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"110.0\" y=\"438\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Inpainted Gaussians</text>\n<text x=\"110.0\" y=\"455\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">renders any view</text>\n<path d=\"M230 84 L288 84\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"259\" y=\"78\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">render</text>\n<path d=\"M230 70 L255 70 L255 30 L680 30 L680 43\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"470\" y=\"26\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Gaussians, reference camera</text>\n<path d=\"M680 123 L680 150 L120 150 L120 188\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"300\" y=\"145\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">d (H, W)</text>\n<path d=\"M220 229 L268 229\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"244\" y=\"222\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(3, H, W)</text>\n<path d=\"M405 123 L405 188\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"410\" y=\"170\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ (3, H, W)</text>\n<path d=\"M490 229 L538 229\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"514\" y=\"222\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(13, h, w)</text>\n<path d=\"M730 229 L768 229\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"749\" y=\"222\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">v̂</text>\n<path d=\"M635 270 L635 298\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M875 268 L875 418\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"880\" y=\"345\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">d̃ (H, W)</text>\n<path d=\"M500 123 L500 172 L995 172 L995 459 L982 459\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"990\" y=\"166\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">colours of Ĩ</text>\n<path d=\"M770 459 L722 459\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"746\" y=\"452\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(N_new, 3)</text>\n<path d=\"M500 459 L452 459\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"476\" y=\"452\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Θ′</text>\n<path d=\"M250 459 L202 459\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></path>\n<text x=\"226\" y=\"452\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Θ̃</text>\n<path d=\"M350 420 L350 395 L120 395 L120 372\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<path d=\"M120 300 L120 285 L240 285 L240 140 L300 125\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f1-arrow)\"></path>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"40\" y=\"540\" fill=\"var(--cds-text-secondary)\">3D Gaussians / points</text>\n<rect x=\"198.6\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"218.6\" y=\"540\" fill=\"var(--cds-text-secondary)\">image</text>\n<rect x=\"271.6\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"291.6\" y=\"540\" fill=\"var(--cds-text-secondary)\">VAE</text>\n<rect x=\"331.40000000000003\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"351.40000000000003\" y=\"540\" fill=\"var(--cds-text-secondary)\">diffusion U-Net</text>\n<rect x=\"470.40000000000003\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"490.40000000000003\" y=\"540\" fill=\"var(--cds-text-secondary)\">normalization / control</text>\n<rect x=\"662.2\" y=\"531\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-warn)\"></rect>\n<text x=\"682.2\" y=\"540\" fill=\"var(--cds-text-secondary)\">objective</text>\n<rect x=\"761.6\" y=\"531\" width=\"14\" height=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"3 2\"></rect>\n<text x=\"781.6\" y=\"540\" fill=\"var(--cds-text-secondary)\">training or optional</text>\n</g>\n<text x=\"20\" y=\"575\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">H × W ≤ 768 on the long side; h = H/8, w = W/8. One reference view (r = 1) suffices for forward-facing scenes.</text>\n</svg>",
+   "caption": "Figure 1. InFusion end to end (cf. paper Fig. 2). The incomplete Gaussians [3.1] are rendered at a reference view whose hole is inpainted in 2D [3.2]; the depth of the incomplete scene [3.3] is normalized [3.4], encoded with the image and the mask into a 13-channel latent [3.5] and completed by the depth U-Net [3.6] (trained once on SceneFlow [3.7]) with DDIM sampling and latent blending [3.8]; the completed depth is unprojected [3.9], merged into the scene as new Gaussians [3.10] and fine-tuned on the reference view [3.11]; for occluded holes the loop repeats from further views [3.12].",
+   "number": "1",
+   "anchors": {
+    "gaussians": "s3-1",
+    "ref-inpaint": "s3-2",
+    "depth-render": "s3-3",
+    "normalize": "s3-4",
+    "encode": "s3-5",
+    "unet": "s3-6",
+    "train": "s3-7",
+    "sampler": "s3-8",
+    "unproject": "s3-9",
+    "merge": "s3-10",
+    "finetune": "s3-11",
+    "progressive": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 430\" role=\"img\" aria-label=\"Construction of the 13-channel U-Net input from the inpainted image, the normalized incomplete depth and the mask\" font-size=\"12\">\n<defs><marker id=\"f2-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Building the U-Net input (cf. paper Eq. 1–3, Fig. 2 bottom)</text>\n<g data-claude-anchor=\"img-in\">\n<rect x=\"20\" y=\"50\" width=\"200\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"120.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Inpainted image Ĩ</text>\n<text x=\"120.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(3, 576, 768), code range [0, 1]</text>\n</g>\n<g data-claude-anchor=\"depth-in\">\n<rect x=\"20\" y=\"140\" width=\"200\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"120.0\" y=\"158\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Incomplete depth d</text>\n<text x=\"120.0\" y=\"175\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(576, 768), hole = garbage</text>\n</g>\n<g data-claude-anchor=\"mask-in\">\n<rect x=\"20\" y=\"230\" width=\"200\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"120.0\" y=\"248\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Mask m</text>\n<text x=\"120.0\" y=\"265\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(576, 768), 1 = hole</text>\n</g>\n<g data-claude-anchor=\"norm\">\n<rect x=\"270\" y=\"140\" width=\"200\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"370.0\" y=\"158\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Normalize [3.4]</text>\n<text x=\"370.0\" y=\"175\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">to [−1, 1], copy to 3 ch</text>\n</g>\n<g data-claude-anchor=\"vae-img\">\n<rect x=\"520\" y=\"50\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"615.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VAE encoder [3.5]</text>\n<text x=\"615.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mean × 0.18215</text>\n</g>\n<g data-claude-anchor=\"vae-depth\">\n<rect x=\"520\" y=\"140\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"615.0\" y=\"158\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VAE encoder [3.5]</text>\n<text x=\"615.0\" y=\"175\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">full and hole-zeroed</text>\n</g>\n<g data-claude-anchor=\"down\">\n<rect x=\"520\" y=\"230\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"615.0\" y=\"248\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Downsample ÷ 8 [3.5]</text>\n<text x=\"615.0\" y=\"265\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">nearest</text>\n</g>\n<g data-claude-anchor=\"noise\">\n<rect x=\"520\" y=\"320\" width=\"190\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"615.0\" y=\"338\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Noise to step t [3.7]</text>\n<text x=\"615.0\" y=\"355\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">α_t z + σ_t ε</text>\n</g>\n<g data-claude-anchor=\"concat\">\n<rect x=\"770\" y=\"140\" width=\"210\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"875.0\" y=\"158\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Channel concat [3.5]</text>\n<text x=\"875.0\" y=\"175\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z_I         4</text>\n<text x=\"875.0\" y=\"189\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z_t (noisy) 4</text>\n<text x=\"875.0\" y=\"203\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">m′          1</text>\n<text x=\"875.0\" y=\"217\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z_m (known) 4</text>\n<text x=\"875.0\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">= (13, 72, 96)</text>\n<text x=\"875.0\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">code order shown</text>\n</g>\n<path d=\"M220 80 L518 80\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"370\" y=\"74\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(3, 576, 768)</text>\n<path d=\"M220 170 L268 170\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<path d=\"M470 170 L518 170\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<path d=\"M220 260 L518 260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"370\" y=\"254\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1, 576, 768)</text>\n<path d=\"M710 80 L740 80 L740 165 L768 165\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"745\" y=\"74\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(4, 72, 96)</text>\n<path d=\"M710 170 L768 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"739\" y=\"196\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(4, 72, 96)</text>\n<path d=\"M520 185 L495 185 L495 350 L518 350\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"490\" y=\"330\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">full z_d</text>\n<path d=\"M710 350 L875 350 L875 292\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"790\" y=\"343\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z_t (4, 72, 96)</text>\n<path d=\"M710 260 L768 260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f2-arrow)\"></path>\n<text x=\"739\" y=\"254\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1, 72, 96)</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"40\" y=\"415\" fill=\"var(--cds-text-secondary)\">image</text>\n<rect x=\"93.0\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"113.0\" y=\"415\" fill=\"var(--cds-text-secondary)\">depth</text>\n<rect x=\"166.0\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"186.0\" y=\"415\" fill=\"var(--cds-text-secondary)\">VAE / concat</text>\n<rect x=\"285.2\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"305.2\" y=\"415\" fill=\"var(--cds-text-secondary)\">normalize / resize</text>\n<rect x=\"444.0\" y=\"406\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"464.0\" y=\"415\" fill=\"var(--cds-text-secondary)\">diffusion noise</text>\n</g>\n</svg>",
+   "caption": "Figure 2. Construction of the 13-channel U-Net input (cf. paper Eq. 1–3, Fig. 2 bottom). The inpainted image and the normalized depth (copied to three channels) are encoded by the frozen VAE [3.5]; the mask is downsampled by 8; the noisy depth latent z_t comes from the full depth latent noised to step t [3.7]. Shapes are for a 768 × 576 reference view; the concatenation follows the released code's order.",
+   "number": "2",
+   "anchors": {
+    "img-in": "s3-2",
+    "depth-in": "s3-3",
+    "mask-in": "s3-4",
+    "norm": "s3-4",
+    "vae-img": "s3-5",
+    "vae-depth": "s3-5",
+    "down": "s3-5",
+    "noise": "s3-7",
+    "concat": "s3-5"
+   },
+   "paper_ref": "cf. paper Eq. 1–3, Fig. 2 bottom"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"(B, 13, 72, 96)\"] -->|\"conv_in 13→320\"| D1[\"Down 1: 2×(ResNet + Transformer), 320\"]\n  D1 -->|\"(B,320,36,48)\"| D2[\"Down 2: 640, 10 heads\"]\n  D2 -->|\"(B,640,18,24)\"| D3[\"Down 3: 1280, 20 heads\"]\n  D3 -->|\"(B,1280,9,12)\"| D4[\"Down 4: 2×ResNet, 1280\"]\n  D4 --> MID[\"Mid: ResNet, Transformer, ResNet\"]\n  MID -->|\"(B,1280,9,12)\"| UP[\"Up 1–4: 3 blocks each + skips\"]\n  UP -->|\"(B,320,72,96)\"| OUT[\"GN, SiLU, conv_out → (B, 4, 72, 96)\"]\n  TXT[\"empty prompt (B, 2, 1024)\"] -.->|\"cross-attn\"| D1\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class D1,D2,D3,MID,UP attn\n  class IN,D4,OUT conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "(B, 13, 72, 96)",
+      "type": "io"
+     },
+     {
+      "id": "D1",
+      "label": "Down 1: 2×(ResNet + Transformer), 320",
+      "type": "attention"
+     },
+     {
+      "id": "D2",
+      "label": "Down 2: 640, 10 heads",
+      "type": "attention"
+     },
+     {
+      "id": "D3",
+      "label": "Down 3: 1280, 20 heads",
+      "type": "attention"
+     },
+     {
+      "id": "D4",
+      "label": "Down 4: 2×ResNet, 1280",
+      "type": "conv"
+     },
+     {
+      "id": "MID",
+      "label": "Mid: ResNet, Transformer, ResNet",
+      "type": "attention"
+     },
+     {
+      "id": "UP",
+      "label": "Up 1–4: 3 blocks each + skips",
+      "type": "attention"
+     },
+     {
+      "id": "OUT",
+      "label": "GN, SiLU, conv_out → (B, 4, 72, 96)",
+      "type": "conv"
+     },
+     {
+      "id": "TXT",
+      "label": "empty prompt (B, 2, 1024)",
+      "type": "embed"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "D1",
+      "kind": "main",
+      "label": "conv_in 13→320"
+     },
+     {
+      "from": "D1",
+      "to": "D2",
+      "kind": "main",
+      "label": "(B,320,36,48)"
+     },
+     {
+      "from": "D2",
+      "to": "D3",
+      "kind": "main",
+      "label": "(B,640,18,24)"
+     },
+     {
+      "from": "D3",
+      "to": "D4",
+      "kind": "main",
+      "label": "(B,1280,9,12)"
+     },
+     {
+      "from": "D4",
+      "to": "MID",
+      "kind": "main"
+     },
+     {
+      "from": "MID",
+      "to": "UP",
+      "kind": "main",
+      "label": "(B,1280,9,12)"
+     },
+     {
+      "from": "UP",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B,320,72,96)"
+     },
+     {
+      "from": "TXT",
+      "to": "D1",
+      "kind": "residual",
+      "label": "cross-attn"
+     }
+    ]
+   },
+   "caption": "Figure 3. Shape flow through the depth-inpainting U-Net (SD-2 / Marigold layout from the released configuration; cf. paper Fig. 2 bottom). Only conv_in differs from the base model.",
+   "number": "3",
+   "paper_ref": "cf. paper Fig. 2 bottom"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  S[\"SceneFlow (I, d)\"] --> M[\"random mask m (30% full)\"]\n  S --> N[\"normalize d → d′ (3.4)\"]\n  N -->|\"(3,576,768)\"| E[\"VAE encode (frozen)\"]\n  S -->|\"I\"| E\n  E -->|\"z_d, z_I (4,72,96)\"| Z[\"noise z_d to step t\"]\n  M --> C[\"concat 13 ch (3.5)\"]\n  Z --> C\n  E --> C\n  C -->|\"(B,13,72,96)\"| U[\"U-Net ε_θ\"]\n  U --> L[\"MSE to ε (Eq. 4) / v (ckpt)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class U attn\n  class E conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "S",
+      "label": "SceneFlow (I, d)",
+      "type": "io"
+     },
+     {
+      "id": "M",
+      "label": "random mask m (30% full)",
+      "type": "preprocess"
+     },
+     {
+      "id": "N",
+      "label": "normalize d → d′ (3.4)",
+      "type": "norm"
+     },
+     {
+      "id": "E",
+      "label": "VAE encode (frozen)",
+      "type": "vae"
+     },
+     {
+      "id": "Z",
+      "label": "noise z_d to step t",
+      "type": "diffusion"
+     },
+     {
+      "id": "C",
+      "label": "concat 13 ch (3.5)",
+      "type": "concat"
+     },
+     {
+      "id": "U",
+      "label": "U-Net ε_θ",
+      "type": "diffusion"
+     },
+     {
+      "id": "L",
+      "label": "MSE to ε (Eq. 4) / v (ckpt)",
+      "type": "loss"
+     }
+    ],
+    "edges": [
+     {
+      "from": "S",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "N",
+      "kind": "main"
+     },
+     {
+      "from": "N",
+      "to": "E",
+      "kind": "main",
+      "label": "(3,576,768)"
+     },
+     {
+      "from": "S",
+      "to": "E",
+      "kind": "main",
+      "label": "I"
+     },
+     {
+      "from": "E",
+      "to": "Z",
+      "kind": "main",
+      "label": "z_d, z_I (4,72,96)"
+     },
+     {
+      "from": "M",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "Z",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "U",
+      "kind": "main",
+      "label": "(B,13,72,96)"
+     },
+     {
+      "from": "U",
+      "to": "L",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 4. One training step of the depth-completion model (cf. paper Fig. 2 bottom). The training code is not released; the figure follows §3.2 and the released inference conventions.",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 2 bottom"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 380\" role=\"img\" aria-label=\"DDIM sampling loop with latent blending: the U-Net predicts v, DDIM steps the latent, and outside the hole the latent is replaced by the noised known depth latent\" font-size=\"12\">\n<defs><marker id=\"f3-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Inference: DDIM with Blended-Diffusion replacement (code; cf. paper §3.2 Inference)</text>\n<g data-claude-anchor=\"init\">\n<rect x=\"20\" y=\"60\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"115.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Start latent [3.8]</text>\n<text x=\"115.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z_K = noised known latent</text>\n<text x=\"115.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">at t = 951 (code)</text>\n</g>\n<g data-claude-anchor=\"unet-step\">\n<rect x=\"260\" y=\"60\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"355.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">U-Net [3.6]</text>\n<text x=\"355.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(13, h, w) → v̂ (4, h, w)</text>\n<text x=\"355.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">empty-text context</text>\n</g>\n<g data-claude-anchor=\"ddim\">\n<rect x=\"500\" y=\"60\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"600.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDIM step [3.8]</text>\n<text x=\"600.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">x̂₀ = α z − σ v̂</text>\n<text x=\"600.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z ← √ᾱ′ x̂₀ + √(1−ᾱ′) ε̂</text>\n</g>\n<g data-claude-anchor=\"blend\">\n<rect x=\"750\" y=\"60\" width=\"230\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"865.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Blend [3.8]</text>\n<text x=\"865.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z ← (1−m′) · noised z_known</text>\n<text x=\"865.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">     + m′ · z</text>\n</g>\n<g data-claude-anchor=\"decode\">\n<rect x=\"500\" y=\"210\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"600.0\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VAE decode [3.8]</text>\n<text x=\"600.0\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(3, H, W) → mean → [0, 1]</text>\n</g>\n<g data-claude-anchor=\"denorm\">\n<rect x=\"750\" y=\"210\" width=\"230\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"865.0\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">De-normalize [3.8]</text>\n<text x=\"865.0\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">× (max − min) + min</text>\n<text x=\"865.0\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">depth = 1 / disparity</text>\n</g>\n<path d=\"M210 95 L258 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"234\" y=\"89\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z</text>\n<path d=\"M450 95 L498 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"474\" y=\"89\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">v̂</text>\n<path d=\"M700 95 L748 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M865 130 L865 160 L355 160 L355 132\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"460\" y=\"175\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">repeat K = 20 times</text>\n<path d=\"M600 130 L600 208\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"608\" y=\"196\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">after last step</text>\n<path d=\"M700 245 L748 245\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<path d=\"M865 280 L865 310\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f3-arrow)\"></path>\n<text x=\"875\" y=\"300\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">d̃ (H, W) → unproject [3.9]</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"336\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"40\" y=\"345\" fill=\"var(--cds-text-secondary)\">diffusion</text>\n<rect x=\"119.4\" y=\"336\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"139.4\" y=\"345\" fill=\"var(--cds-text-secondary)\">VAE</text>\n<rect x=\"179.2\" y=\"336\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"199.2\" y=\"345\" fill=\"var(--cds-text-secondary)\">known-region control</text>\n</g>\n</svg>",
+   "caption": "Figure 5. Inference loop of the depth model as released (cf. paper §3.2 Inference). The U-Net [3.6] predicts v̂, DDIM [3.8] steps the latent, and blending [3.8] restores the known latent outside the hole; after 20 steps the VAE decodes the latent and the depth is de-normalized for unprojection [3.9].",
+   "number": "5",
+   "anchors": {
+    "init": "s3-8",
+    "unet-step": "s3-6",
+    "ddim": "s3-8",
+    "blend": "s3-8",
+    "decode": "s3-8",
+    "denorm": "s3-8"
+   },
+   "paper_ref": "cf. paper §3.2 Inference"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 360\" role=\"img\" aria-label=\"Unprojection of the completed depth into coloured points, creation of new Gaussians and removal of floaters before merging with the incomplete Gaussians\" font-size=\"12\">\n<defs><marker id=\"f4-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" text-anchor=\"start\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">From completed depth to merged Gaussians (cf. paper §3.3, supp. §1.2)</text>\n<g data-claude-anchor=\"pix\">\n<rect x=\"20\" y=\"60\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"115.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Hole pixels [3.9]</text>\n<text x=\"115.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">d̃, Ĩ, K, c2w</text>\n<text x=\"115.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">N_new = Σ m</text>\n</g>\n<g data-claude-anchor=\"unproj\">\n<rect x=\"250\" y=\"60\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"345.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Unproject [3.9]</text>\n<text x=\"345.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">X = c2w · d̃ K⁻¹ (u, v, 1)</text>\n</g>\n<g data-claude-anchor=\"stat\">\n<rect x=\"480\" y=\"60\" width=\"220\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"590.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Statistical outlier filter [3.10]</text>\n<text x=\"590.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">5 neighbours, 4 std (code)</text>\n</g>\n<g data-claude-anchor=\"newg\">\n<rect x=\"740\" y=\"60\" width=\"240\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"860.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">New Gaussians [3.10]</text>\n<text x=\"860.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SH-DC colour, 3-NN scale</text>\n<text x=\"860.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">identity rot., opacity 0.999</text>\n</g>\n<g data-claude-anchor=\"float\">\n<rect x=\"480\" y=\"200\" width=\"220\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"590.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Floater removal [3.10]</text>\n<text x=\"590.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">near new points (&lt; 1.0) AND</text>\n<text x=\"590.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">&lt; 100 neighbours in r = 0.1</text>\n</g>\n<g data-claude-anchor=\"old\">\n<rect x=\"250\" y=\"200\" width=\"190\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"345.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Incomplete Gaussians Θ</text>\n<text x=\"345.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">from [3.1]</text>\n</g>\n<g data-claude-anchor=\"merged\">\n<rect x=\"740\" y=\"200\" width=\"240\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"860.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Θ′ = kept Θ ∪ new [3.10]</text>\n<text x=\"860.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ fine-tune [3.11]</text>\n</g>\n<path d=\"M210 95 L248 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M440 95 L478 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M700 95 L738 95\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M440 240 L478 240\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M700 240 L738 240\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<text x=\"719\" y=\"234\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">kept</text>\n<path d=\"M860 130 L860 198\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f4-arrow)\"></path>\n<path d=\"M760 130 L600 198\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#f4-arrow)\"></path>\n<text x=\"640\" y=\"165\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">KD-tree query</text>\n<g font-size=\"11\">\n<rect x=\"20\" y=\"321\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"40\" y=\"330\" fill=\"var(--cds-text-secondary)\">image-space data</text>\n<rect x=\"165.6\" y=\"321\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"185.6\" y=\"330\" fill=\"var(--cds-text-secondary)\">points / Gaussians</text>\n<rect x=\"324.4\" y=\"321\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"344.4\" y=\"330\" fill=\"var(--cds-text-secondary)\">filtering</text>\n</g>\n</svg>",
+   "caption": "Figure 6. From completed depth to merged Gaussians (cf. paper §3.3, supp. §1.2). The hole pixels are unprojected [3.9]; new points are filtered and turned into Gaussians [3.10]; old Gaussians that are both near the new points and isolated are removed before the two sets are concatenated into Θ′.",
+   "number": "6",
+   "anchors": {
+    "pix": "s3-9",
+    "unproj": "s3-9",
+    "stat": "s3-10",
+    "newg": "s3-10",
+    "float": "s3-10",
+    "old": "s3-1",
+    "merged": "s3-10"
+   },
+   "paper_ref": "cf. paper §3.3, supp. §1.2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T0[\"Θ (incomplete)\"] --> P1[\"pass 1: view s(i1), 3.2–3.11\"]\n  P1 -->|\"Θ(1)\"| R2[\"render s(i2): colour, depth, remaining hole\"]\n  R2 --> P2[\"pass 2: inpaint, complete, merge, fine-tune\"]\n  P2 -->|\"Θ(2) … Θ(r)\"| OUT[\"Θ̃\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class P1,P2 attn",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T0",
+      "label": "Θ (incomplete)",
+      "type": "repr"
+     },
+     {
+      "id": "P1",
+      "label": "pass 1: view s(i1), 3.2–3.11",
+      "type": "other"
+     },
+     {
+      "id": "R2",
+      "label": "render s(i2): colour, depth, remaining hole",
+      "type": "render"
+     },
+     {
+      "id": "P2",
+      "label": "pass 2: inpaint, complete, merge, fine-tune",
+      "type": "other"
+     },
+     {
+      "id": "OUT",
+      "label": "Θ̃",
+      "type": "repr"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T0",
+      "to": "P1",
+      "kind": "main"
+     },
+     {
+      "from": "P1",
+      "to": "R2",
+      "kind": "main",
+      "label": "Θ(1)"
+     },
+     {
+      "from": "R2",
+      "to": "P2",
+      "kind": "main"
+     },
+     {
+      "from": "P2",
+      "to": "OUT",
+      "kind": "main",
+      "label": "Θ(2) … Θ(r)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Progressive inpainting (cf. paper §3.4, Fig. 6). Each pass only fills what remains missing from its reference view.",
+   "number": "7",
+   "paper_ref": "cf. paper §3.4, Fig. 6"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  G[\"incomplete Gaussians Θ\"] -->|\"render ref view\"| R[\"colour + depth d\"]\n  R --> INP[\"2D inpaint → Ĩ\"]\n  R -->|\"d (H,W)\"| NRM[\"normalize (3.4)\"]\n  INP -->|\"Ĩ (3,H,W)\"| ENC[\"VAE + concat (3.5)\"]\n  NRM --> ENC\n  ENC -->|\"(1,13,72,96)\"| UNET[\"U-Net × 20 DDIM + blend\"]\n  UNET -->|\"d̃ (H,W)\"| UNP[\"unproject (3.9)\"]\n  INP -->|\"colours\"| UNP\n  UNP -->|\"(N_new,3)\"| MRG[\"merge (3.10)\"]\n  G --> MRG\n  MRG -->|\"Θ′\"| FT[\"fine-tune on Ĩ (3.11)\"]\n  FT -->|\"Θ̃\"| OUT[\"render any view\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class UNET attn\n  class ENC conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "G",
+      "label": "incomplete Gaussians Θ",
+      "type": "repr"
+     },
+     {
+      "id": "R",
+      "label": "colour + depth d",
+      "type": "render"
+     },
+     {
+      "id": "INP",
+      "label": "2D inpaint → Ĩ",
+      "type": "diffusion"
+     },
+     {
+      "id": "NRM",
+      "label": "normalize (3.4)",
+      "type": "norm"
+     },
+     {
+      "id": "ENC",
+      "label": "VAE + concat (3.5)",
+      "type": "vae"
+     },
+     {
+      "id": "UNET",
+      "label": "U-Net × 20 DDIM + blend",
+      "type": "diffusion"
+     },
+     {
+      "id": "UNP",
+      "label": "unproject (3.9)",
+      "type": "render"
+     },
+     {
+      "id": "MRG",
+      "label": "merge (3.10)",
+      "type": "repr"
+     },
+     {
+      "id": "FT",
+      "label": "fine-tune on Ĩ (3.11)",
+      "type": "loss"
+     },
+     {
+      "id": "OUT",
+      "label": "render any view",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "G",
+      "to": "R",
+      "kind": "main",
+      "label": "render ref view"
+     },
+     {
+      "from": "R",
+      "to": "INP",
+      "kind": "main"
+     },
+     {
+      "from": "R",
+      "to": "NRM",
+      "kind": "main",
+      "label": "d (H,W)"
+     },
+     {
+      "from": "INP",
+      "to": "ENC",
+      "kind": "main",
+      "label": "Ĩ (3,H,W)"
+     },
+     {
+      "from": "NRM",
+      "to": "ENC",
+      "kind": "main"
+     },
+     {
+      "from": "ENC",
+      "to": "UNET",
+      "kind": "main",
+      "label": "(1,13,72,96)"
+     },
+     {
+      "from": "UNET",
+      "to": "UNP",
+      "kind": "main",
+      "label": "d̃ (H,W)"
+     },
+     {
+      "from": "INP",
+      "to": "UNP",
+      "kind": "main",
+      "label": "colours"
+     },
+     {
+      "from": "UNP",
+      "to": "MRG",
+      "kind": "main",
+      "label": "(N_new,3)"
+     },
+     {
+      "from": "G",
+      "to": "MRG",
+      "kind": "main"
+     },
+     {
+      "from": "MRG",
+      "to": "FT",
+      "kind": "main",
+      "label": "Θ′"
+     },
+     {
+      "from": "FT",
+      "to": "OUT",
+      "kind": "main",
+      "label": "Θ̃"
+     }
+    ]
+   },
+   "caption": "Figure 8. Inference information flow (cf. paper Fig. 2 top). Ĩ enters three times: as the depth model's condition, as point colours and as the fine-tuning target.",
+   "number": "8",
+   "paper_ref": "cf. paper Fig. 2 top"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "depth-completion batch",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Assumed, `run_inference.py:L143–144`]; training batch Not specified",
+   "value": 1,
+   "prov": {
+    "label": "assumed",
+    "cite": "`run_inference.py:L143–144`"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "processed image height",
+   "kind": "input",
+   "display": "576",
+   "prov_text": "[Assumed, 4:3 frame with the 768 long side; alternatives: any aspect ratio]",
+   "value": 576,
+   "prov": {
+    "label": "assumed",
+    "cite": "4:3 frame with the 768 long side; alternatives: any aspect ratio"
+   },
+   "min": 256,
+   "max": 768,
+   "step": 64
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "processed image width",
+   "kind": "input",
+   "display": "768",
+   "prov_text": "[Stated, supp. §1.1] longest side ≤ 768",
+   "value": 768,
+   "prov": {
+    "label": "stated",
+    "cite": "supp. §1.1"
+   },
+   "min": 256,
+   "max": 768,
+   "step": 64
+  },
+  {
+   "id": "f_s",
+   "latex": "f_{\\text{s}}",
+   "name": "VAE downsampling factor",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, `pipeline.py:L306`]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "`pipeline.py:L306`"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] 576 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f_s"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width",
+   "kind": "derived",
+   "display": "96",
+   "prov_text": "[Derived] 768 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f_s"
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels per encoded map",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §3.2]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "U-Net input channels",
+   "kind": "derived",
+   "display": "13",
+   "prov_text": "[Stated, §3.2, Eq. 3] 4 + 4 + 4 + 1",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 3"
+   },
+   "expr": "3*C_z + 1"
+  },
+  {
+   "id": "c_0",
+   "latex": "c_{\\text{0}}",
+   "name": "U-Net base width",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, `unet/config.json` block_out_channels (320, 640, 1280, 1280)]",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet/config.json` block_out_channels (320, 640, 1280, 1280)"
+   }
+  },
+  {
+   "id": "d_t",
+   "latex": "d_{\\text{t}}",
+   "name": "timestep-embedding width",
+   "kind": "derived",
+   "display": "1280",
+   "prov_text": "[Derived] 4 · 320",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "4*c_0"
+  },
+  {
+   "id": "d_head",
+   "latex": "d_{\\text{head}}",
+   "name": "attention head width",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 320 / 5 = 640 / 10 = 1280 / 20 (attention_head_dim (5, 10, 20, 20))",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "c_0/5"
+  },
+  {
+   "id": "D_txt",
+   "latex": "D_{\\text{txt}}",
+   "name": "text-context width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, `unet/config.json` cross_attention_dim]",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "`unet/config.json` cross_attention_dim"
+   }
+  },
+  {
+   "id": "L_txt",
+   "latex": "L_{\\text{txt}}",
+   "name": "tokens of the empty prompt",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `pipeline.py:L239–248`] start and end token, no padding",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`pipeline.py:L239–248`"
+   }
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "diffusion training timesteps",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Assumed, `scheduler_config.json`]",
+   "value": 1000,
+   "prov": {
+    "label": "assumed",
+    "cite": "`scheduler_config.json`"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "DDIM sampling steps",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Assumed, `run_inference.py:L77–80`, README]",
+   "value": 20,
+   "prov": {
+    "label": "assumed",
+    "cite": "`run_inference.py:L77–80`, README"
+   }
+  },
+  {
+   "id": "r",
+   "latex": "r",
+   "name": "number of reference views",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, §3.3] 1 for forward-facing scenes, > 1 for occluded 360° scenes",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "N_new",
+   "latex": "N_{\\text{new}}",
+   "name": "new points (hole pixels of the reference view)",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "Not specified",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "id": "N_g",
+   "latex": "N_{\\text{g}}",
+   "name": "Gaussians of the incomplete scene",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "Not specified",
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "id": "n_lat",
+   "latex": "n_{lat}",
+   "name": "latent positions (tokens at U-Net level 1)",
+   "kind": "derived",
+   "expr": "h*w",
+   "display": "6912",
+   "prov": {
+    "label": "derived",
+    "formula": "72 · 96"
+   }
+  },
+  {
+   "id": "P_px",
+   "latex": "P",
+   "name": "pixels of the processed reference view",
+   "kind": "derived",
+   "expr": "H*W",
+   "display": "442368",
+   "prov": {
+    "label": "derived",
+    "formula": "576 · 768"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "One reference view at 768 × 576 with the released SD-2 / Marigold-layout depth U-Net",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "gs",
+    "label": "Incomplete Gaussians Θ",
+    "type": "repr",
+    "stage": "s3-1",
+    "sublabel": "target removed"
+   },
+   {
+    "id": "ref",
+    "label": "Reference view + 2D inpaint",
+    "type": "io",
+    "stage": "s3-2",
+    "sublabel": "SDXL inpainting → Ĩ"
+   },
+   {
+    "id": "depth",
+    "label": "Depth rendering",
+    "type": "render",
+    "stage": "s3-3",
+    "sublabel": "alpha-composited z (Eq. 5)"
+   },
+   {
+    "id": "data",
+    "label": "SceneFlow + random masks",
+    "type": "preprocess",
+    "stage": "s3-7",
+    "sublabel": "> 100k frames",
+    "phase": "train"
+   },
+   {
+    "id": "norm",
+    "label": "Depth normalization",
+    "type": "norm",
+    "stage": "s3-4",
+    "sublabel": "Eq. 1 / known min–max"
+   },
+   {
+    "id": "vae",
+    "label": "VAE encoder (frozen)",
+    "type": "vae",
+    "stage": "s3-5",
+    "sublabel": "image, depth, masked depth"
+   },
+   {
+    "id": "cat",
+    "label": "13-channel concat",
+    "type": "concat",
+    "stage": "s3-5",
+    "sublabel": "4 + 4 + 4 + 1 (Eq. 3)"
+   },
+   {
+    "id": "unet",
+    "label": "Depth-inpainting U-Net",
+    "type": "diffusion",
+    "stage": "s3-6",
+    "sublabel": "SD-2 / Marigold, 866 M"
+   },
+   {
+    "id": "loss",
+    "label": "Diffusion loss",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "Eq. 4 (ckpt: v-target)",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "DDIM + latent blending",
+    "type": "sample",
+    "stage": "s3-8",
+    "sublabel": "20 steps",
+    "phase": "infer"
+   },
+   {
+    "id": "dec",
+    "label": "VAE decode + de-normalize",
+    "type": "vae",
+    "stage": "s3-8",
+    "sublabel": "channel mean → d̃",
+    "phase": "infer"
+   },
+   {
+    "id": "unp",
+    "label": "Unprojection",
+    "type": "render",
+    "stage": "s3-9",
+    "sublabel": "hole pixels → points",
+    "phase": "infer"
+   },
+   {
+    "id": "merge",
+    "label": "New Gaussians + merge",
+    "type": "repr",
+    "stage": "s3-10",
+    "sublabel": "outlier removal",
+    "phase": "infer"
+   },
+   {
+    "id": "ft",
+    "label": "Fine-tune on Ĩ",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "Eq. 7, 50–150 it.",
+    "phase": "infer"
+   },
+   {
+    "id": "prog",
+    "label": "Progressive views",
+    "type": "other",
+    "stage": "s3-12",
+    "sublabel": "repeat if r > 1",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "gs",
+    "to": "ref",
+    "label": "render"
+   },
+   {
+    "from": "gs",
+    "to": "depth"
+   },
+   {
+    "from": "depth",
+    "to": "norm"
+   },
+   {
+    "from": "data",
+    "to": "norm",
+    "phase": "train"
+   },
+   {
+    "from": "norm",
+    "to": "vae",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "ref",
+    "to": "vae",
+    "kind": "cross",
+    "label": "Ĩ"
+   },
+   {
+    "from": "vae",
+    "to": "cat",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "cat",
+    "to": "unet",
+    "shape": [
+     "B",
+     "C_in",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "unet",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "loss",
+    "to": "unet",
+    "kind": "grad",
+    "phase": "train"
+   },
+   {
+    "from": "unet",
+    "to": "samp",
+    "phase": "infer"
+   },
+   {
+    "from": "samp",
+    "to": "dec",
+    "phase": "infer",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "dec",
+    "to": "unp",
+    "phase": "infer",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "unp",
+    "to": "merge",
+    "phase": "infer",
+    "shape": [
+     "N_new",
+     "3"
+    ]
+   },
+   {
+    "from": "gs",
+    "to": "merge",
+    "kind": "skip",
+    "phase": "infer"
+   },
+   {
+    "from": "merge",
+    "to": "ft",
+    "phase": "infer",
+    "label": "Θ′"
+   },
+   {
+    "from": "ft",
+    "to": "prog",
+    "phase": "infer",
+    "label": "Θ̃"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Incomplete Gaussians (removing the target)",
+   "purpose": "Produces the scene Θ without the content to be inpainted: a set of 3D Gaussians fitted to the posed photos with the target region removed [Stated, §3.1].",
+   "input": {
+    "md": "n posed photos {I_i} with cameras {π_i} and masks {m_i} marking the target region (SAM-Track masks dilated by 9 pixels) [Stated, §3.1, §4.1].",
+    "shape": [
+     "'n'",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Paper: optimize a 3DGS on all photos, then segment out and discard the Gaussians that belong to the masked region [Stated, §3.1]. Released code: train a 3DGS from scratch for 30,000 iterations with the masked pixels removed from the loss (both the rendering and the target are multiplied by 1 − dilated mask) [Assumed, `train.py:L95–105`, `arguments.py:L75`].",
+   "output": {
+    "md": "The incomplete Gaussians Θ, N_g Gaussians, each with position, scale, rotation, opacity and degree-0 spherical-harmonic colour [Assumed, `arguments.py:L49`].",
+    "shape": [
+     "N_g",
+     "14"
+    ]
+   },
+   "connections": "Rendered at the reference view for colour (3.2) and depth (3.3); merged with the new Gaussians in 3.10.",
+   "plain": "Before anything can be filled, the scene must forget what was there. Removing an object leaves a hole: some of the surface behind it was seen from other cameras and is still reconstructed, but much of it was never seen and is missing or covered with stray, semi-transparent Gaussians. The paper removes the object's Gaussians after a normal reconstruction; the code avoids having them in the first place by telling the optimizer to ignore the masked pixels during training. Either way, the result is an incomplete scene that looks right everywhere except in and behind the masked region.",
+   "why": "The paper treats removal as a solved preliminary and gives no ablation for it; segmentation of Gaussians \"is not the focus\" and a simple method is used [Stated, supp. §1.2; README]. Training with masked pixels excluded is the simplest variant that needs only 2D masks, no 3D segmentation. The cost is a full 3DGS training run (about 20 min for the \"Masked Gaussians\" baseline in Table 1), which is why Table 1 lists it as a baseline of its own: this scene, optimized further on the inpainted reference image without depth, gives LPIPS 0.594 and FID 278.32, far worse than InFusion's 0.421 and 92.62. Dilating the masks (9 pixels in the paper) keeps object edges and shadows from surviving as a halo.",
+   "example": "For a SPIn-NeRF scene (the number of views is Not specified here), each 3DGS iteration renders one view at the dataset resolution; with the 10 × 10 dilation every masked pixel and a 5-pixel border on each side are excluded from both L1 and SSIM. Degree-0 colour means 3 colour values per Gaussian instead of 48 with degree 3, which the merge step requires (3.10).",
+   "pitfalls": [
+    "The released `compose.py` asserts that the PLY file has no higher-order SH coefficients (`max_sh_degree = 0`), so the incomplete scene must be trained with SH degree 0 [Assumed, `compose.py:L14, L87`].",
+    "Masked pixels are only excluded from the loss; Gaussians that already exist in the region (seen from other views) are kept. The hole in the rendered depth therefore contains background depth, not zeros, which the depth model must overwrite (3.4).",
+    "The README notes that the rendered depth may have \"too many empty points\"; training with a random background colour (`--color_aug`) makes it more reliable [Assumed, README, `gaussian_renderer/__init__.py:L36–41`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{\\text{mask}} = (1-\\lambda)\\,\\big\\lVert (1-\\hat m)\\odot(\\hat I - I)\\big\\rVert_1 + \\lambda\\,\\big(1-\\mathrm{SSIM}((1-\\hat m)\\odot \\hat I,\\ (1-\\hat m)\\odot I)\\big)",
+     "where": "Î is the rendering of the current Gaussians from a training camera and I the photo; m̂ is the mask dilated with a 10 × 10 kernel. Multiplying both by 1 − m̂ makes the masked pixels identical (zero) in prediction and target, so they produce no gradient; the region behind the object is then reconstructed only where other views happen to see it. λ = 0.2 as in standard 3DGS."
+    }
+   ],
+   "code": "import torch\n\ndef masked_photometric_loss(render, photo, mask_dil, ssim, lam=0.2):\n    # render, photo: (3, H, W); mask_dil: (H, W) with 1 on the dilated target region\n    assert render.shape == photo.shape and mask_dil.shape == render.shape[1:]\n    keep = (1 - mask_dil)[None]\n    r, p = render * keep, photo * keep\n    return (1 - lam) * (r - p).abs().mean() + lam * (1 - ssim(r[None], p[None]))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "gs"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "14",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "dilate masks",
+     "shape": [
+      "'n'",
+      "H",
+      "W"
+     ],
+     "op": "9 px (paper) / 10×10 kernel (code)",
+     "type": "preprocess"
+    },
+    {
+     "label": "3DGS with masked L1 + D-SSIM",
+     "shape": [
+      "'n'",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "30,000 iterations, SH degree 0",
+     "type": "loss"
+    },
+    {
+     "label": "incomplete Gaussians Θ",
+     "shape": [
+      "N_g",
+      "14"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Reference view and 2D image inpainting",
+   "purpose": "Chooses one training camera as the reference view s(i_1) and fills the hole in its image with a 2D inpainting model, producing the appearance that the 3D completion will copy [Stated, §3.3].",
+   "input": {
+    "md": "The reference photo with its hole, I_s(i1) ⊙ m_s(i1) in the paper's notation, or the rendering of Θ at that camera in the code (`renders/` folder), plus the hole mask [Stated, §3.3]; [Assumed, README Stage 2].",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "mask m",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Run an SDXL-based inpainting model, Ĩ = F_I(I, m). In the release this is a manual step: the user draws `mask.png` over the rendering (it \"needs to cover all the missing parts\") and inpaints it with any tool, for example SDXL inpainting or Photoroom [Stated, §3.2]; [Assumed, README].",
+   "output": {
+    "md": "Ĩ, `(3, H, W)` at the dataset resolution (later resized to `(3, 576, 768)` for depth completion).",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Ĩ conditions the depth model (3.5), provides the colours of the new points (3.9) and is the only target of the fine-tuning (3.11). The mask goes to 3.4–3.5 and 3.9.",
+   "plain": "Instead of asking a 2D model to fill the hole in every photo (and getting a different answer in each), InFusion asks it once. The chosen view should see as much of the hole as possible; whatever the inpainter paints there becomes the truth for the 3D scene. Because this is an ordinary image, it is also where the user can intervene: replace the inpainter's suggestion with their own drawing, text or a pasted object, and the rest of the pipeline turns it into 3D.",
+   "why": "Multi-view inpainting gives completions that are not consistent across views; optimizing a 3D scene towards all of them blurs the texture [Stated, §1, Fig. 3]. A single reference removes that conflict by construction, and the paper attributes its sharper textures in Fig. 3–4 to it. The single view is not enough on its own: the \"Masked Gaussians\" baseline optimizes the scene towards the same SDXL-inpainted reference without completed depth and reaches only LPIPS 0.594 / FID 278.32 against 0.421 / 92.62 (Table 1), so the image provides appearance, and the depth stages provide geometry. The cost is that the filled region is right only as seen from views similar to the reference: strongly view-dependent lighting is not modelled (Fig. 9), and occluded parts need further views (3.12).",
+   "example": "A 1008 × 756 forward-facing image (Not specified; any size works) is inpainted at its own resolution; the depth model later resizes it so that the long side is 768, giving 768 × 576, and the 3D points are written back at the original resolution (3.9). A hole covering 15% of the frame gives about 66,000 new points at 768 × 576 [Derived] 0.15 · 442,368.",
+   "pitfalls": [
+    "The mask must cover every missing or corrupted pixel; the code binarizes it at 0.5 [Assumed, `run_inference.py:L209–211`].",
+    "Ĩ must be pixel-aligned with the depth rendering of the same camera; inpainting tools that crop or rescale break the unprojection.",
+    "Since the colours of Ĩ go directly into degree-0 Gaussians, inpaintings with baked-in view-dependent highlights look wrong from other angles."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde I_{s(i_1)} = \\mathcal{F}_I\\big(I_{s(i_1)},\\ m_{s(i_1)}\\big)",
+     "where": "F_I is the image inpainting model, I the reference image with the hole, m its mask (1 inside the hole) and Ĩ the inpainted image. Nothing about 3D enters here: F_I only has to produce one convincing picture."
+    }
+   ],
+   "code": "import torch\n\ndef reference_inputs(render_rgb, mask, inpaint_fn):\n    # render_rgb: (3, H, W) in [0, 1]; mask: (H, W), 1 = hole\n    assert render_rgb.shape[1:] == mask.shape\n    I_tilde = inpaint_fn(render_rgb, (mask > 0.5).float())   # SDXL inpainting or a user edit\n    assert I_tilde.shape == render_rgb.shape\n    return I_tilde",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "ref"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-5",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "P_px",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "render reference view",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "binarize mask at 0.5",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "SDXL inpainting Ĩ = F_I(I, m)",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Depth rendering of the incomplete scene",
+   "purpose": "Renders the depth map d of Θ at the reference camera, which supplies the known geometry around the hole [Stated, §3.3, Eq. 5].",
+   "input": {
+    "md": "Θ and the reference camera; for each pixel the depth-sorted Gaussians N that overlap it.",
+    "shape": [
+     "N_g",
+     "14"
+    ]
+   },
+   "operations": "Alpha-composite the camera-space depth of the Gaussians front to back, exactly like colour. The released renderer (the FSGS \"confidence\" rasterizer) accumulates `depths[i] * alpha * T` per pixel with `depths` the view-space z, without dividing by the accumulated opacity; `render.py` saves this depth and its reciprocal (disparity) together with the camera's intrinsics and camera-to-world matrix [Assumed, `diff-gaussian-rasterization-confidence/cuda_rasterizer/forward.cu:L250, L361`; `render.py:L52–63`].",
+   "output": {
+    "md": "d, `(H, W)` at the image resolution; in the code also disparity 1 / d, intrinsics `(3, 3)` and camera-to-world `(4, 4)`.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "K, c2w",
+      "shape": [
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "connections": "d feeds the normalization (3.4); intrinsics and pose feed the unprojection (3.9).",
+   "plain": "The depth model needs to know how far away the surfaces around the hole are, so that the completed surface can continue them. The incomplete scene already contains that information; rendering it as a depth image from the reference camera turns it into the same 2D format as the inpainted picture. Inside the hole this depth is unreliable: it may show the far background, half-transparent leftovers, or nothing, which is why the next stage hides it from the model.",
+   "why": "Rendering depth with the same compositing as colour gives a depth that is consistent with what the reference image shows, at no extra cost, which is the reason the paper writes it \"analogous to color rendering in GS\" [Stated, §3.3]. Using the scene's own depth (rather than a monocular estimate) is the whole point of the method: it puts the completion in the scene's scale. The paper gives no ablation for this rendering choice; the effect of using it as a condition is the gap between \"Marigold + alignment\" and InFusion in Fig. 5. One trade-off of the unnormalized sum: where the accumulated opacity is below one (thin or sparse regions), the depth is pulled towards zero, which in disparity becomes a very large value; the min–max normalization over known pixels (3.4) is sensitive to such outliers.",
+   "example": "At 1008 × 756 the renderer produces 762,048 depth values [Derived] 1008 · 756; with typical per-pixel lists of tens of Gaussians, the compositing is a single pass of the rasterizer (milliseconds). The disparity 1 / d is what the released depth model consumes.",
+   "pitfalls": [
+    "Use exactly the camera model of the colour rendering; `render.py` builds intrinsics from the field of view with the principal point at the image centre [Assumed, `render.py:L26–33`].",
+    "Pixels with no Gaussians have depth 0 and infinite disparity; mask them or they dominate the min–max range.",
+    "3DGS stores the rotation transposed; the code's camera-to-world uses R and −R T accordingly [Assumed, `render.py:L53–55`]."
+   ],
+   "equations": [
+    {
+     "latex": "d_{s(i_1)} = \\sum_{i\\in \\mathcal{N}_{s(i_1)}} z_i\\,\\alpha_i \\prod_{j=1}^{i-1}(1-\\alpha_j)",
+     "where": "N is the depth-ordered list of Gaussians covering a pixel; z_i is the depth of Gaussian i (the paper says \"z-coordinate in the world coordinate system\"; the renderer uses the camera-space z); α_i is its opacity after evaluating its 2D footprint at the pixel; the product is the transmittance, the fraction of the ray not yet blocked. The sum is a weighted average of depths where nearer, more opaque Gaussians dominate."
+    }
+   ],
+   "code": "import torch\n\ndef render_depth(z_sorted, alpha_sorted):\n    # z_sorted, alpha_sorted: (P, M) depth-sorted Gaussians per pixel (Eq. 5)\n    P, M = z_sorted.shape\n    trans = torch.cumprod(torch.cat([torch.ones(P, 1), 1 - alpha_sorted[:, :-1]], 1), 1)\n    d = (z_sorted * alpha_sorted * trans).sum(1)\n    assert d.shape == (P,)\n    return d",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 5"
+   },
+   "nodes": [
+    "depth"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "P_px",
+    "width": "1",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "project + sort Gaussians",
+     "shape": [
+      "P_px",
+      "'M'"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "Σ z α T (Eq. 5)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "disparity 1/d (code)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Depth normalization",
+   "purpose": "Maps the scene depth to the [−1, 1] range the Stable Diffusion VAE expects, per image, so that the model completes relative (affine-invariant) depth [Stated, §3.2, Eq. 1].",
+   "input": {
+    "md": "d `(H, W)` and the hole mask `(H, W)`.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "mask",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Paper: affine map with the 2nd and 98th percentiles d_2, d_98 of the depth map (following Marigold), then copy to three channels. Code: resize the disparity so that the long side is 768 (multiplying disparity values by the same factor), take min and max of the disparity over the known pixels only, map to [−1, 1], and make two versions: the full map and a copy with the hole set to 0 [Assumed, `pipeline.py:L297–305, L311`; `image_util.py:L177–192`].",
+   "output": {
+    "md": "Normalized depth `(1, 576, 768)`, repeated to `(3, 576, 768)`; in the code a full and a hole-zeroed version, plus the scalars (δ_min, δ_max) and the resize factor.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Both versions are encoded by the VAE (3.5); the scalars are used to de-normalize the output (3.8).",
+   "plain": "Depth in one scene may range from 0.5 to 3 units, in another from 10 to 200. The diffusion model, which was built for images, expects values in a fixed range. Normalizing each depth map by its own range makes all scenes look alike to the model: it learns \"how the surface continues\" rather than \"how many metres away it is\". The code goes one step further and computes the range only from pixels outside the hole, so the meaningless values inside the hole cannot stretch it, and it blanks the hole for the \"known depth\" input so that the model is not misled by them.",
+   "why": "Marigold showed that affine-invariant depth normalized this way fits the VAE's input range and makes a Stable Diffusion prior usable for depth [Stated, §3.2]; the paper adopts it \"to enhance robustness against scaling and translation\". Unlike monocular estimation, the scale and shift here are not unknown: they are taken from the known pixels, so the de-normalized completion is automatically in the scene's units, which removes the alignment step that causes the border discontinuities of \"Marigold + alignment\" (Fig. 5). The paper gives no ablation of percentile versus min–max or depth versus disparity. Working in disparity compresses the far background and spends the range on near surfaces, where inpainted objects usually are; the cost is sensitivity to near-zero depths (3.3).",
+   "example": "Known disparities between 0.25 and 1.25 (depths 0.8–4 units) map to [−1, 1]: a known pixel at disparity 0.75 becomes 2 · (0.5 / 1.0) − 1 = 0, and a background pixel at disparity 0.25 becomes −1 [Derived]. Hole pixels may map outside [−1, 1] in the full version and are exactly 0 in the hole-zeroed version.",
+   "pitfalls": [
+    "The code computes min / max after resizing, from the resized mask; the hole-zeroed map is created by in-place indexing of a squeezed view, which only works because batch and channel are 1 [Assumed, `pipeline.py:L299–303`].",
+    "0 in normalized units is the middle of the depth range, not \"no depth\"; the model distinguishes hole from known pixels only through the mask channel.",
+    "The resize multiplies disparity by the resize factor (stereo-disparity convention) and the output is divided by it again (3.8); the two must match."
+   ],
+   "equations": [
+    {
+     "latex": "d' = \\frac{d-d_2}{d_{98}-d_2}\\times 2 - 1\n\\qquad\\text{(code: } d' = 2\\,\\frac{\\delta-\\delta_{\\min}}{\\delta_{\\max}-\\delta_{\\min}+10^{-5}} - 1,\\ \\ \\delta = 1/d,\\ \\text{min/max over known pixels)}",
+     "where": "d_2 and d_98 are the depth values below which 2% and 98% of the pixels lie, so d′ is −1 at the 2nd percentile and +1 at the 98th; the few pixels outside that band go slightly beyond [−1, 1]. In the code version δ is the disparity, δ_min and δ_max are taken only where the mask is 0, and the small constant avoids division by zero. Both forms remove the scale and shift of the depth, which are restored after sampling (3.8)."
+    }
+   ],
+   "code": "import torch\n\ndef normalize_disparity(disp, mask):\n    # disp, mask: (H, W); mask 1 = hole. Returns full and hole-zeroed maps in [-1, 1] on known pixels\n    known = disp[mask == 0]\n    lo, hi = known.min(), known.max()\n    full = ((disp - lo) / (hi - lo + 1e-5) - 0.5) * 2\n    masked = torch.where(mask == 1, torch.zeros_like(full), full)\n    assert full.shape == masked.shape == disp.shape\n    return full[None].repeat(3, 1, 1), masked[None].repeat(3, 1, 1), lo, hi",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 1"
+   },
+   "nodes": [
+    "norm"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "P_px",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "resize long side to 768",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "min / max over known pixels",
+     "shape": [
+      "2"
+     ],
+     "op": "paper: 2nd / 98th percentile",
+     "type": "norm"
+    },
+    {
+     "label": "map to [−1, 1]; zero hole copy",
+     "shape": [
+      "2",
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "repeat to 3 channels",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Latent encoding and the 13-channel condition",
+   "purpose": "Turns the inpainted image, the known depth and the mask into the latent stack that the U-Net denoises, Eq. 2–3 [Stated, §3.2].",
+   "input": {
+    "md": "Ĩ `(3, 576, 768)`; normalized depth (full and hole-zeroed) `(3, 576, 768)`; mask `(1, 576, 768)`; during denoising the current noisy depth latent `(4, 72, 96)`.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "Ĩ",
+      "shape": [
+       "B",
+       "3",
+       "H",
+       "W"
+      ]
+     },
+     {
+      "name": "mask",
+      "shape": [
+       "B",
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Encode each 3-channel map with the frozen VAE encoder, keep the posterior mean and multiply by 0.18215 [Assumed, `pipeline.py:L41–42, L371–392, L420–436`]; downsample the mask by 8 with nearest-neighbour interpolation [Assumed, `pipeline.py:L306`]; concatenate along channels. The paper's order is (z_t, z_m, z_I, m′); the released code uses (z_I, z_t, m′, z_m) [Stated, Eq. 3]; [Assumed, `pipeline.py:L339`].",
+   "output": {
+    "md": "U-Net input `(B, 13, 72, 96)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Built anew at every denoising step (3.8) or training step (3.7), because z_t changes; the static parts (z_I, z_m, m′) are computed once.",
+   "plain": "The diffusion model does not work on pixels but on a compact \"latent\" picture, 8 times smaller in each direction. Every input therefore goes through the same frozen encoder that Stable Diffusion uses for images: the inpainted picture (what the hole should look like), the depth with the hole blanked out (what is known about the geometry), and the noisy depth that is being cleaned. The mask is simply shrunk to the latent size so the network knows which latent cells are in the hole. Stacking all of them as channels lets the first convolution of the U-Net look at all four at every position.",
+   "why": "Channel concatenation is the standard way to give a latent diffusion model spatially aligned conditions (as in the Stable Diffusion inpainting model and Marigold), and it is cheap: only the first convolution grows, from 4 to 13 input channels (+25,920 weights out of 866 M) [Derived, §4.4]. Feeding the known depth is the key difference from Marigold-style estimation, which sees only the image and therefore produces depth that must be aligned afterwards and shows steps at the border (Fig. 5, supp. Fig. 2). Encoding depth with the unchanged image VAE (after copying it into three channels) avoids training a new autoencoder and keeps the latent space the prior was learned in. The paper gives no numeric ablation of the individual condition channels.",
+   "example": "768 × 576 → latents 96 × 72 = 6,912 positions [Derived]; three VAE encodings of `(3, 576, 768)` give `(4, 72, 96)` each; the mask becomes `(1, 72, 96)`; the U-Net input is `(1, 13, 72, 96)`, 89,856 values [Derived] 13 · 6,912. The VAE encoder (34.2 M parameters) runs three times per completion; the decoder once (3.8).",
+   "pitfalls": [
+    "The code feeds the RGB image to the VAE in [0, 1] (no 2x − 1), while depth is in [−1, 1]; a re-implementation must match the range the checkpoint was trained with [Assumed, `pipeline.py:L117–126, L384–390`] (see §6.3).",
+    "Nearest-neighbour downsampling keeps the mask binary; bilinear downsampling would create partial cells that the blending in 3.8 treats as partly known.",
+    "The released channel order differs from Eq. 3; loading the checkpoint with the paper's order silently produces garbage."
+   ],
+   "equations": [
+    {
+     "latex": "z^{(d')}=\\mathcal{E}(d'),\\quad z^{(I)}=\\mathcal{E}(I),\\quad m'=\\mathrm{downsample}(m),\\quad z^{(d')}_m = z^{(d')}\\odot m',\\quad z_t=\\mathrm{cat}\\big(z^{(d')}_t,\\ z^{(d')}_m,\\ z^{(I)},\\ m'\\big),\\quad z^{(d')}_t=\\alpha_t z^{(d')}+\\sigma_t\\epsilon",
+     "where": "E is the VAE encoder; z^(d′) and z^(I) are the 4-channel latents of the normalized depth and of the image; m′ is the mask at latent resolution; z_m is the \"known depth\" latent; z_t^(d′) is the depth latent noised to timestep t with signal weight α_t and noise weight σ_t (ε is standard Gaussian noise). As printed, z_m = z^(d′) ⊙ m′ keeps the latent inside the hole; since the hole is what is unknown, the intended meaning is the latent of the depth outside the hole, which is how the code builds it (by encoding the hole-zeroed depth map rather than multiplying latents); see §6.3. The result has 4 + 4 + 4 + 1 = 13 channels."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\nimport torch.nn.functional as F\n\ndef unet_input(vae_encode, rgb, depth3_full, depth3_masked, mask, z_t):\n    # rgb, depth3_*: (B, 3, H, W); mask: (B, 1, H, W); z_t: (B, 4, H/8, W/8)\n    B, _, H, W = rgb.shape\n    z_img, z_m = vae_encode(rgb), vae_encode(depth3_masked)       # posterior mean * 0.18215\n    m_lat = F.interpolate(mask, size=(H // 8, W // 8))            # nearest\n    x = torch.cat([z_img, z_t, m_lat, z_m], 1)                    # released order\n    assert x.shape == (B, 13, H // 8, W // 8)\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "vae",
+    "cat"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "n_lat",
+    "width": "C_in",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "VAE encode Ĩ → z_I",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "mean × 0.18215",
+     "type": "vae"
+    },
+    {
+     "label": "VAE encode hole-zeroed depth → z_m",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "mask ↓8 (nearest) → m′",
+     "shape": [
+      "B",
+      "1",
+      "h",
+      "w"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "noisy depth latent z_t",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "cat(z_I, z_t, m′, z_m)",
+     "shape": [
+      "B",
+      "C_in",
+      "h",
+      "w"
+     ],
+     "op": "code order",
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Depth-inpainting U-Net",
+   "purpose": "The denoiser ε_θ: a Stable Diffusion U-Net with a 13-channel first convolution, initialized from Marigold and fine-tuned for depth completion [Stated, §3.2; supp. §1.1].",
+   "input": {
+    "md": "`(B, 13, 72, 96)`, a timestep t, and the embedding of the empty prompt `(B, 2, 1024)` [Assumed, `pipeline.py:L239–248, L323–325`].",
+    "shape": [
+     "B",
+     "C_in",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "empty-prompt context",
+      "shape": [
+       "B",
+       "L_txt",
+       "D_txt"
+      ]
+     }
+    ]
+   },
+   "operations": "Released configuration: `UNet2DConditionModel` with block widths (320, 640, 1280, 1280), 2 ResNet blocks per level, cross-attention transformer blocks at the first three levels and in the middle, 5 / 10 / 20 / 20 heads of width 64, linear projections, cross-attention width 1024 (the SD-2 layout used by Marigold), and `in_channels = 13`; it outputs 4 channels [Assumed, `unet/config.json`]. The paper states that the architecture is that of Stable Diffusion v1.5 except the first convolution [Stated, supp. §1.1]. Each level: ResNet block (GroupNorm, SiLU, 3 × 3 convolution, plus the timestep embedding), then a transformer block (self-attention over the 6,912 latent positions at level 1, cross-attention to the 2 empty-prompt tokens, GEGLU feed-forward). Down-sampling by stride-2 convolutions, up-sampling with skip connections.",
+   "output": {
+    "md": "`(B, 4, 72, 96)`.",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Trained in 3.7; called K = 20 times per completion in 3.8.",
+   "plain": "This is the part that \"knows\" what scenes look like. It is the same network that Stable Diffusion uses to generate images, already taught by Marigold to turn an image into its depth map. InFusion keeps all of that knowledge and only gives the network more to look at in its very first layer: besides the image and the noisy depth, also the known depth and the hole mask. The text prompt that normally steers Stable Diffusion is always empty, so the network is guided only by the image and the depth around the hole.",
+   "why": "A model trained from scratch on synthetic depth would not know real-world objects; a large image prior \"markedly improved accuracy especially for general objects\" in depth estimation, so the paper reuses it [Stated, §3.1]. Starting from Marigold rather than plain Stable Diffusion matters: with the same data and epochs, Stable Diffusion v1.5 weights \"encountered greater challenges\" on complex scenes, while Marigold weights, already trained on depth, completed depth better and aligned better with the image (supp. Fig. 1, supp. §2.1; qualitative, no numbers). The new input channels are zero-initialized so that training starts from Marigold's behaviour [Stated, supp. §1.1]. Cost: 866 M parameters and 20 U-Net passes per completion; inference runs in fp16.",
+   "example": "Level resolutions for a 72 × 96 latent: 72 × 96 (320 channels, 6,912 tokens, 5 heads), 36 × 48 (640, 1,728 tokens, 10 heads), 18 × 24 (1280, 432 tokens, 20 heads), 9 × 12 (1280, no attention), middle 9 × 12 with attention [Derived]. The 22 ResNet blocks hold 537.7 M of the 865.9 M U-Net parameters (§4.4). Latent sides must be divisible by 8 for the three down-samplings (72 and 96 are).",
+   "pitfalls": [
+    "The paper says SD v1.5 (768-wide cross-attention), but the released checkpoint is the SD-2 layout with 1024-wide cross-attention and an OpenCLIP text encoder; parameter counts differ by 6,389,760 [Derived, §4.4].",
+    "`from_pretrained(..., in_channels=13, ignore_mismatched_sizes=True)` would silently re-initialize conv_in randomly if pointed at a 4- or 8-channel checkpoint [Assumed, `run_inference.py:L182–186`].",
+    "The empty-prompt embedding is computed without padding (2 tokens), unlike Stable Diffusion's 77-token padding; both work with cross-attention, but results differ slightly."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat v\\ (\\text{or } \\hat\\epsilon) = \\epsilon_\\theta(z_t,\\ t,\\ c_{\\varnothing}),\\qquad c_{\\varnothing} = \\mathrm{CLIP}_{\\text{text}}(\\text{``''}) \\in \\mathbb{R}^{2\\times 1024}",
+     "where": "ε_θ is the U-Net with weights θ; z_t the 13-channel input of 3.5; t the timestep (embedded sinusoidally into 320 values and mapped to 1280 by a two-layer MLP); c_∅ the fixed text embedding of the empty string, computed once by the frozen OpenCLIP text encoder shipped with the checkpoint. The output is the 4-channel prediction for the depth latent: noise ε in the paper's Eq. 4, velocity v in the released scheduler configuration (3.7)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\n\ndef unet_forward(unet, x, t, ctx):\n    # x: (B, 13, h, w); t: (B,); ctx: (B, 2, 1024) empty-prompt embedding\n    B, C, h, w = x.shape\n    assert C == 13 and h % 8 == 0 and w % 8 == 0 and ctx.shape[1:] == (2, 1024)\n    out = unet(x, t, ctx)\n    assert out.shape == (B, 4, h, w)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2; supp. §1.1"
+   },
+   "nodes": [
+    "unet"
+   ],
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "n_lat",
+    "width": "c_0",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "5",
+    "queries": "n_lat",
+    "keys": "n_lat",
+    "toy_tokens": 8,
+    "note": "Self-attention at level 1: 6,912 latent positions, 5 heads of 64. Cross-attention (not shown) attends from every position to the 2 tokens of the empty prompt (D_txt = 1024)."
+   },
+   "steps": [
+    {
+     "label": "timestep embedding",
+     "shape": [
+      "B",
+      "d_t"
+     ],
+     "op": "sinusoid 320 → MLP 1280",
+     "type": "embed"
+    },
+    {
+     "label": "conv_in 13 → 320",
+     "shape": [
+      "B",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "down: 320, 640, 1280, 1280",
+     "shape": [
+      "B",
+      "4*c_0",
+      "h/8",
+      "w/8"
+     ],
+     "op": "ResNet + transformer",
+     "type": "attention"
+    },
+    {
+     "label": "mid block",
+     "shape": [
+      "B",
+      "4*c_0",
+      "h/8",
+      "w/8"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "up with skips",
+     "shape": [
+      "B",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "GN, SiLU, conv_out",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Training objective and data",
+   "purpose": "Fine-tunes the U-Net for masked depth completion with the denoising diffusion objective [Stated, §3.2, Eq. 4; §4.1].",
+   "input": {
+    "md": "Triplets (I, d, m) from SceneFlow (FlyingThings and Driving, > 100,000 frames with ground-truth depth); masks generated per iteration as squares, random strokes or both, and in 30% of samples the whole image [Stated, §4.1; supp. §1.1].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "depth + mask",
+      "shape": [
+       "B",
+       "2",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Normalize the depth (3.4), encode image and depth (3.5), sample t ∈ {1, …, T} and noise ε, form z_t, predict with the U-Net and minimize the squared error. The VAE and text encoder stay frozen. Schedule: 200 epochs, learning rate 1e-3 decayed every 50 epochs, 8 A100 GPUs, about one day [Stated, §4.1]. The training code is not released; the released scheduler is configured for v-prediction with a scaled-linear schedule (β from 0.00085 to 0.012 over 1000 steps) [Assumed, `scheduler_config.json`].",
+   "output": {
+    "md": "Trained U-Net weights (the released checkpoint is named `checkpoint-72000` in its configuration) [Assumed, `unet/config.json` `_name_or_path`].",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Produces the weights used in 3.6 / 3.8; one model serves all scenes.",
+   "plain": "The depth model is trained once, on synthetic scenes where the true depth is known everywhere. For each training image a random hole is cut out of the depth, and the model has to reconstruct the depth inside it from the colour image and the depth around it. Sometimes the hole covers the whole image, which forces the model to keep its original ability to estimate depth from the image alone. Because Stable Diffusion and Marigold already understand images and depth, a day of training on one synthetic dataset is enough for the model to work on real photos it has never seen.",
+   "why": "Real data with complete ground-truth depth is scarce; SceneFlow offers exact depth for many varied synthetic objects [Stated, §4.1]. The diffusion objective (rather than a direct regression of depth) is what lets the model reuse the generative prior of the pre-trained U-Net and produce sharp, plausible object shapes instead of an average. The paper emphasizes that the depth model was not trained on any evaluation dataset, so the Table 1 results (LPIPS 0.421, FID 92.62 vs 0.454 / 123.48 for Gaussian Grouping) also measure its generalization. No ablation is given for the mask distribution, the 30% full masks or the loss; the initialization ablation is in supp. Fig. 1 (Marigold better than SD v1.5, qualitative).",
+   "example": "One training step at 768 × 576: 2 VAE encodings (image and depth) + 1 for the hole-zeroed depth, a `(B, 13, 72, 96)` U-Net pass and its backward. 200 epochs over > 100,000 frames is > 20 M sample visits [Derived] 200 · 100,000; across 8 GPUs this implies a per-GPU batch above one; the released checkpoint name indicates 72,000 optimizer steps, consistent with a global batch around 280 if all 200 epochs were run [Derived] 20,000,000 / 72,000 ≈ 278 (an inference; batch size is Not specified).",
+   "pitfalls": [
+    "Whether the hole-zeroed depth is zeroed in pixel space (code inference) or the latent is masked (Eq. 3) must be the same in training and inference; the training code is not released.",
+    "With v-prediction, Eq. 4's ε-loss is not what the checkpoint was trained for; sampling must convert v to x̂_0 and ε̂ (3.8).",
+    "An initial learning rate of 1e-3 is unusually high for fine-tuning a latent diffusion U-Net (Marigold uses 3e-5); it is reported as stated."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}=\\mathbb{E}_{d,\\epsilon,t}\\big\\lVert \\epsilon-\\epsilon_\\theta(z_t)\\big\\rVert_2^2\n\\qquad\\text{(v-prediction target: } v = \\alpha_t\\,\\epsilon - \\sigma_t\\, z^{(d')}\\text{)}",
+     "where": "The expectation runs over training depth maps d (with their images and masks), noise samples ε ~ N(0, I) and timesteps t; ε_θ(z_t) is the U-Net's output for the 13-channel input built from the noisy depth latent. In words: the network learns to tell which part of a noisy depth latent is noise, given the image, the known depth and the mask, and thereby learns the distribution of plausible completions. With v-prediction the target is a timestep-dependent mix of the noise and the clean latent, which Marigold uses and which keeps the target well scaled at high noise levels."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\nimport torch.nn.functional as F\n\ndef diffusion_loss(unet, z_img, z_d, z_known, m_lat, ctx, abar, v_pred=True):\n    # z_*: (B, 4, h, w); m_lat: (B, 1, h, w); abar: (T,) cumulative alphas\n    B = z_d.shape[0]\n    t = torch.randint(0, len(abar), (B,))\n    a, s = abar[t].sqrt().view(B, 1, 1, 1), (1 - abar[t]).sqrt().view(B, 1, 1, 1)\n    eps = torch.randn_like(z_d)\n    z_t = a * z_d + s * eps\n    pred = unet(torch.cat([z_img, z_t, m_lat, z_known], 1), t, ctx)\n    assert pred.shape == z_d.shape\n    return F.mse_loss(pred, a * eps - s * z_d if v_pred else eps)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 4; §4.1"
+   },
+   "nodes": [
+    "data",
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "n_lat",
+    "width": "C_z",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "random mask (30% full)",
+     "shape": [
+      "B",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "t ~ U{1..T}, z_t = α z + σ ε",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "U-Net prediction",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "MSE to ε (Eq. 4) / v (ckpt)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Inference: DDIM sampling, latent blending and decoding",
+   "purpose": "Generates the completed depth d̃ = F_d(d, Ĩ, m) (Eq. 6) from the trained model [Stated, §3.2 Inference, §3.3].",
+   "input": {
+    "md": "z_I, z_m, m′ `(1, ·, 72, 96)` from 3.5; the full known-depth latent; the normalization scalars from 3.4.",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "conditions",
+      "shape": [
+       "B",
+       "9",
+       "h",
+       "w"
+      ]
+     }
+    ]
+   },
+   "operations": "Paper: start from pure Gaussian noise and run DDIM with re-spaced steps; decode with the VAE decoder and average the three output channels [Stated, §3.2]. Code: 20 DDIM steps (timesteps 951, 901, …, 1); the starting latent is the latent of the full normalized disparity noised to the first timestep; after every step except the last, the latent outside the hole is replaced by the known latent noised to the next timestep (Blended Diffusion); decode, average channels, clip to [−1, 1], map to [0, 1], de-normalize with (δ_max − δ_min) and δ_min, divide by the resize factor, resize to the original resolution and invert to depth [Assumed, `pipeline.py:L286–368, L170–181`].",
+   "output": {
+    "md": "Completed depth d̃ `(H, W)` at the original resolution (and disparity), in scene units.",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Feeds the unprojection (3.9). The README suggests re-running with the output as the new input depth \"two or three times\" if the result is unsatisfactory [Assumed, README].",
+   "plain": "Generation starts from a noisy latent and the model removes noise in 20 steps, each time looking at the image, the known depth and the mask. The released code adds a safety rail: after each step it pastes the known depth (with the right amount of noise for that step) back outside the hole, so the model only ever invents depth inside the hole and is forced to make it join the known surface at the border. At the end the latent is decoded into a picture, its three channels are averaged into one depth map, and the per-image normalization is undone so that the depth is again in the scene's own units.",
+   "why": "DDIM with re-spaced steps makes 20 steps enough instead of 1000 [Stated, §3.2], which keeps depth completion to seconds (the full pipeline takes 40 s in Table 1). Blending is a code addition that the paper does not describe or ablate; it guarantees exact agreement with the known depth outside the hole, which the unprojection needs because only hole pixels become new points (3.9). Averaging the three decoded channels reduces decoder noise, following Marigold. The trade-off of blending is a possible seam if the known latent and the generated latent disagree right at the mask border, which the merge step's outlier removal partly cleans (3.10).",
+   "example": "20 steps × 1 U-Net pass on `(1, 13, 72, 96)` in fp16, then 1 VAE decode to `(1, 3, 576, 768)` and a channel mean `(576, 768)`; a value of 0.5 after mapping to [0, 1] with known disparity range 0.25–1.25 gives disparity 0.75 and depth 1.33 [Derived]. The result is resized back to the reference image size (e.g. 1008 × 756) with bilinear interpolation.",
+   "pitfalls": [
+    "The blending noise must be the same ε_0 used to build the starting latent, and the noise level must be that of the next timestep, not the current one [Assumed, `pipeline.py:L315–316, L349–352`].",
+    "Because the start latent is the noised full disparity (including the meaningless hole values) at t = 951, a little of the hole's old content survives; the paper's \"pure noise\" start differs here (§6.3).",
+    "The VAE output can exceed [−1, 1]; the code clips before de-normalizing, so completed depths outside the known disparity range are cut off."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat x_0 = \\sqrt{\\bar\\alpha_t}\\,z_t - \\sqrt{1-\\bar\\alpha_t}\\,\\hat v,\\quad \\hat\\epsilon = \\sqrt{1-\\bar\\alpha_t}\\,z_t + \\sqrt{\\bar\\alpha_t}\\,\\hat v,\\quad z_{t'} = \\sqrt{\\bar\\alpha_{t'}}\\,\\hat x_0 + \\sqrt{1-\\bar\\alpha_{t'}}\\,\\hat\\epsilon,\\quad z_{t'} \\leftarrow (1-m')\\odot\\big(\\sqrt{\\bar\\alpha_{t'}}\\,z^{(d')} + \\sqrt{1-\\bar\\alpha_{t'}}\\,\\epsilon_0\\big) + m'\\odot z_{t'}",
+     "where": "ᾱ_t is the cumulative signal fraction at timestep t and t′ the next (smaller) timestep of the 20-step schedule; v̂ is the U-Net's velocity prediction; x̂_0 is the current estimate of the clean depth latent and ε̂ the implied noise; the third equation is the deterministic DDIM update (η = 0). The last equation is the blending: outside the hole (1 − m′) the latent is overwritten by the known depth latent z^(d′) noised with the same fixed noise ε_0 to the level t′, inside the hole (m′) the model's update is kept. After the last step, D(z) is decoded and the channel mean gives the normalized depth."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef sample_depth_latent(unet, z_img, z_known_full, z_known_masked, m_lat, ctx, abar, K=20):\n    ts = (torch.arange(K) * (len(abar) // K)).flip(0) + 1          # 951, ..., 1\n    eps0 = torch.randn_like(z_known_full)\n    z = abar[ts[0]].sqrt() * z_known_full + (1 - abar[ts[0]]).sqrt() * eps0\n    for i, t in enumerate(ts):\n        v = unet(torch.cat([z_img, z, m_lat, z_known_masked], 1), t.view(1), ctx)\n        x0, eps = abar[t].sqrt() * z - (1 - abar[t]).sqrt() * v, (1 - abar[t]).sqrt() * z + abar[t].sqrt() * v\n        ap = abar[ts[i + 1]] if i + 1 < K else torch.tensor(1.0)\n        z = ap.sqrt() * x0 + (1 - ap).sqrt() * eps\n        if i + 1 < K:\n            z = (1 - m_lat) * (ap.sqrt() * z_known_full + (1 - ap).sqrt() * eps0) + m_lat * z\n    assert z.shape == z_known_full.shape\n    return z",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2 Inference, §3.3"
+   },
+   "nodes": [
+    "samp",
+    "dec"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "n_lat",
+    "width": "C_z",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "start: known latent noised to t = 951",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "K × (U-Net v̂, DDIM step)",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "η = 0",
+     "type": "diffusion"
+    },
+    {
+     "label": "blend: (1−m′) known + m′ z",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "VAE decode, mean of 3 ch",
+     "shape": [
+      "B",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "de-normalize, 1 / disparity",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Unprojection to a coloured point cloud",
+   "purpose": "Lifts the completed depth and inpainted image of the hole pixels into 3D world coordinates, the point cloud P_s(i1) [Stated, §3.3].",
+   "input": {
+    "md": "d̃ `(H, W)`, Ĩ `(3, H, W)`, intrinsics K `(3, 3)`, camera-to-world `(4, 4)`, mask `(H, W)`.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "Ĩ",
+      "shape": [
+       "3",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "For every pixel (u, v): back-project with the pinhole model, transform to world coordinates; keep only pixels with mask 1 (`--use_mask`) and attach the colour of Ĩ [Assumed, `image_util.py:L84–121, L122–146`; `pipeline.py:L180–196`].",
+   "output": {
+    "md": "N_new coloured points `(N_new, 3)` + `(N_new, 3)`, written as a PLY file.",
+    "shape": [
+     "N_new",
+     "3"
+    ]
+   },
+   "connections": "Become new Gaussians in 3.10.",
+   "plain": "Each pixel of the hole now has a colour (from the inpainted image) and a distance (from the completed depth). Knowing where the camera was and how it projects, each pixel can be turned back into the 3D point it shows: walk along the pixel's viewing ray until the completed distance. Doing this for all hole pixels gives a dense, coloured 3D surface patch that sits exactly where the inpainted image says the surface is.",
+   "why": "Initializing Gaussians from unprojected depth \"yields promising results due to explicitness\" in sparse-view reconstruction [Stated, §3.1], and 3DGS optimization is \"highly sensitive to the initialization, especially when the view number is limited\"; with one inpainted view, placing the points correctly is what keeps other views consistent. Fig. 5 shows the consequence of a bad depth at this step: LaMa-inpainted depth gives distorted point clouds and Marigold + alignment gives a step at the border, both of which unprojection turns into visible 3D errors (qualitative). Only hole pixels are unprojected, so the known part of the scene is not duplicated. Cost: one point per hole pixel, which can be hundreds of thousands at full resolution.",
+   "example": "A hole of 66,355 pixels at 768 × 576 (15%; 3.2) unprojected at the original 1008 × 756 resolution gives about 114,000 points [Derived] 0.15 · 762,048; with f_x = 1000 and c_x = 504, a pixel at u = 704 and depth 2 has x_cam = (704 − 504) / 1000 · 2 = 0.4.",
+   "pitfalls": [
+    "The code writes PLY colours from an OpenCV-loaded (BGR) image and swaps channels when writing; keep the order consistent [Assumed, `image_util.py:L145–146`].",
+    "The released pipeline loops over points in Python to write an ASCII PLY, slow for large holes.",
+    "Unprojecting at a resized resolution requires scaling the intrinsics; the code resizes depth and colours back to the original size first [Assumed, `pipeline.py:L172, L184–185`]."
+   ],
+   "equations": [
+    {
+     "latex": "X_{\\text{cam}}(u,v) = \\tilde d(u,v)\\,\\Big(\\tfrac{u-c_x}{f_x},\\ \\tfrac{v-c_y}{f_y},\\ 1\\Big),\\qquad X_{\\text{world}} = R_{c2w}\\,X_{\\text{cam}} + t_{c2w}",
+     "where": "f_x, f_y are the focal lengths in pixels and (c_x, c_y) the principal point (the image centre in the code); d̃(u, v) is the completed depth at pixel (u, v), so X_cam is the point at that depth along the pixel's ray; R_c2w and t_c2w rotate and translate it into the scene's world frame."
+    }
+   ],
+   "code": "import torch\n\ndef unproject(depth, K, c2w, mask):\n    # depth, mask: (H, W); K: (3, 3); c2w: (4, 4) -> (N_new, 3) world points\n    H, W = depth.shape\n    v, u = torch.meshgrid(torch.arange(H, dtype=torch.float32), torch.arange(W, dtype=torch.float32), indexing=\"ij\")\n    cam = torch.stack([(u - K[0, 2]) / K[0, 0] * depth, (v - K[1, 2]) / K[1, 1] * depth, depth, torch.ones_like(depth)], -1)\n    pts = (cam.reshape(-1, 4) @ c2w.T)[:, :3][mask.reshape(-1) > 0.5]\n    assert pts.shape == (int((mask > 0.5).sum()), 3)\n    return pts",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "unp"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-2",
+     "s3-3"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_new",
+    "width": "6",
+    "length_label": "points"
+   },
+   "steps": [
+    {
+     "label": "pixel rays K⁻¹ (u, v, 1)",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "× d̃, c2w transform",
+     "shape": [
+      "P_px",
+      "3"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "keep hole pixels, attach colour",
+     "shape": [
+      "N_new",
+      "6"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "New Gaussians, outlier removal and merging",
+   "purpose": "Converts the point cloud into Gaussians and merges them with Θ after removing outliers, giving the initialization Θ′ [Stated, §3.3; supp. §1.2].",
+   "input": {
+    "md": "Coloured points `(N_new, 3)`; the incomplete Gaussians Θ `(N_g, ·)`.",
+    "shape": [
+     "N_new",
+     "6"
+    ],
+    "extra": [
+     {
+      "name": "Θ",
+      "shape": [
+       "N_g",
+       "14"
+      ]
+     }
+    ]
+   },
+   "operations": "Code: (a) statistical outlier removal on the new points (Open3D, 5 neighbours, standard-deviation ratio 4.0); (b) new Gaussians: position = point, degree-0 SH colour (rgb − 0.5) / 0.2821, isotropic scale log √(mean squared distance to the 3 nearest neighbours), identity rotation, opacity 0.999; (c) floaters among the old Gaussians: those whose nearest new point is closer than the threshold (1.0) AND which have fewer than 100 neighbours within radius 0.1 are deleted; (d) concatenate [Assumed, `compose.py:L33–71, L138–146, L197–251`]. Paper: KD-tree search of original points near the new cloud, intersected with `remove_radius_outlier` [Stated, supp. §1.2].",
+   "output": {
+    "md": "Θ′ with N_g − (removed) + (kept new) Gaussians, saved as a 3DGS PLY.",
+    "shape": [
+     "N_g + N_new",
+     "14"
+    ]
+   },
+   "connections": "Fine-tuned in 3.11.",
+   "plain": "Every new point becomes a small, almost opaque blob with the colour of its pixel, just large enough to touch its neighbours, so the new patch renders as a closed surface from the start. Two clean-ups make the patch sit well: a few new points that ended far from their neighbours (bad depth at edges) are dropped, and old, isolated Gaussians that hang in front of or behind the new surface near the mask border (leftovers of the removed object) are deleted. The two sets are then simply combined.",
+   "why": "Without outlier processing, the edges of the mask show \"Gaussian outliers\" that degrade the rendered image [Stated, supp. §1.2]; the paper does not quantify this (no ablation). The rules are simple geometric heuristics because Gaussian segmentation \"is not the focal point\" [Stated, supp. §1.2]. Initializing with opacity near 1 and neighbour-sized scales follows the standard 3DGS initialization from points, but with nearly opaque Gaussians, so the patch immediately occludes what is behind it; with the depth already right, this is what allows the 50–150 fine-tuning iterations of 3.11. The thresholds are in scene units and scene-dependent, a cost the paper does not discuss.",
+   "example": "114,000 new points (3.9) minus a few hundred statistical outliers become 114,000 new Gaussians with 3 + 3 + 3 + 4 + 1 = 14 parameters each [Derived] position, colour, scale, rotation, opacity (about 1.6 M values); in a scene of 1 M old Gaussians, the floater rule touches only those within 1.0 unit of the new patch.",
+   "pitfalls": [
+    "τ = 1.0 and ρ = 0.1 are absolute distances; COLMAP scenes have arbitrary scale, so they must be adapted per scene (the README exposes them as flags) [Assumed, `compose.py:L182–184`].",
+    "The new Gaussians are degree-0 only; merging into a degree-3 scene requires padding the higher SH coefficients with zeros.",
+    "The radius-outlier test is run on all old Gaussians (O(N_g) neighbour queries); restrict it to a box around the new points for large scenes."
+   ],
+   "equations": [
+    {
+     "latex": "\\Theta' = \\big(\\Theta \\setminus \\{g\\in\\Theta:\\ \\min_{p\\in P}\\lVert x_g-p\\rVert < \\tau\\ \\wedge\\ |\\{g'\\in\\Theta:\\lVert x_g-x_{g'}\\rVert<\\rho\\}| < n_{\\min}\\}\\big)\\ \\cup\\ \\mathcal{G}(P)",
+     "where": "P is the filtered new point cloud and G(P) the Gaussians created from it; x_g is the centre of an old Gaussian g; τ = 1.0 is the \"similar points\" distance threshold, ρ = 0.1 the radius and n_min = 100 the minimum neighbour count of the radius-outlier test. An old Gaussian is removed only if it is both close to the new surface and isolated, i.e. a floater at the mask edge."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef merge(old_xyz, new_xyz, new_rgb, tau=1.0, rho=0.1, n_min=100):\n    # old_xyz: (N_g, 3); new_xyz, new_rgb: (N_new, 3)\n    near = torch.cdist(old_xyz, new_xyz).min(1).values < tau\n    isolated = (torch.cdist(old_xyz, old_xyz) < rho).sum(1) - 1 < n_min\n    keep = ~(near & isolated)\n    d2 = torch.cdist(new_xyz, new_xyz).pow(2).topk(4, largest=False).values[:, 1:].mean(1).clamp_min(1e-7)\n    new = dict(xyz=new_xyz, f_dc=(new_rgb - 0.5) / 0.28209479177387814, log_scale=torch.log(d2.sqrt())[:, None].repeat(1, 3),\n               rot=torch.tensor([1.0, 0, 0, 0]).repeat(len(new_xyz), 1), opacity_logit=torch.logit(torch.full((len(new_xyz), 1), 0.999)))\n    assert new[\"log_scale\"].shape == (len(new_xyz), 3)\n    return keep, new",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3; supp. §1.2"
+   },
+   "nodes": [
+    "merge"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-9",
+     "s3-1"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_new",
+    "width": "14",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "statistical outlier filter",
+     "shape": [
+      "N_new",
+      "6"
+     ],
+     "op": "5 neighbours, 4 std",
+     "type": "norm"
+    },
+    {
+     "label": "new Gaussians (opacity 0.999)",
+     "shape": [
+      "N_new",
+      "14"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "drop near & isolated old Gaussians",
+     "shape": [
+      "N_g",
+      "14"
+     ],
+     "op": "τ 1.0, r 0.1, 100",
+     "type": "norm"
+    },
+    {
+     "label": "concatenate → Θ′",
+     "shape": [
+      "N_g + N_new",
+      "14"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Short fine-tuning on the reference view",
+   "purpose": "Refines Θ′ into the final Θ̃ using only the inpainted reference image [Stated, §3.3, Eq. 7].",
+   "input": {
+    "md": "Θ′; the reference camera; Ĩ.",
+    "shape": [
+     "N_g + N_new",
+     "14"
+    ]
+   },
+   "operations": "Standard 3DGS optimization restricted to one camera (`-u <reference image>`, `-n <inpainted image>`), loading Θ′ and running 50–150 iterations (150 in the README); loss L1 + λ D-SSIM with λ = 0.2; the usual per-attribute learning rates; densification starts only after iteration 500, so no Gaussians are added or removed [Stated, §3.3]; [Assumed, README, `utils/camera_utils.py:L58–66`, `arguments.py:L76–90`, `train.py:L124–131`].",
+   "output": {
+    "md": "Θ̃, the inpainted Gaussians.",
+    "shape": [
+     "N_g + N_new",
+     "14"
+    ]
+   },
+   "connections": "Rendered from any view; in progressive mode it becomes the input of the next reference view (3.12).",
+   "plain": "The new Gaussians are already in the right place with roughly the right colours, but their sizes are rough guesses and their colours do not yet blend perfectly with the old scene at the border. A few dozen to a hundred and fifty optimization steps against the one inpainted picture tidy this up. Because the positions were set by the completed depth and the optimization is so short, the Gaussians do not have time to drift into configurations that only look right from the reference view.",
+   "why": "Earlier methods need thousands of iterations because they grow the filled region from scratch; with a good initialization, \"only a minimal number of iterations (around 100)\" are needed, which is the main reason for the speed-up: 40 s for InFusion against 20 min for Gaussian Grouping and 5 h for SPIn-NeRF (Table 1; Fig. 2 marks about 10 s for this fine-tuning) [Stated, §4.2]. The L1 + 0.2 D-SSIM loss is the standard 3DGS objective. The paper gives no ablation of the iteration count; with a single view, longer optimization would risk overfitting the view, which the short schedule avoids by design.",
+   "example": "150 iterations × 1 rendering of the reference view (e.g. 1008 × 756, 762,048 pixels) and its backward pass; every iteration uses the same camera. With the 3DGS position learning-rate schedule the positions move by at most a few 1e-4 scene units per step, so the geometry set in 3.9 is essentially preserved.",
+   "pitfalls": [
+    "The released `l1_loss` ignores its `mask` argument, so the loss always covers the whole image [Assumed, `utils/loss_utils.py:L17–18`].",
+    "Loading Θ′ requires saving it as iteration 30001 in the model folder so that `--load_iteration 30001` picks it up [Assumed, README].",
+    "Opacity reset and densification must stay off for such short runs; the defaults (from iteration 500) guarantee that."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{s(i_1)} = (1-\\lambda)\\,\\big\\lVert I'_{s(i_1)} - \\tilde I_{s(i_1)}\\big\\rVert_1 + \\lambda\\cdot \\text{D-SSIM}\\big(I'_{s(i_1)},\\ \\tilde I_{s(i_1)}\\big)",
+     "where": "I′ is the image rendered from Θ′ at the reference view, Ĩ the inpainted image; D-SSIM = 1 − SSIM measures structural dissimilarity in local windows; λ = 0.2 weighs it against the per-pixel L1 error. The loss covers the whole image, so the known region is also kept consistent with its own rendering."
+    }
+   ],
+   "code": "import torch\n\ndef finetune_step(render_fn, gaussians, cam, I_tilde, ssim, opt, lam=0.2):\n    # I_tilde: (3, H, W) inpainted reference image\n    I_prime = render_fn(gaussians, cam)\n    assert I_prime.shape == I_tilde.shape\n    loss = (1 - lam) * (I_prime - I_tilde).abs().mean() + lam * (1 - ssim(I_prime[None], I_tilde[None]))\n    opt.zero_grad(); loss.backward(); opt.step()\n    return loss.detach()",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 7"
+   },
+   "nodes": [
+    "ft"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-2"
+    ],
+    "to": [
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "P_px",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "render reference view I′",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "0.8 L1 + 0.2 D-SSIM to Ĩ",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 7",
+     "type": "loss"
+    },
+    {
+     "label": "50–150 Adam steps",
+     "shape": [
+      "N_g + N_new",
+      "14"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Progressive inpainting with several reference views",
+   "purpose": "Handles holes that one view cannot see completely (occlusion between objects in 360° scenes) by repeating 3.2–3.11 from an ordered list of reference views S = {s(i_1), …, s(i_r)} [Stated, §3.4].",
+   "input": {
+    "md": "Θ̃ after view s(i_1); the next reference camera s(i_2).",
+    "shape": [
+     "N_g + N_new",
+     "14"
+    ]
+   },
+   "operations": "Render colour, depth and the remaining hole mask from s(i_2); inpaint, complete depth, unproject, merge and fine-tune as before; iterate up to s(i_r) [Stated, §3.4]. The release has no driver for this loop; the user repeats the stages [Assumed, README].",
+   "output": {
+    "md": "Θ̃ after r views.",
+    "shape": [
+     "N_g + N_new",
+     "14"
+    ]
+   },
+   "connections": "Loops back to 3.2; the final scene is rendered for evaluation.",
+   "plain": "Imagine removing a chair that stands behind a table: from the chosen view, part of the floor behind the chair is hidden by the table, so the first pass cannot fill it. Moving to a second camera that sees past the table reveals the rest of the hole; this view is inpainted in the same way, but now everything already filled appears in its rendering and only the remaining gap is new. Each pass adds the surface that the previous views could not see.",
+   "why": "A single view suffices for forward-facing scenes and for removing the outermost object, but for occlusion-rich 360° scenes it leaves parts unfilled [Stated, §3.3, §4.3]. Doing the views one after another, rather than all at once, means every new 2D inpainting is conditioned on the 3D content already added, which keeps the views consistent with each other. Fig. 6 shows the ablation: \"w/o prog\" leaves visible gaps in novel views far from the first reference, \"w/ prog\" fills them (qualitative, no numbers). The cost is more inference time per extra view (§4.3).",
+   "example": "With r = 2, the full pipeline runs twice: two 2D inpaintings, two depth completions (40 DDIM steps in total), two merges and two fine-tunings; the second hole is usually smaller than the first, so fewer points are added.",
+   "pitfalls": [
+    "The second view's mask must cover only what is still missing; reusing the original object mask would overwrite the first pass's content.",
+    "The order of views matters; the paper gives no rule for choosing them beyond \"unobstructed viewpoints\" (Fig. 2).",
+    "Each pass fine-tunes on one view only; earlier reference views are not revisited, so later passes can slightly alter regions filled earlier."
+   ],
+   "equations": [
+    {
+     "latex": "\\Theta^{(k)} = \\mathrm{InFusion}\\big(\\Theta^{(k-1)},\\ s(i_k)\\big),\\quad k = 1,\\dots,r,\\qquad \\Theta^{(0)} = \\Theta,\\ \\ \\tilde\\Theta = \\Theta^{(r)}",
+     "where": "Θ^(k) is the scene after k reference views; InFusion(·, s) is one pass of 3.2–3.11 from view s, which inpaints only what is still missing from that view because everything filled earlier is already rendered there."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "def progressive(scene, ref_views, one_pass):\n    # one_pass(scene, view) -> scene: stages 3.2-3.11 for one reference view\n    assert len(ref_views) >= 1\n    for v in ref_views:\n        scene = one_pass(scene, v)\n    return scene",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "prog"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-11"
+    ],
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "r",
+    "width": "1",
+    "length_label": "reference views"
+   },
+   "repeat": "r",
+   "steps": [
+    {
+     "label": "render next view s(i_k)",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "passes 3.2–3.11 on remaining hole",
+     "shape": [
+      "N_g + N_new",
+      "14"
+     ],
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "training set",
+   "value": "SceneFlow (FlyingThings + Driving), > 100,000 frames with ground-truth depth",
+   "group": "Depth model data",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "masks",
+   "value": "random squares, random strokes or both; 30% fully masked",
+   "group": "Depth model data",
+   "prov_text": "[Stated, §4.1; supp. §1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1; supp. §1.1"
+   }
+  },
+  {
+   "name": "resolution",
+   "value": "aspect kept, longest side resized to 768",
+   "group": "Depth model data",
+   "prov_text": "[Stated, supp. §1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "supp. §1.1"
+   }
+  },
+  {
+   "name": "initialization",
+   "value": "Marigold weights; 9 extra input channels zero-initialized",
+   "group": "Depth model",
+   "prov_text": "[Stated, §4.1; supp. §1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1; supp. §1.1"
+   }
+  },
+  {
+   "name": "architecture",
+   "value": "Stable Diffusion v1.5 except the first convolution (paper); SD-2 layout with 1024-wide cross-attention (checkpoint)",
+   "group": "Depth model",
+   "prov_text": "[Stated, supp. §1.1]; [Assumed, `unet/config.json`]",
+   "prov": {
+    "label": "stated",
+    "cite": "supp. §1.1"
+   }
+  },
+  {
+   "name": "text input",
+   "value": "empty string, always",
+   "group": "Depth model",
+   "prov_text": "[Stated, supp. §1.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "supp. §1.1"
+   }
+  },
+  {
+   "name": "optimization",
+   "value": "200 epochs, lr 1e-3 decayed every 50 epochs, 8 A100, about one day; optimizer Not specified",
+   "group": "Depth model",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "objective",
+   "value": "ε-prediction MSE (Eq. 4); checkpoint scheduler: v_prediction",
+   "group": "Depth model",
+   "prov_text": "[Stated, Eq. 4]; [Assumed, `scheduler_config.json`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 4"
+   }
+  },
+  {
+   "name": "noise schedule",
+   "value": "scaled-linear β from 0.00085 to 0.012, 1000 steps",
+   "group": "Depth model",
+   "prov_text": "[Assumed, `scheduler_config.json`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`scheduler_config.json`"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "DDIM, 20 re-spaced steps, η = 0, steps_offset 1",
+   "group": "Depth inference",
+   "prov_text": "[Stated, §3.2] DDIM; [Assumed, `run_inference.py:L77–80`, `scheduler_config.json`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "blending",
+   "value": "Blended Diffusion in latent space (`--blend`)",
+   "group": "Depth inference",
+   "prov_text": "[Assumed, `pipeline.py:L346–360`, README]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`pipeline.py:L346–360`, README"
+   }
+  },
+  {
+   "name": "precision",
+   "value": "fp16",
+   "group": "Depth inference",
+   "prov_text": "[Assumed, `run_inference.py:L169`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`run_inference.py:L169`"
+   }
+  },
+  {
+   "name": "masks",
+   "value": "SAM-Track masks dilated by 9 pixels",
+   "group": "Scene",
+   "prov_text": "[Stated, §4.1]; code: 10 × 10 dilation kernel in masked training [Assumed, `train.py:L96–97`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "3DGS",
+   "value": "standard 3DGS, SH degree 0, 30,000 iterations",
+   "group": "Scene",
+   "prov_text": "[Assumed, `arguments.py:L49, L75`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`arguments.py:L49, L75`"
+   }
+  },
+  {
+   "name": "model",
+   "value": "SDXL-based inpainting",
+   "group": "Image inpainting",
+   "prov_text": "[Stated, §3.2–3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2–3.3"
+   }
+  },
+  {
+   "name": "statistical filter on new points",
+   "value": "5 neighbours, std ratio 4.0",
+   "group": "Merge",
+   "prov_text": "[Assumed, `compose.py:L210`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`compose.py:L210`"
+   }
+  },
+  {
+   "name": "floater removal",
+   "value": "distance threshold 1.0, radius 0.1, 100 neighbours",
+   "group": "Merge",
+   "prov_text": "[Assumed, `compose.py:L182–184`, README]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`compose.py:L182–184`, README"
+   }
+  },
+  {
+   "name": "iterations",
+   "value": "50–150 (about 100)",
+   "group": "Fine-tuning",
+   "prov_text": "[Stated, §3.3, §4.2]; 150 in the README [Assumed]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §4.2"
+   }
+  },
+  {
+   "name": "loss weight λ",
+   "value": "0.2",
+   "group": "Fine-tuning",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "learning rates",
+   "value": "standard 3DGS (position 1.6e-4, feature 0.0025, opacity 0.05, scale 0.005, rotation 0.001)",
+   "group": "Fine-tuning",
+   "prov_text": "[Assumed, `arguments.py:L76–83`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`arguments.py:L76–83`"
+   }
+  }
+ ],
+ "config_note": "Shapes follow one reference view of a 4:3 forward-facing scene processed at the depth model's maximum resolution of 768 pixels on the long side [Stated, supp. §1.1]. Values found only in the code or in the released checkpoint configuration are [Assumed] with file and line at the pinned commit `788da7f` of ali-vilab/infusion, or the file name in the Hugging Face repository Johanan0528/Infusion (revision `83c7eb6`). File names used in citations: `pipeline.py` = `depth_inpainting/inference/depth_inpainting_pipeline_half.py`; `run_inference.py` = `depth_inpainting/run/run_inference_inpainting.py`; `image_util.py` = `depth_inpainting/utils/image_util.py`; `train.py`, `render.py`, `arguments.py` = the files of `gaussian_splatting/`; `compose.py` at the repository root; `unet/config.json` and `scheduler_config.json` in the checkpoint repository.",
+ "stages_intro": "The walkthrough follows one object removal in a forward-facing scene with one reference view (r = 1): the incomplete scene (3.1), the reference image (3.2) and its depth (3.3), the depth-completion model from input preparation to sampling (3.4–3.8), and the way back into 3D (3.9–3.11); 3.12 adds further reference views.",
+ "interactions": {
+  "intro": "Two independently trained parts meet in this pipeline. The depth-completion model (VAE, U-Net, empty-text embedding) is trained once on synthetic data and reused for every scene; it touches the scene only through three images of one view: the inpainted colour Ĩ, the rendered depth d and the mask m. The 3DGS scene is touched three times: rendered at the reference view (colour and depth), extended with new Gaussians from the completed depth, and fine-tuned on Ĩ. The inpainted image is the single source of appearance and flows into the depth model (as a condition), into the new points (as colours) and into the fine-tuning (as the target); the known depth is the single source of scale and flows into the normalization, the conditioning and, through blending, the sampling.",
+  "roles": [
+   {
+    "component": "Incomplete Gaussians",
+    "text": "the scene with the target removed; source of known colour and depth."
+   },
+   {
+    "component": "2D image inpainting",
+    "text": "decides the appearance of the filled region from one view."
+   },
+   {
+    "component": "Depth rendering",
+    "text": "provides the known geometry at the reference view."
+   },
+   {
+    "component": "Normalization",
+    "text": "makes depth look like an image and removes per-scene scale and shift."
+   },
+   {
+    "component": "VAE and 13-channel concatenation",
+    "text": "put image, known depth, mask and noisy depth into one latent stack."
+   },
+   {
+    "component": "Depth U-Net",
+    "text": "the diffusion prior that completes the depth of the hole."
+   },
+   {
+    "component": "Training on SceneFlow",
+    "text": "teaches masked depth completion once, for all scenes."
+   },
+   {
+    "component": "DDIM sampling with blending",
+    "text": "generates only the hole and keeps the known depth."
+   },
+   {
+    "component": "Unprojection",
+    "text": "turns hole pixels into 3D points at the completed depth."
+   },
+   {
+    "component": "Merge and outlier removal",
+    "text": "makes new Gaussians and removes floaters at the mask edge."
+   },
+   {
+    "component": "Fine-tuning",
+    "text": "a short single-view refinement of colours and sizes."
+   },
+   {
+    "component": "Progressive inpainting",
+    "text": "repeats the pass from further views for occluded holes."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load SceneFlow images and depth, resize to 768 on the long side, and draw a random mask (30% full) (3.7) [Stated, §4.1; supp. §1.1]."
+     },
+     {
+      "md": "Normalize depth to [−1, 1] and copy it to three channels (3.4)."
+     },
+     {
+      "md": "Encode image and depth with the frozen VAE, noise the depth latent to a random timestep, and build the 13-channel input (3.5)."
+     },
+     {
+      "md": "Predict with the U-Net (initialized from Marigold, new channels zero-initialized) and minimize Eq. 4 (released scheduler: v-prediction) for 200 epochs, lr 1e-3 decayed every 50 epochs, on 8 A100 GPUs (3.6–3.7).",
+      "equations": [
+       {
+        "latex": "\\theta^\\star = \\arg\\min_\\theta\\ \\mathbb{E}_{(I,d,m),\\epsilon,t}\\big\\lVert \\epsilon-\\epsilon_\\theta(z_t)\\big\\rVert_2^2"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Obtain the incomplete Gaussians Θ (3.1) and render the reference view's colour, depth, intrinsics and pose (3.2–3.3)."
+     },
+     {
+      "md": "Inpaint the reference image in 2D (3.2)."
+     },
+     {
+      "md": "Normalize the depth over the known pixels and build the conditioning latents (3.4–3.5)."
+     },
+     {
+      "md": "Sample the depth latent with 20 DDIM steps and blending; decode and de-normalize to d̃ (3.6, 3.8)."
+     },
+     {
+      "md": "Unproject the hole pixels to coloured points (3.9); create Gaussians, remove outliers and merge into Θ′ (3.10)."
+     },
+     {
+      "md": "Fine-tune Θ′ on Ĩ for 50–150 iterations (Eq. 7) to obtain Θ̃ (3.11); repeat from step 1 with the next reference view if needed (3.12)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-8"
+  ]
+ },
+ "params": [
+  {
+   "name": "U-Net conv_in (13 → 320)",
+   "value": 37760,
+   "how": "9·C_in·c_0 + c_0",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "9*C_in*c_0 + c_0",
+   "prov": {
+    "label": "derived",
+    "formula": "9·C_in·c_0 + c_0"
+   }
+  },
+  {
+   "name": "U-Net time embedding",
+   "value": 2050560,
+   "how": "c_0·d_t + d_t + d_t² + d_t",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "c_0*d_t + d_t + d_t^2 + d_t",
+   "prov": {
+    "label": "derived",
+    "formula": "c_0·d_t + d_t + d_t² + d_t"
+   }
+  },
+  {
+   "name": "U-Net ResNet blocks (22)",
+   "value": 537670400,
+   "how": "per block 9·c_i·c_o + 9·c_o² + 2·c_i + (d_t + 5)·c_o, plus c_i·c_o + c_o for the 1×1 shortcut when c_i ≠ c_o, over the 22 (c_i, c_o) pairs of 3.6 (up-block inputs include skip channels)",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "2*(9*1*c_0*1*c_0 + 9*(1*c_0)^2 + 2*1*c_0 + (d_t+5)*1*c_0) + 1*(9*1*c_0*2*c_0 + 9*(2*c_0)^2 + 2*1*c_0 + (d_t+5)*2*c_0 + 1*c_0*2*c_0 + 2*c_0) + 1*(9*2*c_0*2*c_0 + 9*(2*c_0)^2 + 2*2*c_0 + (d_t+5)*2*c_0) + 1*(9*2*c_0*4*c_0 + 9*(4*c_0)^2 + 2*2*c_0 + (d_t+5)*4*c_0 + 2*c_0*4*c_0 + 4*c_0) + 5*(9*4*c_0*4*c_0 + 9*(4*c_0)^2 + 2*4*c_0 + (d_t+5)*4*c_0) + 5*(9*8*c_0*4*c_0 + 9*(4*c_0)^2 + 2*8*c_0 + (d_t+5)*4*c_0 + 8*c_0*4*c_0 + 4*c_0) + 1*(9*6*c_0*4*c_0 + 9*(4*c_0)^2 + 2*6*c_0 + (d_t+5)*4*c_0 + 6*c_0*4*c_0 + 4*c_0) + 1*(9*6*c_0*2*c_0 + 9*(2*c_0)^2 + 2*6*c_0 + (d_t+5)*2*c_0 + 6*c_0*2*c_0 + 2*c_0) + 1*(9*4*c_0*2*c_0 + 9*(2*c_0)^2 + 2*4*c_0 + (d_t+5)*2*c_0 + 4*c_0*2*c_0 + 2*c_0) + 1*(9*3*c_0*2*c_0 + 9*(2*c_0)^2 + 2*3*c_0 + (d_t+5)*2*c_0 + 3*c_0*2*c_0 + 2*c_0) + 1*(9*3*c_0*1*c_0 + 9*(1*c_0)^2 + 2*3*c_0 + (d_t+5)*1*c_0 + 3*c_0*1*c_0 + 1*c_0) + 2*(9*2*c_0*1*c_0 + 9*(1*c_0)^2 + 2*2*c_0 + (d_t+5)*1*c_0 + 2*c_0*1*c_0 + 1*c_0)",
+   "prov": {
+    "label": "derived",
+    "formula": "per block 9·c_i·c_o + 9·c_o² + 2·c_i + (d_t + 5)·c_o, plus c_i·c_o + c_o for the 1×1 shortcut when c_i ≠ c_o, over the 22 (c_i, c_o) pairs of 3.6 (up-block inputs include skip channels)"
+   }
+  },
+  {
+   "name": "U-Net transformer blocks without cross-attention (16)",
+   "value": 223276800,
+   "how": "per width c: 18c² + 20c (GroupNorm 2c, proj_in/out 2c² + 2c, self-attention 4c² + c, GEGLU FF 12c² + 9c, 3 LayerNorms 6c); 5 at 320, 5 at 640, 6 at 1280",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "5*(18*c_0^2+20*c_0) + 5*(18*(2*c_0)^2+20*2*c_0) + 6*(18*(4*c_0)^2+20*4*c_0)",
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: 18c² + 20c (GroupNorm 2c, proj_in/out 2c² + 2c, self-attention 4c² + c, GEGLU FF 12c² + 9c, 3 LayerNorms 6c); 5 at 320, 5 at 640, 6 at 1280"
+   }
+  },
+  {
+   "name": "U-Net cross-attention to the empty prompt (16)",
+   "value": 50352320,
+   "how": "per width c: 2c² + 2·D_txt·c + c",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "5*(2*c_0^2+2*D_txt*c_0+c_0) + 5*(2*(2*c_0)^2+2*D_txt*2*c_0+2*c_0) + 6*(2*(4*c_0)^2+2*D_txt*4*c_0+4*c_0)",
+   "prov": {
+    "label": "derived",
+    "formula": "per width c: 2c² + 2·D_txt·c + c"
+   }
+  },
+  {
+   "name": "U-Net down/upsamplers (6)",
+   "value": 52536640,
+   "how": "3×3 convolutions c → c: down at 320, 640, 1280; up at 1280, 1280, 640",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "(9*c_0^2+c_0) + 2*(9*(2*c_0)^2+2*c_0) + 3*(9*(4*c_0)^2+4*c_0)",
+   "prov": {
+    "label": "derived",
+    "formula": "3×3 convolutions c → c: down at 320, 640, 1280; up at 1280, 1280, 640"
+   }
+  },
+  {
+   "name": "U-Net conv_norm_out + conv_out",
+   "value": 12164,
+   "how": "2·c_0 + 9·c_0·C_z + C_z",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "2*c_0 + 9*c_0*C_z + C_z",
+   "prov": {
+    "label": "derived",
+    "formula": "2·c_0 + 9·c_0·C_z + C_z"
+   }
+  },
+  {
+   "name": "VAE encoder + quant_conv (frozen)",
+   "value": 34163664,
+   "how": "SD AutoencoderKL encoder (ch 128, mult 1, 2, 4, 4): 34,163,592 + 8·8 + 8, counted by the skeleton",
+   "nodes": [
+    "vae"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "SD AutoencoderKL encoder (ch 128, mult 1, 2, 4, 4): 34,163,592 + 8·8 + 8, counted by the skeleton (counted by the §6.1 skeleton)"
+   }
+  },
+  {
+   "name": "VAE decoder + post_quant_conv (frozen)",
+   "value": 49490199,
+   "how": "SD AutoencoderKL decoder: 49,490,179 + 4·4 + 4, counted by the skeleton",
+   "nodes": [
+    "dec"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "SD AutoencoderKL decoder: 49,490,179 + 4·4 + 4, counted by the skeleton (counted by the §6.1 skeleton)"
+   }
+  },
+  {
+   "name": "Text encoder (frozen, empty prompt only)",
+   "value": 340387840,
+   "how": "OpenCLIP-H text tower, 23 layers: (49,408 + 77)·D_txt + 23·(12·D_txt² + 13·D_txt) + 2·D_txt",
+   "nodes": [
+    "unet"
+   ],
+   "expr": "(49408+77)*D_txt + 23*(12*D_txt^2+13*D_txt) + 2*D_txt",
+   "prov": {
+    "label": "derived",
+    "formula": "OpenCLIP-H text tower, 23 layers: (49,408 + 77)·D_txt + 23·(12·D_txt² + 13·D_txt) + 2·D_txt"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter counts. All counts are [Derived] from the released checkpoint configuration (`unet/config.json`, `vae/config.json`, `text_encoder/config.json` of Johanan0528/Infusion) by instantiating the §6.1 skeleton on the meta device. The U-Net total, 865,936,644, equals the parameter count that the Hugging Face API reports for the released safetensors weights; the same skeleton gives 859,520,964 for the SD v1.5 U-Net and 865,910,724 for the 4-channel SD-2 U-Net (the published sizes), so the 13-channel conv_in adds 25,920 [Derived] 9 · 9 · 320. The VAE and the text encoder are frozen; the text encoder runs once per session for the empty prompt. The 3D Gaussians are per-scene data, not network parameters (N_g, N_new Not specified). c_0 = 320, d_t = 1280, D_txt = 1024, C_in = 13, C_z = 4.\n\nTotal: 1,289,978,347 parameters (U-Net 865,936,644 + VAE 83,653,863 + text encoder 340,387,840), of which the trainable U-Net holds 865,936,644 (67.1%). The ResNet blocks are the largest group (537.7 M); cross-attention to a constant two-token empty prompt costs 50.4 M parameters that effectively act as a learned bias. Compute per completion is dominated by 20 U-Net passes at 72 × 96 latent resolution and three VAE encodings plus one decoding at 768 × 576; the 3DGS fine-tuning (about 10 s in Fig. 2) and the 2D inpainting run outside the depth model.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Incomplete Gaussians",
+    "input": "n posed photos + masks",
+    "ops": "3DGS with masked loss (code) / segment and discard (paper)",
+    "output": "N_g Gaussians",
+    "prov": "[Stated, §3.1]; [Assumed, `train.py`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Reference view + 2D inpainting",
+    "input": "`(3, H, W)` + mask",
+    "ops": "SDXL inpainting, manual in the release",
+    "output": "Ĩ `(3, H, W)`",
+    "prov": "[Stated, §3.3]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Depth rendering",
+    "input": "Θ, reference camera",
+    "ops": "alpha-composited camera z (Eq. 5)",
+    "output": "d `(H, W)`, K, c2w",
+    "prov": "[Stated, Eq. 5]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Normalization",
+    "input": "d `(H, W)` + mask",
+    "ops": "percentiles (paper) / min–max of known disparity (code), ×3 channels",
+    "output": "`(3, 576, 768)` full + hole-zeroed",
+    "prov": "[Stated, Eq. 1]; [Assumed, `pipeline.py`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Latent encoding + concat",
+    "input": "`(3, 576, 768)` ×3 + mask",
+    "ops": "VAE mean × 0.18215, mask ↓8, concat",
+    "output": "`(1, 13, 72, 96)`",
+    "prov": "[Stated, Eq. 2–3]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Depth U-Net",
+    "input": "`(1, 13, 72, 96)` + `(1, 2, 1024)`",
+    "ops": "SD-2 / Marigold U-Net, 13-ch conv_in",
+    "output": "`(1, 4, 72, 96)`",
+    "prov": "[Stated, §3.2]; layout [Assumed, `unet/config.json`]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Training objective",
+    "input": "SceneFlow (I, d, m)",
+    "ops": "random masks, Eq. 4 (ckpt v-prediction)",
+    "output": "scalar loss",
+    "prov": "[Stated, Eq. 4, §4.1]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "DDIM + blending + decode",
+    "input": "latents `(1, 4, 72, 96)`",
+    "ops": "20 DDIM steps, known-latent replacement, decode, de-normalize",
+    "output": "d̃ `(H, W)`",
+    "prov": "[Stated, §3.2]; blending [Assumed]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Unprojection",
+    "input": "d̃, Ĩ, K, c2w, mask",
+    "ops": "pinhole back-projection of hole pixels",
+    "output": "`(N_new, 3)` points + colours",
+    "prov": "[Stated, §3.3]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Merge + outlier removal",
+    "input": "`(N_new, 3)` + Θ",
+    "ops": "new Gaussians, statistical and radius filters, concat",
+    "output": "Θ′",
+    "prov": "[Stated, supp. §1.2]; [Assumed, `compose.py`]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Fine-tuning",
+    "input": "Θ′, Ĩ",
+    "ops": "L1 + 0.2 D-SSIM, 50–150 iterations (Eq. 7)",
+    "output": "Θ̃",
+    "prov": "[Stated, Eq. 7]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Progressive inpainting",
+    "input": "Θ̃, next view",
+    "ops": "repeat 3.2–3.11",
+    "output": "Θ̃ after r views",
+    "prov": "[Stated, §3.4]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for one reference view processed at 768 × 576 (latent 72 × 96)."
+ },
+ "impl": {
+  "intro": "The official repository (ali-vilab/infusion, commit `788da7f`) contains inference code for the depth-completion model (`depth_inpainting/`), a modified 3DGS (`gaussian_splatting/`, with the FSGS rasterizer that also renders depth) and the merge script `compose.py`; the README describes the three manual stages (train incomplete Gaussians, inpaint with the depth model, compose and fine-tune). Not released: the training code of the depth model and the evaluation masks. The checkpoint (Johanan0528/Infusion on Hugging Face, revision `83c7eb6`) was not downloaded; only its JSON configuration files were read. diffusers is not installed, so the official classes were not run; the skeleton below re-implements the U-Net, VAE and text encoder layouts from those configurations, and its counts match the published sizes.",
+  "full_code": "\"\"\"InFusion skeleton (paper arXiv 2404.11613 + official code ali-vilab/infusion @ 788da7f, released\ncheckpoint configs Johanan0528/Infusion @ 83c7eb6). Written for this page from reading the paper and the\ncode; the depth-inpainting U-Net mirrors the released diffusers UNet2DConditionModel config\n(SD-2 / Marigold layout, in_channels = 13), the VAE mirrors the SD AutoencoderKL, so parameter counts\ncan be compared 1:1 with the checkpoint (865,936,644 U-Net parameters reported by the Hugging Face API).\n\npython3 skeleton.py  -> tiny-config forward passes with shape asserts + full-size parameter counts (meta device).\n\"\"\"\nimport math\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\n# ----------------------------------------------------------------------------- 3.3 depth rendering (Eq. 5)\ndef render_depth(z_sorted, alpha_sorted):\n    \"\"\"Alpha-composited camera-space depth for P pixels with M depth-sorted Gaussians each (Eq. 5).\n    Like the released rasterizer it is NOT divided by the accumulated opacity.\"\"\"\n    P, M = z_sorted.shape\n    assert alpha_sorted.shape == (P, M)\n    trans = torch.cumprod(torch.cat([torch.ones(P, 1), 1 - alpha_sorted[:, :-1]], 1), 1)\n    d = (z_sorted * alpha_sorted * trans).sum(1)\n    assert d.shape == (P,)\n    return d\n\n\n# ----------------------------------------------------------------------------- 3.4 normalization\ndef normalize_depth_paper(d):\n    \"\"\"Eq. 1: affine map with the 2nd / 98th percentiles of the depth map to about [-1, 1].\"\"\"\n    q = torch.quantile(d.flatten(), torch.tensor([0.02, 0.98]))\n    return (d - q[0]) / (q[1] - q[0]) * 2 - 1\n\n\ndef normalize_disparity_code(disp, mask):\n    \"\"\"Released code: min-max of the disparity over the KNOWN pixels (mask == 0), to [-1, 1];\n    the hole is set to 0 for the masked-depth condition (image_util.py:L177-179, pipeline L297-305).\"\"\"\n    known = disp[mask == 0]\n    lo, hi = known.min(), known.max()\n    full = ((disp - lo) / (hi - lo + 1e-5) - 0.5) * 2\n    masked = torch.where(mask == 1, torch.zeros_like(full), full)\n    return full, masked, lo, hi\n\n\n# ----------------------------------------------------------------------------- 3.5 VAE (SD AutoencoderKL layout)\nclass ResBlock(nn.Module):\n    \"\"\"VAE / U-Net residual block; temb > 0 adds the timestep projection (U-Net ResnetBlock2D).\"\"\"\n\n    def __init__(self, cin, cout, temb=0, eps=1e-6):\n        super().__init__()\n        self.norm1 = nn.GroupNorm(32, cin, eps=eps)\n        self.conv1 = nn.Conv2d(cin, cout, 3, padding=1)\n        self.time_emb_proj = nn.Linear(temb, cout) if temb else None\n        self.norm2 = nn.GroupNorm(32, cout, eps=eps)\n        self.conv2 = nn.Conv2d(cout, cout, 3, padding=1)\n        self.conv_shortcut = nn.Conv2d(cin, cout, 1) if cin != cout else None\n\n    def forward(self, x, t=None):\n        h = self.conv1(F.silu(self.norm1(x)))\n        if self.time_emb_proj is not None:\n            h = h + self.time_emb_proj(F.silu(t))[:, :, None, None]\n        h = self.conv2(F.silu(self.norm2(h)))\n        return (self.conv_shortcut(x) if self.conv_shortcut is not None else x) + h\n\n\nclass VAEAttn(nn.Module):\n    \"\"\"Single-head spatial self-attention in the VAE mid block.\"\"\"\n\n    def __init__(self, c):\n        super().__init__()\n        self.group_norm = nn.GroupNorm(32, c, eps=1e-6)\n        self.to_q, self.to_k, self.to_v, self.to_out = (nn.Linear(c, c) for _ in range(4))\n\n    def forward(self, x):\n        B, C, H, W = x.shape\n        h = self.group_norm(x).flatten(2).transpose(1, 2)\n        a = F.scaled_dot_product_attention(self.to_q(h), self.to_k(h), self.to_v(h))\n        return x + self.to_out(a).transpose(1, 2).reshape(B, C, H, W)\n\n\nclass Encoder(nn.Module):\n    def __init__(self, ch=128, mult=(1, 2, 4, 4), zc=4):\n        super().__init__()\n        self.conv_in = nn.Conv2d(3, ch, 3, padding=1)\n        blocks, cin = [], ch\n        for i, m in enumerate(mult):\n            cout = ch * m\n            blocks += [ResBlock(cin, cout), ResBlock(cout, cout)]\n            if i < len(mult) - 1:\n                blocks.append(nn.Conv2d(cout, cout, 3, stride=2))     # padded (0,1,0,1) in diffusers\n            cin = cout\n        self.down = nn.ModuleList(blocks)\n        self.mid = nn.ModuleList([ResBlock(cin, cin), VAEAttn(cin), ResBlock(cin, cin)])\n        self.norm_out = nn.GroupNorm(32, cin, eps=1e-6)\n        self.conv_out = nn.Conv2d(cin, 2 * zc, 3, padding=1)\n\n    def forward(self, x):\n        h = self.conv_in(x)\n        for b in self.down:\n            h = b(F.pad(h, (0, 1, 0, 1))) if isinstance(b, nn.Conv2d) else b(h)\n        for b in self.mid:\n            h = b(h)\n        return self.conv_out(F.silu(self.norm_out(h)))\n\n\nclass Decoder(nn.Module):\n    def __init__(self, ch=128, mult=(1, 2, 4, 4), zc=4):\n        super().__init__()\n        cin = ch * mult[-1]\n        self.conv_in = nn.Conv2d(zc, cin, 3, padding=1)\n        self.mid = nn.ModuleList([ResBlock(cin, cin), VAEAttn(cin), ResBlock(cin, cin)])\n        blocks = []\n        for i, m in enumerate(reversed(mult)):\n            cout = ch * m\n            blocks += [ResBlock(cin, cout), ResBlock(cout, cout), ResBlock(cout, cout)]\n            if i < len(mult) - 1:\n                blocks.append(nn.Sequential(nn.Upsample(scale_factor=2.0), nn.Conv2d(cout, cout, 3, padding=1)))\n            cin = cout\n        self.up = nn.ModuleList(blocks)\n        self.norm_out = nn.GroupNorm(32, cin, eps=1e-6)\n        self.conv_out = nn.Conv2d(cin, 3, 3, padding=1)\n\n    def forward(self, z):\n        h = self.conv_in(z)\n        for b in list(self.mid) + list(self.up):\n            h = b(h)\n        return self.conv_out(F.silu(self.norm_out(h)))\n\n\nclass VAE(nn.Module):\n    scale = 0.18215                          # rgb/depth_latent_scale_factor (pipeline L41-42)\n\n    def __init__(self, ch=128):\n        super().__init__()\n        self.encoder, self.decoder = Encoder(ch), Decoder(ch)\n        self.quant_conv, self.post_quant_conv = nn.Conv2d(8, 8, 1), nn.Conv2d(4, 4, 1)\n\n    def encode(self, x):                     # posterior mean only (encode_RGB / encode_depth)\n        B, _, H, W = x.shape\n        z = self.quant_conv(self.encoder(x)).chunk(2, 1)[0] * self.scale\n        assert z.shape == (B, 4, H // 8, W // 8)\n        return z\n\n    def decode(self, z):\n        return self.decoder(self.post_quant_conv(z / self.scale))\n\n\n# ----------------------------------------------------------------------------- 3.6 depth-inpainting U-Net (SD-2 layout, 13 input channels)\ndef timestep_embedding(t, dim):\n    half = dim // 2\n    f = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n    a = t.float()[:, None] * f[None]\n    return torch.cat([torch.cos(a), torch.sin(a)], -1)        # flip_sin_to_cos=True\n\n\nclass Attention(nn.Module):\n    def __init__(self, c, ctx, dh):\n        super().__init__()\n        self.h = max(1, c // dh)                         # SD-2: 5 / 10 / 20 heads of width 64\n        self.to_q = nn.Linear(c, c, bias=False)\n        self.to_k = nn.Linear(ctx, c, bias=False)\n        self.to_v = nn.Linear(ctx, c, bias=False)\n        self.to_out = nn.Linear(c, c)\n\n    def forward(self, x, ctx=None):\n        ctx = x if ctx is None else ctx\n        B, N, C = x.shape\n        sp = lambda t: t.view(B, -1, self.h, C // self.h).transpose(1, 2)\n        o = F.scaled_dot_product_attention(sp(self.to_q(x)), sp(self.to_k(ctx)), sp(self.to_v(ctx)))\n        return self.to_out(o.transpose(1, 2).reshape(B, N, C))\n\n\nclass Transformer2D(nn.Module):\n    \"\"\"GroupNorm -> linear proj_in -> [self-attn, cross-attn(empty text), GEGLU FF] -> proj_out (+ residual).\"\"\"\n\n    def __init__(self, c, ctx, dh=64):\n        super().__init__()\n        self.norm = nn.GroupNorm(32, c, eps=1e-6)\n        self.proj_in, self.proj_out = nn.Linear(c, c), nn.Linear(c, c)\n        self.norm1, self.norm2, self.norm3 = nn.LayerNorm(c), nn.LayerNorm(c), nn.LayerNorm(c)\n        self.attn1, self.attn2 = Attention(c, c, dh), Attention(c, ctx, dh)\n        self.ff_in, self.ff_out = nn.Linear(c, 8 * c), nn.Linear(4 * c, c)\n\n    def forward(self, x, ctx):\n        B, C, H, W = x.shape\n        h = self.proj_in(self.norm(x).flatten(2).transpose(1, 2))\n        h = h + self.attn1(self.norm1(h))\n        h = h + self.attn2(self.norm2(h), ctx)\n        a, g = self.ff_in(self.norm3(h)).chunk(2, -1)\n        h = h + self.ff_out(a * F.gelu(g))\n        return x + self.proj_out(h).transpose(1, 2).reshape(B, C, H, W)\n\n\nclass UNet(nn.Module):\n    \"\"\"UNet2DConditionModel(in_channels=13, block_out_channels=(320,640,1280,1280), cross_attention_dim=1024,\n    attention_head_dim=(5,10,20,20) -> head width 64, use_linear_projection=True, layers_per_block=2).\"\"\"\n\n    def __init__(self, cin=13, c0=320, ctx=1024, cout=4):\n        super().__init__()\n        chs, td = [c0, 2 * c0, 4 * c0, 4 * c0], 4 * c0\n        self.c0 = c0\n        self.conv_in = nn.Conv2d(cin, c0, 3, padding=1)\n        self.time_embedding = nn.Sequential(nn.Linear(c0, td), nn.SiLU(), nn.Linear(td, td))\n        self.down, skips, c = nn.ModuleList(), [c0], c0\n        for i, co in enumerate(chs):\n            for _ in range(2):\n                self.down.append(nn.ModuleList([ResBlock(c, co, td, 1e-5)] + ([Transformer2D(co, ctx)] if i < 3 else [])))\n                c = co\n                skips.append(c)\n            if i < 3:\n                self.down.append(nn.Conv2d(c, c, 3, stride=2, padding=1))\n                skips.append(c)\n        self.mid = nn.ModuleList([ResBlock(c, c, td, 1e-5), Transformer2D(c, ctx), ResBlock(c, c, td, 1e-5)])\n        self.up = nn.ModuleList()\n        for i, co in enumerate(reversed(chs)):\n            for _ in range(3):\n                self.up.append(nn.ModuleList([ResBlock(c + skips.pop(), co, td, 1e-5)] + ([Transformer2D(co, ctx)] if i > 0 else [])))\n                c = co\n            if i < 3:\n                self.up.append(nn.Sequential(nn.Upsample(scale_factor=2.0), nn.Conv2d(c, c, 3, padding=1)))\n        self.conv_norm_out = nn.GroupNorm(32, c0, eps=1e-5)\n        self.conv_out = nn.Conv2d(c0, cout, 3, padding=1)\n\n    def forward(self, x, t, ctx):\n        B, _, h, w = x.shape\n        assert x.shape[1] == self.conv_in.in_channels\n        temb = self.time_embedding(timestep_embedding(t, self.c0))\n        x = self.conv_in(x)\n        hs = [x]\n        for blk in self.down:\n            if isinstance(blk, nn.Conv2d):\n                x = blk(x)\n            else:\n                x = blk[0](x, temb)\n                if len(blk) > 1:\n                    x = blk[1](x, ctx)\n            hs.append(x)\n        x = self.mid[2](self.mid[1](self.mid[0](x, temb), ctx), temb)\n        for blk in self.up:\n            if isinstance(blk, nn.Sequential):\n                x = blk(x)\n            else:\n                x = blk[0](torch.cat([x, hs.pop()], 1), temb)\n                if len(blk) > 1:\n                    x = blk[1](x, ctx)\n        out = self.conv_out(F.silu(self.conv_norm_out(x)))\n        assert out.shape == (B, 4, h, w)\n        return out\n\n\n# ----------------------------------------------------------------------------- frozen text encoder (empty prompt only)\nclass CLIPTextEncoder(nn.Module):\n    \"\"\"OpenCLIP ViT-H text tower as shipped with SD-2 (23 layers, width 1024); used once to embed ''.\"\"\"\n\n    def __init__(self, vocab=49408, n_pos=77, d=1024, layers=23, mlp=4096):\n        super().__init__()\n        self.tok, self.pos = nn.Embedding(vocab, d), nn.Embedding(n_pos, d)\n        self.layers = nn.ModuleList(nn.TransformerEncoderLayer(d, 16, mlp, activation=\"gelu\", batch_first=True, norm_first=True)\n                                    for _ in range(layers))\n        self.final_layer_norm = nn.LayerNorm(d)\n\n    def forward(self, ids):\n        x = self.tok(ids) + self.pos(torch.arange(ids.shape[1]))[None]\n        for l in self.layers:\n            x = l(x)\n        return self.final_layer_norm(x)\n\n\n# ----------------------------------------------------------------------------- 3.5 conditioning tensor (Eq. 3)\ndef unet_input_paper(z_t, z_d, z_img, m_lat):\n    \"\"\"Eq. 3 order: cat(noisy depth z_t, masked clean depth z_m = z_d * m', image z_I, mask m') -> 13 channels.\n    The paper writes z_m = z ⊙ m' with m' = 1 on the hole; the code zeroes the hole instead (see §6.3).\"\"\"\n    z = torch.cat([z_t, z_d * m_lat, z_img, m_lat], 1)\n    assert z.shape[1] == 13\n    return z\n\n\ndef unet_input_code(z_img, z_t, m_lat, z_masked):\n    \"\"\"Released order (pipeline L339): cat(rgb_latent, depth_latent, mask, mask_disparity).\"\"\"\n    z = torch.cat([z_img, z_t, m_lat, z_masked], 1)\n    assert z.shape[1] == 13\n    return z\n\n\n# ----------------------------------------------------------------------------- 3.7 training objective (Eq. 4 / v-prediction)\ndef make_schedule(T=1000, b0=0.00085, b1=0.012):\n    betas = torch.linspace(b0 ** 0.5, b1 ** 0.5, T) ** 2          # scaled_linear\n    return torch.cumprod(1 - betas, 0)\n\n\ndef training_loss(unet, vae, rgb, depth3, mask, ctx, abar, v_pred=True):\n    B, _, H, W = rgb.shape\n    z_img, z_d = vae.encode(rgb), vae.encode(depth3)\n    m_lat = F.interpolate(mask, size=(H // 8, W // 8))             # nearest, 1 = hole\n    t = torch.randint(0, len(abar), (B,))\n    a, s = abar[t].sqrt()[:, None, None, None], (1 - abar[t]).sqrt()[:, None, None, None]\n    eps = torch.randn_like(z_d)\n    z_t = a * z_d + s * eps\n    z_masked = z_d * (1 - m_lat)\n    pred = unet(unet_input_code(z_img, z_t, m_lat, z_masked), t, ctx)\n    target = a * eps - s * z_d if v_pred else eps                     # checkpoint: v_prediction; Eq. 4: eps\n    return F.mse_loss(pred, target)\n\n\n# ----------------------------------------------------------------------------- 3.8 DDIM sampling with latent blending\n@torch.no_grad()\ndef ddim_blend(unet, z_img, z_known, m_lat, z_masked, ctx, abar, K=20, blend=True):\n    T = len(abar)\n    ts = (torch.arange(K) * (T // K)).flip(0) + 1                    # steps_offset = 1: 951, 901, ..., 1\n    noise = torch.randn_like(z_known)\n    z = abar[ts[0]].sqrt() * z_known + (1 - abar[ts[0]]).sqrt() * noise   # code starts from the noised known latent\n    for i, t in enumerate(ts):\n        v = unet(unet_input_code(z_img, z, m_lat, z_masked), t.repeat(z.shape[0]), ctx)\n        a, s = abar[t].sqrt(), (1 - abar[t]).sqrt()\n        x0, eps = a * z - s * v, s * z + a * v                         # v-prediction -> (x0, eps)\n        ap = abar[ts[i + 1]] if i + 1 < K else torch.tensor(1.0)\n        z = ap.sqrt() * x0 + (1 - ap).sqrt() * eps                   # deterministic DDIM (eta = 0)\n        if blend and i + 1 < K:                                      # Blended Diffusion: keep the known region\n            known_t = ap.sqrt() * z_known + (1 - ap).sqrt() * noise\n            z = (1 - m_lat) * known_t + m_lat * z\n    return z\n\n\ndef decode_disparity(vae, z, lo, hi):\n    d = vae.decode(z).mean(1, keepdim=True).clamp(-1, 1)            # channel average (§3.2 Inference)\n    d01 = (d + 1) / 2\n    return d01 * (hi - lo) + lo                                       # back to the scene's disparity range\n\n\n# ----------------------------------------------------------------------------- 3.9 unprojection\ndef unproject(depth, K_int, c2w, mask):\n    H, W = depth.shape\n    v, u = torch.meshgrid(torch.arange(H, dtype=torch.float32), torch.arange(W, dtype=torch.float32), indexing=\"ij\")\n    x = (u - K_int[0, 2]) / K_int[0, 0] * depth\n    y = (v - K_int[1, 2]) / K_int[1, 1] * depth\n    cam = torch.stack([x, y, depth, torch.ones_like(depth)], -1).reshape(-1, 4)\n    world = (cam @ c2w.T)[:, :3]\n    pts = world[mask.reshape(-1) > 0.5]\n    assert pts.shape[1] == 3\n    return pts\n\n\n# ----------------------------------------------------------------------------- 3.10 new Gaussians + outlier removal\ndef init_gaussians(pts, rgb):\n    \"\"\"compose.py create_from_pcd: SH degree 0 colour, isotropic log-scale from mean squared 3-NN distance,\n    identity rotation, opacity 0.999 (pre-sigmoid logit).\"\"\"\n    N = pts.shape[0]\n    d2 = torch.cdist(pts, pts).pow(2).topk(4, largest=False).values[:, 1:].mean(1).clamp_min(1e-7)\n    g = dict(xyz=pts, f_dc=((rgb - 0.5) / 0.28209479177387814)[:, None, :],\n             scale=torch.log(d2.sqrt())[:, None].repeat(1, 3),\n             rot=torch.tensor([1.0, 0, 0, 0]).repeat(N, 1),\n             opacity=torch.logit(torch.full((N, 1), 0.999)))\n    assert g[\"scale\"].shape == (N, 3) and g[\"rot\"].shape == (N, 4)\n    return g\n\n\ndef floaters(orig_xyz, new_xyz, threshold=1.0, radius=0.1, nb_points=100):\n    \"\"\"Original Gaussians that are near the new points (< threshold) AND have < nb_points neighbours in `radius`.\"\"\"\n    near = torch.cdist(orig_xyz, new_xyz).min(1).values < threshold\n    sparse = (torch.cdist(orig_xyz, orig_xyz) < radius).sum(1) - 1 < nb_points\n    return near & sparse\n\n\n# ----------------------------------------------------------------------------- 3.11 fine-tuning loss (Eq. 7)\ndef ssim(x, y, C1=0.01 ** 2, C2=0.03 ** 2):\n    g = torch.exp(-((torch.arange(11) - 5.0) ** 2) / (2 * 1.5 ** 2))\n    k = (g[:, None] * g[None]) / g.sum() ** 2\n    k = k.expand(x.shape[1], 1, 11, 11)\n    f = lambda z: F.conv2d(z, k, padding=5, groups=x.shape[1])\n    mx, my = f(x), f(y)\n    sx, sy, sxy = f(x * x) - mx ** 2, f(y * y) - my ** 2, f(x * y) - mx * my\n    return (((2 * mx * my + C1) * (2 * sxy + C2)) / ((mx ** 2 + my ** 2 + C1) * (sx + sy + C2))).mean()\n\n\ndef finetune_loss(render, target, lam=0.2):\n    assert render.shape == target.shape\n    return (1 - lam) * (render - target).abs().mean() + lam * (1 - ssim(render, target))\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    # --- tiny forward passes on CPU (widths shrunk; layout unchanged)\n    P = 64 * 128\n    d = render_depth(torch.rand(P, 12).sort(1).values * 4 + 1, torch.rand(P, 12) * 0.4)\n    H, W = 64, 128\n    depth = d.reshape(H, W)\n    mask = torch.zeros(H, W)\n    mask[16:48, 40:88] = 1\n    disp = 1 / depth\n    full, masked, lo, hi = normalize_disparity_code(disp, mask)\n    assert full[mask == 0].min() >= -1.001 and full[mask == 0].max() <= 1.001 and (masked[mask == 1] == 0).all()\n    assert normalize_depth_paper(depth).shape == (H, W)\n    vae = VAE(ch=32)\n    unet = UNet(cin=13, c0=32, ctx=64)\n    ctx = torch.randn(1, 2, 64)                                      # empty prompt: [BOS, EOS]\n    rgb = torch.rand(1, 3, H, W)                                     # code feeds [0, 1] RGB (see §6.3)\n    z_img = vae.encode(rgb)\n    z_known = vae.encode(full[None, None].repeat(1, 3, 1, 1))\n    z_masked = vae.encode(masked[None, None].repeat(1, 3, 1, 1))\n    m_lat = F.interpolate(mask[None, None], size=(H // 8, W // 8))\n    assert z_img.shape == (1, 4, 8, 16) and m_lat.shape == (1, 1, 8, 16)\n    assert unet_input_paper(z_known, z_known, z_img, m_lat).shape == (1, 13, 8, 16)\n    abar = make_schedule()\n    loss = training_loss(unet, vae, rgb, full[None, None].repeat(1, 3, 1, 1), mask[None, None], ctx, abar)\n    assert loss.ndim == 0\n    z = ddim_blend(unet, z_img, z_known, m_lat, z_masked, ctx, abar, K=4)\n    assert z.shape == (1, 4, 8, 16)\n    disp_hat = decode_disparity(vae, z, lo, hi)[0, 0]\n    assert disp_hat.shape == (H, W)\n    depth_hat = 1 / disp_hat.clamp_min(1e-3)\n    Kint = torch.tensor([[50.0, 0, W / 2], [0, 50.0, H / 2], [0, 0, 1]])\n    pts = unproject(depth_hat, Kint, torch.eye(4), mask)\n    assert pts.shape == (int(mask.sum()), 3)\n    g = init_gaussians(pts, torch.rand(pts.shape[0], 3))\n    fl = floaters(torch.randn(200, 3), pts, threshold=1.0, radius=0.1, nb_points=100)\n    assert fl.shape == (200,)\n    fl_loss = finetune_loss(torch.rand(1, 3, H, W), torch.rand(1, 3, H, W))\n    assert fl_loss.ndim == 0\n    print(\"tiny forward passes OK; loss\", round(float(loss), 4), \"new points\", pts.shape[0])\n\n    # --- full-size parameter counts on the meta device\n    with torch.device(\"meta\"):\n        U = UNet()\n        U15 = UNet(cin=4, ctx=768)                                    # SD v1.5 layout for reference\n        U2 = UNet(cin=4, ctx=1024)                                    # SD-2 / Marigold-RGB-only layout for reference\n        V = VAE()\n        TE = CLIPTextEncoder()\n    res = sum(count(m) for m in U.modules() if isinstance(m, ResBlock))\n    tr = [m for m in U.modules() if isinstance(m, Transformer2D)]\n    cross = sum(count(m.attn2) for m in tr)\n    samp = sum(count(b) for b in U.down if isinstance(b, nn.Conv2d)) + sum(count(b) for b in U.up if isinstance(b, nn.Sequential))\n    groups = {\"conv_in (13 -> 320)\": count(U.conv_in), \"time embedding\": count(U.time_embedding),\n              \"ResNet blocks (25)\": res, \"transformer blocks except cross-attention (16)\": sum(count(m) for m in tr) - cross,\n              \"cross-attention to empty text (16)\": cross, \"down/upsamplers (6)\": samp,\n              \"conv_norm_out + conv_out\": count(U.conv_norm_out) + count(U.conv_out)}\n    assert sum(groups.values()) == count(U)\n    print(f\"UNet (13 in) total {count(U):,}\")\n    print(f\"  ResNet blocks: {sum(1 for m in U.modules() if isinstance(m, ResBlock))}, transformers: {len(tr)}\")\n    for k, v in groups.items():\n        print(f\"  {k:45s} {v:>13,}\")\n    print(f\"SD-1.5 layout (4 in) {count(U15):,};  SD-2 layout (4 in) {count(U2):,}\")\n    print(f\"VAE total {count(V):,}: encoder {count(V.encoder):,} decoder {count(V.decoder):,} quant {count(V.quant_conv) + count(V.post_quant_conv)}\")\n    print(f\"text encoder {count(TE):,}\")",
+  "notes": [
+   "U-Net: all weights from Marigold except the new input channels of conv_in, which are zero-initialized so that training starts from Marigold's behaviour [Stated, supp. §1.1]; see §6.3 for which channels count as new.",
+   "VAE and text encoder: frozen, from the SD-2 checkpoint shipped with Marigold (`hf-models/stable-diffusion-v2-768x768` in the configuration) [Assumed, `vae/config.json`, `text_encoder/config.json`].",
+   "New Gaussians: degree-0 SH colour (rgb − 0.5) / 0.28209, log-scale from the 3-nearest-neighbour distance, identity rotation, opacity 0.999 [Assumed, `compose.py:L33–47`].",
+   "Normalization: GroupNorm(32) in all U-Net and VAE convolutional blocks (eps 1e-5 in the U-Net, 1e-6 in the VAE and the U-Net transformers' GroupNorm); pre-LayerNorm in transformer blocks; per-image affine depth normalization at the input (3.4).",
+   "Positional information: no positional embedding in the U-Net (convolutions provide it); the timestep enters through a 320-wide sinusoidal embedding (cos first) and a two-layer MLP to 1280; the text encoder has learned positions for its 2 tokens."
+  ],
+  "ambiguities": [
+   {
+    "title": "Base architecture",
+    "md": "Base architecture: SD v1.5 vs SD-2. The supplement says the network \"is consistent with that of Stable Diffusion v1.5\" apart from the first convolution; the released checkpoint configuration is the SD-2 layout (cross-attention width 1024, linear projections, head dims 5 / 10 / 20 / 20) with the SD-2 text encoder and VAE, as expected for a Marigold initialization. This page follows the checkpoint. Test: load the safetensors into the skeleton with `strict=True` (865,936,644 parameters)."
+   },
+   {
+    "title": "ε- vs v-prediction",
+    "md": "ε- vs v-prediction. Eq. 4 is the ε-prediction loss; the released scheduler is `v_prediction`, inherited from Marigold, and the inference pipeline passes the U-Net output to that scheduler unchanged. This page follows the code for sampling. Test: sample with both parameterizations and compare the depth error on held-out SceneFlow frames."
+   },
+   {
+    "title": "Depth vs disparity, percentiles vs known min–max",
+    "md": "Depth vs disparity, percentiles vs known min–max. Eq. 1 normalizes depth with the 2nd / 98th percentiles of the whole map; the code normalizes disparity with min / max over known pixels. The difference matters near the hole, where the rendered depth is meaningless and would shift percentiles of the whole map. This page describes both and follows the code for shapes. Test: compute both on the same view and compare the completed depth after de-normalization."
+   },
+   {
+    "title": "The masked-depth term",
+    "md": "The masked-depth term. Eq. 3 writes z_m = z^(d′) ⊙ m′, which, with m′ = 1 inside the hole, would keep only the unknown part; the code instead encodes a depth map whose hole pixels are set to 0 (the middle of the range), i.e. the known part. This page reads the paper's term as \"depth latent outside the hole\" and follows the code. Test: swap the two variants at inference with the released checkpoint."
+   },
+   {
+    "title": "Channel order",
+    "md": "Channel order. Eq. 3 orders (z_t, z_m, z_I, m′); the code feeds (z_I, z_t, m′, z_m). The code's first eight channels match Marigold's (image latent, depth latent), which suggests those weights were kept and only the 5 channels (mask, masked depth) are new, while the supplement says 9 new zero-initialized channels (masked depth, image, mask). Not decidable without the training code; inference must use the code's order."
+   },
+   {
+    "title": "Starting latent of sampling",
+    "md": "Starting latent of sampling. §3.2 says denoising starts from pure Gaussian noise; the code starts from the encoded full disparity noised to t = 951 and blends the known latent after each step (Blended Diffusion), neither of which is mentioned in the paper. The README marks `--blend` as optional. Test: run with and without `--blend` and with a pure-noise start, and compare the depth step at the mask border."
+   },
+   {
+    "title": "Removal of the target",
+    "md": "Removal of the target. §3.1 segments and discards Gaussians from a full reconstruction; the code trains the incomplete scene from scratch with masked pixels excluded from the loss. Results differ where removed Gaussians also explained pixels outside the mask. Test: build Θ both ways and compare rendered depth near the border."
+   },
+   {
+    "title": "Mask dilation",
+    "md": "Mask dilation. 9 pixels in §4.1; the masked training dilates with a 10 × 10 kernel (about 5 pixels per side). Minor; the page quotes both."
+   },
+   {
+    "title": "RGB input range",
+    "md": "RGB input range. The code feeds the inpainted image to the VAE in [0, 1], while SD and Marigold expect [−1, 1]; the depth is in [−1, 1]. If training used [−1, 1], inference sees a shifted image latent. Test: run inference with 2x − 1 and compare."
+   },
+   {
+    "title": "Training hyperparameters",
+    "md": "Training hyperparameters. lr 1e-3 with decay every 50 epochs for 200 epochs is stated; the optimizer, batch size and decay factor are Not specified, and the checkpoint name `checkpoint-72000` suggests 72,000 steps. The implied global batch (about 278 samples for 200 epochs of 100,000 frames) is an inference, not a reported value."
+   },
+   {
+    "title": "Fine-tuning iterations",
+    "md": "Fine-tuning iterations. 50–150 (§3.3), around 100 (§4.2), 150 (README). The page uses 150 for the release and 50–150 for the paper."
+   },
+   {
+    "title": "Speed-up factor",
+    "md": "Speed-up factor. The abstract and §1 say about 20 times faster; Table 1 gives 40 s vs 20 min (30 times) for Gaussian Grouping and vs 5 h (450 times) for SPIn-NeRF. Whether the 40 s include the 2D inpainting and the 3DGS training of the incomplete scene is not stated (the Masked Gaussians baseline lists 20 min, which suggests that scene training is excluded)."
+   },
+   {
+    "title": "Depth definition in Eq",
+    "md": "Depth definition in Eq. 5. The text says \"z-coordinate in the world coordinate system\"; the renderer uses camera-space z, and the sum is not normalized by the accumulated opacity. This page follows the renderer."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 skeleton.py` renders a toy depth, normalizes it, builds the 13-channel input, runs a tiny-width U-Net through a v-prediction training loss and 4 blended DDIM steps, decodes, unprojects the hole pixels, creates Gaussians, finds floaters and evaluates the fine-tuning loss, all asserts passing.",
+   "Parameter counts match §4.4: U-Net 865,936,644 (= Hugging Face count of the released weights), SD v1.5 reference 859,520,964, SD-2 reference 865,910,724, VAE 83,653,863, text encoder 340,387,840.",
+   "Official parity (needs diffusers): load `unet/diffusion_pytorch_model.safetensors` into the skeleton's U-Net with `strict=True` after renaming modules.",
+   "Channel order (z_I, z_t, m′, z_m) and v-prediction are used together with the released checkpoint.",
+   "Blending: outside the hole the decoded depth equals the input depth up to VAE reconstruction error.",
+   "Unprojection: re-projecting the new points into the reference camera lands on the hole pixels at the completed depth.",
+   "Main result: SPIn-NeRF dataset LPIPS ≈ 0.421 and FID ≈ 92.62 on the inpainted region of held-out views (Table 1)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

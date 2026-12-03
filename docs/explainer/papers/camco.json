@@ -1,0 +1,2434 @@
+{
+ "schema_version": 1,
+ "id": "camco",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Built from the paper alone (arXiv 2406.02509 v1, main text and App. A–E; PDF text read in full, Fig. 2 inspected as an image). No official code: the paper and the project page (https://ir1d.github.io/CamCo/) link no repository, and none was found; no code is cited and every implementation detail not in the paper is tagged Assumed or Not specified. doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + code/s*.py + skeleton.py (build_skeleton.py) by rebuild.sh.",
+   "Parameter check: the paper states no parameter counts and no block widths or depth of its Stable Video Diffusion UNet. §4.4 takes the public SVD config (widths 320/640/1280/1280; 16 spatio-temporal attention blocks: 5 at 320, 5 at 640, 6 at 1280) as an assumption and, reading 'an epipolar attention module in each attention block' (Abstract, §1) and 'adapter layer to each temporal attention block' (§3.2) as all 16, counts the added layers by running the skeleton classes at each width (work/camco/skeleton_run.out): adapters 12,477,760; ECA q/k/v 37,171,200; assumed output projections 12,402,880; total 62,051,840. No total can be compared with the paper, so reported_params is not set.",
+   "Paper inconsistencies (the page follows the text and figure): ECA query written from the first frame in the equation but from the target pixel in text and Fig. 2(b); d = R K⁻¹(u, v, 1) + T adds a translation to a direction; Eq. 6 range c in {0, ∞}; §3.3 says only ECA weights are updated while Fig. 2(a) shows the temporal layer unfrozen and §3.2 says the zero-initialised camera adapter is learned through gradient descent; §4.3 cites 'Tab. 4' for Table 3 and says the full model has the best FVD although base SVD has 121.05 vs 137.59; Table 1 cites MotionCtrl as [14] but the text as [51].",
+   "Main graph: Conv3D and spatial layers are one node (both frozen); the Plücker and epipolar inputs are drawn as cross edges into the adapter and the epipolar attention node; the block group is repeated for every U-Net block (count Not specified), so its repeat is 1 in the diagram. Inputs: B (1–4), l (32, an example; the paper gives only l ≈ O(h)), d (320, top-level SVD width, assumed from the SVD config).",
+   "Tags: all reused from the catalog vocabulary (image-to-video; diffusion, latent diffusion, U-Net; image + camera → video; VAE latent, camera trajectory, Plücker rays)."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2406.02509"
+ },
+ "meta": {
+  "title": "CamCo — Camera-Controllable 3D-Consistent Image-to-Video Generation (Baseline)",
+  "focus": "Camera-controlled video and multi-view DiTs",
+  "short_name": "CamCo",
+  "byline": "Xu et al., 2024 · Paper: https://arxiv.org/abs/2406.02509 · Code: none released (project page https://ir1d.github.io/CamCo/ links only the paper)",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2406.02509",
+   "pdf": "https://arxiv.org/pdf/2406.02509",
+   "project": "https://ir1d.github.io/CamCo/"
+  },
+  "year": 2024,
+  "authors": [
+   "Xu et al."
+  ],
+  "summary": "Video generators that start from a single picture can produce good-looking clips, but they give the user little say over how the virtual camera moves, and the clips often break geometrically: walls bend or objects change shape as the viewpoint shifts. Earlier controllable methods either chose the camera move from a short list of categories or fed the camera in as a handful of plain numbers (its extrinsic matrix), which is imprecise for complicated paths and ignores the lens. CamCo keeps a pretrained image-to-video model, Stable Video Diffusion, and adds three things. First, every pixel receives its own description of the viewing ray through a camera encoding called Plücker coordinates, which covers both camera position and lens. Second, a new epipolar attention layer lets each pixel of a later frame look only at the points of the first frame that can geometrically match it, instead of at the whole first frame. Third, the model is fine-tuned on 12,000 curated web videos whose camera paths were estimated automatically, so that objects can move as well as the camera. On 1,000 RealEstate10K test clips only 3.8% of CamCo videos fail a COLMAP 3D reconstruction, against 14.6% for MotionCtrl, 64.3% for the base Stable Video Diffusion and 93.9% for VideoCrafter, and the Frechet video distance falls from 229.33 to 138.01 compared with MotionCtrl [Stated, Table 1].",
+  "overview": [
+   {
+    "md": "The task is image-to-video generation with camera control. The input is one image and a sequence of camera poses (one per frame, intrinsics and extrinsics); the output is a short video of 14 frames, typically, whose viewpoint follows those poses while the content stays three-dimensionally consistent and, when the scene allows, objects also move [Stated, §3.1]. This matters because camera motion is a basic filmmaking tool that lets a creator change the viewer's perspective without cutting the scene, and it is needed for downstream uses such as augmented reality, filmmaking and game development [Stated, §1]. Text prompts alone are a cumbersome and error-prone way to ask for a specific camera path.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier work, as the paper describes it:"
+   },
+   {
+    "md": "- Control signals other than the camera. ControlNet, T2I-Adapter and GLIGEN added depth, edge, semantic-map and bounding-box control to text-to-image models by training extra modules next to a frozen backbone, and similar approaches exist for video (depth, boxes, semantic maps). Camera viewpoint control \"has received little attention\" [Stated, §1, §2.2].\n- Category-based camera control. AnimateDiff and Stable Video Diffusion explore class-conditioned generation: camera movements are clustered into a fixed number of categories and a LoRA module is trained to produce each one. This gives only coarse control over the camera motion [Stated, §1, §2.2].\n- MotionCtrl feeds the camera extrinsic matrices as conditioning and so gives finer control, but it represents the pose with one-dimensional numeric values, which \"struggles to precisely control the video content when provided with complex camera motion\". The paper also points out that elevation-only (3-DoF) conditioning, used by multi-view video generators such as SV3D, IM-3D and VideoMV on the time embedding, works for simple objects but not for real videos with diverse extrinsics and intrinsics [Stated, §1, §2.2, §2.3].\n- CameraCtrl, a concurrent work, also uses Plücker coordinates but targets text-to-video generation and \"pays less attention to 3D consistency\" [Stated, §2.2].\n- Dense attention inside video models. Stable Video Diffusion and similar models use dense spatial and temporal self-attention in which any pixel of any frame may attend to any other pixel. That freedom can lead to \"pixel-copying\" behaviour that looks right but does not obey geometry [Stated, §3.3]. Earlier work that did impose epipolar structure on multi-view diffusion used spatial binary masks (SPAD) or weight maps (Tseng et al.) on top of the full cross-attention, which costs O((hw)^2) per frame pair [Stated, §3.3]."
+   },
+   {
+    "md": "The gap the paper closes: a camera control that is precise for complex 6-DoF trajectories with real intrinsics, a mechanism that pushes the generated frames toward geometric consistency without the quadratic cost of masked attention, and training data that contain camera motion and moving objects together, because the available posed datasets are almost all static scenes [Stated, §1, §3.4]."
+   },
+   {
+    "md": "The key idea is to leave the pretrained image-to-video model almost untouched and bolt on camera geometry in two places: a dense per-pixel ray encoding (Plücker coordinates) fed into the temporal layers, and an epipolar attention layer that restricts each target pixel's attention to the sampled points on its epipolar line in the first frame.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A camera-controllable image-to-video framework built on Stable Video Diffusion that keeps most of the original parameters, so the generative ability of the base model is preserved. This addresses the coarse and imprecise control of category-based and one-dimensional extrinsic conditioning [Stated, §1]."
+   },
+   {
+    "md": "2. Plücker coordinates as the camera parameterization: a six-channel, pixel-wise embedding of the ray through each pixel that encodes intrinsics and extrinsics together, injected by a small adapter in each temporal attention block. This addresses the 1D numeric conditioning of MotionCtrl; its evidence is the ablation where replacing Plücker coordinates by a 1-dimensional camera matrix raises the COLMAP error from 3.8% to 12.7% [Stated, §3.2, Table 2]."
+   },
+   {
+    "md": "3. Epipolar constraint attention (ECA), cross-attention from each pixel of frame i to l points sampled along its epipolar line in the first frame, whose attention matrix has size O(hwl) rather than O((hw)^2). This addresses the missing geometry constraint of dense attention; removing it raises the COLMAP error from 3.8% to 10.2% [Stated, §3.3, Table 2]."
+   },
+   {
+    "md": "4. A data curation pipeline: WebVid videos annotated with camera poses by Particle-SfM and filtered by camera displacement and by the number of reconstructed sparse points, giving 12,000 clips with camera and object motion. This addresses the lack of dynamic training data; the static-only variant has FID 30.78 and FVD 169.48 on the dynamic test set against 22.19 and 137.59 for the full model [Stated, §3.4, Table 3]."
+   },
+   {
+    "md": "5. Experiments on static (RealEstate10K) and dynamic (WebVid) test sets showing better visual quality, camera following and 3D consistency than Stable Video Diffusion, VideoCrafter and MotionCtrl, with one exception noted in 1.4 [Stated, §4]."
+   },
+   {
+    "md": "Think of CamCo as giving a film director's camera instructions to an already skilled animator. The animator (Stable Video Diffusion) can already turn one picture into a short clip, but only has a vague sense of where the camera should go. CamCo hands over exact per-pixel instructions and a rule book that says \"the thing you see at this spot in frame 5 must be somewhere along this line in frame 1\".",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "1. Start from the pretrained image-to-video diffusion model. Stable Video Diffusion (SVD) is a U-Net video diffusion model built on Stable Diffusion 2.1 and trained in the EDM framework. Its blocks interleave spatial layers (each frame separately) with temporal convolution and temporal attention layers (across frames). Given the first frame it generates 14 frames; the paper keeps this input and output format [Stated, §3.1]."
+   },
+   {
+    "md": "2. Describe the camera of every frame relative to the first frame. The first frame's camera is placed at the world origin and rotated to face the x-axis, all other poses are expressed relative to it, and the camera positions are scaled so that the farthest one has unit distance, which stabilises training [Stated, §3.2, App. C]."
+   },
+   {
+    "md": "3. Turn each camera into a picture-sized map. For every pixel of every frame the ray through it (origin and normalised direction) is written as a six-number Plücker vector: the direction and the cross product of origin and direction. The result is a 6-channel map per frame with the same layout as an image, so the network can read the camera as a dense positional signal [Stated, §3.2]."
+   },
+   {
+    "md": "4. Feed the map into the temporal layers. In each temporal attention block the Plücker map (resized to the block's resolution) is concatenated to the features along the channel axis and a 1 x 1 convolution projects the result back to the original channel count. The convolution is partly zero-initialised, so at the start of training the network behaves exactly like the pretrained one and the camera influence grows gradually, as in ControlNet [Stated, §3.2]."
+   },
+   {
+    "md": "5. Compute where a pixel's match can be. Knowing the relative pose between frame i and the first frame, any pixel of frame i defines a ray in space; every point on that ray projects onto one straight line (the epipolar line) in the first frame. No depth is needed [Stated, §3.3, App. A]."
+   },
+   {
+    "md": "6. Sample that line and attend only to it. Because lines differ in length and direction, CamCo resamples a fixed number l of points on the visible part of each line (grid sampling from the first frame's feature map). Each target pixel is a query; the l sampled features are keys and values; cross-attention then gathers information from where the geometry says the match must be. The attention matrix has hw x l entries per frame instead of hw x hw. This layer, the epipolar constraint attention, sits in each block [Stated, §3.3, Fig. 2]."
+   },
+   {
+    "md": "7. Train only the new parts. The base layers (Conv3D and spatial attention in Fig. 2) are frozen and the new layers are trained, which keeps the base model's generation and generalisation ability. Training uses the standard denoising score-matching objective with the image condition randomly dropped 10% of the time [Stated, §3.1, §3.3, Fig. 2]."
+   },
+   {
+    "md": "8. Add moving objects. Posed videos are mostly static scenes, so a model trained on them alone produces little object motion. The authors annotate random WebVid clips with Particle-SfM (32 frames each), filter out clips with almost no camera displacement or with few reconstructed points (a proxy for unreliable poses) and keep 12,000 clips [Stated, §3.4]."
+   },
+   {
+    "md": "9. Sample. At inference the model runs 25 sampling steps to produce 14 frames at 256 x 256, with classifier-free guidance whose weight rises linearly from 1 on the first frame to 3 on the last [Stated, §3.1, App. C]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Static RealEstate10K (1,000 videos): camera/geometry success | COLMAP error rate ↓ | VideoCrafter 93.9%; SVD 64.3%; MotionCtrl 14.6% | CamCo 3.8% | [Stated, Table 1] |\n| Static: 3D consistency | reconstructed points ↑ | VideoCrafter 263.12; SVD 434.18; MotionCtrl 447.93 | CamCo 461.07 | [Stated, Table 1] |\n| Static: camera pose accuracy | rotation / translation error ↓ | MotionCtrl 8.9289 / 3.0445; SVD 9.5735 / 2.8476; VideoCrafter 9.2891 / 4.2882 | CamCo 7.0218 / 2.6655 | [Stated, Table 1] |\n| Static: visual quality | FID ↓ / FVD ↓ | MotionCtrl 14.74 / 229.33; SVD 18.59 / 281.45; VideoCrafter 30.58 / 342.66 | CamCo 14.66 / 138.01 | [Stated, Table 1] |\n| Ablation: camera conditioning | COLMAP error / FVD | time-embedding modulation 12.9% / 152.81; 1-dim camera matrix 12.7% / 150.57 | Plücker in temporal blocks 3.8% / 138.01 | [Stated, Table 2] |\n| Ablation: Plücker input | COLMAP error / rotation error | w/o Plücker (epipolar attention only) 14.7% / 7.2427 | full model 3.8% / 7.0218 | [Stated, Table 2] |\n| Ablation: epipolar attention | COLMAP error / FID | w/o epipolar attention 10.2% / 15.51 | full model 3.8% / 14.66 | [Stated, Table 2] |\n| Dynamic WebVid (1,000 videos): training data | FID ↓ / FVD ↓ | static-only 30.78 / 169.48; uncurated dynamic 23.22 / 148.08 | curated dynamic (full) 22.19 / 137.59 | [Stated, Table 3] |\n| Dynamic: against baselines | FID ↓ / FVD ↓ | SVD 27.43 / 121.05; MotionCtrl 36.21 / 188.86 | CamCo 22.19 / 137.59 | [Stated, Table 3] |\n| Cost | training | n/a | batch 64, 16 A100 GPUs, about two days, lr 2e-5 | [Stated, App. C] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On the static test set CamCo is best on every metric of Table 1. The largest effect is on reconstructability and visual quality: COLMAP failures fall to about a quarter of MotionCtrl's rate and FVD falls by about 40%, while FID is almost tied with MotionCtrl (14.66 against 14.74) and the pose errors improve more modestly (rotation error about 21% lower, translation error about 12% lower) [Derived]. Table 2 shows that each design choice contributes: the camera encoding and the epipolar layer each cost several COLMAP percentage points when removed. The dynamic comparison is mixed: CamCo has the best FID, but on FVD the base Stable Video Diffusion model (121.05) is better than the full CamCo model (137.59) in Table 3, even though the text says the full model has the best FID and FVD; the curated data do lower both numbers relative to the static-only and uncurated variants. Admitted limitations: the model produces the intrinsics of the input image only, so it cannot do effects such as dolly zoom; it generates 14 frames at 256 x 256, which covers limited viewpoints and may be insufficient for large scenes; and like other large models trained on large datasets it can contain social biases [Stated, App. D, E]. The paper reports no inference time or memory."
+   }
+  ],
+  "catalog_no": "171",
+  "venue": "arXiv preprint",
+  "tags": {
+   "task": [
+    "image-to-video"
+   ],
+   "family": [
+    "diffusion",
+    "latent diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "image + camera → video"
+   ],
+   "representation": [
+    "VAE latent",
+    "camera trajectory",
+    "Plücker rays"
+   ]
+  },
+  "takeaways": [
+   "**Dense camera encoding instead of numbers**: every pixel gets a 6-channel Plücker ray (o × d', d') relative to frame 1, concatenated in each temporal attention block and mixed by a zero-initialised 1 × 1 convolution; replacing it by a 1-dimensional camera matrix raises COLMAP error from 3.8% to 12.7% [Stated, §3.2, Table 2].",
+   "**Epipolar constraint attention**: each target pixel attends only to l samples on its epipolar line in the first frame, an hw × l attention matrix instead of hw × hw; removing it raises COLMAP error from 3.8% to 10.2% [Stated, §3.3, Table 2].",
+   "**Static test (RealEstate10K, 1,000 videos)**: COLMAP error 3.8% vs 14.6% (MotionCtrl), 64.3% (SVD), 93.9% (VideoCrafter); FVD 138.01 vs 229.33 for MotionCtrl [Stated, Table 1].",
+   "**Curated dynamic data**: 12,000 WebVid clips with Particle-SfM poses, filtered by camera displacement and sparse-point count, improve FID/FVD from 30.78/169.48 (static only) to 22.19/137.59; the base SVD still has the lower FVD (121.05) on this set [Stated, §3.4, Table 3]."
+  ],
+  "bibtex": "@article{xu2024camco,\n  title = {CamCo: Camera-Controllable 3D-Consistent Image-to-Video Generation},\n  author = {Xu, Dejia and Nie, Weili and Liu, Chao and Liu, Sifei and Kautz, Jan and Wang, Zhangyang and Vahdat, Arash},\n  journal = {arXiv preprint arXiv:2406.02509},\n  year = {2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1180 620\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"a1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">CamCo: an SVD image-to-video U-Net with a Plücker camera adapter and epipolar constraint attention in every block</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">One 256 × 256 input image and 14 camera poses (relative to frame 1) → 14 frames. Bracketed numbers are walkthrough stages; layer order from paper Fig. 2(a).</text>\n  <g data-claude-anchor=\"i0\">\n    <rect x=\"20\" y=\"80\" width=\"180\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"110.0\" y=\"106.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Input image I0 [3.1]</text>\n    <text x=\"110.0\" y=\"121.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">first frame, 256 × 256</text>\n  </g>\n  <g data-claude-anchor=\"vae\">\n    <rect x=\"20\" y=\"175\" width=\"180\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"110.0\" y=\"199.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VAE encoder [3.1]</text>\n    <text x=\"110.0\" y=\"214.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">→ latent z (frame 1)</text>\n  </g>\n  <g data-claude-anchor=\"clip\">\n    <rect x=\"230\" y=\"80\" width=\"180\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"320.0\" y=\"106.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">CLIP image encoder [3.1]</text>\n    <text x=\"320.0\" y=\"121.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">→ embedding condition</text>\n  </g>\n  <g data-claude-anchor=\"poses\">\n    <rect x=\"20\" y=\"300\" width=\"180\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"110.0\" y=\"324.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Camera poses [3.2]</text>\n    <text x=\"110.0\" y=\"339.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K, R, T of 14 frames</text>\n    <text x=\"110.0\" y=\"354.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">relative to frame 1</text>\n  </g>\n  <g data-claude-anchor=\"plucker\">\n    <rect x=\"20\" y=\"420\" width=\"180\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"110.0\" y=\"440.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Plücker map [3.2]</text>\n    <text x=\"110.0\" y=\"455.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(o × d', d') per pixel</text>\n    <text x=\"110.0\" y=\"470.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 14, 6, H, W)</text>\n  </g>\n  <line x1=\"110\" y1=\"140\" x2=\"110\" y2=\"173\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"116\" y=\"160\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,3,256,256)</text>\n  <line x1=\"110\" y1=\"370\" x2=\"110\" y2=\"418\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"116\" y=\"396\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,14,3,3), (B,14,3)</text>\n  <g data-claude-anchor=\"noisy\">\n    <rect x=\"250\" y=\"175\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"325.0\" y=\"199.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noisy video latent</text>\n    <text x=\"325.0\" y=\"214.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">z_t  (B, 14, 4, h, w)</text>\n  </g>\n  <line x1=\"200\" y1=\"203\" x2=\"248\" y2=\"203\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <rect x=\"440\" y=\"150\" width=\"500\" height=\"400\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"6 4\"/>\n  <text x=\"690\" y=\"172\" font-size=\"11.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">repeated in every SVD U-Net block (encoder and decoder)</text>\n  <g data-claude-anchor=\"conv3d\">\n    <rect x=\"470\" y=\"190\" width=\"200\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"570.0\" y=\"211.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Conv3D [3.6]</text>\n    <text x=\"570.0\" y=\"226.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frozen (paper Fig. 2a)</text>\n  </g>\n  <g data-claude-anchor=\"spatial\">\n    <rect x=\"470\" y=\"262\" width=\"200\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"570.0\" y=\"283.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Spatial attention [3.6]</text>\n    <text x=\"570.0\" y=\"298.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frozen</text>\n  </g>\n  <g data-claude-anchor=\"eca\">\n    <rect x=\"470\" y=\"334\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"570.0\" y=\"351.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Epipolar attention [3.5]</text>\n    <text x=\"570.0\" y=\"366.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">trainable: frame i queries</text>\n    <text x=\"570.0\" y=\"381.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">l points on its epipolar line</text>\n  </g>\n  <g data-claude-anchor=\"adapter\">\n    <rect x=\"470\" y=\"420\" width=\"200\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"570.0\" y=\"439.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Camera adapter [3.3]</text>\n    <text x=\"570.0\" y=\"454.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">concat Plücker + 1×1 conv</text>\n    <text x=\"570.0\" y=\"469.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">trainable, zero-init</text>\n  </g>\n  <g data-claude-anchor=\"temporal\">\n    <rect x=\"470\" y=\"498\" width=\"200\" height=\"40\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"570.0\" y=\"514.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Temporal attention [3.6]</text>\n    <text x=\"570.0\" y=\"529.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">trainable</text>\n  </g>\n  <g data-claude-anchor=\"epilines\">\n    <rect x=\"720\" y=\"334\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"820.0\" y=\"351.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Epipolar lines [3.4]</text>\n    <text x=\"820.0\" y=\"366.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">poses K, R, T → l grid samples</text>\n    <text x=\"820.0\" y=\"381.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">of frame-1 features</text>\n  </g>\n  <line x1=\"570\" y1=\"240\" x2=\"570\" y2=\"262\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"570\" y1=\"312\" x2=\"570\" y2=\"334\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"570\" y1=\"390\" x2=\"570\" y2=\"420\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"570\" y1=\"480\" x2=\"570\" y2=\"498\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"720\" y1=\"362\" x2=\"672\" y2=\"362\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"696\" y=\"352\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">keys, values</text>\n  <line x1=\"200\" y1=\"451\" x2=\"468\" y2=\"451\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"330\" y=\"441\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,14,6,H,W) resized</text>\n  <line x1=\"400\" y1=\"203\" x2=\"468\" y2=\"215\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"410\" y=\"200\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,14,8,h,w)</text>\n  <g data-claude-anchor=\"denoised\">\n    <rect x=\"980\" y=\"175\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1065.0\" y=\"199.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Denoised latent</text>\n    <text x=\"1065.0\" y=\"214.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">z_{t−1}  (B, 14, 4, h, w)</text>\n  </g>\n  <line x1=\"940\" y1=\"203\" x2=\"978\" y2=\"203\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"980\" y=\"270\" width=\"170\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1065.0\" y=\"289.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampler + CFG [3.9]</text>\n    <text x=\"1065.0\" y=\"304.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">25 steps, ω 1 → 3 over frames</text>\n    <text x=\"1065.0\" y=\"319.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">VAE decode → 14 frames</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"980\" y=\"370\" width=\"170\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"1065.0\" y=\"389.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training loss [3.8]</text>\n    <text x=\"1065.0\" y=\"404.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">denoising score matching</text>\n    <text x=\"1065.0\" y=\"419.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(Eq. 2), 10 % condition drop</text>\n  </g>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"980\" y=\"470\" width=\"170\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1065.0\" y=\"494.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Curated video data [3.7]</text>\n    <text x=\"1065.0\" y=\"509.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">WebVid + Particle-SfM poses</text>\n    <text x=\"1065.0\" y=\"524.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">12,000 clips</text>\n  </g>\n  <line x1=\"1065\" y1=\"231\" x2=\"1065\" y2=\"268\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"1065\" y1=\"330\" x2=\"1065\" y2=\"368\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"1065\" y1=\"470\" x2=\"1065\" y2=\"432\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <rect x=\"250\" y=\"590\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"270\" y=\"601\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention (frozen: dashed)</text>\n  <rect x=\"440\" y=\"590\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"460\" y=\"601\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">epipolar attention</text>\n  <rect x=\"630\" y=\"590\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"650\" y=\"601\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">camera input</text>\n  <rect x=\"820\" y=\"590\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"840\" y=\"601\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">conditioning / loss</text>\n  <rect x=\"1010\" y=\"590\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"1030\" y=\"601\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">VAE / sampler</text>\n</svg>",
+   "caption": "Figure 1. CamCo end to end (cf. paper Fig. 2(a)). The input image goes to a CLIP encoder and, through the VAE encoder, into the noisy video latent (3.1); the camera poses become a Plücker map (3.2) that enters each temporal block through an adapter (3.3) and also determine the epipolar lines (3.4) used by the epipolar attention layer (3.5). Conv3D and spatial layers are frozen, epipolar and temporal layers are trained (3.6). The data pipeline (3.7), loss (3.8) and sampler (3.9) surround the block.",
+   "number": "1",
+   "anchors": {
+    "i0": "s3-1",
+    "vae": "s3-1",
+    "clip": "s3-1",
+    "noisy": "s3-1",
+    "poses": "s3-2",
+    "plucker": "s3-2",
+    "adapter": "s3-3",
+    "epilines": "s3-4",
+    "eca": "s3-5",
+    "conv3d": "s3-6",
+    "spatial": "s3-6",
+    "temporal": "s3-6",
+    "denoised": "s3-6",
+    "data": "s3-7",
+    "loss": "s3-8",
+    "sampler": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 2(a)"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"a1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Plücker rays: one 6-vector per pixel from the camera pose</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Pose of frame i relative to frame 1; each pixel's ray is turned into (o × d', d'), so intrinsics and extrinsics both enter the map.</text>\n  <g data-claude-anchor=\"pose\">\n    <rect x=\"20\" y=\"80\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"120.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Pose [3.2]</text>\n    <text x=\"120.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K (3×3), R (3×3), T (3)</text>\n    <text x=\"120.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">frame 1 = world origin</text>\n  </g>\n  <g data-claude-anchor=\"ray\">\n    <rect x=\"280\" y=\"80\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"380.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Pixel ray [3.2]</text>\n    <text x=\"380.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d = R K⁻¹ (u, v, 1)ᵀ</text>\n    <text x=\"380.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d' = d / ‖d‖</text>\n  </g>\n  <g data-claude-anchor=\"cross\">\n    <rect x=\"540\" y=\"80\" width=\"220\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"650.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Cross product [3.2]</text>\n    <text x=\"650.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">o × d'   (o = ray origin)</text>\n    <text x=\"650.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">moment of the ray</text>\n  </g>\n  <g data-claude-anchor=\"p6\">\n    <rect x=\"820\" y=\"80\" width=\"240\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"940.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Plücker map P [3.2]</text>\n    <text x=\"940.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(o × d', d') per pixel</text>\n    <text x=\"940.0\" y=\"134.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, n, 6, H, W)</text>\n  </g>\n  <line x1=\"220\" y1=\"115\" x2=\"278\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"232\" y=\"105\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">K,R,T</text>\n  <line x1=\"480\" y1=\"115\" x2=\"538\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"480\" y=\"105\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,n,hw,3)</text>\n  <line x1=\"760\" y1=\"115\" x2=\"818\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"760\" y=\"105\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,n,hw,6)</text>\n  <rect x=\"20\" y=\"190\" width=\"460\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\"/>\n  <text x=\"250.0\" y=\"216.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Normalisation before the map [3.2]</text>\n  <text x=\"250.0\" y=\"231.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">poses relative to frame 1; largest camera distance scaled to 1</text>\n  <text x=\"20\" y=\"290\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Plücker rays are unchanged by sliding the origin o along the ray; the map is also resized to the feature size of each block [3.3].</text>\n  <rect x=\"20\" y=\"305\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"316\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">ray direction</text>\n  <rect x=\"210\" y=\"305\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"316\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">moment</text>\n  <rect x=\"400\" y=\"305\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"420\" y=\"316\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">output</text>\n</svg>",
+   "caption": "Figure 2. From camera pose to Plücker map (cf. paper §3.2). Each pixel's ray is normalised and combined with its origin through a cross product; frames are expressed relative to frame 1 and scaled to unit maximum camera distance.",
+   "number": "2",
+   "anchors": {
+    "pose": "s3-2",
+    "ray": "s3-2",
+    "cross": "s3-2",
+    "p6": "s3-2"
+   },
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"block features (B, n, d, h, w)\"] -->|\"concat on channels\"| CAT[\"concat (B, n, d+6, h, w)\"]\n  P[\"Plücker (B, n, 6, H, W)\"] -->|\"resize to (h, w)\"| CAT\n  CAT -->|\"1x1 conv, partial zero init\"| Y[\"camera-aware features (B, n, d, h, w)\"]\n  Y --> T[\"temporal attention 3.6\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class T attn\n  class CAT,Y mlp\n  class X,P norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "block features (B, n, d, h, w)",
+      "type": "io",
+      "stage": "s3-3"
+     },
+     {
+      "id": "CAT",
+      "label": "concat (B, n, d+6, h, w)",
+      "type": "concat",
+      "stage": "s3-3"
+     },
+     {
+      "id": "P",
+      "label": "Plücker (B, n, 6, H, W)",
+      "type": "io",
+      "stage": "s3-2"
+     },
+     {
+      "id": "Y",
+      "label": "camera-aware features (B, n, d, h, w)",
+      "type": "mlp",
+      "stage": "s3-3"
+     },
+     {
+      "id": "T",
+      "label": "temporal attention 3.6",
+      "type": "attention",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "CAT",
+      "kind": "main",
+      "label": "concat on channels"
+     },
+     {
+      "from": "P",
+      "to": "CAT",
+      "kind": "main",
+      "label": "resize to (h, w)"
+     },
+     {
+      "from": "CAT",
+      "to": "Y",
+      "kind": "main",
+      "label": "1x1 conv, partial zero init"
+     },
+     {
+      "from": "Y",
+      "to": "T",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 3. The camera adapter of one temporal block (cf. paper §3.2): Plücker map resized and concatenated to the block features, then mixed back to d channels by a 1 × 1 convolution.",
+   "number": "3",
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"a1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Epipolar line of one target pixel in the first frame</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">The match of pixel p (frame i) must lie on a line in frame 1 between the epipole e and the vanishing point v; l points are sampled on its visible part.</text>\n  <rect x=\"60\" y=\"80\" width=\"360\" height=\"250\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.4\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"240\" y=\"100\" font-size=\"11\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frame 1 (source), h × w feature grid</text>\n  <g data-claude-anchor=\"epipole\"><circle cx=\"130\" cy=\"280\" r=\"7\" fill=\"var(--cds-chart-categorical-2)\" stroke=\"var(--cds-chart-categorical-2)\"/>  <text x=\"142\" y=\"300\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">e = Proj(camera i centre)</text></g>\n  <g data-claude-anchor=\"vanish\"><circle cx=\"390\" cy=\"140\" r=\"7\" fill=\"var(--cds-chart-categorical-3)\" stroke=\"var(--cds-chart-categorical-3)\"/>  <text x=\"300\" y=\"130\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">v = Proj(ray at infinity)</text></g>\n  <g data-claude-anchor=\"line\"><line x1=\"130\" y1=\"280\" x2=\"390\" y2=\"140\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><circle cx=\"130.0\" cy=\"280.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"167.14285714285714\" cy=\"260.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"204.28571428571428\" cy=\"240.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"241.42857142857144\" cy=\"220.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"278.57142857142856\" cy=\"200.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"315.7142857142857\" cy=\"180.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"352.8571428571429\" cy=\"160.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/><circle cx=\"390.0\" cy=\"140.0\" r=\"3.5\" fill=\"var(--cds-chart-categorical-1)\"/>  <text x=\"200\" y=\"235\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">l samples on the line</text></g>\n  <rect x=\"560\" y=\"80\" width=\"300\" height=\"250\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.4\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"710\" y=\"100\" font-size=\"11\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frame i (target)</text>\n  <g data-claude-anchor=\"target\"><circle cx=\"700\" cy=\"200\" r=\"7\" fill=\"var(--cds-chart-categorical-1)\" stroke=\"var(--cds-chart-categorical-1)\"/>  <text x=\"712\" y=\"190\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">pixel p (query)</text></g>\n  <line x1=\"560\" y1=\"200\" x2=\"420\" y2=\"215\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#a1)\"/>\n  <text x=\"495\" y=\"195\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">same K, R, T</text>\n  <text x=\"20\" y=\"360\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">No depth is needed: every depth along the ray of p projects onto this line. Unlike a binary mask over all hw positions, only l keys per query are kept.</text>\n  <rect x=\"20\" y=\"378\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"40\" y=\"389\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">epipolar line</text>\n  <rect x=\"210\" y=\"378\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"230\" y=\"389\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">vanishing point</text>\n  <rect x=\"400\" y=\"378\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"420\" y=\"389\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">sampled keys / query</text>\n</svg>",
+   "caption": "Figure 4. Epipolar line of one target pixel in the source frame (cf. paper Fig. 2(b) and App. A): the line joins the epipole to the vanishing point of the pixel's ray; l points are sampled on its visible part.",
+   "number": "4",
+   "anchors": {
+    "epipole": "s3-4",
+    "vanish": "s3-4",
+    "line": "s3-4",
+    "target": "s3-4"
+   },
+   "paper_ref": "cf. paper Fig. 2(b), App. A"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 350\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"a1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Epipolar constraint attention for frame i (paper Fig. 2b)</text>\n  <text x=\"20\" y=\"44\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Each of the hw target pixels attends only to its own l line samples, so the attention matrix is hw × l instead of hw × hw.</text>\n  <g data-claude-anchor=\"zi\">\n    <rect x=\"20\" y=\"80\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"120.0\" y=\"107.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Target features z_i [3.5]</text>\n    <text x=\"120.0\" y=\"122.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, hw, d)</text>\n  </g>\n  <g data-claude-anchor=\"f1\">\n    <rect x=\"20\" y=\"190\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"120.0\" y=\"217.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frame-1 features [3.5]</text>\n    <text x=\"120.0\" y=\"232.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, d, h, w)</text>\n  </g>\n  <g data-claude-anchor=\"gs\">\n    <rect x=\"280\" y=\"190\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"380.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Grid sampling [3.4]</text>\n    <text x=\"380.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">l points per pixel</text>\n    <text x=\"380.0\" y=\"240.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">E_i  (B, hw, l, d)</text>\n  </g>\n  <g data-claude-anchor=\"q\">\n    <rect x=\"280\" y=\"80\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"380.0\" y=\"100.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Query [3.5]</text>\n    <text x=\"380.0\" y=\"115.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">q = z_i W_q</text>\n    <text x=\"380.0\" y=\"130.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, hw, 1, d)</text>\n  </g>\n  <g data-claude-anchor=\"kv\">\n    <rect x=\"540\" y=\"190\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"640.0\" y=\"210.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Keys / values [3.5]</text>\n    <text x=\"640.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">k = E W_k,  v = E W_v</text>\n    <text x=\"640.0\" y=\"240.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, hw, l, d)</text>\n  </g>\n  <g data-claude-anchor=\"attn\">\n    <rect x=\"540\" y=\"80\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"640.0\" y=\"107.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Softmax over l [3.5]</text>\n    <text x=\"640.0\" y=\"122.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">σ(q kᵀ / √d), (B, hw, 1, l)</text>\n  </g>\n  <g data-claude-anchor=\"eout\">\n    <rect x=\"800\" y=\"135\" width=\"200\" height=\"62\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"900.0\" y=\"155.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output [3.5]</text>\n    <text x=\"900.0\" y=\"170.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">weighted sum of v</text>\n    <text x=\"900.0\" y=\"185.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, hw, d)</text>\n  </g>\n  <line x1=\"220\" y1=\"111\" x2=\"278\" y2=\"111\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"226\" y=\"101\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,hw,d)</text>\n  <line x1=\"220\" y1=\"221\" x2=\"278\" y2=\"221\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"480\" y1=\"221\" x2=\"538\" y2=\"221\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"478\" y=\"212\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B,hw,l,d)</text>\n  <line x1=\"480\" y1=\"111\" x2=\"538\" y2=\"111\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"640\" y1=\"190\" x2=\"640\" y2=\"144\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"646\" y=\"170\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">v</text>\n  <line x1=\"740\" y1=\"111\" x2=\"798\" y2=\"150\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <line x1=\"740\" y1=\"221\" x2=\"798\" y2=\"185\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a1)\"/>\n  <text x=\"20\" y=\"290\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">The paper does not state the number of heads, an output projection or a residual; the sketch uses one head, a zero-initialised output projection and a residual [Assumed].</text>\n  <rect x=\"20\" y=\"318\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"40\" y=\"329\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">geometry</text>\n  <rect x=\"210\" y=\"318\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"230\" y=\"329\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention</text>\n  <rect x=\"400\" y=\"318\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420\" y=\"329\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">output</text>\n</svg>",
+   "caption": "Figure 5. Epipolar constraint attention for one target frame (cf. paper Fig. 2(b)): grid sampling collects l features per pixel from frame 1; q, k, v are projected and a softmax over the l samples gives the output.",
+   "number": "5",
+   "anchors": {
+    "zi": "s3-5",
+    "f1": "s3-5",
+    "gs": "s3-4",
+    "q": "s3-5",
+    "kv": "s3-5",
+    "attn": "s3-5",
+    "eout": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 2(b)"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  IN[\"features (B, n, d, h, w)\"] --> C3[\"Conv3D (frozen)\"]\n  C3 --> SP[\"Spatial attention (frozen)\"]\n  SP --> EP[\"Epipolar attention 3.5 (trained)\"]\n  EP --> AD[\"camera adapter 3.3 (trained)\"]\n  AD --> TM[\"Temporal attention (trained)\"]\n  TM --> OUT[\"features (B, n, d, h, w)\"]\n  PL[\"Plücker map\"] -.-> AD\n  EG[\"epipolar grids 3.4\"] -.-> EP\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class SP,EP,TM attn\n  class C3,AD mlp\n  class IN,OUT,PL,EG norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "features (B, n, d, h, w)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "C3",
+      "label": "Conv3D (frozen)",
+      "type": "conv",
+      "stage": "s3-6"
+     },
+     {
+      "id": "SP",
+      "label": "Spatial attention (frozen)",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "EP",
+      "label": "Epipolar attention 3.5 (trained)",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "AD",
+      "label": "camera adapter 3.3 (trained)",
+      "type": "mlp",
+      "stage": "s3-3"
+     },
+     {
+      "id": "TM",
+      "label": "Temporal attention (trained)",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "OUT",
+      "label": "features (B, n, d, h, w)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "PL",
+      "label": "Plücker map",
+      "type": "embed",
+      "stage": "s3-2"
+     },
+     {
+      "id": "EG",
+      "label": "epipolar grids 3.4",
+      "type": "embed",
+      "stage": "s3-4"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "C3",
+      "kind": "main"
+     },
+     {
+      "from": "C3",
+      "to": "SP",
+      "kind": "main"
+     },
+     {
+      "from": "SP",
+      "to": "EP",
+      "kind": "main"
+     },
+     {
+      "from": "EP",
+      "to": "AD",
+      "kind": "main"
+     },
+     {
+      "from": "AD",
+      "to": "TM",
+      "kind": "main"
+     },
+     {
+      "from": "TM",
+      "to": "OUT",
+      "kind": "main"
+     },
+     {
+      "from": "PL",
+      "to": "AD",
+      "kind": "residual"
+     },
+     {
+      "from": "EG",
+      "to": "EP",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 6. One CamCo block (cf. paper Fig. 2(a)): frozen Conv3D and spatial layers, then the trained epipolar layer, camera adapter and temporal attention.",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 2(a)"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  W[\"WebVid clips\"] -->|\"random stride, 32 frames\"| PS[\"Particle-SfM\"]\n  PS -->|\"poses + sparse points\"| F1[\"filter: camera displacement\"]\n  F1 --> F2[\"filter: number of sparse points\"]\n  F2 -->|\"12,000 clips\"| T[\"training set with poses\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class PS attn\n  class F1,F2 mlp\n  class W,T norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "W",
+      "label": "WebVid clips",
+      "type": "io",
+      "stage": "s3-7"
+     },
+     {
+      "id": "PS",
+      "label": "Particle-SfM",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "F1",
+      "label": "filter: camera displacement",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "F2",
+      "label": "filter: number of sparse points",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "T",
+      "label": "training set with poses",
+      "type": "io",
+      "stage": "s3-7"
+     }
+    ],
+    "edges": [
+     {
+      "from": "W",
+      "to": "PS",
+      "kind": "main",
+      "label": "random stride, 32 frames"
+     },
+     {
+      "from": "PS",
+      "to": "F1",
+      "kind": "main",
+      "label": "poses + sparse points"
+     },
+     {
+      "from": "F1",
+      "to": "F2",
+      "kind": "main"
+     },
+     {
+      "from": "F2",
+      "to": "T",
+      "kind": "main",
+      "label": "12,000 clips"
+     }
+    ]
+   },
+   "caption": "Figure 7. The data curation pipeline (cf. paper §3.4 and App. B.2).",
+   "number": "7",
+   "paper_ref": "cf. paper §3.4, App. B.2"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  N[\"noise (B, 14, 4, 32, 32)\"] --> M[\"CamCo U-Net, 2 passes: with / without condition\"]\n  M -->|\"Eq. 3, w from 1 to 3\"| D[\"guided denoised latent\"]\n  D -->|\"EDM step, 25 times\"| N2[\"latent video\"]\n  N2 --> V[\"VAE decode, chunk 14\"]\n  V --> O[\"14 frames 256 x 256\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class M attn\n  class D,V mlp\n  class N,N2,O norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "N",
+      "label": "noise (B, 14, 4, 32, 32)",
+      "type": "io",
+      "stage": "s3-9"
+     },
+     {
+      "id": "M",
+      "label": "CamCo U-Net, 2 passes: with / without condition",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "D",
+      "label": "guided denoised latent",
+      "type": "sample",
+      "stage": "s3-9"
+     },
+     {
+      "id": "N2",
+      "label": "latent video",
+      "type": "io",
+      "stage": "s3-9"
+     },
+     {
+      "id": "V",
+      "label": "VAE decode, chunk 14",
+      "type": "vae",
+      "stage": "s3-9"
+     },
+     {
+      "id": "O",
+      "label": "14 frames 256 x 256",
+      "type": "io",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "N",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "D",
+      "kind": "main",
+      "label": "Eq. 3, w from 1 to 3"
+     },
+     {
+      "from": "D",
+      "to": "N2",
+      "kind": "main",
+      "label": "EDM step, 25 times"
+     },
+     {
+      "from": "N2",
+      "to": "V",
+      "kind": "main"
+     },
+     {
+      "from": "V",
+      "to": "O",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 8. Sampling (cf. paper §3.1, App. C): two guided passes per step, 25 steps, VAE decode in one chunk.",
+   "number": "8",
+   "paper_ref": "cf. paper §3.1, App. C"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IMG[\"image I0 + 14 camera poses\"] --> CND[\"CLIP + VAE conditioning 3.1\"]\n  IMG --> PLK[\"Plücker map (B, 14, 6, H, W) 3.2\"]\n  IMG --> EPI[\"epipolar grids (B, hw, l, 2) 3.4\"]\n  CND --> UNET[\"CamCo U-Net blocks 3.6\"]\n  PLK -->|\"adapter 3.3\"| UNET\n  EPI -->|\"ECA 3.5\"| UNET\n  UNET -->|\"D(x; sigma, c)\"| LOSS[\"loss 3.8 / sampler 3.9\"]\n  DATA[\"curated clips 3.7\"] -.->|\"train only\"| LOSS\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class UNET attn\n  class PLK,EPI,CND mlp\n  class IMG,DATA,LOSS norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IMG",
+      "label": "image I0 + 14 camera poses",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "CND",
+      "label": "CLIP + VAE conditioning 3.1",
+      "type": "embed",
+      "stage": "s3-1"
+     },
+     {
+      "id": "PLK",
+      "label": "Plücker map (B, 14, 6, H, W) 3.2",
+      "type": "embed",
+      "stage": "s3-2"
+     },
+     {
+      "id": "EPI",
+      "label": "epipolar grids (B, hw, l, 2) 3.4",
+      "type": "embed",
+      "stage": "s3-4"
+     },
+     {
+      "id": "UNET",
+      "label": "CamCo U-Net blocks 3.6",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "LOSS",
+      "label": "loss 3.8 / sampler 3.9",
+      "type": "loss",
+      "stage": "s3-8"
+     },
+     {
+      "id": "DATA",
+      "label": "curated clips 3.7",
+      "type": "io",
+      "stage": "s3-7"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IMG",
+      "to": "CND",
+      "kind": "main"
+     },
+     {
+      "from": "IMG",
+      "to": "PLK",
+      "kind": "main"
+     },
+     {
+      "from": "IMG",
+      "to": "EPI",
+      "kind": "main"
+     },
+     {
+      "from": "CND",
+      "to": "UNET",
+      "kind": "main"
+     },
+     {
+      "from": "PLK",
+      "to": "UNET",
+      "kind": "main",
+      "label": "adapter 3.3"
+     },
+     {
+      "from": "EPI",
+      "to": "UNET",
+      "kind": "main",
+      "label": "ECA 3.5"
+     },
+     {
+      "from": "UNET",
+      "to": "LOSS",
+      "kind": "main",
+      "label": "D(x; sigma, c)"
+     },
+     {
+      "from": "DATA",
+      "to": "LOSS",
+      "kind": "residual",
+      "label": "train only"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow (cf. paper Fig. 2(a)): camera and geometry signals are derived from the poses and enter every U-Net block; the curated data feed training only.",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 2(a)"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "1 (worked examples)",
+   "prov_text": "input",
+   "value": 1,
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "n",
+   "latex": "n",
+   "name": "frames per video",
+   "kind": "const",
+   "display": "14",
+   "prov_text": "[Stated, §3.1, App. C]",
+   "value": 14,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, App. C"
+   }
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "input image height in pixels",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Stated, App. C]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "input image width in pixels",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Stated, App. C]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "latent channels of the video VAE",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, SVD uses the Stable Diffusion VAE; the paper does not state it]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "SVD uses the Stable Diffusion VAE; the paper does not state it"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height at the top U-Net level, w = h",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Derived] 256/8 with downsampling factor 8 [Assumed, Stable Diffusion VAE]",
+   "value": 32,
+   "prov": {
+    "label": "derived"
+   }
+  },
+  {
+   "id": "d",
+   "latex": "d",
+   "name": "channel width of the top U-Net level; deeper levels have 2d and 4d",
+   "kind": "input",
+   "display": "320",
+   "prov_text": "[Assumed, SVD config; not in the paper] (block_out_channels 320, 640, 1280, 1280)",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "SVD config; not in the paper"
+   },
+   "min": 64,
+   "max": 1280,
+   "step": 64
+  },
+  {
+   "id": "c_P",
+   "latex": "c_{\\text{P}}",
+   "name": "Plücker channels per pixel",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Stated, §3.2] (o × d', d')",
+   "value": 6,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "id": "l",
+   "latex": "l",
+   "name": "points sampled per epipolar line",
+   "kind": "input",
+   "display": "h (skeleton default)",
+   "prov_text": "Not specified; paper only says l ≈ O(h) [Stated, §3.3]",
+   "prov": {
+    "label": "unspecified"
+   },
+   "value": 32,
+   "min": 8,
+   "max": 64,
+   "step": 8
+  },
+  {
+   "id": "hw",
+   "latex": "hw",
+   "name": "spatial positions of a feature map",
+   "kind": "derived",
+   "display": "1,024 at the top level",
+   "prov_text": "[Derived] 32 · 32",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h*h"
+  },
+  {
+   "id": "n_s",
+   "latex": "n_{\\text{s}}",
+   "name": "sampling steps at inference",
+   "kind": "const",
+   "display": "25",
+   "prov_text": "[Stated, App. C]",
+   "value": 25,
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "id": "omega",
+   "latex": "ω",
+   "name": "CFG weight, linear over frames",
+   "kind": "const",
+   "display": "1 (first) to 3 (last)",
+   "prov_text": "[Stated, §3.1]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "SVD U-Net widths d, 2d, 4d with d = 320 (assumed from the SVD config; the paper states no widths)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Image I0 + noisy latent",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "CLIP + VAE conditioning"
+   },
+   {
+    "id": "pose",
+    "label": "Camera poses",
+    "type": "io",
+    "stage": "s3-2",
+    "sublabel": "relative to frame 1"
+   },
+   {
+    "id": "plk",
+    "label": "Plücker map",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "(o × d', d') per pixel"
+   },
+   {
+    "id": "epi",
+    "label": "Epipolar lines",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "l samples per pixel"
+   },
+   {
+    "id": "conv",
+    "label": "Conv3D + spatial (frozen)",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "SVD layers"
+   },
+   {
+    "id": "eca",
+    "label": "Epipolar attention",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "q: target, k/v: l samples"
+   },
+   {
+    "id": "adp",
+    "label": "Camera adapter",
+    "type": "mlp",
+    "stage": "s3-3",
+    "sublabel": "concat + 1×1 conv"
+   },
+   {
+    "id": "tmp",
+    "label": "Temporal attention",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "trained"
+   },
+   {
+    "id": "den",
+    "label": "Denoised latent",
+    "type": "head",
+    "stage": "s3-6",
+    "sublabel": "D(x; σ, c)"
+   },
+   {
+    "id": "loss",
+    "label": "Denoising loss",
+    "type": "loss",
+    "stage": "s3-8",
+    "sublabel": "10% condition drop",
+    "phase": "train"
+   },
+   {
+    "id": "data",
+    "label": "Curated clips",
+    "type": "io",
+    "stage": "s3-7",
+    "sublabel": "12,000 WebVid + poses",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "CFG sampler + decode",
+    "type": "sample",
+    "stage": "s3-9",
+    "sublabel": "25 steps, ω 1 → 3",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "conv",
+    "shape": [
+     "B",
+     "n",
+     "2*C",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "pose",
+    "to": "plk",
+    "shape": [
+     "B",
+     "n",
+     "c_P",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "pose",
+    "to": "epi",
+    "kind": "cross"
+   },
+   {
+    "from": "conv",
+    "to": "eca",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "epi",
+    "to": "eca",
+    "kind": "cross"
+   },
+   {
+    "from": "eca",
+    "to": "adp",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "plk",
+    "to": "adp",
+    "kind": "cross"
+   },
+   {
+    "from": "adp",
+    "to": "tmp",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "tmp",
+    "to": "den",
+    "shape": [
+     "B",
+     "n",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "den",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "data",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "den",
+    "to": "samp",
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "blk",
+    "label": "repeated in every U-Net block",
+    "nodes": [
+     "conv",
+     "eca",
+     "adp",
+     "tmp"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Conditioning image, latent video and noise",
+   "purpose": "Prepares the inputs of the denoiser: the noisy video latent and the conditioning on the first image I0, following the pretrained Stable Video Diffusion setup [Stated, §3.1, Fig. 2(a)].",
+   "input": {
+    "md": "Image I0 `(B, 3, 256, 256)`; clean video latent x0 `(B, n, C, h, w) = (1, 14, 4, 32, 32)`; noise level σ `(B,)`.",
+    "shape": [
+     "B",
+     "n",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "The image goes to a CLIP image encoder (its embedding conditions the U-Net; how it is injected is not described in the paper, SVD uses cross-attention [Assumed]) and to the VAE encoder (latent z of frame 1) as drawn in Fig. 2(a). Noise is added at a continuous level σ(t) (EDM): x_t = x_0 + n(t) with n(t) drawn from a zero-mean Gaussian of variance σ²(t). How the frame-1 latent is combined with the noisy latent is not described in the paper; the sketch follows the usual SVD practice of repeating it over frames and concatenating it on channels [Assumed, SVD design, not described in this paper]. With 10% probability the condition is replaced by a zero tensor [Stated, §3.1].",
+   "plain": "The user's single picture is used in two ways: a CLIP encoder summarises it as an embedding for the U-Net, and a VAE encoder turns it into a latent that tells the network what the first frame looks like. The network then starts from a video-shaped latent filled with noise and will remove the noise step by step. Nothing about the camera happens yet; this stage is the unchanged Stable Video Diffusion input path, which is exactly why CamCo can reuse its pretrained weights. The noise level is not a step index but a continuous number, because the base model uses a continuous-time noise scheduler that supports a continuous range of noise levels, so one network has to clean latents at every noise level from almost clean to pure noise [Stated, §3.1].",
+   "why": "The paper builds on a publicly available pretrained image-to-video model so that the large investment in video pretraining is kept, instead of training a new model [Stated, §1, §3.1]. Earlier video models that only train temporal layers or are training-free are mentioned as alternatives, while SVD fine-tunes all parameters [Stated, §3.1]. Dropping the condition 10% of the time is what makes classifier-free guidance possible later (3.9). The paper gives no ablation of the conditioning path, because it is inherited, and no ablation of the drop probability. SVD was built on Stable Diffusion 2.1 and inserts temporal convolution and attention layers after its spatial layers following VideoLDM; that is the layout CamCo later hooks into (3.6) [Stated, §3.1].",
+   "example": "x0: 14 · 4 · 32 · 32 = 57,344 values; with the assumed first-frame concatenation the input has 14 · 8 · 32 · 32 = 114,688 values.",
+   "pitfalls": [
+    "The paper does not say how the first-frame latent is injected; if you start from an SVD checkpoint use its own conditioning code unchanged, otherwise the zero-initialised camera layers will not start as an exact copy of the pretrained model.",
+    "The noise level is continuous (EDM), not a discrete timestep index; the sampler of 3.9 therefore works on σ values.",
+    "The condition dropout must zero both the image latent and the CLIP embedding for the unconditional branch to match what guidance subtracts [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "x_t = x_0 + n(t), \\qquad n(t) \\sim \\mathcal{N}\\!\\left(0, \\sigma^2(t)\\,\\mathbf{I}\\right)",
+     "where": "x_0 is the clean video latent, n(t) is Gaussian noise whose standard deviation σ(t) grows with time t, and x_t is the noisy latent the network must clean. The equation says noisy data are the clean data plus noise at a continuous noise level, as in EDM [Stated, §3.1].\n4. Output. Network input `(B, n, 2C, h, w) = (1, 14, 8, 32, 32)` under the assumed concatenation, plus the CLIP embedding.\n5. Connections. Feeds the U-Net (3.6); the camera map (3.2) is a separate input."
+    }
+   ],
+   "code": "import torch\n\ndef edm_training_input(x0, sigma, cond_latent, clip_emb, drop_p=0.1):\n    \"\"\"x0: clean video latent (B, n, C, h, w). One noise level sigma (B,) per video (EDM, continuous time).\"\"\"\n    B, n, C, h, w = x0.shape\n    assert sigma.shape == (B,)\n    noise = torch.randn_like(x0) * sigma.view(B, 1, 1, 1, 1)           # n(t) ~ N(0, sigma^2 I)\n    x_noisy = x0 + noise                                                # x_t = x_0 + n(t)\n    # first-frame conditioning: latent of I0 repeated over the n frames and concatenated on channels\n    c_img = cond_latent.unsqueeze(1).expand(B, n, C, h, w)\n    drop = (torch.rand(B) < drop_p).view(B, 1, 1, 1, 1)                 # 10% of the time c := 0 (CFG training)\n    c_img = torch.where(drop, torch.zeros_like(c_img), c_img)\n    clip_emb = torch.where(drop.view(B, 1, 1), torch.zeros_like(clip_emb), clip_emb)\n    net_in = torch.cat([x_noisy, c_img], dim=2)\n    assert net_in.shape == (B, n, 2 * C, h, w)\n    return net_in, clip_emb\n\nif __name__ == \"__main__\":\n    x0 = torch.randn(2, 14, 4, 32, 32); cond = torch.randn(2, 4, 32, 32)\n    net_in, ce = edm_training_input(x0, torch.tensor([0.7, 5.0]), cond, torch.randn(2, 1, 1024))\n    print(net_in.shape)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Fig. 2(a)"
+   },
+   "nodes": [
+    "img"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "n",
+     "2*C",
+     "h",
+     "h"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "n*hw",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "VAE latent of the video",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "x_t = x_0 + n(t)",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "concat first-frame latent (assumed)",
+     "shape": [
+      "B",
+      "n",
+      "2*C",
+      "h",
+      "h"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Camera parameterization: relative poses and Plücker coordinates",
+   "purpose": "Converts the user's camera sequence (intrinsics K, rotation R, translation T for each frame) into a dense 6-channel map per frame so the network can read the camera as a pixel-aligned signal [Stated, §3.2].",
+   "input": {
+    "md": "K `(B, n, 3, 3)`, R `(B, n, 3, 3)`, T `(B, n, 3)` of every frame, absolute.",
+    "shape": [
+     "B",
+     "n",
+     "3",
+     "3"
+    ]
+   },
+   "operations": "All poses are made relative to frame 1 (frame 1 at the world origin facing the x-axis) and the camera positions are scaled so the farthest one is at unit distance [Stated, §3.2, App. C]. For every pixel (u, v) the ray direction is d = R K⁻¹ (u, v, 1)ᵀ (the paper's text adds + T, see 6.3), normalised to d'; the ray origin o is the camera centre. The Plücker coordinate is the pair (o × d', d') in R⁶ [Stated, §3.2]. Training also randomly samples the stride of the image sequence to vary the speed of the camera motion [Stated, App. C].",
+   "plain": "Every pixel of every frame gets six numbers that say which line of sight it looks along. Because the focal length and principal point are inside K, a zoomed lens and a wide lens give different maps even for the same position. Because everything is relative to the first frame, the map for frame 1 is the reference and the others show how the viewpoint changes from it. The scale normalisation (largest camera distance set to 1) keeps the numbers in a stable range across videos whose real-world scale is unknown, and the random stride changes how fast the camera appears to move, so the model sees both slow and fast motion from the same clip [Stated, App. C].",
+   "why": "Earlier camera conditioning used the elevation angle (3 degrees of freedom, fine for objects on a turntable) or the extrinsic matrix as a flat list of numbers (MotionCtrl), which the paper calls \"suboptimal\" and imprecise for challenging trajectories [Stated, §3.2]. Plücker coordinates encode extrinsics and intrinsics uniformly, are pixel-aligned and have been used as a positional embedding for 360-degree light fields [Stated, §3.2]. The ablation in Table 2 supports this: replacing Plücker coordinates by a 1-dimensional camera matrix gives COLMAP error 12.7% against 3.8% and FVD 150.57 against 138.01, and modulating the time embedding with camera matrices gives 12.9% and 152.81 [Stated, Table 2]. The cost is a six-channel map per frame (small), and the model assumes the intrinsics of the input image for all frames (App. D).",
+   "example": "n = 14, H = W = 256: 14 · 6 · 256 · 256 = 5,505,024 floats (about 22 MB in fp32) at full resolution [Derived].",
+   "pitfalls": [
+    "The direction must be normalised before the cross product; and the poses must be relative to frame 1 with the largest camera distance scaled to 1 (also for evaluation, 3.10).",
+    "Use the same pixel-centre convention for the Plücker map and for the epipolar sampling (3.4), otherwise the two geometric signals disagree by half a pixel.",
+    "Ground-truth poses in RealEstate10K come with their own intrinsics convention (normalised focal lengths); convert to pixel units before K⁻¹ [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{P} = (\\mathbf{o} \\times \\mathbf{d}',\\; \\mathbf{d}'), \\qquad \\mathbf{d}' = \\frac{\\mathbf{d}}{\\lVert \\mathbf{d} \\rVert}, \\qquad \\mathbf{d}_{u,v} = R K^{-1}\\begin{pmatrix} u \\\\ v \\\\ 1 \\end{pmatrix} + T",
+     "where": "o is the ray origin, × the cross product, d the ray direction through pixel (u, v) computed from the intrinsics K (pixel to camera ray) and the rotation R (camera to world), and T the translation. The pair (o × d', d') describes the whole ray with six numbers; the first three (the moment) depend on where the ray lies in space and the last three on where it points [Stated, §3.2].\n4. Output. Plücker map `(B, n, 6, H, W)`; one such map per frame at image resolution, later resized per block (3.3).\n5. Connections. Feeds the camera adapter in every temporal block (3.3); the same K, R, T also define the epipolar lines (3.4)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef plucker_embedding(K, R, T, h, w):\n    \"\"\"K: (B,n,3,3) intrinsics in latent-pixel units; R: (B,n,3,3), T: (B,n,3) = camera pose relative to frame 1.\n    Returns (B, n, 6, h, w): per-pixel Plucker coordinates (o x d', d').\"\"\"\n    B, n = K.shape[:2]\n    v, u = torch.meshgrid(torch.arange(h) + 0.5, torch.arange(w) + 0.5, indexing=\"ij\")\n    pix = torch.stack([u, v, torch.ones_like(u)], -1).view(1, 1, h * w, 3, 1)      # (1,1,hw,3,1)\n    d = R.unsqueeze(2) @ torch.linalg.inv(K).unsqueeze(2) @ pix                    # R K^-1 (u,v,1)\n    d = d.squeeze(-1)                                                              # (B,n,hw,3)\n    d = d / d.norm(dim=-1, keepdim=True)                                           # d'\n    o = T.unsqueeze(2).expand_as(d)                                                # ray origin = camera centre\n    P = torch.cat([torch.cross(o, d, dim=-1), d], dim=-1)                          # (B,n,hw,6)\n    P = P.permute(0, 1, 3, 2).reshape(B, n, 6, h, w)\n    assert P.shape == (B, n, 6, h, w)\n    return P\n\ndef relative_to_first(R_abs, T_abs):\n    \"\"\"Express all poses relative to frame 1 and scale so the farthest camera is at distance 1.\"\"\"\n    R0inv = R_abs[:, :1].transpose(-1, -2)\n    R = R0inv @ R_abs                                              # (B,n,3,3)\n    T = (R0inv @ (T_abs - T_abs[:, :1]).unsqueeze(-1)).squeeze(-1)  # (B,n,3)\n    scale = T.norm(dim=-1).amax(dim=1).clamp_min(1e-6).view(-1, 1, 1)\n    return R, T / scale\n\nif __name__ == \"__main__\":\n    B, n, h, w = 2, 14, 32, 32\n    K = torch.tensor([[40., 0, 16], [0, 40., 16], [0, 0, 1]]).expand(B, n, 3, 3)\n    R_abs = torch.eye(3).expand(B, n, 3, 3).clone(); T_abs = torch.linspace(0, 2, n).view(1, n, 1) * torch.tensor([1., 0, 0]).expand(B, n, 3)\n    R, T = relative_to_first(R_abs, T_abs)\n    print(plucker_embedding(K, R, T, h, w).shape, T.norm(dim=-1).max())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "pose",
+    "plk"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "n",
+     "c_P",
+     "H",
+     "W"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "c_P",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "poses relative to frame 1, scale 1",
+     "shape": [
+      "B",
+      "n",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ray d = R K⁻¹(u, v, 1), normalise",
+     "shape": [
+      "B",
+      "n",
+      "H*W",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "(o × d', d')",
+     "shape": [
+      "B",
+      "n",
+      "c_P",
+      "H",
+      "W"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Camera adapter in the temporal attention blocks",
+   "purpose": "Injects the Plücker map into the video model without disturbing its pretrained behaviour [Stated, §3.2].",
+   "input": {
+    "md": "Block features `(B, n, d, h, w)` inside a temporal attention block and the Plücker map `(B, n, 6, H, W)`.",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ],
+    "extra": [
+     {
+      "name": "Plücker map",
+      "shape": [
+       "B",
+       "n",
+       "c_P",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "In each temporal attention block the Plücker map is concatenated with the features along the channel dimension, and a 1 × 1 convolution projects the (d + 6) channels back to d; the projected features go through the remaining temporal attention layers. Where the block resolution is lower than the map's (bottleneck layers) the Plücker map is downsampled by interpolation. Part of the convolution's weights is initialised to zero so that the network is initially unaffected [Stated, §3.2].",
+   "plain": "Each frame's features are glued to that frame's camera map, and a tiny layer decides how to mix them. Since the weights start so that features pass through unchanged, the pretrained video model begins training as if nothing was added, and the camera signal gradually gains influence as gradient descent updates the layer. Because it is a single 1 × 1 convolution, the adapter costs almost nothing in parameters compared with the attention layers it sits beside (4.4), and it acts on every pixel and frame independently before the temporal attention mixes frames.",
+   "why": "Adding a lightweight adapter and keeping the base weights follows ControlNet, T2I-Adapter and GLIGEN, which the paper says \"best preserves the generation abilities the base model acquired during pre-training\" [Stated, §3.2]. The temporal blocks are the natural place because they are where frames exchange information. The ablation \"w/o Plücker\" (relying on epipolar attention only to modulate camera control) gives COLMAP error 14.7% and rotation error 7.2427 against 3.8% and 7.0218 for the full model [Stated, Table 2]. The paper does not ablate the adapter position (temporal vs spatial blocks) or the exact zero-initialisation pattern.",
+   "example": "At d = 320 the 1 × 1 convolution has (320 + 6) · 320 + 320 = 104,640 parameters [Derived]; at a block of 16 × 16 positions with 14 frames it is applied to 14 · 256 = 3,584 positions.",
+   "pitfalls": [
+    "\"Partially zero-initialised\" is ambiguous; the sketch zeros the Plücker columns and sets the feature columns to the identity, which makes the layer an exact identity at the start [Assumed].",
+    "Resize the Plücker map to every block's resolution, including the decoder side; do not average rays when resizing in a way that denormalises them (the paper only says interpolation) [Assumed].",
+    "The map has to be broadcast over the batch of the classifier-free-guidance pair; the unconditional branch in 3.9 still receives the camera [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde{x} = \\mathrm{Conv}_{1\\times 1}\\big([\\,x \\,;\\, \\mathrm{resize}(\\mathbf{P})\\,]\\big), \\qquad \\mathrm{Conv}_{1\\times 1}: \\mathbb{R}^{d+6} \\to \\mathbb{R}^{d}",
+     "where": "The bracket concatenates the block features x and the resized Plücker map on the channel axis, and the convolution mixes them per pixel into new features. This is the paper's described operation written as a formula (the paper gives no equation here); it shows how the camera enters as an addition of channels rather than a new attention module [Stated, §3.2].\n4. Output. Features of the same shape `(B, n, d, h, w)`, now camera-aware, passed to the temporal attention layer.\n5. Connections. Input from the epipolar layer (3.5) of the same block; output to temporal attention (3.6)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass CameraAdapter(nn.Module):\n    \"\"\"Concat Plucker (6 ch) with temporal-block features, 1x1 conv back to d channels, partially zero-initialised.\"\"\"\n    def __init__(self, d=320, c_p=6):\n        super().__init__()\n        self.proj = nn.Conv2d(d + c_p, d, kernel_size=1)\n        with torch.no_grad():\n            self.proj.weight[:, d:].zero_()          # [Assumed] zero the Plucker input columns, keep identity on features\n            self.proj.weight[:, :d].copy_(torch.eye(d).view(d, d, 1, 1))\n            self.proj.bias.zero_()\n    def forward(self, x, plucker):\n        \"\"\"x: (B, n, d, h, w) features inside a temporal block; plucker: (B, n, 6, H, W) at full resolution.\"\"\"\n        B, n, d, h, w = x.shape\n        P = F.interpolate(plucker.flatten(0, 1), size=(h, w), mode=\"bilinear\", align_corners=False)  # match feature size\n        z = torch.cat([x.flatten(0, 1), P], dim=1)                       # (B*n, d+6, h, w)\n        out = self.proj(z).view(B, n, d, h, w)\n        assert out.shape == x.shape\n        return out\n\nif __name__ == \"__main__\":\n    m = CameraAdapter(32); x = torch.randn(2, 14, 32, 16, 16)\n    y = m(x, torch.randn(2, 14, 6, 32, 32)); print((y - x).abs().max().item(), sum(p.numel() for p in m.parameters()))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "adp"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-5"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "hw",
+    "width": "d",
+    "length_label": "positions"
+   },
+   "steps": [
+    {
+     "label": "resize Plücker to (h, w)",
+     "shape": [
+      "B",
+      "n",
+      "c_P",
+      "h",
+      "h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "concat on channels",
+     "shape": [
+      "B",
+      "n",
+      "d + c_P",
+      "h",
+      "h"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "1×1 conv, partial zero init",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Epipolar lines and grid sampling",
+   "purpose": "For every pixel of a target frame, builds the fixed-size set of l points in the first frame where its match can lie, using only the camera poses and no depth [Stated, §3.3, App. A].",
+   "input": {
+    "md": "K, R, T of the target frame relative to frame 1 and the feature size (h, w).",
+    "shape": [
+     "B",
+     "3",
+     "3"
+    ]
+   },
+   "operations": "Per target pixel p the epipolar line in frame 1 is the projection of the ray of p. The paper defines it through the projection of the camera origin o and of the point R K⁻¹ p + T, both projected into frame 1, and the line L = o + c(p − o) (Eq. 6, with the projections of o and of p written there with the same letters). Lines have different directions and lengths, which is hard to batch, so CamCo resamples l points on the visible part of the line (\"resampling the visible pixel locations\") and reads frame-1 features at these points by grid sampling [Stated, §3.3, App. A, Fig. 2(b)]. How the visible part is clipped, how points outside the image are treated and the value of l are not stated; the sketch clips the line to the image using the epipole and the ray's vanishing point and samples l points uniformly [Assumed].",
+   "plain": "Choose a pixel in a later frame. Without knowing how far away the surface is, the pixel could correspond to any point along its line of sight, and seen from frame 1 all those points trace out one straight line. This stage draws that line for every pixel and picks l evenly spaced points on its visible part, so the next layer can look at just those places. The line is computed purely from the two camera poses and the intrinsics, so it is exact when the poses are exact and needs no depth estimate; it only becomes uninformative when the geometry degenerates, for example when the camera barely moves.",
+   "why": "Without depth from in-the-wild input images exact point correspondences are unavailable, but the epipolar constraint still restricts matches to a line [Stated, §3.3]. Variable-length lines would break batched attention, so a fixed l by resampling is used [Stated, §3.3]. The paper gives no ablation of l or of the sampling scheme. A failure case it does not discuss is a degenerate pair of cameras (pure rotation or an epipole inside the image), where the line collapses or passes through the whole image.",
+   "example": "For hw = 1,024 target pixels and l = 32 the grid has 1,024 · 32 · 2 = 65,536 numbers per frame pair; 13 target frames per video [Derived with l = 32 as an example value].",
+   "pitfalls": [
+    "Points that fall outside frame 1 must be masked or clipped; with zero padding in grid sampling they silently contribute zero features.",
+    "When the translation is near zero (frame 2 hardly moved) the epipole is unstable; add a fallback as in the sketch.",
+    "Sampled coordinates for grid_sample must be normalised to [-1, 1] with the same align_corners convention as the feature grid."
+   ],
+   "equations": [
+    {
+     "latex": "L = o + c\\,(p - o), \\qquad c \\in [0, \\infty)",
+     "where": "Here o is the projection into frame 1 of the other camera's centre (the epipole), p the projection of the pixel's ray into frame 1 and c a scalar that moves along the line; the equation says all candidate matches of p lie on this straight line. The paper writes the range of c as {0, ∞}, read here as the half-line from 0 to infinity [Stated, App. A, Eq. 6].\n4. Output. A sample grid `(B, hw, l, 2)` (plus a validity mask in the sketch) used by grid sampling in 3.5.\n5. Connections. Input from the pose data (shared with 3.2); output to the epipolar attention layer (3.5)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef epipolar_samples(K, R, T, h, w, l):\n    \"\"\"Sample l points on the epipolar line (in frame 1) of every pixel of target frame i.\n    K,R: (B,3,3); T: (B,3) pose of frame i relative to frame 1. Returns normalised grid (B, h*w, l, 2) in [-1,1]\n    for grid_sample, plus a validity mask (B, h*w).\"\"\"\n    B = K.shape[0]\n    v, u = torch.meshgrid(torch.arange(h) + 0.5, torch.arange(w) + 0.5, indexing=\"ij\")\n    pix = torch.stack([u, v, torch.ones_like(u)], -1).view(1, h * w, 3, 1)\n    d = (R.unsqueeze(1) @ torch.linalg.inv(K).unsqueeze(1) @ pix).squeeze(-1)        # ray direction in frame-1 coords\n    vp = (K.unsqueeze(1) @ d.unsqueeze(-1)).squeeze(-1)\n    vp = vp[..., :2] / vp[..., 2:].clamp_min(1e-6)                                   # point at infinity of the ray\n    e = (K @ T.unsqueeze(-1)).squeeze(-1)                                            # epipole = projection of camera centre\n    e = (e[:, :2] / e[:, 2:].clamp_min(1e-6)).unsqueeze(1).expand_as(vp)\n    e = torch.where((T[:, 2:].abs() > 1e-3).unsqueeze(1), e, vp)                    # [Assumed] degenerate case: single point\n    delta = vp - e                                                                   # line: e + c * delta, c in [0, 1]\n    lo_b = torch.tensor([0., 0.]); hi_b = torch.tensor([w - 1., h - 1.])\n    safe = torch.where(delta.abs() < 1e-6, torch.full_like(delta, 1e-6), delta)\n    c1, c2 = (lo_b - e) / safe, (hi_b - e) / safe\n    c_lo = torch.minimum(c1, c2).amax(-1).clamp(0., 1.)                              # visible part of the line only\n    c_hi = torch.maximum(c1, c2).amin(-1).clamp(0., 1.)\n    ok = c_hi > c_lo\n    c_hi = torch.where(ok, c_hi, c_lo)\n    t = torch.linspace(0, 1, l).view(1, 1, l)\n    c = c_lo.unsqueeze(-1) + (c_hi - c_lo).unsqueeze(-1) * t                         # (B,hw,l)\n    pts = e.unsqueeze(2) + c.unsqueeze(-1) * delta.unsqueeze(2)                      # (B,hw,l,2) pixel coords\n    grid = torch.stack([pts[..., 0] / (w - 1), pts[..., 1] / (h - 1)], -1) * 2 - 1\n    assert grid.shape == (B, h * w, l, 2)\n    return grid, ok\n\nif __name__ == \"__main__\":\n    h = w = 16; l = 16\n    K = torch.tensor([[20., 0, 8], [0, 20., 8], [0, 0, 1]]).expand(2, 3, 3)\n    R = torch.eye(3).expand(2, 3, 3); T = torch.tensor([[0.5, 0, 0.1], [0, 0.3, 0.2]])\n    g, ok = epipolar_samples(K, R, T, h, w, l); print(g.shape, ok.float().mean().item())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, App. A"
+   },
+   "nodes": [
+    "epi"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "hw",
+     "l",
+     "2"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "hw",
+    "width": "l",
+    "length_label": "pixels × samples"
+   },
+   "steps": [
+    {
+     "label": "project camera centre (epipole) and ray vanishing point",
+     "shape": [
+      "B",
+      "hw",
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "clip line to the image",
+     "shape": [
+      "B",
+      "hw",
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "l uniform samples",
+     "shape": [
+      "B",
+      "hw",
+      "l",
+      "2"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Epipolar constraint attention (ECA)",
+   "purpose": "A cross-attention layer that, for every pixel of a target frame, gathers features from its l epipolar samples in the first frame, so that attention follows projective geometry [Stated, §3.3].",
+   "input": {
+    "md": "Target features z_i `(B, hw, d)`, source features of frame 1 `(B, d, h, w)` and the sample grid `(B, hw, l, 2)` from 3.4.",
+    "shape": [
+     "B",
+     "hw",
+     "d"
+    ],
+    "extra": [
+     {
+      "name": "frame-1 features",
+      "shape": [
+       "B",
+       "d",
+       "h",
+       "h"
+      ]
+     },
+     {
+      "name": "sample grid",
+      "shape": [
+       "B",
+       "hw",
+       "l",
+       "2"
+      ]
+     }
+    ]
+   },
+   "operations": "E_i holds the features at the l points along each line, `(B, hw, l, d)`. A query q = z W_q of shape `(hw, 1, d)`, keys k = E W_k and values v = E W_v of shape `(hw, l, d)` are formed and ECA = softmax(q kᵀ / √d) v [Stated, §3.3]. The attention matrix has hw · l entries rather than (hw)² [Stated, §3.3]. The layer is applied between frame 1 and each of frames 2..n [Stated, §3.3]. The paper does not state a head count, output projection, residual connection or normalisation; the sketch uses one head, a zero-initialised output projection and a residual [Assumed]. As written the query comes from z_t¹ (first frame); the text and Fig. 2(b) describe the query as the target-frame pixel, which is what the sketch does (see 6.3).",
+   "plain": "Ordinary attention lets any pixel look at any other pixel, which allows copy-paste shortcuts that look plausible but ignore geometry. ECA instead tells each pixel of frame i: look only at the handful of spots on its epipolar line in the first frame. The first frame is the only reference, which is natural for image-to-video generation where it is the one real image, and it also makes the layer cheap enough to run in every block. Because the source frame is the same for all target frames, the layer can reuse one feature map of frame 1 for the whole video, and each target frame is handled independently.",
+   "why": "The paper argues that dense attention in vanilla SVD cannot model geometric relations across frames and that Plücker conditioning alone does not enforce geometric consistency [Stated, §3.3]. Previous epipolar methods applied binary masks or weight maps on the full O((hw)²) attention; the sparse design cuts the matrix by roughly an order of magnitude when l is about the size of h or w [Stated, §3.3]. Ablation: removing ECA gives COLMAP error 10.2% against 3.8%, 3.0502 translation error against 2.6655 and FID 15.51 against 14.66, while the number of reconstructed points hardly changes (458.71 against 461.07) [Stated, Table 2]. The paper does not give the extra training or inference time of ECA.",
+   "example": "hw = 1,024, l = 32, d = 320: attention weights 1,024 · 32 = 32,768 per frame against 1,024² = 1,048,576 for dense attention (32 times fewer) [Derived]; projections: 3 · 320² = 307,200 parameters plus the assumed output projection 320² + 320 = 102,720.",
+   "pitfalls": [
+    "Sample features of frame 1 from the same layer and resolution as the target features; mixing levels breaks the geometry.",
+    "The attention softmax is over the l samples of one pixel only; do not flatten it with other pixels.",
+    "Frames are processed independently against frame 1, so the update of 13 frames can be batched by merging n − 1 into the batch dimension."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{ECA}(z_t^i, E_t^i) = \\sigma\\!\\left(\\frac{q k^{\\top}}{\\sqrt{d}}\\right) v \\in \\mathbb{R}^{hw \\times d}, \\quad q = z_t^1 W_q,\\; k = E_t^i W_k,\\; v = E_t^i W_v",
+     "where": "z is the latent feature at diffusion time t, E the features gathered along the epipolar lines, W_q, W_k, W_v learned projection matrices, σ the softmax over the l samples and d the feature width. The equation says: compare the query pixel with each sample on its line, turn the similarities into weights, and return the weighted sum of the samples' values [Stated, §3.3].\n4. Output. Updated target features `(B, hw, d)`, same shape as the input.\n5. Connections. Input from the spatial layers (3.6); output to the camera adapter and temporal attention. Frame 1 itself is not updated by ECA in the sketch."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass EpipolarConstraintAttention(nn.Module):\n    \"\"\"Frame i queries only l samples on its epipolar line in frame 1 (single head, as written in the paper).\"\"\"\n    def __init__(self, d=320):\n        super().__init__()\n        self.d = d\n        self.wq = nn.Linear(d, d, bias=False); self.wk = nn.Linear(d, d, bias=False); self.wv = nn.Linear(d, d, bias=False)\n        self.out = nn.Linear(d, d)                        # [Assumed] output projection, zero-init so the layer starts as identity\n        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)\n    def forward(self, z_i, feat1, grid):\n        \"\"\"z_i: (B, h*w, d) features of frame i; feat1: (B, d, h, w) features of frame 1; grid: (B, h*w, l, 2).\"\"\"\n        B, hw, d = z_i.shape\n        assert d == self.d and grid.shape[:2] == (B, hw)\n        E = F.grid_sample(feat1, grid, align_corners=True)           # (B, d, hw, l): features along each epipolar line\n        E = E.permute(0, 2, 3, 1)                                    # (B, hw, l, d)\n        q = self.wq(z_i).unsqueeze(2)                                # (B, hw, 1, d)\n        k, v = self.wk(E), self.wv(E)                                # (B, hw, l, d)\n        att = torch.softmax(q @ k.transpose(-1, -2) / d ** 0.5, dim=-1)   # (B, hw, 1, l): matrix of size hw*l, not (hw)^2\n        out = (att @ v).squeeze(2)                                   # (B, hw, d)\n        out = z_i + self.out(out)                                    # [Assumed] residual\n        assert out.shape == (B, hw, d)\n        return out\n\nif __name__ == \"__main__\":\n    m = EpipolarConstraintAttention(32)\n    y = m(torch.randn(2, 256, 32), torch.randn(2, 32, 16, 16), torch.rand(2, 256, 16, 2) * 2 - 1); print(y.shape)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "eca"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "hw",
+     "d"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-6"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "hw",
+    "width": "d",
+    "length_label": "positions"
+   },
+   "attention": {
+    "heads": "1",
+    "queries": "hw",
+    "keys": "l",
+    "toy_tokens": 6,
+    "note": "Each target pixel is one query that attends to its own l samples on the epipolar line of frame 1 (an hw × l matrix); illustrative, one head as written in the paper."
+   },
+   "steps": [
+    {
+     "label": "grid-sample frame-1 features",
+     "shape": [
+      "B",
+      "hw",
+      "l",
+      "d"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "q = z W_q",
+     "shape": [
+      "B",
+      "hw",
+      "1",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "k, v = E W_k, E W_v",
+     "shape": [
+      "B",
+      "hw",
+      "l",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(q kᵀ/√d) v",
+     "shape": [
+      "B",
+      "hw",
+      "d"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Block layout: what is frozen, what is trained",
+   "purpose": "Shows how the new layers sit inside each SVD block and which weights are updated, so the base model's abilities are preserved [Stated, §3.3, Fig. 2(a)].",
+   "input": {
+    "md": "Features `(B, n, d, h, w)`, Plücker map, epipolar grids.",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "Fig. 2(a) draws the repeated block as Conv3D, Spatial, Epipolar, Temporal in that order. Conv3D and Spatial carry a frozen (snowflake) icon; Epipolar and Temporal do not. The Plücker map enters the temporal part (3.3). The block is used in both halves of the U-Net [Stated, Fig. 2(a)]. §3.3 states: \"we only update the weights in the ECA layers while freezing the base video model\", which is read together with Fig. 2(a) as: base layers frozen, new layers trained, with the status of the temporal layers ambiguous (see 6.3).",
+   "output": {
+    "md": "Same shape; passes to the next block.",
+    "shape": [
+     "B",
+     "n",
+     "d",
+     "h",
+     "h"
+    ]
+   },
+   "connections": "Follows the previous block; its output is the denoised-latent prediction after the last block.",
+   "plain": "Each stage of the denoiser keeps SVD's frozen spatial and convolution layers that know how video frames look, then runs the new epipolar layer, then the camera adapter and temporal attention that decide how frames evolve over time. The new layers learn only how to follow the camera and geometry.",
+   "why": "Training only the added layers is cheap and protects the pretrained model's generation and generalisation ability [Stated, §1, §3.3]. The paper reports no ablation that unfreezes the base model and no count of trainable parameters or number of blocks. The reasoning given in the paper is practical: training only the new layers preserves what the large pretrained model already does well, namely visual quality and generalisation to unseen images, while the new layers learn only the geometry; the evidence is the strong results in Table 1 on images and trajectories never seen in training, not a direct comparison against unfreezing. The full model's results (Table 1) are obtained with this configuration.",
+   "example": "One top-level block (d = 320): the adapter and ECA add 104,640 + 409,920 = 514,560 trainable parameters (our count, with the assumed ECA output projection). Over the 16 spatio-temporal attention blocks of the SVD U-Net the additions total 62,051,840 (4.4) [Derived from the assumed SVD config].",
+   "pitfalls": [
+    "Set requires_grad = False on the frozen layers and also exclude them from the optimiser; frozen batch-norm-like statistics must not update.",
+    "Keep the order Conv3D, Spatial, Epipolar, Temporal; placing ECA after temporal attention would change what the pretrained temporal layers see."
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn as nn\n# CameraAdapter (3.3) and EpipolarConstraintAttention (3.5) are defined in the sketches above\n# CameraAdapter (3.3) and EpipolarConstraintAttention (3.5) are defined in the sketches above\nimport torch.nn.functional as F\n\nclass CamCoBlock(nn.Module):\n    \"\"\"One SVD level block: frozen Conv3D + frozen Spatial attention, then trainable Epipolar + (adapter, Temporal) layers.\"\"\"\n    def __init__(self, d=32, heads=4):\n        super().__init__()\n        self.conv3d = nn.Conv3d(d, d, (3, 1, 1), padding=(1, 0, 0))                  # stand-in for the frozen SVD layers\n        self.spatial = nn.MultiheadAttention(d, heads, batch_first=True)\n        self.eca = EpipolarConstraintAttention(d)\n        self.adapter = CameraAdapter(d)\n        self.temporal = nn.MultiheadAttention(d, heads, batch_first=True)\n        for m in (self.conv3d, self.spatial):\n            for p in m.parameters(): p.requires_grad_(False)                          # snowflake icons in paper Fig. 2(a)\n    def forward(self, x, plucker, grids):\n        \"\"\"x: (B, n, d, h, w); plucker: (B, n, 6, H, W); grids: (B, n-1, h*w, l, 2) epipolar sample grids for frames 2..n.\"\"\"\n        B, n, d, h, w = x.shape\n        x = x + self.conv3d(x.transpose(1, 2)).transpose(1, 2)\n        t = x.flatten(0, 1).flatten(2).transpose(1, 2)                                 # (B*n, hw, d)\n        t = t + self.spatial(t, t, t, need_weights=False)[0]\n        x = t.transpose(1, 2).reshape(B, n, d, h, w)\n        feat1 = x[:, 0]                                                                # source frame (frame 1)\n        outs = [x[:, :1]]\n        for i in range(1, n):                                                          # frames 2..n attend to frame 1's epipolar lines\n            zi = x[:, i].flatten(2).transpose(1, 2)\n            outs.append(self.eca(zi, feat1, grids[:, i - 1]).transpose(1, 2).reshape(B, 1, d, h, w))\n        x = torch.cat(outs, 1)\n        x = self.adapter(x, plucker)                                                   # camera enters the temporal block\n        s = x.permute(0, 3, 4, 1, 2).reshape(B * h * w, n, d)                          # attention over time per pixel\n        s = s + self.temporal(s, s, s, need_weights=False)[0]\n        out = s.view(B, h, w, n, d).permute(0, 3, 4, 1, 2)\n        assert out.shape == (B, n, d, h, w)\n        return out\n\nif __name__ == \"__main__\":\n    blk = CamCoBlock(32); B, n, h, w, l = 1, 4, 8, 8, 8\n    y = blk(torch.randn(B, n, 32, h, w), torch.randn(B, n, 6, 16, 16), torch.rand(B, n - 1, h * w, l, 2) * 2 - 1)\n    print(y.shape, sum(p.numel() for p in blk.parameters() if p.requires_grad))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 2(a)"
+   },
+   "nodes": [
+    "conv",
+    "tmp",
+    "den"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "n*hw",
+    "width": "d",
+    "length_label": "positions"
+   },
+   "steps": [
+    {
+     "label": "Conv3D (frozen)",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "spatial attention (frozen)",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "epipolar attention (trained)",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "camera adapter",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "temporal attention (trained)",
+     "shape": [
+      "B",
+      "n",
+      "d",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Data curation for object motion",
+   "purpose": "Builds a training set of dynamic videos with camera poses, because posed video datasets are almost all static [Stated, §3.4].",
+   "input": {
+    "md": "Randomly sampled WebVid clips (video only, no camera annotations).",
+    "shape": [
+     "n",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "For each clip a random frame stride is drawn and 32 frames are uniformly taken and sent to Particle-SfM at original resolution with its default configuration, which estimates camera trajectories for monocular videos of dynamic scenes. Sequences whose estimated trajectories show minimal displacement (static cameras) are filtered out. The number of points in the reconstructed sparse cloud is used as a quality indicator, since accurate poses come from well-registered frames, and only videos with accurate poses and high object motion are kept, giving 12,000 sequences [Stated, §3.4, App. B.2]. The thresholds are not given; the sketch uses placeholders [Assumed].",
+   "output": {
+    "md": "12,000 clips with 32 frames and camera poses.",
+    "shape": [
+     "n",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "poses",
+      "shape": [
+       "n",
+       "3"
+      ]
+     }
+    ]
+   },
+   "connections": "Provides training data for the loss (3.8); the test split of this annotated WebVid set is the dynamic benchmark (3.10).",
+   "plain": "The authors take ordinary web videos, ask a structure-from-motion tool to guess where the camera was in each frame, and keep only the clips where the camera clearly moves and where the tool's guess is likely trustworthy, judged by how many 3D points it could rebuild. This gives the model examples in which people, animals or water move while the camera moves too.",
+   "why": "Without such data the model \"can easily overfit to generate only static scenes with little object motion\" [Stated, §3.4]. Camera and object motion are ambiguous in monocular videos, so estimated poses can be wrong; the point count filters those [Stated, §3.4]. Ablation (Table 3, dynamic test set): static-only training gives FID 30.78 and FVD 169.48; uncurated dynamic data give 23.22 and 148.08; curated data give 22.19 and 137.59 [Stated, Table 3]. The paper does not show a correlation between point count and pose accuracy, and does not state the mixing ratio between static and dynamic data. Cost: Particle-SfM is slow, so only 32 frames per clip are processed [Stated, §3.4].",
+   "example": "12,000 clips · 32 frames = 384,000 annotated frames (before choosing 14-frame training windows; the window sampling is not described) [Derived].",
+   "pitfalls": [
+    "Filtering on point count rewards textured, well-registered scenes; this biases the dataset (not discussed in the paper).",
+    "The estimated scale is arbitrary; normalise camera distances per clip (3.2).",
+    "Use the same pose convention (relative to frame 1) as RealEstate10K data."
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import numpy as np\n\ndef curate(videos, n_frames=32):\n    \"\"\"videos: list of dicts with per-video SfM output: {'cams': (m,3) camera centres, 'n_points': int, 'frames': list}.\n    Returns the kept clips. The thresholds are NOT given in the paper; the ones below are placeholders.\"\"\"\n    MIN_DISPLACEMENT, MIN_POINTS = 0.05, 500                       # [Assumed] placeholders; paper states none\n    kept = []\n    for v in videos:\n        frames = v[\"frames\"]\n        stride = np.random.randint(1, max(2, len(frames) // n_frames + 1))        # random stride, then 32 uniform frames\n        idx = (np.arange(n_frames) * stride).clip(max=len(frames) - 1)\n        if v[\"n_points\"] < MIN_POINTS:\n            continue                                               # few registered points -> unreliable camera poses\n        cams = np.asarray(v[\"cams\"])\n        if np.linalg.norm(cams - cams[0], axis=1).max() < MIN_DISPLACEMENT:\n            continue                                               # static camera -> no camera-motion signal\n        kept.append({\"frame_idx\": idx, \"cams\": cams})\n    return kept\n\nif __name__ == \"__main__\":\n    fake = [{\"cams\": np.cumsum(np.random.randn(32, 3) * s, 0), \"n_points\": p, \"frames\": list(range(300))}\n            for s, p in [(0.001, 900), (0.2, 900), (0.2, 100)]]\n    print(len(curate(fake)))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "data"
+   ],
+   "links": {
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "n",
+    "width": "3",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "random stride, 32 frames",
+     "shape": [
+      "32",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Particle-SfM poses + sparse points",
+     "shape": [
+      "32",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "filter displacement and point count",
+     "shape": [
+      "32",
+      "3"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Training objective",
+   "purpose": "Trains the new layers with the base model's denoising score-matching loss [Stated, §3.1].",
+   "input": {
+    "md": "Clean latent x0, noise level σ, conditioning c (image, camera), camera map and sample grids.",
+    "shape": [
+     "B",
+     "n",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "The denoiser D_θ predicts the clean latent from the noisy one; the loss is the squared error. The condition is dropped to zero with probability 10%. The probability-flow ODE that sampling integrates is given as Eq. 1. Optimiser: Adam, lr 2e-5, 1,000 warm-up steps, batch 64 on 16 A100 GPUs for about two days, fp16 [Stated, App. C]. The σ distribution and EDM loss weighting come from the base model and are not restated in the paper [Assumed].",
+   "plain": "The model is shown a clean video with noise added and must predict the clean video, given the first image and the camera. Over many examples it learns to follow the camera maps and to keep frames consistent along the epipolar lines, while the frozen layers keep the visual quality of the base model.",
+   "why": "The same objective as the base model keeps the pretrained behaviour and makes the new layers a refinement. The paper does not describe the training schedule beyond App. C (number of iterations, mix of static and dynamic data, sigma distribution are not stated) and gives no ablation of the loss or optimiser; the evidence for the whole training recipe is the quantitative results in Tables 1–3 [Stated, App. C].",
+   "example": "Batch 64 over 16 GPUs means 4 videos per GPU [Derived]; each video has 14 frames of 256 × 256.",
+   "pitfalls": [
+    "Gradients must flow through the frozen layers (their activations) but not update them.",
+    "Training uses fp16 through the accelerate library [Stated, App. C]; the paper gives no further numerical details.",
+    "Resample the stride per video as in App. C, otherwise the camera speed distribution narrows."
+   ],
+   "equations": [
+    {
+     "latex": "d\\mathbf{x} = -\\dot\\sigma(t)\\sigma(t)\\nabla_{\\mathbf{x}} \\log p(\\mathbf{x};\\sigma(t))\\,dt, \\qquad \\mathbb{E}\\!\\left[\\lVert D_\\theta(\\mathbf{x}_0 + \\mathbf{n};\\sigma,\\mathbf{c}) - \\mathbf{x}_0 \\rVert_2^2\\right]",
+     "where": "The left equation (Eq. 1) is the ordinary differential equation that turns noise into data, driven by the score ∇ log p, which the network approximates as (D_θ(x; σ) − x)/σ²; the right (Eq. 2) is the loss: the network sees clean data x0 plus noise n at level σ with condition c and is penalised for the squared distance of its output to the clean data [Stated, §3.1].\n4. Output. A scalar loss.\n5. Connections. Uses data from 3.7 (and static posed videos); updates the trained layers of 3.6."
+    }
+   ],
+   "code": "import torch\n\ndef camco_train_step(model, x0, cond_latent, clip_emb, plucker, grids, sigma_sampler, c_out=None):\n    \"\"\"Denoising score matching with the base model's EDM preconditioning (not restated in the CamCo paper).\n    model(net_in, sigma, clip_emb, plucker, grids) -> D_theta(x; sigma, c) with the same shape as x0.\"\"\"\n    B, n, C, h, w = x0.shape\n    sigma = sigma_sampler(B)                                                   # (B,)\n    noise = torch.randn_like(x0) * sigma.view(B, 1, 1, 1, 1)\n    drop = (torch.rand(B) < 0.1).view(B, 1, 1, 1)                              # CFG dropout: 10 %\n    c_lat = torch.where(drop, torch.zeros_like(cond_latent), cond_latent).unsqueeze(1).expand(B, n, C, h, w)\n    net_in = torch.cat([x0 + noise, c_lat], 2)\n    pred = model(net_in, sigma, clip_emb, plucker, grids)\n    assert pred.shape == x0.shape\n    return ((pred - x0) ** 2).mean()                                           # ||D(x0+n; sigma, c) - x0||^2 (EDM weighting omitted)\n\nif __name__ == \"__main__\":\n    dummy = lambda net_in, s, ce, p, g: net_in[:, :, :4] * 0.5\n    sig = lambda B: torch.exp(torch.randn(B) * 1.2 - 0.5)                      # [Assumed] EDM log-normal sigma sampler\n    print(camco_train_step(dummy, torch.randn(2, 14, 4, 8, 8), torch.randn(2, 4, 8, 8), torch.randn(2, 1, 8), None, None, sig).item())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "n*hw",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "σ ~ EDM sampler (base model)",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "D(x_0 + n; σ, c), c dropped 10%",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "squared error to x_0",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Sampling with frame-wise classifier-free guidance",
+   "purpose": "Produces the 14 frames at inference by integrating the denoising ODE with guidance [Stated, §3.1, App. C].",
+   "input": {
+    "md": "Image I0, camera sequence, noise.",
+    "shape": [
+     "B",
+     "n",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "25 sampling steps produce 14 frames; the latent decoder uses a chunk size of 14 frames. Classifier-free guidance combines conditional and unconditional predictions. The weight ω rises linearly from 1 on the first frame to 3 on the last, following SVD [Stated, §3.1, App. C]. The sampler is the EDM one of the base model; the sigma schedule is not restated [Assumed].",
+   "plain": "Starting from noise, the model removes noise 25 times. At each step it makes two guesses, one with the image and camera and one without, and pushes the result farther in the direction that the conditions suggest, a little for the first frame and three times as much for the last. The first frame is nearly the given image, so it needs the least push.",
+   "why": "Guidance improves how closely the video follows the conditioning; the ramp over frames is inherited from SVD [Stated, §3.1]. The paper gives no ablation of ω, the ramp, or the number of steps; the cost is two network evaluations per step. It also does not report the inference time. SVD itself ramps the guidance linearly over frames, so CamCo inherits this schedule rather than tuning it for camera control; frames far from the conditioning image receive stronger guidance because they are the ones that drift furthest from it [Assumed reason; the paper only says it follows SVD].",
+   "example": "25 steps · 2 evaluations = 50 forward passes of the 14-frame U-Net per video [Derived]; ω per frame goes 1, 1.15, ..., 3 in steps of 2/13 [Derived].",
+   "pitfalls": [
+    "ω is a per-frame vector, not a scalar; broadcast over (B, n, C, h, w).",
+    "Whether the camera is kept in the unconditional branch is not stated; the sketch keeps it [Assumed].",
+    "Decode the 14 latent frames in one chunk as in App. C."
+   ],
+   "equations": [
+    {
+     "latex": "D_\\omega(\\mathbf{x};\\mathbf{c}) = \\omega\\,\\big(D(\\mathbf{x};\\mathbf{c}) - D(\\mathbf{x};\\varnothing)\\big) + D(\\mathbf{x};\\varnothing)",
+     "where": "D(x; c) is the prediction given the condition, D(x; ∅) the prediction with the condition set to zero and ω the guidance weight; ω = 1 gives the conditional model and larger values extrapolate away from the unconditional prediction, strengthening the conditioning [Stated, §3.1].\n4. Output. 14 latent frames, decoded to 14 frames of 256 × 256.\n5. Connections. Uses the trained model; its outputs are what 3.10 evaluates."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\ndef cfg_weights(n=14, lo=1.0, hi=3.0):\n    \"\"\"Frame-wise guidance weight, linearly increasing from 1 (first frame) to 3 (last frame).\"\"\"\n    return torch.linspace(lo, hi, n)\n\n@torch.no_grad()\ndef sample(model, cond_latent, clip_emb, plucker, grids, steps=25, n=14, shape=(4, 32, 32)):\n    sigmas = torch.exp(torch.linspace(torch.log(torch.tensor(80.)), torch.log(torch.tensor(0.002)), steps + 1))  # [Assumed] EDM Karras-like range\n    x = torch.randn(1, n, *shape) * sigmas[0]\n    w = cfg_weights(n).view(1, n, 1, 1, 1)\n    for i in range(steps):\n        s, s_next = sigmas[i], sigmas[i + 1]\n        net_in = torch.cat([x, cond_latent.unsqueeze(1).expand(1, n, *shape)], 2)\n        net_in0 = torch.cat([x, torch.zeros_like(net_in[:, :, :shape[0]])], 2)  # unconditional branch\n        d_c = model(net_in, s.view(1), clip_emb, plucker, grids)\n        d_u = model(net_in0, s.view(1), torch.zeros_like(clip_emb), plucker, grids)\n        D = w * (d_c - d_u) + d_u                                              # Eq. 3: D_w = w (D(x;c) - D(x;0)) + D(x;0)\n        x = x + (x - D) / s * (s_next - s)                                     # Euler step of the probability-flow ODE (Eq. 1)\n    assert x.shape == (1, n, *shape)\n    return x\n\nif __name__ == \"__main__\":\n    dummy = lambda net_in, s, ce, p, g: net_in[:, :, :4] * 0.9\n    print(sample(dummy, torch.randn(1, 4, 32, 32), torch.randn(1, 1, 8), None, None).shape, cfg_weights()[[0, -1]])",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, App. C"
+   },
+   "nodes": [
+    "samp"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "n",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "n*H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "noise latent",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "2 passes, D_ω = ω(D(c) − D(∅)) + D(∅)",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "25 EDM steps",
+     "shape": [
+      "B",
+      "n",
+      "C",
+      "h",
+      "h"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "VAE decode, chunk 14",
+     "shape": [
+      "B",
+      "n",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Evaluation protocol: COLMAP success, points, pose errors",
+   "purpose": "Measures camera following and 3D consistency of generated videos by reconstructing them with COLMAP and comparing the recovered cameras with the input [Stated, §4.2].",
+   "input": {
+    "md": "Generated 14-frame videos and their input camera poses.",
+    "shape": [
+     "B",
+     "n",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "COLMAP (few-view configuration, shared intrinsics, up to five retries; average rate over five trials per video) reconstructs each video. A reconstruction succeeds only if a sparse model with all 14 frames matched is built; the number of sparse points reflects 3D consistency. Poses are canonicalised relative to the first frame with scale normalised by the farthest camera. Rotation and translation errors are summed over the 14 frames [Stated, §4.2, App. B.1]. FID uses clean-fid and FVD the VideoGPT format [Stated, App. B.3].",
+   "plain": "To check whether the video really follows the requested camera, a standard 3D reconstruction tool is run on the generated frames. If it cannot even build a model, the frames are not geometrically consistent; if it can, its estimated cameras are compared with the requested ones. Success is strict: a reconstruction counts only if one sparse model contains all 14 frames, and each video is tried several times because COLMAP's pipeline is random; the rate reported is the average over five trials per video [Stated, §4.2, App. B.1].",
+   "why": "Camera following has no direct metric, so the authors reuse the CameraCtrl style of pose comparison [Stated, §4.2]. The rotation and translation errors are averaged only over sequences COLMAP handles, so a method with many failures is scored on fewer, easier videos; the paper marks these columns with an asterisk [Stated, Table 1]. There is no ablation of the metrics themselves.",
+   "example": "14 frames: rotation error is a sum of 14 angles; e.g. a constant 0.5 rad per frame would give 7.0, similar to CamCo's reported 7.0218 [Derived, for scale only].",
+   "pitfalls": [
+    "COLMAP is stochastic; average five trials as the paper does.",
+    "Normalise scale with the farthest camera before comparing translations.",
+    "Compare only successfully reconstructed videos for the starred columns and report the failure rate separately."
+   ],
+   "equations": [
+    {
+     "latex": "R_{err} = \\sum_{i=1}^{n} \\arccos\\!\\left(\\frac{\\mathrm{tr}(R_{out}^{i\\,\\top} R_{gt}^{i}) - 1}{2}\\right), \\qquad T_{err} = \\sum_{i=1}^{n} \\lVert T_{out}^{i} - T_{gt}^{i} \\rVert_2",
+     "where": "R_out and T_out are the rotation and translation COLMAP recovers from the generated video and R_gt, T_gt the input; the first formula is the angle (in radians) of the relative rotation, the second the Euclidean distance of the translations; both are summed over the frames [Stated, Eq. 4, Eq. 5].\n4. Output. COLMAP error rate, points, rotation and translation errors, FID, FVD.\n5. Connections. Used for Tables 1–3."
+    }
+   ],
+   "code": "import torch\n\ndef pose_errors(R_out, T_out, R_gt, T_gt):\n    \"\"\"R_*: (n,3,3), T_*: (n,3) camera-to-world poses relative to frame 1 with scale normalised (after COLMAP).\n    Returns the video-level rotation error (radians, summed over frames, Eq. 4) and translation error (summed, Eq. 5).\"\"\"\n    n = R_out.shape[0]\n    assert R_gt.shape == (n, 3, 3) and T_out.shape == (n, 3) and T_gt.shape == (n, 3)\n    tr = torch.diagonal(R_out.transpose(-1, -2) @ R_gt, dim1=-2, dim2=-1).sum(-1)       # tr(R_out^T R_gt)\n    r_err = torch.acos(((tr - 1) / 2).clamp(-1, 1)).sum()                              # sum_i arccos((tr - 1) / 2)\n    t_err = (T_out - T_gt).norm(dim=-1).sum()                                          # sum_i ||T_out - T_gt||_2\n    return r_err, t_err\n\nif __name__ == \"__main__\":\n    R = torch.eye(3).expand(14, 3, 3); T = torch.zeros(14, 3)\n    print(pose_errors(R, T, R, T + 0.1))",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "output": {
+    "shape": [
+     "5"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "n",
+    "width": "3",
+    "length_label": "frames"
+   },
+   "steps": [
+    {
+     "label": "COLMAP, 5 trials",
+     "shape": [
+      "n",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "canonicalise poses",
+     "shape": [
+      "n",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "R_err, T_err, points, FID, FVD",
+     "shape": [
+      "5"
+     ],
+     "type": "loss"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "architecture",
+   "value": "Stable Video Diffusion (UNet, SD 2.1-based, temporal conv + attention), EDM framework",
+   "group": "Base model",
+   "prov_text": "[Stated, §3.1, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, App. C"
+   }
+  },
+  {
+   "name": "representation",
+   "value": "Plücker coordinates P = (o × d', d'), relative to the first frame; first camera at world origin facing the x-axis; extrinsics scaled to unit maximum distance",
+   "group": "Camera",
+   "prov_text": "[Stated, §3.2, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, App. C"
+   }
+  },
+  {
+   "name": "adapter",
+   "value": "concat with features on channels, 1 × 1 convolution, partially zero-initialised, in each temporal attention block; interpolation of the Plücker map at bottleneck resolutions",
+   "group": "Camera",
+   "prov_text": "[Stated, §3.2] (interpolation mode Not specified)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "attention",
+   "value": "cross-attention, q from target, k and v from l sampled points of frame 1, O(hwl) matrix",
+   "group": "ECA",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "trainable parts",
+   "value": "ECA layers (and the camera adapter and temporal layers as drawn in Fig. 2(a)); Conv3D and spatial layers frozen",
+   "group": "Training",
+   "prov_text": "[Stated, §3.3, Fig. 2(a)]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 2(a)"
+   }
+  },
+  {
+   "name": "optimiser / lr / warmup",
+   "value": "Adam, 2e-5, 1,000 steps",
+   "group": "Training",
+   "prov_text": "[Stated, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "name": "batch / hardware / time / precision",
+   "value": "64 total, 16 A100 GPUs, about two days, fp16 with accelerate",
+   "group": "Training",
+   "prov_text": "[Stated, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "name": "resolution / augmentation",
+   "value": "centre-crop square then 256 × 256; random sampling of the stride of the image sequence",
+   "group": "Training",
+   "prov_text": "[Stated, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. C"
+   }
+  },
+  {
+   "name": "CFG dropout",
+   "value": "condition set to zero tensor with probability 10%",
+   "group": "Training",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "dynamic set",
+   "value": "WebVid clips, 32 random frames each (random stride), Particle-SfM poses, filtered to 12,000 clips",
+   "group": "Data",
+   "prov_text": "[Stated, §3.4, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, App. B.2"
+   }
+  },
+  {
+   "name": "steps / frames / CFG / decode chunk",
+   "value": "25 / 14 / ω 1 → 3 / 14 frames",
+   "group": "Inference",
+   "prov_text": "[Stated, §3.1, App. C]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, App. C"
+   }
+  },
+  {
+   "name": "static / dynamic test",
+   "value": "1,000 RealEstate10K test videos; 1,000 videos of the annotated WebVid test split; start frame random, every 8th frame",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.1, §4.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.3"
+   }
+  },
+  {
+   "name": "tools",
+   "value": "COLMAP (5 trials per video), clean-fid, common_metrics_on_video_quality (FVD in VideoGPT format)",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.2, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, App. B"
+   }
+  }
+ ],
+ "config_note": "Features are written channel-first per frame, `(B, n, d, h, w)`; flattened spatial positions are `hw`. Frame 1 is the source (first) frame and frames 2..n are targets. Sizes not stated in the paper are marked and kept symbolic, or given as an illustrative example only.",
+ "notation_extra": [
+  {
+   "heading": "2.2 Hyperparameters",
+   "md": "The page's default configuration is the one the paper describes for training and sampling. The U-Net widths and depth of Stable Video Diffusion are not stated in the paper; the page takes them from the public SVD configuration [Assumed, SVD config; not in the paper] and uses them only to count the layers CamCo adds (4.4)."
+  }
+ ],
+ "stages_intro": "CamCo is an SVD U-Net with extra pieces, so the walkthrough follows one training/sampling pass: the conditioning and noisy latent input (3.1), the camera encoding (3.2) and its adapter (3.3), the epipolar geometry (3.4) and attention (3.5), how these sit in a block and what is trained (3.6), the data curation that produces the dynamic training set (3.7), the training objective (3.8), sampling with guidance (3.9) and the evaluation protocol (3.10). Worked examples use B = 1, n = 14 frames, a 256 × 256 image, a 32 × 32 top-level latent and the top-level width d = 320 of the SVD U-Net [Assumed, SVD config].",
+ "interactions": {
+  "intro": "CamCo is a pretrained video denoiser with three kinds of additions: a camera path (poses, Plücker map, adapter), a geometry path (epipolar lines and attention) and a data path (curated dynamic clips). Everything else is Stable Video Diffusion and stays frozen.",
+  "roles": [
+   {
+    "component": "Conditioning inputs (3.1)",
+    "text": "CLIP embedding and first-frame latent for the pretrained denoiser; noisy video latent."
+   },
+   {
+    "component": "Plücker map (3.2)",
+    "text": "dense per-pixel encoding of intrinsics and extrinsics relative to frame 1."
+   },
+   {
+    "component": "Camera adapter (3.3)",
+    "text": "1 × 1 convolution after channel concatenation inside temporal attention blocks."
+   },
+   {
+    "component": "Epipolar lines and grid sampling (3.4)",
+    "text": "depth-free, fixed-size candidate set per pixel."
+   },
+   {
+    "component": "Epipolar constraint attention (3.5)",
+    "text": "cross-attention from target pixels to their line samples in frame 1."
+   },
+   {
+    "component": "Block layout (3.6)",
+    "text": "frozen Conv3D and spatial layers, trained epipolar, adapter and temporal layers."
+   },
+   {
+    "component": "Data curation (3.7)",
+    "text": "WebVid clips with Particle-SfM poses filtered to 12,000."
+   },
+   {
+    "component": "Training objective (3.8) and sampler (3.9)",
+    "text": "denoising score matching and guided EDM sampling."
+   },
+   {
+    "component": "Evaluation (3.10)",
+    "text": "COLMAP-based success, points and pose errors, FID and FVD."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample a clip with camera poses (static posed videos or curated WebVid clips), centre-crop and resize to 256 × 256, sample the frame stride, convert poses to be relative to frame 1 and scale to unit maximum distance (3.2, 3.7) [Stated, App. C]."
+     },
+     {
+      "md": "Encode the first frame (CLIP, VAE) and the video; add noise x_t = x_0 + n(t) at a continuous σ (3.1)."
+     },
+     {
+      "md": "Build the Plücker map and the epipolar sample grids from the poses (3.2, 3.4)."
+     },
+     {
+      "md": "Run the U-Net: in each block frozen Conv3D and spatial layers, trained epipolar attention, camera adapter and temporal attention (3.3–3.6)."
+     },
+     {
+      "md": "Loss: squared error between D_θ(x_0 + n; σ, c) and x_0, with c zeroed 10% of the time (3.8)."
+     },
+     {
+      "md": "Adam, lr 2e-5, 1,000 warm-up steps, batch 64, fp16 on 16 A100 GPUs for about two days [Stated, App. C]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Take the input image and the camera sequence; compute CLIP and VAE conditioning, the Plücker map and epipolar grids (3.1, 3.2, 3.4)."
+     },
+     {
+      "md": "Start from noise and run 25 sampling steps with two evaluations each (conditional and unconditional) combined with ω rising from 1 to 3 over the frames (3.9)."
+     },
+     {
+      "md": "Decode the 14 latent frames in one chunk to 14 frames of 256 × 256."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "Camera adapters (1 × 1 conv), 16 blocks",
+   "value": 12477760,
+   "how": "5·((d + c_P)·d + d) + 5·((2d + c_P)·2d + 2d) + 6·((4d + c_P)·4d + 4d)",
+   "expr": "5*((d + c_P)*d + d) + 5*((2*d + c_P)*2*d + 2*d) + 6*((4*d + c_P)*4*d + 4*d)",
+   "nodes": [
+    "adp"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "5·((d + c_P)·d + d) + 5·((2d + c_P)·2d + 2d) + 6·((4d + c_P)·4d + 4d)"
+   }
+  },
+  {
+   "name": "ECA query, key, value projections, 16 blocks",
+   "value": 37171200,
+   "how": "3·(5·d² + 5·(2d)² + 6·(4d)²) (no bias)",
+   "expr": "3*(5*d^2 + 5*(2*d)^2 + 6*(4*d)^2)",
+   "nodes": [
+    "eca"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·(5·d² + 5·(2d)² + 6·(4d)²) (no bias)"
+   }
+  },
+  {
+   "name": "ECA output projections (assumed), 16 blocks",
+   "value": 12402880,
+   "how": "5·(d² + d) + 5·((2d)² + 2d) + 6·((4d)² + 4d)",
+   "expr": "5*(d^2 + d) + 5*((2*d)^2 + 2*d) + 6*((4*d)^2 + 4*d)",
+   "nodes": [
+    "eca"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "5·(d² + d) + 5·((2d)² + 2d) + 6·((4d)² + 4d)"
+   }
+  }
+ ],
+ "params_note": "The paper does not report a parameter count for CamCo or for the SVD U-Net it modifies, and gives no number of blocks or channel widths. It does say where the new layers go: the epipolar attention module is added \"in each attention block\" (Abstract, §1) and the camera adapter \"to each temporal attention block\" (§3.2), and Fig. 2(a) draws the Epipolar layer next to the Temporal layer in every block of both U-Net halves. The SVD U-Net layout is taken from its public configuration [Assumed, SVD config; not in the paper]: widths 320, 640, 1280, 1280 (d, 2d, 4d, 4d); two spatio-temporal transformer blocks in each of the first three down levels, one in the mid block and three in each of the last three up levels, none in the lowest-resolution level. Each such transformer block holds one spatial and one temporal attention, so there are 16 attention blocks: 5 at width d, 5 at 2d and 6 at 4d. Reading \"each attention block\" as each of these 16, the table counts the layers CamCo adds across the whole U-Net by instantiating the §6.1 skeleton classes at each width (work/camco/skeleton_run.out). The ECA output projection is an assumption of the sketch (the paper gives only W_q, W_k, W_v).\n\nPer block the additions are 5d² + 8d (514,560 at d = 320, 2,053,120 at 2d, 8,202,240 at 4d), so the six 4d blocks hold 79% of the total. Not included: the frozen Conv3D and spatial layers and the temporal attention (trained per Fig. 2(a), but part of SVD), whose sizes the paper does not give. If the authors placed ECA only in some of the blocks, or used a different output projection, the total changes; the paper does not settle either point (6.3).",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Conditioning and noisy latent",
+    "input": "image `(1, 3, 256, 256)`, latent `(1, 14, 4, 32, 32)`",
+    "ops": "CLIP + VAE of I0; x_t = x_0 + n(t); 10% condition drop",
+    "output": "`(1, 14, 8, 32, 32)` + CLIP",
+    "prov": "[Stated, §3.1]; concat [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Plücker map",
+    "input": "K `(1, 14, 3, 3)`, R, T",
+    "ops": "relative poses; d = R K⁻¹(u, v, 1); (o × d', d')",
+    "output": "`(1, 14, 6, 256, 256)`",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Camera adapter",
+    "input": "`(1, 14, d, h, w)` + map",
+    "ops": "resize, concat, 1 × 1 conv, zero init",
+    "output": "`(1, 14, d, h, w)`",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Epipolar lines",
+    "input": "K, R, T, (h, w)",
+    "ops": "project ray, clip, l samples",
+    "output": "grid `(1, hw, l, 2)`",
+    "prov": "[Stated, §3.3, App. A]; clipping [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Epipolar attention",
+    "input": "z_i `(1, hw, d)`, frame 1, grid",
+    "ops": "q from target, k, v from l samples, softmax over l",
+    "output": "`(1, hw, d)`",
+    "prov": "[Stated, §3.3]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Block layout",
+    "input": "`(1, 14, d, h, w)`",
+    "ops": "Conv3D, Spatial (frozen); Epipolar, Temporal (trained)",
+    "output": "`(1, 14, d, h, w)`",
+    "prov": "[Stated, Fig. 2(a)]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Data curation",
+    "input": "WebVid clips",
+    "ops": "Particle-SfM on 32 frames; displacement and point filters",
+    "output": "12,000 clips",
+    "prov": "[Stated, §3.4]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Training objective",
+    "input": "x_0, σ, c",
+    "ops": "squared error to x_0, Adam lr 2e-5",
+    "output": "scalar",
+    "prov": "[Stated, §3.1, App. C]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Sampler",
+    "input": "noise `(1, 14, 4, 32, 32)`",
+    "ops": "25 steps, CFG ω 1 → 3, decode",
+    "output": "`(1, 14, 3, 256, 256)`",
+    "prov": "[Stated, §3.1, App. C]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Evaluation",
+    "input": "generated video, poses",
+    "ops": "COLMAP, Eq. 4 and 5, FID, FVD",
+    "output": "metrics",
+    "prov": "[Stated, §4.2]",
+    "stage": "s3-10"
+   }
+  ],
+  "intro": "Shapes for B = 1, n = 14, top-level latent 32 × 32."
+ },
+ "impl": {
+  "full_code": "import torch, torch.nn as nn\nimport torch.nn.functional as F\n\n# CamCo (Xu et al., 2024) built from the paper alone (no official code): SVD stand-in + Plucker adapter + epipolar constraint attention.\n# Frozen layers (Conv3D, Spatial) are small stand-ins; the real SVD UNet widths/depth are not given in the paper.\n\ndef plucker_embedding(K, R, T, h, w):\n    \"\"\"K: (B,n,3,3) intrinsics in latent-pixel units; R: (B,n,3,3), T: (B,n,3) = camera pose relative to frame 1.\n    Returns (B, n, 6, h, w): per-pixel Plucker coordinates (o x d', d').\"\"\"\n    B, n = K.shape[:2]\n    v, u = torch.meshgrid(torch.arange(h) + 0.5, torch.arange(w) + 0.5, indexing=\"ij\")\n    pix = torch.stack([u, v, torch.ones_like(u)], -1).view(1, 1, h * w, 3, 1)      # (1,1,hw,3,1)\n    d = R.unsqueeze(2) @ torch.linalg.inv(K).unsqueeze(2) @ pix                    # R K^-1 (u,v,1)\n    d = d.squeeze(-1)                                                              # (B,n,hw,3)\n    d = d / d.norm(dim=-1, keepdim=True)                                           # d'\n    o = T.unsqueeze(2).expand_as(d)                                                # ray origin = camera centre\n    P = torch.cat([torch.cross(o, d, dim=-1), d], dim=-1)                          # (B,n,hw,6)\n    P = P.permute(0, 1, 3, 2).reshape(B, n, 6, h, w)\n    assert P.shape == (B, n, 6, h, w)\n    return P\n\ndef relative_to_first(R_abs, T_abs):\n    \"\"\"Express all poses relative to frame 1 and scale so the farthest camera is at distance 1.\"\"\"\n    R0inv = R_abs[:, :1].transpose(-1, -2)\n    R = R0inv @ R_abs                                              # (B,n,3,3)\n    T = (R0inv @ (T_abs - T_abs[:, :1]).unsqueeze(-1)).squeeze(-1)  # (B,n,3)\n    scale = T.norm(dim=-1).amax(dim=1).clamp_min(1e-6).view(-1, 1, 1)\n    return R, T / scale\n\nclass CameraAdapter(nn.Module):\n    \"\"\"Concat Plucker (6 ch) with temporal-block features, 1x1 conv back to d channels, partially zero-initialised.\"\"\"\n    def __init__(self, d=320, c_p=6):\n        super().__init__()\n        self.proj = nn.Conv2d(d + c_p, d, kernel_size=1)\n        with torch.no_grad():\n            self.proj.weight[:, d:].zero_()          # [Assumed] zero the Plucker input columns, keep identity on features\n            self.proj.weight[:, :d].copy_(torch.eye(d).view(d, d, 1, 1))\n            self.proj.bias.zero_()\n    def forward(self, x, plucker):\n        \"\"\"x: (B, n, d, h, w) features inside a temporal block; plucker: (B, n, 6, H, W) at full resolution.\"\"\"\n        B, n, d, h, w = x.shape\n        P = F.interpolate(plucker.flatten(0, 1), size=(h, w), mode=\"bilinear\", align_corners=False)  # match feature size\n        z = torch.cat([x.flatten(0, 1), P], dim=1)                       # (B*n, d+6, h, w)\n        out = self.proj(z).view(B, n, d, h, w)\n        assert out.shape == x.shape\n        return out\n\ndef epipolar_samples(K, R, T, h, w, l):\n    \"\"\"Sample l points on the epipolar line (in frame 1) of every pixel of target frame i.\n    K,R: (B,3,3); T: (B,3) pose of frame i relative to frame 1. Returns normalised grid (B, h*w, l, 2) in [-1,1]\n    for grid_sample, plus a validity mask (B, h*w).\"\"\"\n    B = K.shape[0]\n    v, u = torch.meshgrid(torch.arange(h) + 0.5, torch.arange(w) + 0.5, indexing=\"ij\")\n    pix = torch.stack([u, v, torch.ones_like(u)], -1).view(1, h * w, 3, 1)\n    d = (R.unsqueeze(1) @ torch.linalg.inv(K).unsqueeze(1) @ pix).squeeze(-1)        # ray direction in frame-1 coords\n    vp = (K.unsqueeze(1) @ d.unsqueeze(-1)).squeeze(-1)\n    vp = vp[..., :2] / vp[..., 2:].clamp_min(1e-6)                                   # point at infinity of the ray\n    e = (K @ T.unsqueeze(-1)).squeeze(-1)                                            # epipole = projection of camera centre\n    e = (e[:, :2] / e[:, 2:].clamp_min(1e-6)).unsqueeze(1).expand_as(vp)\n    e = torch.where((T[:, 2:].abs() > 1e-3).unsqueeze(1), e, vp)                    # [Assumed] degenerate case: single point\n    delta = vp - e                                                                   # line: e + c * delta, c in [0, 1]\n    lo_b = torch.tensor([0., 0.]); hi_b = torch.tensor([w - 1., h - 1.])\n    safe = torch.where(delta.abs() < 1e-6, torch.full_like(delta, 1e-6), delta)\n    c1, c2 = (lo_b - e) / safe, (hi_b - e) / safe\n    c_lo = torch.minimum(c1, c2).amax(-1).clamp(0., 1.)                              # visible part of the line only\n    c_hi = torch.maximum(c1, c2).amin(-1).clamp(0., 1.)\n    ok = c_hi > c_lo\n    c_hi = torch.where(ok, c_hi, c_lo)\n    t = torch.linspace(0, 1, l).view(1, 1, l)\n    c = c_lo.unsqueeze(-1) + (c_hi - c_lo).unsqueeze(-1) * t                         # (B,hw,l)\n    pts = e.unsqueeze(2) + c.unsqueeze(-1) * delta.unsqueeze(2)                      # (B,hw,l,2) pixel coords\n    grid = torch.stack([pts[..., 0] / (w - 1), pts[..., 1] / (h - 1)], -1) * 2 - 1\n    assert grid.shape == (B, h * w, l, 2)\n    return grid, ok\n\nclass EpipolarConstraintAttention(nn.Module):\n    \"\"\"Frame i queries only l samples on its epipolar line in frame 1 (single head, as written in the paper).\"\"\"\n    def __init__(self, d=320):\n        super().__init__()\n        self.d = d\n        self.wq = nn.Linear(d, d, bias=False); self.wk = nn.Linear(d, d, bias=False); self.wv = nn.Linear(d, d, bias=False)\n        self.out = nn.Linear(d, d)                        # [Assumed] output projection, zero-init so the layer starts as identity\n        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)\n    def forward(self, z_i, feat1, grid):\n        \"\"\"z_i: (B, h*w, d) features of frame i; feat1: (B, d, h, w) features of frame 1; grid: (B, h*w, l, 2).\"\"\"\n        B, hw, d = z_i.shape\n        assert d == self.d and grid.shape[:2] == (B, hw)\n        E = F.grid_sample(feat1, grid, align_corners=True)           # (B, d, hw, l): features along each epipolar line\n        E = E.permute(0, 2, 3, 1)                                    # (B, hw, l, d)\n        q = self.wq(z_i).unsqueeze(2)                                # (B, hw, 1, d)\n        k, v = self.wk(E), self.wv(E)                                # (B, hw, l, d)\n        att = torch.softmax(q @ k.transpose(-1, -2) / d ** 0.5, dim=-1)   # (B, hw, 1, l): matrix of size hw*l, not (hw)^2\n        out = (att @ v).squeeze(2)                                   # (B, hw, d)\n        out = z_i + self.out(out)                                    # [Assumed] residual\n        assert out.shape == (B, hw, d)\n        return out\n\nclass CamCoBlock(nn.Module):\n    \"\"\"One SVD level block: frozen Conv3D + frozen Spatial attention, then trainable Epipolar + (adapter, Temporal) layers.\"\"\"\n    def __init__(self, d=32, heads=4):\n        super().__init__()\n        self.conv3d = nn.Conv3d(d, d, (3, 1, 1), padding=(1, 0, 0))                  # stand-in for the frozen SVD layers\n        self.spatial = nn.MultiheadAttention(d, heads, batch_first=True)\n        self.eca = EpipolarConstraintAttention(d)\n        self.adapter = CameraAdapter(d)\n        self.temporal = nn.MultiheadAttention(d, heads, batch_first=True)\n        for m in (self.conv3d, self.spatial):\n            for p in m.parameters(): p.requires_grad_(False)                          # snowflake icons in paper Fig. 2(a)\n    def forward(self, x, plucker, grids):\n        \"\"\"x: (B, n, d, h, w); plucker: (B, n, 6, H, W); grids: (B, n-1, h*w, l, 2) epipolar sample grids for frames 2..n.\"\"\"\n        B, n, d, h, w = x.shape\n        x = x + self.conv3d(x.transpose(1, 2)).transpose(1, 2)\n        t = x.flatten(0, 1).flatten(2).transpose(1, 2)                                 # (B*n, hw, d)\n        t = t + self.spatial(t, t, t, need_weights=False)[0]\n        x = t.transpose(1, 2).reshape(B, n, d, h, w)\n        feat1 = x[:, 0]                                                                # source frame (frame 1)\n        outs = [x[:, :1]]\n        for i in range(1, n):                                                          # frames 2..n attend to frame 1's epipolar lines\n            zi = x[:, i].flatten(2).transpose(1, 2)\n            outs.append(self.eca(zi, feat1, grids[:, i - 1]).transpose(1, 2).reshape(B, 1, d, h, w))\n        x = torch.cat(outs, 1)\n        x = self.adapter(x, plucker)                                                   # camera enters the temporal block\n        s = x.permute(0, 3, 4, 1, 2).reshape(B * h * w, n, d)                          # attention over time per pixel\n        s = s + self.temporal(s, s, s, need_weights=False)[0]\n        out = s.view(B, h, w, n, d).permute(0, 3, 4, 1, 2)\n        assert out.shape == (B, n, d, h, w)\n        return out\n\n\nclass CamCoToy(nn.Module):\n    \"\"\"Wired toy model: in-conv -> CamCoBlock x n_blocks -> out-conv. Every CamCo-specific piece is the real design.\"\"\"\n    def __init__(self, d=32, n_blocks=2, l=8, clip_dim=16):\n        super().__init__()\n        self.l = l\n        self.inp = nn.Conv2d(8, d, 3, padding=1)             # noisy latent (4) + first-frame latent (4)\n        self.clip_proj = nn.Linear(clip_dim, d)              # stand-in for cross-attention to the CLIP embedding\n        self.blocks = nn.ModuleList([CamCoBlock(d) for _ in range(n_blocks)])\n        self.out = nn.Conv2d(d, 4, 3, padding=1)\n\n    def forward(self, net_in, sigma, clip_emb, K, R_abs, T_abs):\n        \"\"\"net_in: (B, n, 8, h, w); sigma: (B,); clip_emb: (B, 1, clip_dim); K/R_abs/T_abs: camera of every frame.\"\"\"\n        B, n, _, h, w = net_in.shape\n        assert net_in.shape[2] == 8 and K.shape == (B, n, 3, 3) and R_abs.shape == (B, n, 3, 3) and T_abs.shape == (B, n, 3)\n        R, T = relative_to_first(R_abs, T_abs)\n        plucker = plucker_embedding(K, R, T, h, w)\n        grids = torch.stack([epipolar_samples(K[:, i], R[:, i], T[:, i], h, w, self.l)[0] for i in range(1, n)], 1)\n        x = self.inp(net_in.flatten(0, 1)).view(B, n, -1, h, w)\n        x = x + self.clip_proj(clip_emb).view(B, 1, -1, 1, 1)\n        for blk in self.blocks:\n            x = blk(x, plucker, grids)\n        out = self.out(x.flatten(0, 1)).view(B, n, 4, h, w)\n        assert out.shape == (B, n, 4, h, w)\n        return out\n\n\ndef added_params(d=320, c_p=6):\n    \"\"\"Parameters CamCo adds per block at width d (adapter 1x1 conv + ECA q/k/v/out).\"\"\"\n    ad = sum(p.numel() for p in CameraAdapter(d, c_p).parameters())\n    ec = sum(p.numel() for p in EpipolarConstraintAttention(d).parameters())\n    return ad, ec\n\n\n# Attention-block layout of the SVD U-Net [Assumed, SVD config (diffusers UNetSpatioTemporalConditionModel);\n# not in the paper]: block_out_channels (320, 640, 1280, 1280) = d * (1, 2, 4, 4); 2 transformer blocks per\n# down level in the first three levels, 1 in the mid block, 3 per up level in the last three levels.\nSVD_ATTN_BLOCKS = {1: 2 + 3, 2: 2 + 3, 4: 2 + 1 + 3}   # width multiple of d -> number of spatio-temporal attention blocks\n\n\ndef added_params_unet(d=320, c_p=6):\n    \"\"\"Adapter / ECA q,k,v / ECA out (assumed) parameters summed over all 16 SVD attention blocks.\"\"\"\n    ad = qkv = out = 0\n    for mult, cnt in SVD_ATTN_BLOCKS.items():\n        e = EpipolarConstraintAttention(mult * d)\n        ad += cnt * sum(p.numel() for p in CameraAdapter(mult * d, c_p).parameters())\n        o = sum(p.numel() for n_, p in e.named_parameters() if n_.startswith(\"o\"))\n        qkv += cnt * (sum(p.numel() for p in e.parameters()) - o)\n        out += cnt * o\n    return ad, qkv, out\n\n\nif __name__ == \"__main__\":\n    B, n, h, w = 1, 4, 16, 16\n    model = CamCoToy()\n    K = torch.tensor([[20., 0, 8], [0, 20., 8], [0, 0, 1]]).expand(B, n, 3, 3)\n    R_abs = torch.eye(3).expand(B, n, 3, 3).clone()\n    T_abs = torch.linspace(0, 1, n).view(1, n, 1) * torch.tensor([1., 0.2, 0.1]).expand(B, n, 3)\n    y = model(torch.randn(B, n, 8, h, w), torch.tensor([1.0]), torch.randn(B, 1, 16), K, R_abs, T_abs)\n    print(\"output\", tuple(y.shape))\n    print(\"trainable\", sum(p.numel() for p in model.parameters() if p.requires_grad), \"total\", sum(p.numel() for p in model.parameters()))\n    print(\"added per block at d=320: adapter %d, ECA %d\" % added_params(320))\n    print(\"added over 16 SVD attention blocks (d=320): adapter %d, ECA qkv %d, ECA out %d\" % added_params_unet(320))",
+  "notes": [
+   "Camera adapter: partially zero-initialised 1 × 1 convolution so the pretrained network is unchanged at the start [Stated, §3.2]; the sketch uses zero Plücker columns and identity feature columns [Assumed].",
+   "Epipolar attention: the paper gives no initialisation or normalisation; the sketch zero-initialises the output projection and adds a residual [Assumed].",
+   "Positional encoding: the Plücker map acts as a pixel-wise positional embedding for the camera [Stated, §3.2]; frame positions inside the base model are unchanged.",
+   "Base model: pretrained SVD weights, Conv3D and spatial layers frozen [Stated, Fig. 2(a)]."
+  ],
+  "ambiguities": [
+   {
+    "title": "No official code",
+    "md": "No official code. The paper and project page link no repository, so every code-level detail is an assumption. Consequence: head counts, the ECA output projection, the exact conditioning path and which SVD blocks receive ECA are unknown. Assumption: the public SVD configuration (widths 320/640/1280/1280, 16 attention blocks) with ECA and the adapter in all 16 blocks."
+   },
+   {
+    "title": "Query frame in ECA",
+    "md": "Query frame in ECA. Eq. in §3.3 writes q = z_t¹ W_q (first frame) while k and v come from E_t^i sampled from \"the feature map of the first frame\", and the text and Fig. 2(b) say the queried pixel belongs to frame i. The page follows the text and figure (query from frame i); a literal reading would have both sides from frame 1. Test: ablate both."
+   },
+   {
+    "title": "Which weights are trained",
+    "md": "Which weights are trained. §3.3 says only ECA layers are updated while the base is frozen; Fig. 2(a) also shows the temporal layer without a frozen icon, and the camera adapter must be trained to have any effect. The page treats ECA, adapter and temporal layers as trainable. Test: freeze temporal attention and compare Table 2 metrics."
+   },
+   {
+    "title": "Direction formula",
+    "md": "Direction formula. d = R K⁻¹(u, v, 1)ᵀ + T adds the translation to a direction; the Plücker direction should be translation-free and the ray origin is the camera centre. The page uses d = R K⁻¹(u, v, 1)ᵀ and o = T. Test: compare maps for a pure translation."
+   },
+   {
+    "title": "Epipolar line parameter",
+    "md": "Epipolar line parameter. Eq. 6 says c ∈ {0, ∞}; read as c ∈ [0, ∞). The page also needs the clipping rule for \"visible pixel locations\" and the value of l, neither stated; the sketch clips to the image and uses l = h."
+   },
+   {
+    "title": "Adapter details",
+    "md": "Adapter details: \"partial\" zero initialisation, interpolation mode, whether the adapter is in the decoder blocks as well (Fig. 2(a) shows Plücker arrows into both halves), and 1 × 1 convolution applied per frame vs jointly. The page uses per-frame application in all blocks [Assumed]."
+   },
+   {
+    "title": "Mixing of static and dynamic training data and training length are not stated; \"Static Only\" and \"Uncurated Dynamic\" variants in Table 3 are described in one ph",
+    "md": "Mixing of static and dynamic training data and training length are not stated; \"Static Only\" and \"Uncurated Dynamic\" variants in Table 3 are described in one phrase each. Consequence: the training recipe cannot be reproduced exactly."
+   },
+   {
+    "title": "Table 3 text vs numbers",
+    "md": "Table 3 text vs numbers. Section 4.3 refers to \"Tab. 4\" and says the full model has the best FID and FVD, but Table 3 shows SVD with FVD 121.05 below the full model's 137.59. The page quotes the table values and notes that CamCo loses on FVD there."
+   },
+   {
+    "title": "Table 1 labels MotionCtrl as [14] while the text cites [51]; the page follows [51] as in §4.1 (the SVD-based checkpoint).",
+    "md": "Table 1 labels MotionCtrl as [14] while the text cites [51]; the page follows [51] as in §4.1 (the SVD-based checkpoint)."
+   },
+   {
+    "title": "Wording, not a contradiction",
+    "md": "Wording, not a contradiction: the ablation text contrasts \"1-dimensional camera matrices\" with \"2-dimensional Plücker coordinates\". Each Plücker vector has six channels; \"2-dimensional\" refers to the spatial (per-pixel) layout of the map, as opposed to one flat vector per frame."
+   },
+   {
+    "title": "Training resolution is 256 × 256 and evaluation of baselines uses their own resolutions (App",
+    "md": "Training resolution is 256 × 256 and evaluation of baselines uses their own resolutions (App. B.3), so FID and FVD compare outputs resized to 256 × 256; the effect on fairness is not studied."
+   },
+   {
+    "title": "\"Improves efficiency by one order of magnitude\" assumes l ≈ O(h) ≈ O(w); the ratio of attention entries is hw/l, which equals w (here 32) for l = h.",
+    "md": "\"Improves efficiency by one order of magnitude\" assumes l ≈ O(h) ≈ O(w); the ratio of attention entries is hw/l, which equals w (here 32) for l = h."
+   }
+  ],
+  "checklist": [
+   "Dummy forward pass of the §6.1 skeleton: input `(1, 4, 8, 16, 16)` → output `(1, 4, 4, 16, 16)` (work/camco/skeleton_run.out).",
+   "The camera adapter is an identity at initialisation (max difference 0.0 on random input).",
+   "The Plücker map has shape `(B, n, 6, H, W)` and unit-norm direction channels.",
+   "Epipolar grid has shape `(B, hw, l, 2)`; samples lie in [−1, 1]; attention matrix is hw × l.",
+   "Added parameters per block at d = 320: 104,640 + 409,920 = 514,560; over the 16 SVD attention blocks 12,477,760 + 37,171,200 + 12,402,880 = 62,051,840 (§4.4).",
+   "Sampling uses 25 steps, 14 frames, ω from 1 to 3; rotation and translation errors follow Eq. 4 and 5."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

@@ -1,0 +1,1987 @@
+{
+ "schema_version": 1,
+ "id": "eq-vae",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper (arXiv 2502.09509 v3, ICML 2025, including App. A to G; PDF text read in full via pdftotext in both reading-order and layout modes, Fig. 3 also read as an image to assign bar values) and the official code (zelaki/eqvae, commit c34589c; read as text only: train_eqvae/ldm/models/autoencoder.py, ldm/modules/losses/contperceptual.py, configs/eqvae_config.yaml, README files, main.py learning-rate lines, train_gen/extract_features.py and train.py); doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + sk/*.py by rebuild.sh. Completion added: symbol kinds/expressions, main graph (12 nodes), stage shapes/steps, parameter expressions, figure anchors, Mermaid node types.",
+   "Code: https://github.com/zelaki/eqvae pinned at c34589c (the tracker's code link). The repo was never imported or instantiated and no checkpoint was downloaded: the parameter counts come from closed forms in the base width (2081 c^2 + 535 c + 8 encoder, 3017 c^2 + 466 c + 3 decoder, checked at c = 32, 64, 128, 256) and from my clean-room skeleton (work/eq-vae/skeleton.py), which reproduces 83,653,863 for the SD-VAE f8c4 config and 2,765,633 for the 3-layer PatchGAN.",
+   "Parameter check: the paper states no parameter count for the autoencoders (Not specified); EQ-VAE adds 0 parameters (§4.4: new = 0, trained = 83,653,863). The 83,653,863 matches the SD-VAE figure used on other pages of this catalogue. LPIPS (frozen VGG) and the discriminator are not counted.",
+   "Paper vs code (the page follows the code for the worked example and the paper for the objective): bicubic downsampling in §3.3 vs bilinear in `autoencoder.py:L101, L135`; uniform scale on (0.25, 1) vs a 24-value grid s/32 (`L128`), with the README flag `uniform_sample_scale` never read; paper p_alpha is the identity probability while code `p_prior` is the equivariance probability (`L120`) and the README describes it as prior preservation; a code-only 25% low-resolution plain branch (`p_prior_s`, `L144–148`); rotation always combined with scaling in the code; the code transforms a posterior sample, the paper writes E(x). Paper inconsistencies: Table 7 vs Table 1 equivariance errors, Table 5 vs Table 1 baseline G-FID (43.5 vs 43.8), the x7 speed-up vs Table 2's 7M/1.5M = 4.7. See doc §6.3.",
+   "Inputs: B (10, the paper's batch size) and H (256, a multiple of 32); the scale s and rotation count k are constants of the worked example (0.5 and 1), so the latent after the transformation is s*h wide. The repo contains KL-autoencoder fine-tuning and DiT scripts only; the VQ-GAN, MaskGIT and REPA experiments are described from the paper.",
+   "Tags: 'image autoencoding', 'autoencoder' and 'image → image' were introduced by the reviewed DC-AE page and are reused; 'VQ-VAE', 'masked modeling', 'GAN', 'VQ tokens' and the rest are existing catalog vocabulary. No new tag."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2502.09509"
+ },
+ "meta": {
+  "title": "EQ-VAE — Equivariance-Regularised Latent Space",
+  "short_name": "EQ-VAE",
+  "byline": "Kouzelis et al., 2025 · Paper: https://arxiv.org/abs/2502.09509 · Code: https://github.com/zelaki/eqvae/tree/c34589c4fb0d2a93da00ef403602a6b4ae223345",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2502.09509",
+   "pdf": "https://arxiv.org/pdf/2502.09509",
+   "code": "https://github.com/zelaki/eqvae/tree/c34589c4fb0d2a93da00ef403602a6b4ae223345"
+  },
+  "year": 2025,
+  "authors": [
+   "Kouzelis et al."
+  ],
+  "summary": "Latent image generators such as DiT first squeeze every picture into a small code with an autoencoder and then learn to generate that code. The quality of the code matters a great deal, yet the popular autoencoders from Stable Diffusion, SDXL, SD3 and VQ-GAN share a flaw that had not been measured: if the picture is shrunk or rotated, the code does not shrink or rotate with it. Shrinking the code directly and decoding it gives a smeared image, even though encoding an already shrunken picture works fine. That leaves the code space more tangled than it needs to be, so the generator has to learn extra, irregular relationships. A stronger prior (for example a larger KL weight) makes the code easier to learn but throws away detail, and later work mostly added latent channels to cut reconstruction error, so the trade-off between reconstruction and learnability remained. This paper adds one small training objective and no new layers. During a short fine-tuning of an already trained autoencoder, half of the steps shrink and rotate the code, decode it, and ask the result to match the equally shrunk and rotated picture. After only five epochs of fine-tuning, a DiT-XL/2 trained on the new codes reaches a generation FID of 14.5 after 400 thousand steps instead of 19.5, and its 8.8 at 1.5 million steps beats the 9.6 that the unmodified setup needs seven million steps to reach; REPA trains four times faster and MaskGIT more than twice as fast.",
+  "overview": [
+   {
+    "md": "The task is latent generative modelling of images. Latent diffusion (Rombach et al., 2022) works in two phases: an autoencoder compresses the image into a lower-dimensional latent, and a generative model (a DiT, a SiT, a masked-token transformer) then learns the distribution of those latents; at sampling time the generator produces a latent that the decoder turns back into pixels [Stated, §1]. Most of the research effort has gone into the second phase, namely architectures (DiT, Peebles and Xie 2023), objectives (SiT, Ma et al. 2024) and optimisation tricks (Yao et al. 2024); the paper argues that the latent space is just as important because it decides both how cheap and how accurate the generative phase can be [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The established autoencoders all follow Latent Diffusion's recipe of reconstruction and perceptual losses, an adversarial loss and a regulariser, either a KL term pulling the latent towards a Gaussian prior (SD-VAE) or a discrete codebook (VQ-GAN) [Stated, §1, §3.1]. These regularisers expose a trade-off: stronger regularisation, for example a larger KL weight, gives a smoother latent that is easier for the generator, but it removes information and so lowers reconstruction quality, which in turn caps the quality of any generator built on top [Stated, §1]. Follow-up work mostly attacked reconstruction error by adding latent channels (SD3, Flux, Dai et al. 2023) or task-specific priors (Zhu et al. 2023), raised the compression ratio without losing quality (Xie et al. 2025; DC-AE, Chen et al. 2025), or found that a weaker decoder gives a more learnable latent (Hu et al. 2023) [Stated, §2]. Discrete autoencoders followed the same pattern with architecture changes and larger, better-used codebooks [Stated, §2]."
+   },
+   {
+    "md": "The paper identifies a different and unexamined property. Equivariance, the idea that a transformation of the input should map to the matching transformation of the representation, is well studied in vision for classifiers (group-equivariant CNNs, steerable filters), and two works come close to autoencoders: Winter et al. (2022) split the latent into invariant and equivariant parts, and Ryu (2024) trains autoencoders equivariant to horizontal and vertical flips but does not study generation; Sinha and Dieng (2021) enforce invariance, not equivariance, under spatial transformations [Stated, §2]. The paper's measurement shows that SD-VAE and SDXL-VAE are far from equivariant to scaling and rotation: decoding a latent that was resized by 0.5 gives an R-FID of 83 (SD-VAE) and 117 (SDXL-VAE), against 7 and 10 after EQ-VAE [Stated, Fig. 3]. The gap the paper closes is therefore to make the latent of an already trained autoencoder respect these simple symmetries without losing reconstruction quality and without retraining from scratch."
+   },
+   {
+    "md": "Key idea: ask the decoder to reconstruct a resized or rotated copy of the image from a resized or rotated copy of the latent. If the latent is equivariant this is easy; if it is not, the loss pushes the encoder to make it so, and because the target is a real image rather than another latent, the latent cannot collapse to a constant.",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. **Diagnosis of the missing equivariance** (limitation: the latent manifold of common autoencoders is more complex than necessary): the paper shows that E(τ∘x) differs from τ∘E(x) for scaling and rotation in SD-VAE and SDXL-VAE, and gives two reasons, convolutions are not equivariant to arbitrary scalings and rotations and the standard objectives never ask for it [Stated, §3.2, Fig. 2, Fig. 3]."
+   },
+   {
+    "md": "2. **EQ-VAE, an implicit equivariance regulariser** (limitation: the reconstruction versus learnability trade-off): the standard objective is applied to the reconstruction of the transformed latent against the transformed image, with the identity transform kept half of the time; it lowers the equivariance error of every autoencoder tried (Table 1) and keeps or lowers R-FID for all five autoencoders (for example SD-VAE 0.90 to 0.82) [Stated, §3.3, Table 1, Table 12]."
+   },
+   {
+    "md": "3. **Plug-and-play fine-tuning** (limitation: re-training autoencoders from scratch is expensive): no architectural change, five epochs on OpenImages, works for continuous (SD-VAE, SDXL-VAE, SD3-VAE, SD-VAE-16) and discrete (VQ-GAN) autoencoders [Stated, §4.1, §4.2, Table 1]."
+   },
+   {
+    "md": "4. **Faster, better generators** (limitation: slow convergence of DiT-style models): DiT-XL/2 reaches 14.5 G-FID at 400K iterations instead of 19.5, and 8.8 at 1.5M iterations against 9.6 at 7M; REPA reaches 5.9 at 1M instead of 4M iterations; MaskGIT reaches 6.80 in 130 epochs instead of 300 [Stated, Table 2, Table 3]."
+   },
+   {
+    "md": "5. **Ablations that isolate the cause** (limitation: the risk that gains come from more training or a trivial constraint): extra standard fine-tuning does nothing (Table 6), the explicit loss collapses the latent (Table 7) and the latent's intrinsic dimension falls together with G-FID (Table 5) [Stated, §4.4, §A.1]."
+   },
+   {
+    "md": "An autoencoder has two halves. The encoder E reads an image x and produces a small grid of numbers z, the latent; the decoder D turns the grid back into an image. For Stable Diffusion's autoencoder the grid is eight times smaller on each side and has four channels, so a 256 by 256 image becomes a 4 by 32 by 32 latent [Stated, §3.1, Table 13]. Now imagine a transformation τ that shrinks the picture or rotates it by a multiple of 90 degrees. A latent is called equivariant when E(τ∘x), the code of the transformed picture, equals τ∘E(x), the transformed code of the original picture. Image classifiers get this property from special architectures; ordinary convolutional autoencoders do not have it, and nothing in their loss asks for it [Stated, §3.2].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "The method is a short fine-tuning run that starts from the pretrained weights and changes only what the decoder is shown. At each training step:"
+   },
+   {
+    "md": "1. Encode the image as usual and draw a latent sample from the encoder's output distribution (the code transforms this sample, not the mean) [Assumed, `autoencoder.py:L97–98`]."
+   },
+   {
+    "md": "2. Flip a fair coin. On tails keep everything as in the original training: decode the untouched latent and compare with the untouched image. This \"prior preservation\" step stops the autoencoder from drifting away from what it already does well."
+   },
+   {
+    "md": "3. On heads draw a random transformation: a scale factor between 0.25 and 1 and a rotation by 90, 180 or 270 degrees."
+   },
+   {
+    "md": "4. Apply the transformation directly to the latent (resize the grid, rotate it)."
+   },
+   {
+    "md": "5. Decode the transformed latent. SD-VAE's decoder is made of convolutions, so it accepts a smaller or rotated grid [Assumed, SD-VAE config; not in the paper]."
+   },
+   {
+    "md": "6. Apply the same transformation to the original image to make the target. Notice that the encoder is not run on the transformed image."
+   },
+   {
+    "md": "7. Compare the decoded image with the target using the original loss: L1 and perceptual distance, a small KL term and the adversarial term."
+   },
+   {
+    "md": "8. Update the encoder and decoder for about five epochs (50K steps at batch 10, derived from the paper's 10K steps per epoch) and then freeze them."
+   },
+   {
+    "md": "9. Train the downstream DiT, SiT, REPA or MaskGIT on the latents of the fine-tuned encoder in the normal way."
+   },
+   {
+    "md": "An analogy: think of translating a sentence into a code book and back. A good code book has the property that rewording the sentence changes the code in a matching way. Instead of checking the code directly, which lets a lazy code book write the same code for everything, the method keeps checking the final translation: take the code, apply the rewording, translate back, and compare with the reworded original. Only a code book that keeps meaning in a rewordable layout can pass. The paper explains why the explicit alternative, penalising the difference between the two codes, fails: the encoder can reduce it to zero by outputting a constant [Stated, §3.3, Table 7]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| DiT-B on SD-VAE latents | generation FID (G-FID), lower is better | 43.8 | 34.1 | Table 1 |\n| DiT-B on SDXL-VAE latents | G-FID | 46.0 | 35.9 | Table 1 |\n| DiT-B on SD3-VAE latents | G-FID | 58.9 | 54.0 | Table 1 |\n| DiT-B on SD-VAE-16 latents | G-FID | 64.1 | 49.7 | Table 1 |\n| MaskGIT on VQ-GAN tokens | G-FID | 6.8 | 5.9 | Table 1 |\n| SD-VAE reconstruction | R-FID, PSNR | 0.90, 25.82 | 0.82, 25.95 | Table 1, Table 12 |\n| SD-VAE, equivariance error | rotation error, scale error | 0.89, 0.69 | 0.56, 0.43 | Table 1 |\n| SD-VAE, decode the latent resized by 0.5 | R-FID against the resized image | 83 | 7 | Fig. 3 |\n| DiT-XL/2, 400K iterations, no guidance | G-FID | 19.5 | 14.5 | Table 2 |\n| SiT-XL/2, 400K iterations, no guidance | G-FID | 17.2 | 16.1 | Table 2 |\n| DiT-XL/2, iterations to reach about 9 G-FID | iterations | 7M (G-FID 9.6) | 1.5M (G-FID 8.8) | Table 2 |\n| SiT-XL/2 with REPA, iterations to reach 5.9 | iterations | 4M | 1M | Table 2 |\n| MaskGIT, 130 versus 300 epochs | G-FID | 6.80 at 300 epochs (reproduction) | 6.80 at 130 epochs; 5.91 at 300 | Table 3 |\n| DiT-XL/2 with guidance | G-FID | 2.47 (1400 epochs, original SD-VAE); 2.27 (1400 epochs, SD-VAE-FT-EMA) | 2.37 (300 epochs) | Table 4 |\n| REPA with guidance interval | G-FID | 1.42 (800 epochs) | 1.70 (200 epochs) | Table 4 |\n| Ablation: transformation type (DiT-B) | G-FID | 43.5 (none) | 41.2 rotation only; 35.8 scale only; 34.1 both | Table 5 |\n| Ablation: extra standard fine-tuning | G-FID | 43.5 (5 more epochs, standard loss) | 34.1 (EQ-VAE) | Table 6 |\n| Ablation: explicit versus implicit loss | G-FID, R-FID | 141.3, 117.93 (explicit) | 34.1, 0.82 (implicit) | Table 7 |\n| Ablation: identity probability | G-FID | 35.4 (0.3) and 34.4 (0.7) | 34.1 (0.5, default) | Table 8 |\n| Ablation: fine-tuning length | G-FID | 43.5 (0 epochs) | 36.7 (1 epoch) | Fig. 5 |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "Reading the table: the equivariance error drops for every autoencoder, R-FID improves slightly for all five, PSNR rises for four of them and falls slightly only for SD3-VAE (31.27 to 31.06, Table 12), and generation improves for all five. The G-FID gain is largest for SD-VAE-16 (64.1 to 49.7), SDXL-VAE (46.0 to 35.9) and SD-VAE (43.8 to 34.1) and smallest for SD3-VAE (58.9 to 54.0), whose equivariance error fell least, which the paper reads as a correlation between equivariance error and G-FID [Stated, §4.2]. SiT gains less than DiT, and with guidance the picture is mixed: DiT-XL/2 with EQ-VAE at 300 epochs (2.37) beats the original SD-VAE at 1400 epochs (2.47) but not SD-VAE-FT-EMA (2.27), while REPA with EQ-VAE at 200 epochs (1.70) does not reach REPA at 800 epochs (1.42), which the paper describes as comparable at a quarter of the compute [Stated, §4.3]. Anisotropic scaling lowers G-FID further (33.2) but worsens R-FID (0.92), so the default uses isotropic scaling. The costs the paper admits or shows are the extra fine-tuning (small, 5 epochs), a slightly lower PSNR for SD3-VAE and a small R-FID increase for anisotropic scaling; the paper does not report training time or memory for EQ-VAE and reports no runtime effect at inference, because nothing in the model changes."
+   }
+  ],
+  "catalog_no": "223",
+  "focus": "DiT survey: Image architectures, tokenizers and pixel space",
+  "venue": "ICML 2025",
+  "tags": {
+   "task": [
+    "image autoencoding",
+    "class-conditional image generation"
+   ],
+   "family": [
+    "autoencoder",
+    "latent diffusion",
+    "DiT",
+    "VQ-VAE"
+   ],
+   "modality": [
+    "image → image",
+    "class label → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "VQ tokens"
+   ]
+  },
+  "takeaways": [
+   "**The missing symmetry**: SD-VAE and SDXL-VAE latents are not equivariant to scaling and rotation; decoding a latent resized by 0.5 gives R-FID 83 (SD-VAE) and 117 (SDXL-VAE) against the resized image, and 7 and 10 after EQ-VAE [Stated, §3.2, Fig. 3].",
+   "**The objective**: decode the transformed latent and match the equally transformed image (Eq. 5), with the plain autoencoder loss kept with probability 0.5 (Eq. 7); the explicit latent-to-latent penalty collapses the latent (G-FID 141.3 versus 34.1) [Stated, §3.3, Table 7].",
+   "**Cost**: no new parameters, 5 epochs of fine-tuning on OpenImages at batch size 10; the SD-VAE f8c4 being tuned has 83,653,863 parameters (derived, §4.4) [Stated, §4.1]; [Assumed, `autoencoder.py:L116–175`].",
+   "**Effect**: DiT-XL/2 400K-iteration G-FID 19.5 to 14.5, 8.8 at 1.5M iterations versus 9.6 at 7M; REPA 5.9 at 1M instead of 4M iterations; MaskGIT 6.80 in 130 instead of 300 epochs; with guidance DiT-XL/2 2.37 at 300 epochs, but REPA 1.70 at 200 epochs against 1.42 at 800 [Stated, Tables 2 to 4]."
+  ],
+  "bibtex": "@inproceedings{kouzelis2025eqvae,\n  title = {EQ-VAE: Equivariance Regularized Latent Space for Improved Generative Image Modeling},\n  author = {Kouzelis, Theodoros and Kakogeorgiou, Ioannis and Gidaris, Spyros and Komodakis, Nikos},\n  booktitle = {International Conference on Machine Learning (ICML)},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1180 560\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">EQ-VAE end to end: fine-tune a pretrained autoencoder so that transforming the latent equals transforming the image</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Training step: encode, (maybe) transform the latent, decode, compare with the equally transformed image.</text>\n  <g data-claude-anchor=\"image\">\n    <rect x=\"20\" y=\"80\" width=\"120\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"80.0\" y=\"103.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image x [3.1]</text>\n    <text x=\"80.0\" y=\"117.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"encoder\">\n    <rect x=\"190\" y=\"80\" width=\"150\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"265.0\" y=\"103.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Encoder E [3.1]</text>\n    <text x=\"265.0\" y=\"117.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">SD-VAE f8c4</text>\n  </g>\n  <g data-claude-anchor=\"latent\">\n    <rect x=\"390\" y=\"80\" width=\"150\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"465.0\" y=\"103.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Latent sample z [3.1]</text>\n    <text x=\"465.0\" y=\"117.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(4, 32, 32)</text>\n  </g>\n  <line x1=\"140\" y1=\"106\" x2=\"190\" y2=\"106\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"165\" y=\"98\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(3,256,256)</text>\n  <line x1=\"340\" y1=\"106\" x2=\"390\" y2=\"106\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"365\" y=\"98\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(4,32,32)</text>\n  <g data-claude-anchor=\"coin\">\n    <rect x=\"590\" y=\"80\" width=\"190\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"685.0\" y=\"103.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Branch coin [3.3]</text>\n    <text x=\"685.0\" y=\"117.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">EQ (p = 0.5) or plain</text>\n  </g>\n  <line x1=\"540\" y1=\"106\" x2=\"590\" y2=\"106\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"tz\">\n    <rect x=\"840\" y=\"30\" width=\"150\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"915.0\" y=\"53.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">tau o z [3.4]</text>\n    <text x=\"915.0\" y=\"67.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">resize + rot90</text>\n  </g>\n  <line x1=\"780\" y1=\"96\" x2=\"840\" y2=\"62\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"800\" y=\"70\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">EQ branch</text>\n  <g data-claude-anchor=\"plain\">\n    <rect x=\"840\" y=\"150\" width=\"150\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"915.0\" y=\"173.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">identity [3.3]</text>\n    <text x=\"915.0\" y=\"187.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">z unchanged</text>\n  </g>\n  <line x1=\"780\" y1=\"116\" x2=\"840\" y2=\"168\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"810\" y=\"160\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">plain branch</text>\n  <g data-claude-anchor=\"decoder\">\n    <rect x=\"1030\" y=\"80\" width=\"130\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1095.0\" y=\"103.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Decoder D [3.5]</text>\n    <text x=\"1095.0\" y=\"117.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">SD-VAE f8c4</text>\n  </g>\n  <line x1=\"990\" y1=\"56\" x2=\"1030\" y2=\"94\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"990\" y1=\"176\" x2=\"1030\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"1095\" y1=\"132\" x2=\"1095\" y2=\"230\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"1100\" y=\"190\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_hat (3,h',w')</text>\n  <g data-claude-anchor=\"tx\">\n    <rect x=\"590\" y=\"300\" width=\"190\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"685.0\" y=\"323.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">tau o x [3.4]</text>\n    <text x=\"685.0\" y=\"337.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">same tau, target image</text>\n  </g>\n  <line x1=\"80\" y1=\"132\" x2=\"80\" y2=\"326\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"80\" y1=\"326\" x2=\"590\" y2=\"326\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"330\" y=\"318\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x (3,256,256)</text>\n  <line x1=\"780\" y1=\"326\" x2=\"830\" y2=\"326\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"target\">\n    <rect x=\"830\" y=\"300\" width=\"130\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"895.0\" y=\"323.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">target [3.5]</text>\n    <text x=\"895.0\" y=\"337.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(3, h', w')</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"990\" y=\"230\" width=\"180\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"1080.0\" y=\"255.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loss [3.6]</text>\n    <text x=\"1080.0\" y=\"269.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L1 + LPIPS + KL + GAN</text>\n    <text x=\"1080.0\" y=\"283.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">x_hat vs target</text>\n  </g>\n  <line x1=\"960\" y1=\"322\" x2=\"990\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"measure\">\n    <rect x=\"190\" y=\"220\" width=\"220\" height=\"52\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"300.0\" y=\"243.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Measure equivariance [3.2]</text>\n    <text x=\"300.0\" y=\"257.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">||tau E(x) - E(tau x)||</text>\n  </g>\n  <line x1=\"265\" y1=\"132\" x2=\"265\" y2=\"220\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"270\" y=\"180\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">diagnostic</text>\n  <g data-claude-anchor=\"recipe\">\n    <rect x=\"20\" y=\"410\" width=\"360\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"200.0\" y=\"435.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Short fine-tuning [3.7]</text>\n    <text x=\"200.0\" y=\"449.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">OpenImages, 5 epochs, batch 10, no new layers</text>\n  </g>\n  <line x1=\"1080\" y1=\"300\" x2=\"1080\" y2=\"380\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"1080\" y1=\"380\" x2=\"380\" y2=\"438\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"700\" y=\"396\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">updates E, D (and the discriminator)</text>\n  <g data-claude-anchor=\"downstream\">\n    <rect x=\"440\" y=\"480\" width=\"330\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"605.0\" y=\"505.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Downstream [3.8]</text>\n    <text x=\"605.0\" y=\"519.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">DiT / SiT / REPA / MaskGIT trained on the new latents</text>\n  </g>\n  <line x1=\"380\" y1=\"450\" x2=\"440\" y2=\"500\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"410\" y=\"462\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frozen E</text>\n  <rect x=\"20\" y=\"540\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"40\" y=\"549\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">autoencoder weights</text>\n  <rect x=\"210\" y=\"540\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"549\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">transformation tau</text>\n  <rect x=\"400\" y=\"540\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"420\" y=\"549\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">sampling / measurement</text>\n  <rect x=\"590\" y=\"540\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"610\" y=\"549\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loss</text>\n  <rect x=\"780\" y=\"540\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"800\" y=\"549\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tensor</text>\n</svg>",
+   "caption": "Figure 1. End-to-end EQ-VAE training step (cf. paper Fig. 1 for the latent-space and training-curve results, Eq. 5 and Eq. 7 for the objective). The pretrained encoder produces a latent sample; a coin decides between the equivariance branch (resize and rotate the latent, decode, compare with the equally transformed image) and the original objective; the loss updates the existing encoder and decoder only, after which the frozen encoder feeds the downstream generator.",
+   "number": "1",
+   "anchors": {
+    "image": "s3-1",
+    "encoder": "s3-1",
+    "latent": "s3-1",
+    "measure": "s3-2",
+    "coin": "s3-3",
+    "plain": "s3-3",
+    "tz": "s3-4",
+    "tx": "s3-4",
+    "decoder": "s3-5",
+    "target": "s3-5",
+    "loss": "s3-6",
+    "recipe": "s3-7",
+    "downstream": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 1, Eq. 5, Eq. 7"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 980 450\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Equivariance as a commuting square</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">SD-VAE fails this square for resizing and rotation; EQ-VAE fine-tunes it towards commuting.</text>\n  <g data-claude-anchor=\"sq-x\">\n    <rect x=\"40\" y=\"60\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">image x</text>\n    <text x=\"115.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(3,256,256)</text>\n  </g>\n  <g data-claude-anchor=\"sq-tx\">\n    <rect x=\"40\" y=\"260\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"125.0\" y=\"285.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">tau o x</text>\n    <text x=\"125.0\" y=\"299.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(3,128,128), s = 0.5</text>\n  </g>\n  <g data-claude-anchor=\"sq-ex\">\n    <rect x=\"400\" y=\"60\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"485.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">E(x)</text>\n    <text x=\"485.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(4,32,32)</text>\n  </g>\n  <g data-claude-anchor=\"sq-etx\">\n    <rect x=\"400\" y=\"260\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"495.0\" y=\"285.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">E(tau o x)</text>\n    <text x=\"495.0\" y=\"299.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(4,16,16)</text>\n  </g>\n  <g data-claude-anchor=\"sq-tex\">\n    <rect x=\"760\" y=\"60\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"855.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">tau o E(x)</text>\n    <text x=\"855.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(4,16,16)</text>\n  </g>\n  <line x1=\"190\" y1=\"88\" x2=\"400\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"295\" y=\"80\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">E</text>\n  <line x1=\"570\" y1=\"88\" x2=\"760\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"665\" y=\"80\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">tau (resize 0.5)</text>\n  <line x1=\"115\" y1=\"116\" x2=\"115\" y2=\"260\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"130\" y=\"190\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tau</text>\n  <line x1=\"210\" y1=\"288\" x2=\"400\" y2=\"288\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"305\" y=\"280\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">E</text>\n  <g data-claude-anchor=\"sq-eq\">\n    <rect x=\"660\" y=\"200\" width=\"290\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"805.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Equivariant means these two agree</text>\n    <text x=\"805.0\" y=\"239.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">tau o E(x) = E(tau o x)</text>\n  </g>\n  <line x1=\"590\" y1=\"288\" x2=\"700\" y2=\"256\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#a)\"/>\n  <line x1=\"855\" y1=\"116\" x2=\"855\" y2=\"200\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"sq-test\">\n    <rect x=\"40\" y=\"360\" width=\"400\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"240.0\" y=\"382.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Test used in the paper: decode both</text>\n    <text x=\"240.0\" y=\"396.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">D(tau o E(x)) vs D(E(tau o x)), R-FID vs tau o x</text>\n  </g>\n  <g data-claude-anchor=\"sq-metric\">\n    <rect x=\"500\" y=\"360\" width=\"450\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"725.0\" y=\"382.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Metric (App. C.3): mean ||tau E(x) - E(tau x)||^2 / ||E(tau x)||^2</text>\n    <text x=\"725.0\" y=\"396.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">over 50K ImageNet validation images</text>\n  </g>\n  <rect x=\"40\" y=\"420\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"60\" y=\"429\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">encoder output</text>\n  <rect x=\"230\" y=\"420\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"250\" y=\"429\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">transformed</text>\n  <rect x=\"420\" y=\"420\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"440\" y=\"429\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">test</text>\n  <rect x=\"610\" y=\"420\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"630\" y=\"429\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">metric</text>\n</svg>",
+   "caption": "Figure 2. The commutation test behind the method: the top route encodes then transforms, the bottom route transforms then encodes; equivariance means the two latents agree, and the paper decodes both to compare reconstructions (cf. paper Fig. 2, Fig. 3, Eq. 3, App. C.3).",
+   "number": "2",
+   "anchors": {
+    "sq-x": "s3-2",
+    "sq-tx": "s3-2",
+    "sq-ex": "s3-2",
+    "sq-etx": "s3-2",
+    "sq-tex": "s3-2",
+    "sq-eq": "s3-2",
+    "sq-test": "s3-2",
+    "sq-metric": "s3-2"
+   },
+   "paper_ref": "cf. paper Fig. 2, Fig. 3, Eq. 3, App. C.3"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 460\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampling the transformation and the prior-preservation branch</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Half the steps keep the original objective so the autoencoder does not drift.</text>\n  <g data-claude-anchor=\"coin-u\">\n    <rect x=\"30\" y=\"190\" width=\"160\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"110.0\" y=\"217.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">draw u ~ U[0,1)</text>\n    <text x=\"110.0\" y=\"231.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">per training step</text>\n  </g>\n  <g data-claude-anchor=\"branch-eq\">\n    <rect x=\"300\" y=\"80\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"405.0\" y=\"112.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">EQ branch (u &lt; 0.5)</text>\n    <text x=\"405.0\" y=\"126.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">tau = S(s) then R(k*90)</text>\n  </g>\n  <g data-claude-anchor=\"branch-prior\">\n    <rect x=\"300\" y=\"290\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"405.0\" y=\"322.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">prior branch (u &gt;= 0.5)</text>\n    <text x=\"405.0\" y=\"336.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">tau = identity</text>\n  </g>\n  <line x1=\"190\" y1=\"210\" x2=\"300\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"235\" y=\"150\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">p = 0.5</text>\n  <line x1=\"190\" y1=\"235\" x2=\"300\" y2=\"320\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"235\" y=\"295\" font-size=\"10\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">p = 0.5</text>\n  <g data-claude-anchor=\"scale-grid\">\n    <rect x=\"620\" y=\"30\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"715.0\" y=\"55.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">scale s</text>\n    <text x=\"715.0\" y=\"69.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">one of 24 values 8/32..31/32</text>\n  </g>\n  <g data-claude-anchor=\"rot-grid\">\n    <rect x=\"620\" y=\"110\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"715.0\" y=\"135.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">rotation k</text>\n    <text x=\"715.0\" y=\"149.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">k in {1, 2, 3} (90, 180, 270)</text>\n  </g>\n  <line x1=\"510\" y1=\"105\" x2=\"620\" y2=\"58\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"510\" y1=\"120\" x2=\"620\" y2=\"138\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"prior-low\">\n    <rect x=\"620\" y=\"240\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"715.0\" y=\"265.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">25%: downscale image</text>\n    <text x=\"715.0\" y=\"279.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">by random s, then plain step</text>\n  </g>\n  <g data-claude-anchor=\"prior-full\">\n    <rect x=\"620\" y=\"320\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"715.0\" y=\"345.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">75%: full-size image</text>\n    <text x=\"715.0\" y=\"359.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">plain step (no tau)</text>\n  </g>\n  <line x1=\"510\" y1=\"320\" x2=\"620\" y2=\"268\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"510\" y1=\"335\" x2=\"620\" y2=\"348\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"to-tau\">\n    <rect x=\"860\" y=\"100\" width=\"120\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"920.0\" y=\"132.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(s, k)</text>\n    <text x=\"920.0\" y=\"146.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">to Stage 3.4</text>\n  </g>\n  <line x1=\"810\" y1=\"58\" x2=\"860\" y2=\"120\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"810\" y1=\"138\" x2=\"860\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"30\" y=\"385\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Paper: p_alpha = 0.5 is the identity probability, s ~ U(0.25, 1), theta in {pi/2, pi, 3pi/2}.</text>\n  <text x=\"30\" y=\"405\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Code: 24-value scale grid and the extra 25% low-resolution prior branch are code-only details.</text>\n  <rect x=\"30\" y=\"430\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"50\" y=\"439\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">random draw</text>\n  <rect x=\"220\" y=\"430\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"240\" y=\"439\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">transformation</text>\n  <rect x=\"410\" y=\"430\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"430\" y=\"439\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">plain step</text>\n</svg>",
+   "caption": "Figure 3. The coin and the transformation sampler. Half of the steps are plain (with a code-only 25% sub-branch at lower resolution); the rest sample a scale and a rotation (cf. paper §3.3, Eq. 6, Eq. 7, Table 8).",
+   "number": "3",
+   "anchors": {
+    "coin-u": "s3-3",
+    "branch-eq": "s3-3",
+    "branch-prior": "s3-3",
+    "scale-grid": "s3-3",
+    "rot-grid": "s3-3",
+    "prior-low": "s3-3",
+    "prior-full": "s3-3",
+    "to-tau": "s3-3"
+   },
+   "paper_ref": "cf. paper §3.3, Eq. 6, Eq. 7, Table 8"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1080 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Two paths, one transformation</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Latent path (top) decodes tau o z; image path (bottom) builds the supervision tau o x.</text>\n  <g data-claude-anchor=\"z-in\">\n    <rect x=\"20\" y=\"60\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"105.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">z = E(x).sample()</text>\n    <text x=\"105.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,4,32,32)</text>\n  </g>\n  <g data-claude-anchor=\"z-resize\">\n    <rect x=\"250\" y=\"60\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"335.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">resize bilinear s=0.5</text>\n    <text x=\"335.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,4,16,16)</text>\n  </g>\n  <g data-claude-anchor=\"z-rot\">\n    <rect x=\"480\" y=\"60\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"565.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">rot90 k=1</text>\n    <text x=\"565.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,4,16,16)</text>\n  </g>\n  <g data-claude-anchor=\"dec\">\n    <rect x=\"710\" y=\"60\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"785.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Decoder D [3.5]</text>\n    <text x=\"785.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">post_quant + conv</text>\n  </g>\n  <g data-claude-anchor=\"xhat\">\n    <rect x=\"910\" y=\"60\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"985.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x_hat</text>\n    <text x=\"985.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,128,128)</text>\n  </g>\n  <line x1=\"190\" y1=\"88\" x2=\"250\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"420\" y1=\"88\" x2=\"480\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"650\" y1=\"88\" x2=\"710\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"860\" y1=\"88\" x2=\"910\" y2=\"88\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"x-in\">\n    <rect x=\"20\" y=\"250\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"275.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x (input image)</text>\n    <text x=\"105.0\" y=\"289.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,256,256)</text>\n  </g>\n  <g data-claude-anchor=\"x-resize\">\n    <rect x=\"250\" y=\"250\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"335.0\" y=\"275.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">resize bilinear s=0.5</text>\n    <text x=\"335.0\" y=\"289.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,128,128)</text>\n  </g>\n  <g data-claude-anchor=\"x-rot\">\n    <rect x=\"480\" y=\"250\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"565.0\" y=\"275.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">rot90 k=1</text>\n    <text x=\"565.0\" y=\"289.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,128,128)</text>\n  </g>\n  <g data-claude-anchor=\"target\">\n    <rect x=\"910\" y=\"250\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"985.0\" y=\"275.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">target tau o x</text>\n    <text x=\"985.0\" y=\"289.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,128,128)</text>\n  </g>\n  <line x1=\"190\" y1=\"278\" x2=\"250\" y2=\"278\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"420\" y1=\"278\" x2=\"480\" y2=\"278\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"650\" y1=\"278\" x2=\"910\" y2=\"278\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"cmp\">\n    <rect x=\"780\" y=\"170\" width=\"280\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"920.0\" y=\"192.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">compare x_hat with target (Stage 3.6)</text>\n    <text x=\"920.0\" y=\"206.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">no E(tau o x) is computed</text>\n  </g>\n  <line x1=\"985\" y1=\"116\" x2=\"985\" y2=\"170\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"985\" y1=\"250\" x2=\"985\" y2=\"220\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <text x=\"20\" y=\"350\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Same s and k for both rows. 32 * s is an integer for every grid value, so the decoder output (8 * latent side) matches the resized image side exactly.</text>\n  <rect x=\"20\" y=\"385\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"40\" y=\"394\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">network</text>\n  <rect x=\"210\" y=\"385\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"394\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tau applied</text>\n  <rect x=\"400\" y=\"385\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"420\" y=\"394\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loss input</text>\n  <rect x=\"590\" y=\"385\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"610\" y=\"394\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tensor</text>\n</svg>",
+   "caption": "Figure 4. The two paths of one transformation: the latent is resized and rotated and decoded, the image is resized and rotated to become the target; no second encoding is performed (cf. paper Fig. 2, Eq. 5).",
+   "number": "4",
+   "anchors": {
+    "z-in": "s3-1",
+    "z-resize": "s3-4",
+    "z-rot": "s3-4",
+    "x-in": "s3-4",
+    "x-resize": "s3-4",
+    "x-rot": "s3-4",
+    "dec": "s3-5",
+    "xhat": "s3-5",
+    "target": "s3-5",
+    "cmp": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 2, Eq. 5"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1040 440\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">The EQ-VAE objective</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">The only change to the usual autoencoder loss is what the reconstruction is compared with.</text>\n  <g data-claude-anchor=\"l-xhat\">\n    <rect x=\"30\" y=\"60\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"85.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">x_hat = D(tau o z)</text>\n    <text x=\"115.0\" y=\"99.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,h',w')</text>\n  </g>\n  <g data-claude-anchor=\"l-target\">\n    <rect x=\"30\" y=\"190\" width=\"170\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"215.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">target tau o x</text>\n    <text x=\"115.0\" y=\"229.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B,3,h',w')</text>\n  </g>\n  <g data-claude-anchor=\"l-rec\">\n    <rect x=\"290\" y=\"62\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"390.0\" y=\"87.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">L1 + LPIPS</text>\n    <text x=\"390.0\" y=\"101.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">per-pixel + VGG features</text>\n  </g>\n  <g data-claude-anchor=\"l-kl\">\n    <rect x=\"290\" y=\"120\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"390.0\" y=\"145.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">KL(q(z|x) || N(0,I))</text>\n    <text x=\"390.0\" y=\"159.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">weight 1e-6</text>\n  </g>\n  <g data-claude-anchor=\"l-gan\">\n    <rect x=\"290\" y=\"200\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"390.0\" y=\"225.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">PatchGAN generator term</text>\n    <text x=\"390.0\" y=\"239.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">-mean(D(x_hat))</text>\n  </g>\n  <g data-claude-anchor=\"l-adapt\">\n    <rect x=\"290\" y=\"290\" width=\"200\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"390.0\" y=\"315.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">adaptive weight</text>\n    <text x=\"390.0\" y=\"329.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">|grad L_rec| / |grad L_gan| * 0.5</text>\n  </g>\n  <g data-claude-anchor=\"l-total\">\n    <rect x=\"590\" y=\"150\" width=\"190\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"685.0\" y=\"180.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">L_EQ-VAE (Eq. 5)</text>\n    <text x=\"685.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">sum of the four terms</text>\n  </g>\n  <line x1=\"200\" y1=\"88\" x2=\"290\" y2=\"84\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"200\" y1=\"218\" x2=\"290\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"200\" y1=\"98\" x2=\"290\" y2=\"228\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"490\" y1=\"90\" x2=\"590\" y2=\"170\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"490\" y1=\"148\" x2=\"590\" y2=\"180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"490\" y1=\"228\" x2=\"590\" y2=\"196\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <line x1=\"490\" y1=\"318\" x2=\"640\" y2=\"216\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"l-opt\">\n    <rect x=\"840\" y=\"150\" width=\"170\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"925.0\" y=\"180.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Adam step</text>\n    <text x=\"925.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">betas (0.5, 0.9)</text>\n  </g>\n  <line x1=\"780\" y1=\"183\" x2=\"840\" y2=\"183\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#a)\"/>\n  <g data-claude-anchor=\"l-disc\">\n    <rect x=\"590\" y=\"290\" width=\"420\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"800.0\" y=\"315.0\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Discriminator step (2nd optimizer, own draw)</text>\n    <text x=\"800.0\" y=\"329.0\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">hinge loss: real = tau o x, fake = x_hat.detach()</text>\n  </g>\n  <text x=\"30\" y=\"380\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Identity branch: the same loss with tau = I (Eq. 1). Paper Eq. 7 mixes the two branches by the coin of Stage 3.3.</text>\n  <rect x=\"30\" y=\"410\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"50\" y=\"419\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">loss term</text>\n  <rect x=\"220\" y=\"410\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"240\" y=\"419\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">weighting / critic</text>\n  <rect x=\"410\" y=\"410\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"430\" y=\"419\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">optimizer</text>\n  <rect x=\"600\" y=\"410\" width=\"14\" height=\"10\" rx=\"2\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"620\" y=\"419\" font-size=\"10\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tensor</text>\n</svg>",
+   "caption": "Figure 5. The objective of one equivariance step: the same L1, LPIPS, KL and adversarial terms as the original autoencoder, with the decoded transformed latent compared against the transformed image, and a discriminator step on the same pair (cf. paper Eq. 1, Eq. 5, Eq. 4 for the rejected explicit loss, Table 7).",
+   "number": "5",
+   "anchors": {
+    "l-xhat": "s3-6",
+    "l-target": "s3-6",
+    "l-rec": "s3-6",
+    "l-kl": "s3-6",
+    "l-gan": "s3-6",
+    "l-adapt": "s3-6",
+    "l-total": "s3-6",
+    "l-opt": "s3-6",
+    "l-disc": "s3-6"
+   },
+   "paper_ref": "cf. paper Eq. 1, Eq. 4, Eq. 5, Table 7"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 460\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11\">\n  <defs><marker id=\"a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"16\" y=\"22\" font-size=\"14\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">What the regularised latent space buys downstream</text>\n  <text x=\"16\" y=\"40\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Numbers copied from paper Tables 2 and 3.</text>\n  <text x=\"300\" y=\"62\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">G-FID without guidance, lower is better; gray = SD-VAE-FT-EMA, blue = EQ-VAE</text>\n  <g data-claude-anchor=\"lane-dit-b\">\n      <text x=\"20\" y=\"104\" font-size=\"11\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DiT-B/2, 400K it. (Table 2)</text>\n    <rect x=\"300\" y=\"80\" width=\"478.5\" height=\"22\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n      <text x=\"784.5\" y=\"96\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">43.5</text>\n    <rect x=\"300\" y=\"106\" width=\"375.1\" height=\"22\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n      <text x=\"681.1\" y=\"122\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">34.1</text>\n  </g>\n  <g data-claude-anchor=\"lane-sit-b\">\n      <text x=\"20\" y=\"174\" font-size=\"11\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SiT-B/2, 400K (Table 2)</text>\n    <rect x=\"300\" y=\"150\" width=\"363.0\" height=\"22\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n      <text x=\"669.0\" y=\"166\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">33.0</text>\n    <rect x=\"300\" y=\"176\" width=\"343.2\" height=\"22\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n      <text x=\"649.2\" y=\"192\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">31.2</text>\n  </g>\n  <g data-claude-anchor=\"lane-dit-xl\">\n      <text x=\"20\" y=\"244\" font-size=\"11\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DiT-XL/2, 400K (Table 2)</text>\n    <rect x=\"300\" y=\"220\" width=\"214.5\" height=\"22\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n      <text x=\"520.5\" y=\"236\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">19.5</text>\n    <rect x=\"300\" y=\"246\" width=\"159.5\" height=\"22\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n      <text x=\"465.5\" y=\"262\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">14.5</text>\n  </g>\n  <g data-claude-anchor=\"lane-sit-xl\">\n      <text x=\"20\" y=\"314\" font-size=\"11\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SiT-XL/2, 400K (Table 2)</text>\n    <rect x=\"300\" y=\"290\" width=\"189.2\" height=\"22\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n      <text x=\"495.2\" y=\"306\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">17.2</text>\n    <rect x=\"300\" y=\"316\" width=\"177.1\" height=\"22\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n      <text x=\"483.1\" y=\"332\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">16.1</text>\n  </g>\n  <g data-claude-anchor=\"lane-speed\">\n    <rect x=\"20\" y=\"356\" width=\"960\" height=\"30\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"/>\n      <text x=\"30\" y=\"374\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">REPA / DiT-XL speed (Fig. 1, Table 2):  DiT-XL/2: 7M it. -&gt; 1.5M it. at G-FID 9.6 -&gt; 8.8; REPA: 4M -&gt; 1M at 5.9</text>\n  </g>\n  <g data-claude-anchor=\"lane-maskgit\">\n    <rect x=\"20\" y=\"392\" width=\"960\" height=\"30\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"/>\n      <text x=\"30\" y=\"410\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">MaskGIT (Table 3):  300 epochs at 6.80 -&gt; 130 epochs at 6.80 (6.19 reported by the original authors)</text>\n  </g>\n</svg>",
+   "caption": "Figure 6. The downstream effect: G-FID of DiT-B/2, SiT-B/2, DiT-XL/2 and SiT-XL/2 at 400K iterations with SD-VAE-FT-EMA versus EQ-VAE latents, and the speed-up claims for DiT-XL/2, REPA and MaskGIT (cf. paper Table 2, Table 3, Fig. 1).",
+   "number": "6",
+   "anchors": {
+    "lane-dit-b": "s3-8",
+    "lane-sit-b": "s3-8",
+    "lane-dit-xl": "s3-8",
+    "lane-sit-xl": "s3-8",
+    "lane-speed": "s3-8",
+    "lane-maskgit": "s3-8"
+   },
+   "paper_ref": "cf. paper Table 2, Table 3, Fig. 1"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"image (B,3,256,256)\"] -->|\"encode\"| Z[\"z (B,4,32,32)\"]\n  Z -->|\"coin: plain\"| D1[\"decoder\"]\n  Z -->|\"coin: EQ, resize + rot90\"| TZ[\"tau z (B,4,s*32,s*32)\"]\n  TZ --> D1\n  X -->|\"same tau\"| TX[\"target tau x (B,3,s*256,s*256)\"]\n  D1 -->|\"x_hat\"| L[\"L1 + LPIPS + KL + GAN\"]\n  TX --> L\n  L -->|\"update E, D\"| Z\n  Z -->|\"frozen E, x 0.18215\"| G[\"DiT / SiT / REPA / MaskGIT\"]\n  classDef attn fill:#dbe6ff,stroke:#2563eb\n  classDef conv fill:#d4f0dc,stroke:#16a34a\n  classDef mlp fill:#e8d9fb,stroke:#9333ea\n  class D1 conv\n  class G attn\n  class L mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "image (B,3,256,256)",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "Z",
+      "label": "z (B,4,32,32)",
+      "type": "repr",
+      "stage": "s3-1"
+     },
+     {
+      "id": "D1",
+      "label": "decoder",
+      "type": "conv",
+      "stage": "s3-5"
+     },
+     {
+      "id": "TZ",
+      "label": "tau z (B,4,s*32,s*32)",
+      "type": "upsample",
+      "stage": "s3-4"
+     },
+     {
+      "id": "TX",
+      "label": "target tau x (B,3,s*256,s*256)",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "L",
+      "label": "L1 + LPIPS + KL + GAN",
+      "type": "loss",
+      "stage": "s3-6"
+     },
+     {
+      "id": "G",
+      "label": "DiT / SiT / REPA / MaskGIT",
+      "type": "diffusion",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "Z",
+      "kind": "main",
+      "label": "encode"
+     },
+     {
+      "from": "Z",
+      "to": "D1",
+      "kind": "main",
+      "label": "coin: plain"
+     },
+     {
+      "from": "Z",
+      "to": "TZ",
+      "kind": "main",
+      "label": "coin: EQ, resize + rot90"
+     },
+     {
+      "from": "TZ",
+      "to": "D1",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "TX",
+      "kind": "main",
+      "label": "same tau"
+     },
+     {
+      "from": "D1",
+      "to": "L",
+      "kind": "main",
+      "label": "x_hat"
+     },
+     {
+      "from": "TX",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "Z",
+      "kind": "main",
+      "label": "update E, D"
+     },
+     {
+      "from": "Z",
+      "to": "G",
+      "kind": "main",
+      "label": "frozen E, x 0.18215"
+     }
+    ]
+   },
+   "caption": "Figure 7. Information flow of training (coin, transformation, decoding, loss, update) and use (frozen encoder feeding the generator) (cf. paper Fig. 1, Eq. 5, Eq. 7).",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 1, Eq. 5, Eq. 7"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size of the autoencoder fine-tuning",
+   "kind": "input",
+   "display": "10",
+   "prov_text": "[Stated, §4.1]",
+   "value": 10,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height and width (square crops)",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L41` (size: 256)]; [Stated, §4.1] for the generators",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L41` (size: 256)"
+   },
+   "min": 128,
+   "max": 512,
+   "step": 32
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "spatial compression ratio of the encoder",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, Table 13]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 13"
+   }
+  },
+  {
+   "id": "c",
+   "latex": "c",
+   "name": "latent channels (SD-VAE)",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, Table 13]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 13"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent side H/f",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 256/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f"
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "scale factor of τ, in the worked example",
+   "kind": "const",
+   "display": "0.5",
+   "prov_text": "[Stated, Fig. 2 uses s = 0.5]",
+   "value": 0.5,
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 2 uses s = 0.5"
+   }
+  },
+  {
+   "id": "k",
+   "latex": "k",
+   "name": "number of 90-degree rotations in τ (1, 2, 3)",
+   "kind": "const",
+   "display": "1",
+   "prov_text": "[Assumed, `autoencoder.py:L130–131`]",
+   "value": 1,
+   "prov": {
+    "label": "assumed",
+    "cite": "`autoencoder.py:L130–131`"
+   }
+  },
+  {
+   "id": "p_alpha",
+   "latex": "p_{\\text{alpha}}",
+   "name": "probability of the identity branch in the paper (default)",
+   "kind": "const",
+   "display": "0.5",
+   "prov_text": "[Stated, §3.3]",
+   "value": 0.5,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "id": "p_s",
+   "latex": "p_{\\text{s}}",
+   "name": "probability of the extra low-resolution plain step",
+   "kind": "const",
+   "display": "0.25",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L10` and `autoencoder.py:L144`; not in the paper]",
+   "value": 0.25,
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L10` and `autoencoder.py:L144`; not in the paper"
+   }
+  },
+  {
+   "id": "c_v",
+   "latex": "c_{\\text{v}}",
+   "name": "base channel width of the SD-VAE encoder and decoder",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L24` (ch: 128)]",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L24` (ch: 128)"
+   }
+  },
+  {
+   "id": "n_r",
+   "latex": "n_{\\text{r}}",
+   "name": "residual blocks per encoder level (decoder uses n_r + 1)",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L26`]",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L26`"
+   }
+  },
+  {
+   "id": "L_lat",
+   "latex": "L_{\\text{lat}}",
+   "name": "levels of the encoder (ch_mult 1,2,4,4)",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L25`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L25`"
+   }
+  },
+  {
+   "id": "N_tok",
+   "latex": "N_{\\text{tok}}",
+   "name": "DiT tokens for a 32 × 32 latent at patch size 2",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] (32/2)²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(h/2)*(h/2)"
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "SD-VAE f8c4 fine-tuned with EQ-VAE (the paper's main setting; other autoencoders follow their own configs)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Image x",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "(3, H, H)"
+   },
+   {
+    "id": "enc",
+    "label": "Encoder E",
+    "type": "conv",
+    "stage": "s3-1",
+    "sublabel": "SD-VAE f8c4, pretrained"
+   },
+   {
+    "id": "z",
+    "label": "Latent sample z",
+    "type": "repr",
+    "stage": "s3-1",
+    "sublabel": "(4, H/8, H/8)"
+   },
+   {
+    "id": "meas",
+    "label": "Equivariance test",
+    "type": "other",
+    "stage": "s3-2",
+    "sublabel": "tau E(x) vs E(tau x)"
+   },
+   {
+    "id": "coin",
+    "label": "Branch coin + tau",
+    "type": "other",
+    "stage": "s3-3",
+    "sublabel": "EQ or plain; scale s, rotation k"
+   },
+   {
+    "id": "tz",
+    "label": "tau o z",
+    "type": "upsample",
+    "stage": "s3-4",
+    "sublabel": "resize + rot90 of the latent"
+   },
+   {
+    "id": "tx",
+    "label": "tau o x (target)",
+    "type": "other",
+    "stage": "s3-4",
+    "sublabel": "same tau on the image"
+   },
+   {
+    "id": "dec",
+    "label": "Decoder D",
+    "type": "conv",
+    "stage": "s3-5",
+    "sublabel": "post_quant_conv + conv decoder"
+   },
+   {
+    "id": "recon",
+    "label": "Reconstruction",
+    "type": "io",
+    "stage": "s3-5",
+    "sublabel": "(3, s*H, s*H)"
+   },
+   {
+    "id": "loss",
+    "label": "L1 + LPIPS + KL + GAN",
+    "type": "loss",
+    "stage": "s3-6",
+    "sublabel": "Eq. 5 / Eq. 1",
+    "phase": "train"
+   },
+   {
+    "id": "tune",
+    "label": "Fine-tune 5 epochs",
+    "type": "head",
+    "stage": "s3-7",
+    "sublabel": "Adam, no new layers",
+    "phase": "train"
+   },
+   {
+    "id": "gen",
+    "label": "DiT / SiT / REPA / MaskGIT",
+    "type": "diffusion",
+    "stage": "s3-8",
+    "sublabel": "trained on the new latents",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "enc",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   {
+    "from": "enc",
+    "to": "z",
+    "shape": [
+     "B",
+     "c",
+     "h",
+     "h"
+    ]
+   },
+   {
+    "from": "z",
+    "to": "meas",
+    "kind": "cross",
+    "label": "test"
+   },
+   {
+    "from": "z",
+    "to": "coin"
+   },
+   {
+    "from": "coin",
+    "to": "tz",
+    "label": "EQ"
+   },
+   {
+    "from": "coin",
+    "to": "tx",
+    "kind": "cross",
+    "label": "same tau"
+   },
+   {
+    "from": "tz",
+    "to": "dec",
+    "shape": [
+     "B",
+     "c",
+     "s*h",
+     "s*h"
+    ]
+   },
+   {
+    "from": "dec",
+    "to": "recon",
+    "shape": [
+     "B",
+     "3",
+     "s*H",
+     "s*H"
+    ]
+   },
+   {
+    "from": "recon",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "tx",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "loss",
+    "to": "tune",
+    "phase": "train"
+   },
+   {
+    "from": "tune",
+    "to": "gen",
+    "kind": "cross",
+    "phase": "infer",
+    "label": "frozen E"
+   }
+  ],
+  "groups": []
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "The pretrained encoder and its latent sample",
+   "purpose": "The encoder E of a pretrained autoencoder (SD-VAE f8c4 in the main experiments) maps an image to a small latent grid; EQ-VAE changes nothing in it and only fine-tunes its weights [Stated, §3.1, §1: \"requires no architectural changes\"].",
+   "input": {
+    "md": "An image batch `(B, 3, H, H) = (10, 3, 256, 256)` [Stated, §4.1 for the batch size]; [Assumed, `eqvae_config.yaml:L41` for the 256 crop].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "The encoder is a convolutional network (conv in, four levels of two residual blocks with stride-2 downsampling between levels, a middle block with one attention layer, norm, SiLU and a conv out to 2c channels), followed by a 1 × 1 `quant_conv`; the 2c channels are the mean and log-variance of a diagonal Gaussian, and the code draws one sample z from it [Assumed, SD-VAE config in `eqvae_config.yaml:L18–28`, `autoencoder.py:L63, L85–89, L97–98`; the paper only says E(x) ∈ R^{H/f × W/f × c}].",
+   "plain": "The encoder looks at a picture and writes a compact summary of it as a four-channel grid in which each cell describes an eight by eight patch of pixels. In the fine-tuning this is nothing new: the weights come from a finished autoencoder. The only point to notice is that the summary is a spatial grid, so it can be treated like a small image itself: it can be shrunk or rotated, which is exactly what the later stages do. The grid is stochastic (one sample from a Gaussian per cell) in the code, but its variance is tiny because the KL weight is only 1e-6.",
+   "why": "EQ-VAE starts from existing autoencoders because retraining from scratch is expensive and the pretrained ones are already what generators such as DiT were built on; the paper fine-tunes SD-VAE, SD-VAE-16, SDXL-VAE, SD3-VAE and VQ-GAN and reports an equivariance gain and a generation gain for each of the five (Table 1). The paper does not ablate sampling versus using the posterior mean, and it does not say which one its experiments use (the code samples).",
+   "example": "`(10,3,256,256)` → conv in `(10,128,256,256)` → level 1 `(10,128,256,256)` → down `(10,128,128,128)` → level 2 `(10,256,128,128)` → down `(10,256,64,64)` → level 3 `(10,512,64,64)` → down `(10,512,32,32)` → level 4 `(10,512,32,32)` → mid and conv out `(10,8,32,32)` → quant_conv `(10,8,32,32)` → mean `(10,4,32,32)`, log-variance `(10,4,32,32)`, sample `(10,4,32,32)`. The encoder has 34,163,592 parameters [Derived, §4.4].",
+   "pitfalls": [
+    "The code transforms the sample `posterior.sample()` rather than `posterior.mode()`; a reimplementation that transforms the mean gets a slightly different (noise-free) loss [Assumed, `autoencoder.py:L97–98`].",
+    "The log-variance is clamped to [-30, 20] inside the posterior class in the original LDM code; a clean implementation must do the same or the KL term can overflow [Assumed, `ldm/modules/distributions/distributions.py:L28`; not in the paper].",
+    "`attn_resolutions` is empty in the config, but the middle block still contains an attention layer; do not drop it when counting parameters [Assumed, `eqvae_config.yaml:L27`, `model.py:L368–462`]."
+   ],
+   "equations": [
+    {
+     "latex": "z = \\mathcal{E}(x) \\in \\mathbb{R}^{\\frac{H}{f}\\times\\frac{W}{f}\\times c},\\qquad \\hat{x} = \\mathcal{D}(z)",
+     "where": "x is the input image, E the encoder, D the decoder, f the compression ratio (8 for SD-VAE, 16 for SD-VAE-16 and VQ-GAN [Stated, Table 13]), c the latent channel count (4, or 16 for SD-VAE-16), and x̂ the reconstruction. The equation only states the shapes: a spatial grid that is f times smaller on each side with c channels, which is the object whose symmetries the rest of the method regulates.\n4. Output. A latent `(B, c, h, h) = (10, 4, 32, 32)`, 4,096 numbers per image against 196,608 pixel values (a 48-fold reduction [Derived]); the posterior mean and log-variance `(10, 4, 32, 32)` are also kept for the KL term.\n5. Connections. Fed by the data loader; the sample goes to the branch coin (3.3) and then to the latent transformation (3.4); the mean and log-variance go to the KL term (3.6)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass TinyEncoder(nn.Module):\n    \"\"\"Stand-in with the SD-VAE interface: (B,3,H,W) -> (B,8,H/8,W/8) moments (4 mean + 4 log-variance channels).\n    The real encoder has 34,163,592 parameters at ch=128 (section 4.4).\"\"\"\n    def __init__(s, ch=16, zc=4):\n        super().__init__()\n        s.net = nn.Sequential(nn.Conv2d(3, ch, 3, 2, 1), nn.SiLU(), nn.Conv2d(ch, ch, 3, 2, 1), nn.SiLU(),\n                              nn.Conv2d(ch, ch, 3, 2, 1), nn.SiLU(), nn.Conv2d(ch, 2 * zc, 3, 1, 1))\n        s.quant_conv = nn.Conv2d(2 * zc, 2 * zc, 1)            # 1x1 conv on the moments, as in SD-VAE\n    def forward(s, x):\n        B, _, H, W = x.shape\n        assert x.shape == (B, 3, H, W) and H % 8 == 0 and W % 8 == 0\n        m = s.quant_conv(s.net(x)); assert m.shape == (B, 8, H // 8, W // 8)\n        mean, logvar = m.chunk(2, dim=1)\n        logvar = logvar.clamp(-30.0, 20.0)\n        z = mean + torch.exp(0.5 * logvar) * torch.randn_like(mean)    # z = posterior.sample(): the code transforms THIS z\n        assert z.shape == (B, 4, H // 8, W // 8)\n        return z, mean, logvar\n\nenc = TinyEncoder(); z, mean, logvar = enc(torch.randn(2, 3, 64, 64)); print(\"s1 z\", tuple(z.shape))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §1: \"requires no architectural changes\""
+   },
+   "nodes": [
+    "img",
+    "enc",
+    "z"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "c",
+     "h",
+     "h"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "h*h",
+    "width": "c",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "image",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "conv in + 4 levels, 3 downsamples",
+     "shape": [
+      "B",
+      "4*c_v",
+      "h",
+      "h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "mid block (attention), norm, conv out",
+     "shape": [
+      "B",
+      "2*c",
+      "h",
+      "h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "quant_conv, split mean / log-variance",
+     "shape": [
+      "B",
+      "2*c",
+      "h",
+      "h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "sample z = mean + std * noise",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Measuring the missing equivariance",
+   "purpose": "The diagnostic that shows an autoencoder is not equivariant: apply a spatial transformation τ to the latent and decode, then compare with decoding the latent of the transformed image [Stated, §3.2, Fig. 2, Fig. 3]; the same idea gives the equivariance-error metric used in the tables [Stated, App. C.3].",
+   "input": {
+    "md": "An image `(B, 3, 256, 256)` and a transformation τ, for example a scale of 0.5 or a rotation of 90 degrees.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "Two routes are computed. Route A transforms the image first: `E(τ∘x)` with shape `(B, 4, 16, 16)` for s = 0.5. Route B transforms the latent: `τ∘E(x)`, the 32 × 32 grid resized to 16 × 16. If the encoder is equivariant the two latents agree; the paper also decodes both and compares the images. The metric averages the squared difference of the two latents over the ImageNet validation set and over the transformation sets T_r = {π/2, π, 3π/2} and T_s = {0.25, 0.50, 0.75} [Stated, App. C.3].",
+   "plain": "The test is a sanity check any user can run: shrink a picture by half and encode it, or encode the picture and shrink the code by half. A good encoder would give the same code both times. SD-VAE does not: the code shrunk by half decodes to a blurry, smeared picture, while the shrunk picture's code decodes fine. In the paper's numbers the reconstruction FID against the shrunk picture is 83 for SD-VAE and 117 for SDXL-VAE when the latent is resized by 0.5, and 78 and 192 averaged over the three rotations. Because the generator has to model the distribution of these codes, an encoder that places the same content differently depending on its size forces the generator to learn those differences as extra structure.",
+   "why": "The paper gives two causes: convolutional encoders are equivariant to translations but not to arbitrary scalings and rotations, and the usual loss (reconstruction plus KL) never rewards equivariance [Stated, §3.2]. It does not give a spectral or frequency-domain analysis; the evidence is the image-based comparison of Fig. 2 and Fig. 3 and the error table. It also notes that the intrinsic dimension of the latent manifold falls with regularisation, from 62.2 for SD-VAE to 39.4 with EQ-VAE, in step with the G-FID improvement (Table 5), which it offers as evidence that the regularised latent is simpler to model; the paper calls this a correlation and gives no causal proof [Stated, §4.4]. The cost of the diagnostic is only a forward pass; there is no ablation of the metric itself.",
+   "example": "SD-VAE, s = 0.5, one 256 × 256 image: `E(x)` is `(1,4,32,32)`; resized to `(1,4,16,16)`. `E(τ∘x)` takes a `(1,3,128,128)` image to `(1,4,16,16)`. For the paper's Fig. 3 the R-FID of `D(τ∘E(x))` against `τ∘x` is 107 / 83 / 52 for s = 0.25 / 0.5 / 0.75 and 78 for rotations (SD-VAE), and 31 / 7 / 2 and 12 with EQ-VAE; for SDXL-VAE 130 / 117 / 64 and 192 become 34 / 10 / 3 and 12.",
+   "pitfalls": [
+    "The paper's Fig. 3 reports the floor of R-FID \"for readability\"; the unrounded values are not given.",
+    "90-degree rotations of a square grid are exact, so the rotation part of the error comes only from the encoder, whereas resizing adds interpolation error to both routes; do not compare the two numbers directly.",
+    "The interpolation used to resize the latent changes the measured error; the paper says bicubic for downsampling, the code uses bilinear (see 3.4), and App. C.3 does not name the mode used for the metric.",
+    "The metric is relative (divided by the squared norm of E(τ∘x)), so it can be compared across autoencoders with different latent scales; an absolute squared error could not."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf{x}_\\tau(\\mathbf{p}) = \\mathbf{x}(\\tau^{-1}\\mathbf{p}), \\qquad \\forall x:\\ \\mathcal{E}(\\tau\\circ x) = \\tau\\circ\\mathcal{E}(x)"
+    },
+    {
+     "latex": "\\Delta^{T}_{eq} = \\frac{1}{|T|\\,N}\\sum_{T}\\sum_{N}\\frac{\\lVert \\tau\\circ\\mathcal{E}(x)-\\mathcal{E}(\\tau\\circ x)\\rVert_2^2}{\\lVert \\mathcal{E}(\\tau\\circ x)\\rVert_2^2}",
+     "where": "x(p) is an image or latent seen as a function of the 2D coordinate p, τ a 2 × 2 matrix acting on coordinates (so τ∘x means \"move every value to the place the matrix sends it\"), E the encoder, N = 50K validation images and T the set of transformations. The first line defines the transformed image and what equivariance means; the second turns the disagreement between the two routes into a relative error that is 0 for a perfectly equivariant encoder. The metric is the paper's own: it is computed on the latents, which are what the generator sees.\n4. Output. Either a pair of reconstructions (Fig. 2, Fig. 6) or a scalar error per autoencoder: for SD-VAE the rotation error is 0.89 and the scale error 0.69; with EQ-VAE 0.56 and 0.43 [Stated, Table 1].\n5. Connections. Uses the encoder of 3.1 and the decoder of 3.5; it does not enter the training loss (3.6 deliberately avoids it), but it is the criterion by which Table 1 judges the method."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef tau_image(x, scale, k):\n    \"\"\"tau o x for images or latents: bilinear resize by `scale`, then rotate by k * 90 degrees (code order).\"\"\"\n    if scale != 1: x = F.interpolate(x, scale_factor=scale, mode=\"bilinear\", align_corners=False)\n    return torch.rot90(x, k=k, dims=[-1, -2]) if k else x\n\ndef equivariance_error(encode, x, scale, k):\n    \"\"\"Appendix C.3: ||tau o E(x) - E(tau o x)||^2 / ||E(tau o x)||^2 for one image batch and one tau.\n    `encode` maps (B,3,H,W) -> (B,c,H/8,W/8); the paper averages over 50K images and the transformation sets T.\"\"\"\n    B, _, H, W = x.shape\n    lhs = tau_image(encode(x), scale, k)               # transform the latent\n    rhs = encode(tau_image(x, scale, k))               # encode the transformed image\n    assert lhs.shape == rhs.shape, (lhs.shape, rhs.shape)\n    return ((lhs - rhs) ** 2).sum((1, 2, 3)) / (rhs ** 2).sum((1, 2, 3))     # (B,)\n\nenc8 = lambda x: F.avg_pool2d(x.abs(), 8).repeat(1, 2, 1, 1)[:, :4]          # toy NON-linear encoder, (B,3,H,W)->(B,4,H/8,W/8)\nx = torch.randn(2, 3, 64, 64)\ne0 = equivariance_error(enc8, x, 1.0, 1); e1 = equivariance_error(enc8, x, 0.5, 2)\nassert e0.shape == (2,) and e1.shape == (2,) and e0.max() < 1e-6 and e1.min() > 1e-3   # a rotation by 90 degrees commutes with pooling; a resize does not\nprint(\"s2 errors\", e0.tolist(), e1.tolist())",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Fig. 2, Fig. 3"
+   },
+   "nodes": [
+    "enc",
+    "meas"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "c",
+     "s*h",
+     "s*h"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "s*h*s*h",
+    "width": "c",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "route A: tau o x",
+     "shape": [
+      "B",
+      "3",
+      "s*H",
+      "s*H"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "route A: encode",
+     "shape": [
+      "B",
+      "c",
+      "s*h",
+      "s*h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "route B: encode x",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "route B: tau o E(x)",
+     "shape": [
+      "B",
+      "c",
+      "s*h",
+      "s*h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "relative squared difference",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Sampling the transformation and the prior-preservation branch",
+   "purpose": "A small random generator that decides, for each training step, whether to use the equivariance objective and, if so, which transformation τ to use; the other half of the steps keep the original autoencoder objective so that its reconstruction ability is preserved [Stated, §3.3 \"Transformation Design\" and Eq. 7].",
+   "input": {
+    "md": "Nothing from the network; random draws only.",
+    "shape": [
+     "1"
+    ]
+   },
+   "operations": "With probability p_alpha = 0.5 the step is a plain autoencoder step (τ = identity, loss of Eq. 1). Otherwise τ = S(s_x, s_y)·R(θ) is built from a scale and a rotation: s is drawn uniformly in (0.25, 1), isotropically (s_x = s_y) by default, and θ is one of π/2, π, 3π/2 [Stated, §3.3]. In the code the scale is drawn from 24 grid values s/32 for s = 8 … 31, and the rotation count k from {1, 2, 3}, so every equivariance step applies both a resize and a rotation [Assumed, `autoencoder.py:L120–131`]. The code additionally splits the plain branch: 25% of the plain steps first shrink the image by a random grid scale and then run an ordinary autoencoder step (\"prior preservation for low resolution images\") [Assumed, `autoencoder.py:L140–153`; not in the paper].",
+   "plain": "On every step the training loop tosses a coin. Half the time it acts as if EQ-VAE did not exist, so the autoencoder keeps being trained as before; half the time it picks a random shrink factor and a random quarter-turn and runs the equivariance test. Rotations are limited to multiples of 90 degrees because other angles would cut the corners off a square image and leave empty regions that no network could reconstruct. Mixing the two kinds of steps lets the encoder learn the new symmetry without forgetting how to reconstruct untouched images.",
+   "why": "A pure equivariance objective could damage the reconstruction the autoencoder was trained for, so Eq. 7 falls back to the original objective with probability p_alpha, which the paper calls preserving the prior reconstruction capabilities [Stated, §3.3]. The strength is not critical: p_alpha = 0.3, 0.5 and 0.7 give G-FID 35.4, 34.1 and 34.4 and R-FID 0.78, 0.82 and 0.88 (Table 8), so 0.5 is the best of the three tried. Transformation types matter more (Table 5): rotation alone gives G-FID 41.2, isotropic scaling 35.8, the two together 34.1, and anisotropic scaling with rotation 33.2 but a worse R-FID (0.92), so the default is rotation plus isotropic scaling; the paper concludes that scale equivariance matters more for generation than rotation equivariance. The code's extra low-resolution plain branch has no ablation in the paper (Not specified).",
+   "example": "Worked example (in the code's convention, where u < p_prior enters the EQ branch; Eq. 7 writes the comparison the other way round, which at 0.5 gives the same frequencies). Draw u = 0.37 < 0.5: EQ branch. Draw s = 14/32 = 0.4375 and k = 3 (270 degrees): the latent `(B,4,32,32)` becomes `(B,4,14,14)` and is then rotated; the image `(B,3,256,256)` becomes `(B,3,112,112)`. Draw u = 0.81: plain branch; a further draw 0.1 < 0.25 gives the low-resolution plain step with s = 20/32, image `(B,3,160,160)`, latent `(B,4,20,20)`. Over many steps about 50% EQ, 12.5% low-resolution plain and 37.5% full-size plain [Derived] 0.5·0.25 and 0.5·0.75.",
+   "pitfalls": [
+    "The meanings of the probabilities are inverted between paper and code: the paper's p_alpha is the identity probability, the code's `p_prior` is the probability of the equivariance branch (`if random.random() < self.p_prior` enters the EQ branch), and the README describes `p_prior` as \"probability to do prior preservation\"; at 0.5 all agree, but changing it per the README would invert the regularisation strength [Assumed, `autoencoder.py:L120`, `train_eqvae/README.md` option list].",
+    "The README says scales are uniform on [0.25, 1) when `uniform_sample_scale` is True, yet the code never reads that flag and always draws from the 24-value grid [Assumed, `autoencoder.py:L58, L128`].",
+    "Only multiples of 32·s that are integers keep the latent and image sizes consistent (see 3.4); a continuous uniform draw would need rounding rules the paper does not give.",
+    "Every equivariance step applies a scaling and a rotation; this matches the paper's default τ = S·R with θ never 0, so it is not a disagreement, but the released code has no switch for the rotation-only and scaling-only variants of the Table 5 ablation."
+   ],
+   "equations": [
+    {
+     "latex": "S(s_x,s_y)=\\begin{pmatrix}s_x&0\\\\0&s_y\\end{pmatrix},\\quad R(\\theta)=\\begin{pmatrix}\\cos\\theta&-\\sin\\theta\\\\ \\sin\\theta&\\cos\\theta\\end{pmatrix},\\quad \\tau = S(s_x,s_y)\\,R(\\theta)"
+    },
+    {
+     "latex": "\\mathcal{L}_{total}(x)=\\begin{cases}\\mathcal{L}_{VAE}(x) & p<p_\\alpha\\\\ \\mathcal{L}_{EQ\\text{-}VAE}(x,\\tau) & p\\ge p_\\alpha\\end{cases},\\qquad p\\sim U[0,1],\\ p_\\alpha=0.5",
+     "where": "S scales the two image axes (equal for isotropic scaling), R rotates by θ, τ composes them; p is a uniform random number compared with the identity probability p_alpha. In words: each step is either the original loss or the new loss with a freshly sampled transformation, and p_alpha sets how often the original loss is used, so it controls the regularisation strength.\n4. Output. A branch label, a scale s and a rotation count k, passed to 3.4.\n5. Connections. Fed by nothing; feeds 3.4 and decides which loss of 3.6 is used."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import random\n\nSCALES = [s / 32 for s in range(8, 32)]      # code: 24 grid values 0.25 ... 0.96875 (README says uniform on [0.25, 1))\nROT_K = [1, 2, 3]                            # 90, 180, 270 degrees\n\ndef sample_branch(p_eq=0.5, p_prior_s=0.25, anisotropic=False):\n    \"\"\"Returns (mode, scale, k). mode 'eq': decode a transformed latent; 'prior_full' / 'prior_low': ordinary autoencoder step.\n    NOTE the code's p_prior is the probability of the EQ branch; the paper's p_alpha is the probability of the identity branch (both 0.5).\"\"\"\n    if random.random() < p_eq:\n        sc = (random.choice(SCALES), random.choice(SCALES)) if anisotropic else random.choice(SCALES)\n        return \"eq\", sc, random.choice(ROT_K)\n    if random.random() < p_prior_s:\n        return \"prior_low\", random.choice(SCALES), 0     # code-only: also keep the plain loss at lower resolution\n    return \"prior_full\", 1.0, 0\n\nrandom.seed(0); draws = [sample_branch() for _ in range(2000)]\nfrac = {m: sum(d[0] == m for d in draws) / len(draws) for m in (\"eq\", \"prior_low\", \"prior_full\")}\nassert abs(frac[\"eq\"] - 0.5) < 0.05 and abs(frac[\"prior_low\"] - 0.125) < 0.04 and abs(frac[\"prior_full\"] - 0.375) < 0.05\nassert all(0.25 <= d[1] < 1.0 for d in draws if d[0] == \"eq\" and not isinstance(d[1], tuple)); print(\"s3\", frac)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Transformation Design\" and Eq. 7"
+   },
+   "nodes": [
+    "coin"
+   ],
+   "output": {
+    "shape": [
+     "2"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "2",
+    "length_label": "random draws"
+   },
+   "steps": [
+    {
+     "label": "u ~ U[0,1)",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "u < 0.5: EQ branch",
+     "shape": [
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "scale s from 24-value grid, k in 1..3",
+     "shape": [
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "else plain step (25% at lower resolution)",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Transforming the latent and the target image",
+   "purpose": "Applies the sampled τ to the latent sample, and the same τ to the input image, so that the decoder's output can be compared with a transformed target; the paper stresses that the transformation is applied directly to the latent space [Stated, §3.3].",
+   "input": {
+    "md": "Latent sample `z` of shape `(B, 4, 32, 32)`, image `x` of shape `(B, 3, 256, 256)`, scale s and rotation count k.",
+    "shape": [
+     "B",
+     "c",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "Resize both tensors by the scale (bilinear interpolation, align_corners = False in the code; the paper says bicubic for downsampling) and rotate both by k quarter-turns with `torch.rot90` over the two spatial axes [Stated, §3.3]; [Assumed, `autoencoder.py:L100–104, L132, L134–138`].",
+   "plain": "Two copies of the same shrink-and-turn are made: one of the latent grid, one of the picture. The grid copy is what the decoder will be asked to turn into a picture; the picture copy is the answer sheet. The encoder is not asked to encode the shrunken picture, which is what a naive equivariance penalty would do. The decoder has to read a grid that has been resized and rotated and still produce the matching resized and rotated picture, so the encoder is forced to lay out its code in a way that survives those operations.",
+   "why": "The paper first considers the explicit loss ||τ∘E(x) − E(τ∘x)||² and shows it is a bad idea: the encoder can minimise it by mapping everything to a constant. In its fine-tuning of SD-VAE the explicit loss reached G-FID 141.3 and R-FID 117.93 (134.7 and 109.25 with a stop-gradient), against 34.1 and 0.82 for the implicit version of this stage (Table 7); both versions lower the equivariance error, but only the implicit one keeps reconstruction [Stated, §3.3, §A.1]. Interpolating the latent also differs from data augmentation of the input, as the paper notes [Stated, §3.3]. The trade-offs are the interpolation blur (resizing a latent smooths it) and, at small scales, the loss of detail: a latent of 8 × 8 cells at s = 0.25 has to reconstruct a 64 × 64 image. The paper's choice of bicubic versus the code's bilinear has no ablation.",
+   "example": "s = 14/32, k = 3: `z (10,4,32,32)` → interpolate `(10,4,14,14)` → rot90 `(10,4,14,14)`; `x (10,3,256,256)` → interpolate `(10,3,112,112)` → rot90 `(10,3,112,112)`; 14·8 = 112 so the decoder output will match. For s = 9/32 the latent is 9 × 9 and the image 72 × 72, again consistent; a scale such as 0.3 gives a 9 × 9 latent (floor of 9.6) but a 76 × 76 image (floor of 76.8), which the sizes of 3.5 cannot match.",
+   "pitfalls": [
+    "The consistency of the two interpolations rests on 32·s being an integer; the code's 24-value grid guarantees it for 256 × 256 crops [Derived from `autoencoder.py:L128, L135`], but a different crop size or a continuous scale breaks the equality and the loss needs an explicit resize.",
+    "`torch.rot90(x, k, dims=[-1, -2])` rotates in the opposite sense to `dims=[-2, -1]`; the sense does not matter as long as image and latent use the same call, which the code ensures [Assumed, `autoencoder.py:L104, L138`].",
+    "Bilinear downscaling by factors below 0.5 aliases unless antialiasing is switched on (PyTorch's `interpolate` does not antialias by default and the code does not enable it); the paper's bicubic would alias differently."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{\\text{EQ-VAE}}(x,\\tau)=\\mathcal{L}_{rec}\\big(\\tau\\circ x,\\ \\mathcal{D}(\\tau\\circ\\mathcal{E}(x))\\big)+\\lambda_{gan}\\mathcal{L}_{gan}\\big(\\mathcal{D}(\\tau\\circ\\mathcal{E}(x))\\big)+\\lambda_{reg}\\mathcal{L}_{reg}",
+     "where": "τ∘E(x) is the transformed latent and τ∘x the transformed image; D is the decoder, L_rec the reconstruction loss (pixel loss and LPIPS), L_gan the adversarial loss and L_reg the KL regulariser. The equation is the heart of the method: relative to Eq. 1, only the argument of the decoder and the target of the reconstruction have changed, and with τ equal to the identity it reduces to Eq. 1 exactly.\n4. Output. Transformed latent `(B, 4, 16, 16)` and target `(B, 3, 128, 128)` for s = 0.5, k = 1; for rotation by 90 or 270 degrees of a square tensor the shape is unchanged apart from the swap of the two equal axes.\n5. Connections. Fed by 3.1 (z, x) and 3.3 (s, k); the latent goes to the decoder (3.5) and the target to the loss (3.6)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef transform_pair(z, x, scale, k):\n    \"\"\"Apply the SAME tau to the sampled latent z (B,4,h,w) and to the target image x (B,3,8h,8w).\"\"\"\n    B, C, h, w = z.shape\n    assert x.shape == (B, 3, 8 * h, 8 * w)\n    zt = F.interpolate(z, scale_factor=scale, mode=\"bilinear\", align_corners=False)     # code uses bilinear; paper text says bicubic\n    xt = F.interpolate(x, scale_factor=scale, mode=\"bilinear\", align_corners=False)\n    zt, xt = torch.rot90(zt, k=k, dims=[-1, -2]), torch.rot90(xt, k=k, dims=[-1, -2])\n    assert xt.shape[-2:] == (8 * zt.shape[-2], 8 * zt.shape[-1])                         # exact only when 32*scale is an integer\n    return zt, xt\n\nz, x = torch.randn(2, 4, 32, 32), torch.randn(2, 3, 256, 256)\nzt, xt = transform_pair(z, x, 0.5, 1); assert zt.shape == (2, 4, 16, 16) and xt.shape == (2, 3, 128, 128)\nzt, xt = transform_pair(z, x, 0.25, 2); assert zt.shape == (2, 4, 8, 8) and xt.shape == (2, 3, 64, 64)\nbad = int(32 * 0.3) * 8, int(256 * 0.3)    # off-grid scale: 9*8 = 72 vs 76 pixels, latent and image sizes disagree\nassert bad == (72, 76); print(\"s4 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "tz",
+    "tx"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "c",
+     "s*h",
+     "s*h"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "s*h*s*h",
+    "width": "c",
+    "length_label": "latent cells"
+   },
+   "steps": [
+    {
+     "label": "latent z",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "bilinear resize by s",
+     "shape": [
+      "B",
+      "c",
+      "s*h",
+      "s*h"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "rot90 by k quarter-turns",
+     "shape": [
+      "B",
+      "c",
+      "s*h",
+      "s*h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "same tau on the image: target",
+     "shape": [
+      "B",
+      "3",
+      "s*H",
+      "s*H"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Decoding the transformed latent",
+   "purpose": "The decoder D of the pretrained autoencoder reads the transformed latent and produces the image that is compared with the target; it is the only network that sees the transformed latent [Stated, §3.3, Eq. 5].",
+   "input": {
+    "md": "Transformed latent `(B, 4, 14, 14)` in the worked example (general `(B, c, h', w')` with h' = s·h).",
+    "shape": [
+     "B",
+     "c",
+     "s*h",
+     "s*h"
+    ]
+   },
+   "operations": "A 1 × 1 `post_quant_conv` (4 → 4 channels), a 3 × 3 conv up to 512 channels, a middle block (two residual blocks around an attention layer), four levels of three residual blocks with nearest-neighbour upsampling by 2 between levels, then norm, SiLU and a 3 × 3 conv to 3 channels [Assumed, SD-VAE config in `eqvae_config.yaml:L18–28`, `autoencoder.py:L64, L91–94`; `model.py:L462–570`]. All of these layers are convolutions or per-pixel operations except the attention layer, which works on whatever grid size it is given.",
+   "plain": "The decoder is asked to paint a picture from a smaller, turned code. For an ordinary autoencoder this fails: the decoder was only ever trained on codes whose cells correspond to eight by eight pixel patches of an upright picture at full size, so a shrunken or turned grid decodes to a smear. Fine-tuning teaches the decoder together with the encoder: the encoder must put the same kind of content in each cell regardless of the grid size, and the decoder must read it. The result in the paper is that decoding a latent resized by 0.5 gives R-FID 7 for SD-VAE with EQ-VAE instead of 83.",
+   "why": "Reusing the unchanged decoder is what makes the method free of new parameters: the equivariance regularisation acts only on the weights and the loss, and the inference model is the same architecture as before [Stated, §1, §3.3]. The evidence that it works is Fig. 3 and Fig. 6 (reconstructions from transformed latents) and Table 1 (equivariance errors); the authors also show that ordinary reconstruction is preserved (Table 12: PSNR 25.82 to 25.95 for SD-VAE, SDXL-VAE 27.36 to 27.48, SD3-VAE 31.27 to 31.06). The trade-off is that the decoder has to handle grids as small as 8 × 8 at s = 0.25, where the content of the whole image is carried by 64 cells, so reconstructions at the smallest scales are necessarily coarse; the paper reports no per-scale numbers for EQ-VAE beyond Fig. 3 (2 to 34 R-FID).",
+   "example": "`(10,4,14,14)` → post_quant_conv `(10,4,14,14)` → conv in `(10,512,14,14)` → mid `(10,512,14,14)` → level 4 blocks `(10,512,14,14)` → up `(10,512,28,28)` → level 3 `(10,512,28,28)` → up `(10,512,56,56)` → level 2 `(10,256,56,56)` → up `(10,256,112,112)` → level 1 `(10,128,112,112)` → norm, SiLU, conv out `(10,3,112,112)`. The decoder has 49,490,179 parameters and `post_quant_conv` 20 [Derived, §4.4].",
+   "pitfalls": [
+    "The decoder's channel schedule is the reverse of the encoder's (512, 512, 256, 128 from the latent outwards), with three residual blocks per level rather than two; getting this wrong changes the parameter count (the correct total is in §4.4) [Assumed, `model.py:L462–570`].",
+    "Rotating a non-square latent swaps its height and width; the crops here are square, but a pipeline with rectangular images must rotate the image and the latent in the same sense and the decoder's output shape must be asserted against the target.",
+    "`post_quant_conv` sits before the decoder and `quant_conv` after the encoder: they are 1 × 1 convolutions on 8 and 4 channels with 72 and 20 parameters, so they are easy to forget but easy to count [Derived]."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{x}_\\tau = \\mathcal{D}(\\tau\\circ\\mathcal{E}(x)),\\qquad \\hat{x}_\\tau\\in\\mathbb{R}^{(f\\,s\\,h)\\times(f\\,s\\,h)\\times 3}",
+     "where": "x̂_τ is the decoded image for the transformed latent, f = 8 the upsampling factor of the decoder and s·h the side of the transformed latent; the decoder output side is therefore f·s·h, which equals the target's side when 32·s is an integer. The equation only says that the decoder is reused unchanged on a differently sized grid.\n4. Output. Reconstruction `(B, 3, 112, 112)` in the worked example, `(B, 3, f·s·h, f·s·h)` in general.\n5. Connections. Fed by 3.4; the output and the target of 3.4 go into the objective of 3.6; the discriminator also sees this output."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass TinyDecoder(nn.Module):\n    \"\"\"Stand-in: (B,4,h,w) -> (B,3,8h,8w). The real decoder has 49,490,179 parameters; post_quant_conv 20 (section 4.4).\"\"\"\n    def __init__(s, ch=16, zc=4):\n        super().__init__()\n        s.post_quant_conv = nn.Conv2d(zc, zc, 1)\n        s.net = nn.Sequential(nn.Conv2d(zc, ch, 3, 1, 1), nn.SiLU(), nn.Upsample(scale_factor=2.0), nn.Conv2d(ch, ch, 3, 1, 1), nn.SiLU(),\n                              nn.Upsample(scale_factor=2.0), nn.Conv2d(ch, ch, 3, 1, 1), nn.SiLU(), nn.Upsample(scale_factor=2.0),\n                              nn.Conv2d(ch, 3, 3, 1, 1))\n    def forward(s, z):\n        B, C, h, w = z.shape; assert C == 4\n        y = s.net(s.post_quant_conv(z)); assert y.shape == (B, 3, 8 * h, 8 * w)\n        return y\n\ndec = TinyDecoder()\nfor hh, ww in [(16, 16), (8, 8), (16, 8)]:      # any grid size works because the decoder is fully convolutional; rot90 swaps h and w\n    assert dec(torch.randn(2, 4, hh, ww)).shape == (2, 3, 8 * hh, 8 * ww)\nprint(\"s5 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 5"
+   },
+   "nodes": [
+    "dec",
+    "recon"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "s*H",
+     "s*H"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "s*H*s*H",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "post_quant_conv 1x1",
+     "shape": [
+      "B",
+      "c",
+      "s*h",
+      "s*h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "conv in to 4*c_v channels",
+     "shape": [
+      "B",
+      "4*c_v",
+      "s*h",
+      "s*h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "mid block with attention",
+     "shape": [
+      "B",
+      "4*c_v",
+      "s*h",
+      "s*h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "4 levels, 3 nearest-neighbour upsamples",
+     "shape": [
+      "B",
+      "c_v",
+      "s*H",
+      "s*H"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "norm, SiLU, conv out",
+     "shape": [
+      "B",
+      "3",
+      "s*H",
+      "s*H"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "The EQ-VAE objective: reconstruction, KL and adversarial terms against the transformed target",
+   "purpose": "Combines the usual autoencoder losses, evaluated on the transformed reconstruction and the transformed target, into the generator loss, and trains the discriminator on the same pairs [Stated, §3.1 Eq. 1, §3.3 Eq. 5].",
+   "input": {
+    "md": "Target `(B, 3, 112, 112)`, reconstruction `(B, 3, 112, 112)`, posterior mean and log-variance `(B, 4, 32, 32)` of the untransformed latent.",
+    "shape": [
+     "B",
+     "3",
+     "s*H",
+     "s*H"
+    ]
+   },
+   "operations": "Per-pixel L1 plus LPIPS (a perceptual distance on frozen VGG features) form the reconstruction term; the KL term pulls the posterior towards a standard Gaussian with weight 1e-6; the generator term of a hinge-GAN uses a patch discriminator (a 3-layer PatchGAN) with an adaptive weight equal to the ratio of the gradient norms of the reconstruction and adversarial terms at the decoder's last layer, multiplied by 0.5 [Assumed, `contperceptual.py:L45–93`, `eqvae_config.yaml:L11–16`]. The discriminator update uses the target as \"real\" and the detached reconstruction as \"fake\" [Assumed, `contperceptual.py:L94–110`]; in the code PyTorch Lightning calls `training_step` once per optimizer, so the discriminator step redraws the branch and τ and runs its own encoder and decoder pass [Assumed, `autoencoder.py:L116–175`, `environment.yaml` pytorch_lightning 1.4.2].",
+   "plain": "The objective is the one the autoencoder was trained with in the first place; the only change is what the reconstruction is compared against. On a transformed step the loss says: the decoded picture from the transformed code must look like the transformed original, pixel by pixel, perceptually, and to a critic that judges realism. A latent that is not equivariant will give a smeared decoding and a high loss, so minimising the loss pushes the encoder towards equivariance without ever measuring it directly. The KL term is the same as before and does not depend on τ, because it is computed on the untransformed posterior.",
+   "why": "The direct penalty (explicit loss) is the obvious way to enforce equivariance, but it has a trivial solution (a constant latent), and in the paper's fine-tuning it raises G-FID from 43.5 to 141.3 and R-FID from 0.90 to 117.93 even though the rotation and scale equivariance errors fall from 0.93 and 0.80 to 0.32 and 0.11 (Table 7). The implicit loss uses the supervision of the real image, which rules out a constant latent, and gives 34.1 and 0.82 (Table 7). The paper does not report loss weights; the code's values are an assumption. The method adds no network passes compared with ordinary autoencoder training (the transformed latent replaces the untransformed one, and E(τ∘x) is never computed); the visible cost is that the target sizes vary from step to step.",
+   "example": "`L1(target, recon)` on `(10,3,112,112)` plus `LPIPS` gives a per-image map; `KL` on `(10,4,32,32)` is summed over the 4096 values per image and weighted by 1e-6; `-mean(D(recon))` on the patch logits `(10,1,12,12)` for a 112 × 112 image (3-layer PatchGAN with 4 × 4 kernels, [Derived] 112 → 56 → 28 → 14 → 13 → 12), adaptive weight about the ratio of the gradient norms, times 0.5. The discriminator has 2,765,633 parameters, trained alongside but not part of the autoencoder [Derived, §4.4].",
+   "pitfalls": [
+    "In `LPIPSWithDiscriminator` the scalar `logvar` is an `nn.Parameter` of the loss module but is in neither optimizer, so it stays at 0 and the reconstruction term is divided by exp(0) = 1 [Assumed, `contperceptual.py:L20, L53`, `autoencoder.py:L191–200`].",
+    "`disc_start: 0` turns the adversarial term on from step 0, whereas many autoencoder recipes delay it; the paper states neither [Assumed, `eqvae_config.yaml:L14`].",
+    "The adaptive weight needs the gradient at the decoder's last layer `decoder.conv_out.weight`; with a changing target shape the autograd call still works, but a pipeline with a different last layer must return its own [Assumed, `autoencoder.py:L202–203`].",
+    "The discriminator must see the transformed target as \"real\"; feeding it the untransformed image would let it detect the resize blur and reward the wrong behaviour [Assumed, `autoencoder.py:L167–170`, where the transformed `inputs` are used].",
+    "Because Lightning calls `training_step` separately for the two optimizers, the discriminator's pair comes from a fresh random draw (another branch, s and k) and a second forward pass, not from the generator step's pair; a hand-written loop that reuses one pair for both updates is a small departure from the released code [Assumed, `autoencoder.py:L116–175`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{VAE}(x)=\\mathcal{L}_{rec}(x,\\hat{x})+\\lambda_{gan}\\mathcal{L}_{gan}(\\hat{x})+\\lambda_{reg}\\mathcal{L}_{reg}"
+    },
+    {
+     "latex": "\\mathcal{L}_{explicit}(x)=\\lVert \\tau\\circ\\mathcal{E}(x)-\\mathcal{E}(\\tau\\circ x)\\rVert_2^2",
+     "where": "L_rec is the pixel reconstruction loss plus the perceptual loss (LPIPS, Zhang et al. 2018), L_gan the patch-based adversarial loss (Isola et al. 2017) and L_reg the KL regulariser with a Gaussian prior; λ_gan and λ_reg weight them. The first equation is the standard objective which Eq. 5 of 3.4 modifies, the second is the direct penalty the paper tried and rejected. In words: the ordinary objective is kept as it is, and only its inputs are replaced by the transformed pair, which is why no new loss term, weight or network is needed.\n4. Output. A scalar generator loss, the discriminator loss, and logged values.\n5. Connections. Fed by 3.4 (target), 3.5 (reconstruction) and 3.1 (posterior); gradients flow to the encoder (through the latent sample and the transform), the decoder, `quant_conv` and `post_quant_conv`; the discriminator has its own optimizer [Assumed, `autoencoder.py:L191–200`]."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\ndef ae_loss(x_t, x_rec, mean, logvar, logits_fake, last_w, logvar_param, kl_w=1e-6, disc_w=0.5, perceptual=None):\n    \"\"\"Generator-side loss of Eq. (5) in the shape used by the code (LPIPSWithDiscriminator, disc_start=0).\n    x_t = tau o x (target), x_rec = D(tau o E(x)). `perceptual` stands for LPIPS (frozen VGG); L1 only if None.\"\"\"\n    B = x_t.shape[0]; assert x_t.shape == x_rec.shape\n    rec = (x_t - x_rec).abs()\n    if perceptual is not None: rec = rec + perceptual(x_t, x_rec)\n    nll = (rec / torch.exp(logvar_param) + logvar_param).sum() / B               # L1 (+LPIPS) with a learned scalar log-variance\n    kl = (0.5 * (mean ** 2 + logvar.exp() - 1 - logvar)).sum() / B               # KL to N(0, I) (identical for any tau)\n    g = -logits_fake.mean()                                                        # hinge-GAN generator term\n    gn = torch.autograd.grad(nll, last_w, retain_graph=True)[0].norm()\n    gg = torch.autograd.grad(g, last_w, retain_graph=True)[0].norm()\n    d_weight = (gn / (gg + 1e-4)).clamp(0, 1e4).detach() * disc_w                  # adaptive weight on the decoder's last layer\n    loss = nll + kl_w * kl + d_weight * g\n    assert loss.shape == ()\n    return loss\n\ndef d_hinge(logits_real, logits_fake):          # discriminator update: real = tau o x, fake = D(tau o E(x))\n    return 0.5 * (F.relu(1 - logits_real).mean() + F.relu(1 + logits_fake).mean())\n\nw = nn.Parameter(torch.randn(3, 8, 3, 3)); xr = F.conv2d(torch.randn(2, 8, 16, 16), w, padding=1)\nl = ae_loss(torch.randn(2, 3, 16, 16), xr, torch.randn(2, 4, 2, 2), torch.randn(2, 4, 2, 2), F.avg_pool2d(xr, 4).mean(1, keepdim=True), w, torch.zeros(()))\nprint(\"s6 loss\", float(l.detach()), float(d_hinge(torch.randn(2, 1, 3, 3), torch.randn(2, 1, 3, 3))))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1 Eq. 1, §3.3 Eq. 5"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-4",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "s*H*s*H",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "L1 + LPIPS on (target, reconstruction)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "KL on the untransformed posterior, weight 1e-6",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "hinge-GAN generator term, adaptive weight x 0.5",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "sum = generator loss",
+     "shape": [
+      "1"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "The short fine-tuning recipe (and the discrete extension)",
+   "purpose": "The training loop that applies 3.3 to 3.6 repeatedly to a pretrained autoencoder for five epochs, plus the paper's note on how to apply it to a discrete autoencoder such as VQ-GAN [Stated, §4.1, §3.3 \"Extending EQ-VAE to Discrete Autoencoders\"].",
+   "input": {
+    "md": "A pretrained autoencoder checkpoint (SD-VAE from the original LDM repository in the code), OpenImages training images cropped to 256 × 256, batch size 10 [Stated, §4.1]; [Assumed, `train_eqvae/README.md`, `eqvae_config.yaml:L34–42`].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "For each step: build a batch, run `eqvae_step` of 3.3 to 3.6, update the encoder, decoder and the two 1 × 1 convolutions with Adam (betas 0.5 and 0.9) and update the discriminator with its own Adam; the base learning rate 4.5e-6 is multiplied by accumulate_grad_batches (2) × number of GPUs × batch size (10) by the default `--scale_lr` [Assumed, `autoencoder.py:L191–200`, `main.py:L116–121, L682–688`, `eqvae_config.yaml:L2, L87`]. For VQ-GAN the paper applies the transformation to the continuous encoder features before quantisation and keeps everything else [Stated, §3.3].",
+   "plain": "This is a short top-up training, not a new model. The authors take an off-the-shelf autoencoder, run the modified loss for five passes over OpenImages (about 50 thousand steps at batch size ten), and publish the result as a drop-in replacement. Even one pass is enough to move the downstream generator a long way: G-FID of a DiT-B trained on the latents falls from 43.5 to 36.7 after one epoch of 10 thousand steps, and to 34.1 after five. For context, SD-VAE-FT-EMA, the autoencoder DiT normally uses, has been fine-tuned for 300 thousand steps [Stated, §4.4] and gives a G-FID of only 43.5 (Table 6).",
+   "why": "Fine-tuning rather than retraining keeps the method cheap and lets one regulariser improve many autoencoders. The paper checks that the improvement does not come from the extra training: five further epochs with the standard objective leave G-FID at 43.5 (Table 6, \"SD-VAE†\"), while EQ-VAE gives 34.1; SD-VAE-FT-EMA, which had far more fine-tuning, gets 43.5 too. The recipe is also robust to the identity probability (Table 8). For discrete autoencoders, applying τ before the quantiser means the codebook assignment is made afterwards, and the paper reports that VQ-GAN's G-FID with MaskGIT improves from 6.8 to 5.9 and its equivariance errors fall from 1.35 and 1.22 to 0.64 and 0.55 (Table 1). The official repository at the pinned commit contains only the KL autoencoder fine-tuning (`train_eqvae`) and the DiT training scripts (`train_gen`); no VQ-GAN, MaskGIT or REPA code is included (Not specified in the paper; not in the repo).",
+   "example": "5 epochs · 10,000 steps = 50,000 steps · batch 10 = 500,000 image samples [Derived from §4.1 and the Fig. 5 text]; with the README's 8 GPUs and accumulation 2 the effective batch would be 160 and the learning rate 4.5e-6 · 160 = 7.2e-4 [Assumed, `main.py:L682–683`]. New parameters 0; trained parameters 83,653,863 (+ 2,765,633 in the discriminator).",
+   "pitfalls": [
+    "The paper says batch size 10 but the code's default `--scale_lr` multiplies the learning rate by the number of GPUs and gradient accumulation, so the effective batch and learning rate depend on the launch command; the paper states neither the learning rate nor the GPU count.",
+    "\"Epoch\" is defined by the training folder (`train_dir`). If batch 10 is the global batch, the paper's \"10K steps per epoch\" means about 100K images per epoch; with the README's 8 GPUs and accumulation 2 one optimizer step sees 160 images and 10K steps are about 1.6M images. The paper says neither which reading holds nor which OpenImages subset was used (Not specified).",
+    "The README reports `eq-vae-ema` as a 44-epoch ImageNet fine-tune (rFID 0.55), which is a different recipe from the paper's five-epoch OpenImages one; do not use it to reproduce Table 1.",
+    "With VQ-GAN the transformation goes before quantisation, so gradients to the encoder pass through the straight-through estimator of the quantiser; the paper does not describe this (Not specified)."
+   ],
+   "equations": [
+    {
+     "latex": "\\theta^{\\star}=\\arg\\min_{\\theta}\\ \\mathbb{E}_{x,\\;p}\\ \\mathcal{L}_{total}(x),\\qquad \\text{5 epochs},\\ \\text{batch}=10,\\ \\text{new parameters}=0",
+     "where": "θ are the existing encoder and decoder weights; the expectation runs over images and the random branch of Eq. 7. In words: this is ordinary fine-tuning of a trained autoencoder with a modified loss; there are no extra layers, so the model that is released has the same size as the one that was started from.\n4. Output. The fine-tuned autoencoder, the same architecture and parameter count as the input; the Hugging Face checkpoints named `zelaki/eq-vae` (SD-VAE, OpenImages, 5 epochs: rFID 0.82, PSNR 25.95) and `zelaki/eq-vae-ema` (ImageNet, 44 epochs: rFID 0.55) are listed in the README [Assumed, `README.md`].\n5. Connections. Fed by 3.1 to 3.6; the output feeds the latent extraction of 3.8."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n# uses TinyEncoder (s1), tau helpers (s4), TinyDecoder (s5), sample_branch (s3)\ndef eqvae_step(enc, dec, x, p_eq=0.5, p_prior_s=0.25):\n    \"\"\"One generator step of EQ-VAE (training_step, optimizer_idx 0): returns the images the loss compares.\"\"\"\n    mode, scale, k = sample_branch(p_eq, p_prior_s)\n    if mode == \"eq\":\n        z, mean, logvar = enc(x)\n        zt, xt = transform_pair(z, x, scale, k)          # the target image is transformed, NOT re-encoded\n        return mode, xt, dec(zt), mean, logvar\n    if mode == \"prior_low\":                              # code-only branch: downscale first, then an ordinary autoencoder step\n        x = F.interpolate(x, scale_factor=scale, mode=\"bilinear\", align_corners=False)\n    z, mean, logvar = enc(x)\n    return mode, x, dec(z), mean, logvar\n\nimport torch.nn.functional as F\nrandom.seed(1)\nopt = torch.optim.Adam(list(enc.parameters()) + list(dec.parameters()), lr=1e-4, betas=(0.5, 0.9))   # betas from the code; lr is Not specified in the paper\nseen = set()\nfor _ in range(10):\n    mode, tgt, rec, mean, logvar = eqvae_step(enc, dec, torch.randn(1, 3, 256, 256))\n    assert tgt.shape == rec.shape; seen.add(mode)\n    kl = (0.5 * (mean ** 2 + logvar.exp() - 1 - logvar)).mean()\n    loss = (tgt - rec).abs().mean() + 1e-6 * kl; opt.zero_grad(); loss.backward(); opt.step()\nprint(\"s7 modes seen\", sorted(seen))",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §3.3 \"Extending EQ-VAE to Discrete Autoencoders\""
+   },
+   "nodes": [
+    "tune"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "H*H",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "OpenImages crops, batch 10",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "EQ-VAE step (3.3 to 3.6)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "Adam on E, D, quant convs; discriminator separately",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "5 epochs (about 50K steps), no new layers",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Training the downstream generators on the regularised latents",
+   "purpose": "The consumption of the new latents: the frozen fine-tuned encoder produces latents for ImageNet, and a DiT, SiT, REPA or MaskGIT model is trained on them exactly as before, with no change to the generator [Stated, §4.1, §4.3].",
+   "input": {
+    "md": "ImageNet images resized to 256 × 256 with ADM preprocessing, batch size 256 [Stated, §4.1].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "Encode each image once with the fine-tuned encoder, sample from the posterior, multiply by the latent scaling factor (default 0.18215 in the code), then train the generator (DiT-B/2, SiT-B/2, DiT-XL/2, SiT-XL/2, REPA with SiT-XL/2; patch size 2 except B/1 for SD-VAE-16; MaskGIT on VQ tokens) with its default recipe [Stated, §4.1]; [Assumed, `extract_features.py:L194–199, L225`, `train.py:L165` (AdamW lr 1e-4)]. At sampling time the generated latent is decoded by the fine-tuned decoder.",
+   "plain": "The method pays off only here. The generator is trained as usual, but on latents that are more regularly organised, so it learns faster. In the paper's results DiT-XL/2 reaches 8.8 FID after 1.5 million steps, better than the 9.6 the baseline has after 7 million; REPA, itself already a speed-up, gets to 5.9 in one million steps instead of four million; MaskGIT matches in 130 epochs what it needed 300 epochs for. At 400 thousand steps DiT-XL/2 has 14.5 instead of 19.5, DiT-B 34.1 instead of 43.5 and SiT-XL/2 16.1 instead of 17.2.",
+   "why": "The paper's explanation is that the equivariant latent is a simpler manifold (intrinsic dimension 62.2 down to 39.4, Table 5) and that the generator no longer has to learn non-linear relations between latents of the same content at different scales and orientations; it calls the connection between equivariance error and G-FID a correlation (Table 1) and a direction for future theory [Stated, §1, §4.2, §5]. Gains vary: SD3-VAE improves from 58.9 to 54.0 against 64.1 to 49.7 for SD-VAE-16; SiT gains less than DiT; with guidance, DiT-XL/2 with EQ-VAE at 300 epochs gives 2.37 against 2.47 for the original SD-VAE and 2.27 for SD-VAE-FT-EMA at 1400 epochs, but REPA with EQ-VAE gives 1.70 at 200 epochs against 1.42 at 800 (Table 4). The speed-up claims compare iteration counts at roughly matched FID. The abstract's seven-fold DiT speed-up is the arrow in Fig. 1 from the baseline's 7M-iteration point (9.6) to EQ-VAE's 1M-iteration point (about 10 on the log axis; the 1M value is not in any table), i.e. 7M / 1M; the tabled pair of Table 2 (8.8 at 1.5M versus 9.6 at 7M) gives 4.7 times at a better FID.",
+   "example": "`(256,3,256,256)` images → encoder sample `(256,4,32,32)` → scale → patchify (patch 2) `(256,256,16)` tokens → DiT-XL/2 (675M parameters [Stated, Table 2]); the trained generator samples a `(4,32,32)` latent which the fine-tuned decoder maps to `(3,256,256)`. The encoder is queried once per image (a cached dataset of latents) and the generator trains for 400K, 1.5M or 7M iterations in Tables 2 and 9.",
+   "pitfalls": [
+    "Use the same autoencoder (and its scaling factor) for training and sampling: a generator trained on EQ-VAE latents decodes correctly only with the EQ-VAE decoder, because the two networks changed together.",
+    "The baselines in Tables 2 and 4 use SD-VAE-FT-EMA, while Table 1 uses the original SD-VAE for the DiT-B column (43.8 versus 43.5); comparisons across tables must use matching baselines.",
+    "The speed-up factors are read from curves at roughly matched FID, so they depend on the FID level: ×7 is 7M / 1M from Fig. 1 (EQ-VAE's 1M point is not tabled), ×4.7 is 7M / 1.5M from Table 2, and REPA's ×4 is 4M / 1M from Table 2.",
+    "The repo's `train_gen` defaults to `hf-model-name zelaki/eq-vae`, i.e. the five-epoch SD-VAE variant; use `--vae-ckpt` and `--vae-config` for your own fine-tune [Assumed, `extract_features.py:L155–160, L224`]."
+   ],
+   "equations": [
+    {
+     "latex": "z' = 0.18215\\cdot z,\\quad z\\sim q(z\\mid x);\\qquad \\text{DiT-XL/2 tokens}=(32/2)^2=256",
+     "where": "z is the latent sample, 0.18215 the scaling factor that SD-VAE uses to give latents about unit variance in the DiT pipeline, and z' the generator's input; at patch size 2 a 32 × 32 latent becomes 256 tokens of 16 numbers each. The scaling factor is a code value; the paper does not mention it and does not say whether it was re-estimated for EQ-VAE (Not specified).\n4. Output. A generative model whose samples decode to 256 × 256 images; the paper evaluates 50,000 samples with ADM's evaluation suite (FID, sFID, IS, precision, recall) [Stated, §4.1].\n5. Connections. Fed by 3.7; its quality is the metric by which the whole method is judged."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef to_dit_tokens(z, patch=2):\n    \"\"\"What the downstream generator sees: scaled latents patchified into tokens (DiT/SiT patch size 2 on a 32x32x4 latent).\"\"\"\n    B, C, h, w = z.shape; assert (h % patch, w % patch) == (0, 0)\n    t = z.reshape(B, C, h // patch, patch, w // patch, patch).permute(0, 2, 4, 3, 5, 1).reshape(B, (h // patch) * (w // patch), patch * patch * C)\n    assert t.shape == (B, 256, 16) if (h, patch) == (32, 2) else True\n    return t\n\ndef extract_latents(encoder_fn, x, scale=0.18215):\n    \"\"\"train_gen/extract_features.py: sample from the posterior and multiply by the vae scaling factor (default 0.18215).\"\"\"\n    z = encoder_fn(x) * scale\n    return z\n\nz = extract_latents(lambda x: torch.randn(x.shape[0], 4, 32, 32), torch.randn(2, 3, 256, 256))\ntok = to_dit_tokens(z); assert tok.shape == (2, 256, 16); print(\"s8 tokens\", tuple(tok.shape))",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.3"
+   },
+   "nodes": [
+    "gen"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N_tok",
+    "width": "4*4",
+    "length_label": "diffusion tokens"
+   },
+   "steps": [
+    {
+     "label": "frozen encoder: z",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "multiply by 0.18215",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "patchify, patch size 2",
+     "shape": [
+      "B",
+      "N_tok",
+      "4*c"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "DiT / SiT / REPA denoise (MaskGIT: tokens)",
+     "shape": [
+      "B",
+      "c",
+      "h",
+      "h"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "fine-tuned decoder",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "H"
+     ],
+     "type": "conv"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "autoencoders and data",
+   "value": "SD-VAE, SD-VAE-16, SDXL-VAE, SD3-VAE, VQ-GAN; OpenImages",
+   "group": "Fine-tuning",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "epochs, batch size",
+   "value": "5 epochs (10K steps per epoch), batch size 10",
+   "group": "Fine-tuning",
+   "prov_text": "[Stated, §4.1, Fig. 5 text]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Fig. 5 text"
+   }
+  },
+  {
+   "name": "optimizer, learning rate",
+   "value": "Adam with betas (0.5, 0.9); base lr 4.5e-6 scaled by accumulate_grad_batches 2 × GPUs × batch 10 (README command: 8 GPUs)",
+   "group": "Fine-tuning",
+   "prov_text": "[Assumed, `autoencoder.py:L191–200`, `eqvae_config.yaml:L2, L87`, `main.py:L682–683`]; the paper does not state them (Not specified)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`autoencoder.py:L191–200`, `eqvae_config.yaml:L2, L87`, `main.py:L682–683`"
+   }
+  },
+  {
+   "name": "loss terms",
+   "value": "L1 + LPIPS, KL weight 1e-6, discriminator weight 0.5 (adaptive), hinge GAN, discriminator on from step 0",
+   "group": "Objective",
+   "prov_text": "[Assumed, `eqvae_config.yaml:L11–16`, `contperceptual.py:L45–110`]; the paper gives no weights (Not specified)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`eqvae_config.yaml:L11–16`, `contperceptual.py:L45–110`"
+   }
+  },
+  {
+   "name": "scaling",
+   "value": "uniform 0.25 < s < 1 (isotropic by default), bicubic downsampling",
+   "group": "Transformation",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "scaling in code",
+   "value": "24 grid values s/32, s = 8 … 31; bilinear interpolation, align_corners False",
+   "group": "Transformation",
+   "prov_text": "[Assumed, `autoencoder.py:L128, L101, L135`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`autoencoder.py:L128, L101, L135`"
+   }
+  },
+  {
+   "name": "rotation",
+   "value": "θ in {π/2, π, 3π/2}; composed with scaling",
+   "group": "Transformation",
+   "prov_text": "[Stated, §3.3]; [Assumed, `autoencoder.py:L131`, always applied in the EQ branch]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "identity probability",
+   "value": "p_alpha = 0.5 (paper); p_prior = 0.5 is the EQ probability in the code",
+   "group": "Prior preservation",
+   "prov_text": "[Stated, §3.3]; [Assumed, `autoencoder.py:L120`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "DiT, SiT, REPA",
+   "value": "default settings of each, ImageNet 256 × 256, batch 256, B/2 and XL/2 with patch 2 (B/1 for SD-VAE-16)",
+   "group": "Generators",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "MaskGIT",
+   "value": "open-source PyTorch reproduction, 300 epochs, batch 256",
+   "group": "Generators",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "latent scaling",
+   "value": "0.18215 times the posterior sample",
+   "group": "Generators",
+   "prov_text": "[Assumed, `extract_features.py:L194–199, L225`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`extract_features.py:L194–199, L225`"
+   }
+  },
+  {
+   "name": "generation metrics",
+   "value": "FID, sFID, IS, precision, recall with 50,000 samples, ADM protocol",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "reconstruction metrics",
+   "value": "R-FID, PSNR, SSIM, LPIPS on the ImageNet validation set",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  }
+ ],
+ "config_note": "Images are channel-first `(B, C, H, W)`. The default configuration is the paper's main one: SD-VAE (f8c4) fine-tuned on 256 × 256 crops, with isotropic scaling and 90-degree rotations.",
+ "stages_intro": "The walkthrough follows one training step of the SD-VAE fine-tuning on a 256 × 256 image: the pretrained encoder and its latent sample (3.1), the measurement of the missing equivariance that motivates the method (3.2), the sampling of the transformation and of the prior-preservation branch (3.3), the transformation of the latent and of the target image (3.4), the decoding of the transformed latent (3.5), the objective (3.6), the short fine-tuning recipe including the discrete extension (3.7), and finally the use of the regularised latents in DiT, SiT, REPA and MaskGIT (3.8). Stage 3.2 is a measurement rather than a training step, but it defines the quantity the other stages try to improve.",
+ "interactions": {
+  "intro": "EQ-VAE is a training-time recipe around an existing autoencoder: an encoder and a decoder joined by a spatial latent, a sampler that decides how the latent is transformed, and an ordinary autoencoder loss evaluated on transformed pairs. At use time nothing of the recipe remains; the fine-tuned autoencoder is frozen and the generator works on its latents.",
+  "roles": [
+   {
+    "component": "Encoder E (3.1)",
+    "text": "maps an image to a 4 × 32 × 32 latent sample and a Gaussian posterior; its weights are the main thing that changes."
+   },
+   {
+    "component": "Equivariance test (3.2)",
+    "text": "the measurement of how far τ∘E(x) is from E(τ∘x); used for evaluation, not in the loss."
+   },
+   {
+    "component": "Transformation sampler and branch coin (3.3)",
+    "text": "chooses between the original objective and the equivariance objective and draws the scale and rotation."
+   },
+   {
+    "component": "Latent and image transformation (3.4)",
+    "text": "resizes and rotates the latent and builds the matching target."
+   },
+   {
+    "component": "Decoder D (3.5)",
+    "text": "reads the transformed latent and paints the transformed picture."
+   },
+   {
+    "component": "Objective and discriminator (3.6)",
+    "text": "L1, LPIPS, KL and adversarial terms on the transformed pair."
+   },
+   {
+    "component": "Fine-tuning recipe (3.7)",
+    "text": "5 epochs on OpenImages, no new parameters, KL autoencoders and VQ-GAN."
+   },
+   {
+    "component": "Downstream generator (3.8)",
+    "text": "DiT, SiT, REPA or MaskGIT trained on the frozen, regularised latents; not part of EQ-VAE."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample a batch x of 256 × 256 images and encode it: z ~ q(z | x), with posterior mean and log-variance."
+     },
+     {
+      "md": "Draw u ~ U[0, 1). If u < p_alpha the step is plain: decode z (after an optional low-resolution shrink in the code) and use L_VAE of Eq. 1."
+     },
+     {
+      "md": "Otherwise draw s and k, compute τ∘z and τ∘x, decode x̂ = D(τ∘z) and use L_EQ-VAE = L_rec(τ∘x, x̂) + λ_gan L_gan(x̂) + λ_reg L_reg (Eq. 5)."
+     },
+     {
+      "md": "Update the encoder, decoder and 1 × 1 convolutions with Adam; update the discriminator on a (τ∘x, x̂.detach()) pair (in the code a freshly drawn one, see 3.6)."
+     },
+     {
+      "md": "Repeat for about 50,000 steps (5 epochs of 10K steps) and save the autoencoder."
+     },
+     {
+      "md": "Separately, encode ImageNet with the fine-tuned encoder and train the generator on the latents."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "The generator (DiT, SiT, REPA or MaskGIT) samples a latent of shape `(B, 4, 32, 32)` for DiT/SiT/REPA, or a grid of discrete tokens for MaskGIT."
+     },
+     {
+      "md": "Undo the latent scaling factor (code default 0.18215)."
+     },
+     {
+      "md": "Decode with the fine-tuned decoder to `(B, 3, 256, 256)`."
+     },
+     {
+      "md": "For reconstruction only: x̂ = D(E(x)); no transformation is applied at inference."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-7"
+  ]
+ },
+ "params": [
+  {
+   "name": "Encoder (conv in, 4 levels × 2 residual blocks, 3 downsamples, mid block with attention, norm, conv out)",
+   "value": 34163592,
+   "how": "2081·128² + 535·128 + 8 = 34,163,592",
+   "expr": "2081*c_v^2 + 535*c_v + 8",
+   "nodes": [
+    "enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2081·128² + 535·128 + 8 = 34,163,592"
+   }
+  },
+  {
+   "name": "quant_conv (1 × 1, 8 → 8)",
+   "value": 72,
+   "how": "8·8 + 8 = 72",
+   "expr": "(2*c)*(2*c) + 2*c",
+   "nodes": [
+    "enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "8·8 + 8 = 72"
+   }
+  },
+  {
+   "name": "post_quant_conv (1 × 1, 4 → 4)",
+   "value": 20,
+   "how": "4·4 + 4 = 20",
+   "expr": "c*c + c",
+   "nodes": [
+    "dec"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4·4 + 4 = 20"
+   }
+  },
+  {
+   "name": "Decoder (conv in, mid block, 4 levels × 3 residual blocks, 3 upsamples, norm, conv out)",
+   "value": 49490179,
+   "how": "3017·128² + 466·128 + 3 = 49,490,179",
+   "expr": "3017*c_v^2 + 466*c_v + 3",
+   "nodes": [
+    "dec"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3017·128² + 466·128 + 3 = 49,490,179"
+   }
+  },
+  {
+   "name": "New parameters added by EQ-VAE",
+   "value": 0,
+   "how": "no layers are added; the discriminator is training-only"
+  }
+ ],
+ "params_note": "EQ-VAE adds no parameters to the autoencoder: the new parameter count is 0 [Stated, §1: no architectural changes]. The counts below are for the fine-tuned autoencoder, SD-VAE f8c4 (my clean-room closed-form counts, equal module by module to my skeleton and to the 83,653,863 quoted for the SD-VAE on other pages of this catalogue); the paper states no parameter count for the autoencoders (Not specified).\n\nThe total is 83,653,863 parameters, all of which are trained during the fine-tuning (trained = 83,653,863, new = 0). The two closed forms are in the base width c_v (c_v = 128 here) and were checked against the skeleton at c_v = 32, 64, 128 and 256. The 3-layer PatchGAN discriminator (2,765,633 parameters: 3·64·16 + 64, 64·128·16 + 2·128, 128·256·16 + 2·256, 256·512·16 + 2·512, 512·16 + 1) and the frozen LPIPS network are trained or used during fine-tuning only and are not counted; for SD-VAE-16, SDXL-VAE, SD3-VAE and VQ-GAN the sizes follow their own configs and are not derived here (Not specified in the paper).",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Pretrained encoder and latent sample",
+    "input": "(10, 3, 256, 256)",
+    "ops": "conv encoder, quant_conv, Gaussian sample",
+    "output": "(10, 4, 32, 32)",
+    "prov": "[Stated, §3.1]; [Assumed, `autoencoder.py:L85–98`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Equivariance measurement",
+    "input": "image, τ",
+    "ops": "compare τ∘E(x) with E(τ∘x)",
+    "output": "scalar error, R-FID",
+    "prov": "[Stated, §3.2, App. C.3]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Transformation sampler and branch",
+    "input": "random draws",
+    "ops": "coin (p_alpha = 0.5), scale, rotation",
+    "output": "branch, s, k",
+    "prov": "[Stated, §3.3]; [Assumed, `autoencoder.py:L120–153`]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Transform latent and target",
+    "input": "(10,4,32,32), (10,3,256,256)",
+    "ops": "resize + rot90 of both",
+    "output": "(10,4,14,14), (10,3,112,112)",
+    "prov": "[Stated, §3.3]; [Assumed, `autoencoder.py:L100–138`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Decoder on transformed latent",
+    "input": "(10, 4, 14, 14)",
+    "ops": "post_quant_conv, conv decoder",
+    "output": "(10, 3, 112, 112)",
+    "prov": "[Stated, §3.3, Eq. 5]; [Assumed, `autoencoder.py:L91–94`]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Objective",
+    "input": "target, reconstruction, posterior",
+    "ops": "L1 + LPIPS + KL + hinge GAN, adaptive weight",
+    "output": "scalar loss",
+    "prov": "[Stated, Eq. 1, Eq. 5]; [Assumed, `contperceptual.py:L45–110`]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Fine-tuning recipe",
+    "input": "OpenImages 256 crops",
+    "ops": "5 epochs, batch 10, Adam; no new layers",
+    "output": "fine-tuned autoencoder",
+    "prov": "[Stated, §4.1]; [Assumed, `main.py:L682–688`]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Downstream generator",
+    "input": "ImageNet latents (B, 4, 32, 32)",
+    "ops": "scale, patchify, DiT/SiT/REPA/MaskGIT",
+    "output": "samples (B, 3, 256, 256)",
+    "prov": "[Stated, §4.1, §4.3]",
+    "stage": "s3-8"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "import random, torch, torch.nn as nn, torch.nn.functional as F\n# Clean-room SD-VAE (AutoencoderKL f8c4) + EQ-VAE training step. Real widths: ch=128, mult=(1,2,4,4), 2 residual blocks (34,163,592 + 49,490,179 + 72 + 20 = 83,653,863).\ndef GN(c): return nn.GroupNorm(32, c, eps=1e-6, affine=True)\nclass Res(nn.Module):\n    def __init__(s, a, b):\n        super().__init__(); s.n1, s.c1, s.n2, s.c2 = GN(a), nn.Conv2d(a, b, 3, 1, 1), GN(b), nn.Conv2d(b, b, 3, 1, 1)\n        s.sk = nn.Conv2d(a, b, 1) if a != b else None\n    def forward(s, x):\n        h = s.c2(F.silu(s.n2(s.c1(F.silu(s.n1(x)))))); return (x if s.sk is None else s.sk(x)) + h\nclass Attn(nn.Module):\n    def __init__(s, c):\n        super().__init__(); s.n = GN(c); s.q, s.k, s.v, s.o = (nn.Conv2d(c, c, 1) for _ in range(4))\n    def forward(s, x):\n        B, C, H, W = x.shape; h = s.n(x); q, k, v = (m(h).flatten(2) for m in (s.q, s.k, s.v))\n        a = torch.softmax(q.transpose(1, 2) @ k / C ** 0.5, -1); return x + s.o((v @ a.transpose(1, 2)).view(B, C, H, W))\nclass Down(nn.Module):\n    def __init__(s, c): super().__init__(); s.conv = nn.Conv2d(c, c, 3, 2, 0)\n    def forward(s, x): return s.conv(F.pad(x, (0, 1, 0, 1)))\nclass Up(nn.Module):\n    def __init__(s, c): super().__init__(); s.conv = nn.Conv2d(c, c, 3, 1, 1)\n    def forward(s, x): return s.conv(F.interpolate(x, scale_factor=2.0, mode=\"nearest\"))\nclass AutoencoderKL(nn.Module):\n    def __init__(s, ch=128, mult=(1, 2, 4, 4), nres=2, zc=4):\n        super().__init__(); L = []; a = ch; s.conv_in = nn.Conv2d(3, ch, 3, 1, 1)\n        for i, m in enumerate(mult):\n            for _ in range(nres): L.append(Res(a, ch * m)); a = ch * m\n            if i < len(mult) - 1: L.append(Down(a))\n        s.enc = nn.Sequential(*L, Res(a, a), Attn(a), Res(a, a), GN(a), nn.SiLU(), nn.Conv2d(a, 2 * zc, 3, 1, 1))\n        s.quant_conv, s.post_quant_conv = nn.Conv2d(2 * zc, 2 * zc, 1), nn.Conv2d(zc, zc, 1)\n        a = ch * mult[-1]; s.dconv_in = nn.Conv2d(zc, a, 3, 1, 1); D = [Res(a, a), Attn(a), Res(a, a)]\n        for i in reversed(range(len(mult))):\n            for _ in range(nres + 1): D.append(Res(a, ch * mult[i])); a = ch * mult[i]\n            if i > 0: D.append(Up(a))\n        s.dec = nn.Sequential(*D, GN(a), nn.SiLU(), nn.Conv2d(a, 3, 3, 1, 1))\n    def encode(s, x):\n        mean, logvar = s.quant_conv(s.enc(s.conv_in(x))).chunk(2, 1); logvar = logvar.clamp(-30., 20.)\n        return mean + torch.exp(0.5 * logvar) * torch.randn_like(mean), mean, logvar        # sample, as in the code\n    def decode(s, z): return s.dec(s.dconv_in(s.post_quant_conv(z)))\n\ndef tau(x, scale, k):                                    # resize (bilinear) then rotate by k quarter-turns\n    if scale != 1: x = F.interpolate(x, scale_factor=scale, mode=\"bilinear\", align_corners=False)\n    return torch.rot90(x, k=k, dims=[-1, -2]) if k else x\n\ndef eqvae_forward(m, x, p_eq=0.5, p_prior_s=0.25):\n    \"\"\"Returns (target, reconstruction, mean, logvar); the loss of 3.6 compares target with reconstruction.\"\"\"\n    B, _, H, W = x.shape; assert H == W and H % 8 == 0\n    if random.random() < p_eq:                           # EQ branch: scale from {8/32..31/32}, k in {1,2,3}\n        scale, k = random.choice([i / 32 for i in range(8, 32)]), random.choice([1, 2, 3])\n        z, mean, logvar = m.encode(x); zt, xt = tau(z, scale, k), tau(x, scale, k)\n        assert xt.shape[-1] == 8 * zt.shape[-1], \"needs 32 * scale to be an integer\"\n        rec = m.decode(zt)\n    else:                                                # plain branch (prior preservation)\n        if random.random() < p_prior_s: x = tau(x, random.choice([i / 32 for i in range(8, 32)]), 0)\n        z, mean, logvar = m.encode(x); xt, rec = x, m.decode(z)\n    assert rec.shape == xt.shape and mean.shape[1] == 4\n    return xt, rec, mean, logvar\n\nif __name__ == \"__main__\":\n    m = AutoencoderKL(ch=32); random.seed(0)             # ch=32 keeps the dummy run small; ch=128 is the real SD-VAE\n    for _ in range(4): xt, rec, mean, logvar = eqvae_forward(m, torch.randn(1, 3, 256, 256))\n    print(\"ok\", tuple(xt.shape))",
+  "notes": [
+   "Initialisation: EQ-VAE starts from the pretrained autoencoder weights (the original LDM `kl-f8` checkpoint downloaded by `download_sdvae.sh`); nothing is initialised from scratch and the discriminator is initialised by the taming `weights_init` [Assumed, `train_eqvae/README.md`, `contperceptual.py:L22–25`].",
+   "Normalisation: GroupNorm with 32 groups and eps 1e-6 inside the autoencoder; BatchNorm in the PatchGAN discriminator [Assumed, `model.py:L38–39`, taming `NLayerDiscriminator`].",
+   "No positional encoding: the autoencoder is convolutional, and the attention layer in the middle block sees the feature grid without positional information, which is why a resized or rotated latent can be decoded at all.",
+   "Latent scaling: the generator pipeline multiplies the sample by 0.18215; the paper does not mention it [Assumed, `extract_features.py:L225`].",
+   "Interpolation: bilinear, `align_corners=False`, no antialiasing in the code; bicubic in the paper's text [Stated, §3.3]; [Assumed, `autoencoder.py:L101, L135`].",
+   "Precision: Not specified in the paper or the config.",
+   "Inputs: crops that are multiples of 8, and for the code's scale grid multiples of 32 (so that 32·s is an integer for latent sizes)."
+  ],
+  "ambiguities": [
+   {
+    "title": "**Sample or mean.** The paper writes z = E(x) throughout; the code transforms the posterior sample `posterior.sample()` [Assumed, `autoencoder.py:L97–98`]",
+    "md": "**Sample or mean.** The paper writes z = E(x) throughout; the code transforms the posterior sample `posterior.sample()` [Assumed, `autoencoder.py:L97–98`]. Consequence: with a larger KL weight the noise matters; the page follows the code. Test: replace the sample by the mean and compare G-FID of a small DiT."
+   },
+   {
+    "title": "**Bicubic versus bilinear.** The paper (§3.3) says \"For downsampling, we use bicubic interpolation\"; the code uses `mode='bilinear'` for both the latent and the",
+    "md": "**Bicubic versus bilinear.** The paper (§3.3) says \"For downsampling, we use bicubic interpolation\"; the code uses `mode='bilinear'` for both the latent and the image [Assumed, `autoencoder.py:L101, L135`]. The page follows the code; the effect of the difference on Table 1 is not known. Test: change the mode in both calls."
+   },
+   {
+    "title": "**Scale distribution.** The paper samples s uniformly in (0.25, 1) (§3.3); the code draws from 24 grid values s/32 for s = 8 … 31, and the README claims uniform",
+    "md": "**Scale distribution.** The paper samples s uniformly in (0.25, 1) (§3.3); the code draws from 24 grid values s/32 for s = 8 … 31, and the README claims uniform sampling on [0.25, 1) through a flag (`uniform_sample_scale`) that the code never reads [Assumed, `autoencoder.py:L58, L128`, `train_eqvae/README.md`]. The grid keeps 32·s an integer so latent and image sizes agree. Test: continuous scales with explicit rounding."
+   },
+   {
+    "title": "**Meaning of the probability.** Paper",
+    "md": "**Meaning of the probability.** Paper: p_alpha is the identity (plain-objective) probability, Eq. 7. Code: `p_prior` is the probability of the equivariance branch (`if random.random() < self.p_prior`), while the README defines it as the probability of \"prior preservation\" [Assumed, `autoencoder.py:L120`]. At the default 0.5 all agree; for Table 8 the paper's p_alpha = 0.3 means 70% equivariance steps, which in the code needs `p_prior = 0.7`."
+   },
+   {
+    "title": "**Code-only low-resolution plain branch.** 25% of the plain steps first shrink the image (`p_prior_s`) [Assumed, `autoencoder.py:L144–148`]; the paper's Eq",
+    "md": "**Code-only low-resolution plain branch.** 25% of the plain steps first shrink the image (`p_prior_s`) [Assumed, `autoencoder.py:L144–148`]; the paper's Eq. 7 has no such branch and there is no ablation. The page follows the code for the worked example and the paper for the objective."
+   },
+   {
+    "title": "**Table 5 variants not in the code (not a disagreement).** The code applies k ∈ {1,2,3} quarter-turns and a scale below 1 in every equivariance step, which is e",
+    "md": "**Table 5 variants not in the code (not a disagreement).** The code applies k ∈ {1,2,3} quarter-turns and a scale below 1 in every equivariance step, which is exactly the paper's default τ = S(s, s)·R(θ) with θ ∈ {π/2, π, 3π/2} [Stated, §3.3]; [Assumed, `autoencoder.py:L128–132`]. What is missing is a switch for the rotation-only and scaling-only rows of Table 5. Test: add a branch with k = 0 or scale 1."
+   },
+   {
+    "title": "**Training hyperparameters.** The learning rate, optimizer, loss weights, number of GPUs and the definition of an epoch are not in the paper (Not specified)",
+    "md": "**Training hyperparameters.** The learning rate, optimizer, loss weights, number of GPUs and the definition of an epoch are not in the paper (Not specified). The code gives lr 4.5e-6 scaled by GPUs, accumulation and batch (Adam, betas 0.5 and 0.9), KL weight 1e-6, discriminator weight 0.5 [Assumed, `eqvae_config.yaml:L2–16, L87`, `main.py:L682–683`]. The paper's \"batch size 10\" is the per-GPU batch of the config; with the README's 8 GPUs and accumulation 2 the effective batch is 160."
+   },
+   {
+    "title": "**Number inconsistencies inside the paper.** Table 7's baseline equivariance errors for SD-VAE (0.93 and 0.80) differ from Table 1's (0.89 and 0.69), and its im",
+    "md": "**Number inconsistencies inside the paper.** Table 7's baseline equivariance errors for SD-VAE (0.93 and 0.80) differ from Table 1's (0.89 and 0.69), and its implicit row (0.49 and 0.15) from Table 1's EQ-VAE row (0.56 and 0.43); Table 5's baseline G-FID is 43.5 with R-FID 0.90 while Table 1 gives 43.8 for the same SD-VAE (43.5 is the FT-EMA value of Tables 2 and 6); Table 11's caption says \"without classifier-free guidance (CFG = 3.0)\", which contradicts itself; and Table 11's 300-epoch EQ-VAE IS (228.7) differs from Table 3's (228.8). The page quotes each as printed."
+   },
+   {
+    "title": "**Speed-up factor.** The abstract's seven-fold DiT-XL/2 speed-up is the Fig",
+    "md": "**Speed-up factor.** The abstract's seven-fold DiT-XL/2 speed-up is the Fig. 1 arrow from the baseline at 7M iterations (G-FID 9.6) to EQ-VAE at 1M iterations (about 10 on the plot; no table gives this point), i.e. 7M / 1M. Table 2 instead pairs 8.8 at 1.5M with 9.6 at 7M, which is 4.7 times at a better FID. The two are different pairs, not a contradiction, but only the 4.7 can be checked against a table. REPA's four-fold (4M versus 1M at 5.9) is in Table 2."
+   },
+   {
+    "title": "**No spectral analysis.** The paper analyses the lack of equivariance through reconstructions (Fig",
+    "md": "**No spectral analysis.** The paper analyses the lack of equivariance through reconstructions (Fig. 2, Fig. 3), the equivariance error (App. C.3) and the intrinsic dimension (TwoNN, App. B); it gives no frequency-domain or spectral analysis, and calls the link between equivariance and generation a correlation [Stated, §4.2, §4.4]. Anything beyond that is not claimed here."
+   },
+   {
+    "title": "**Scope of the code.** The repository at the pinned commit has the KL-autoencoder fine-tuning and DiT training scripts only; the VQ-GAN, MaskGIT and REPA experi",
+    "md": "**Scope of the code.** The repository at the pinned commit has the KL-autoencoder fine-tuning and DiT training scripts only; the VQ-GAN, MaskGIT and REPA experiments of Tables 1 to 4 cannot be reproduced from it (Not specified in the paper). SD3-VAE is in Table 1 but not in the paper's Table 13 of autoencoder specifications."
+   },
+   {
+    "title": "**Parameter count.** The paper gives none; the 83,653,863 is my derivation for the SD-VAE f8c4 config and equals the figure used on other pages",
+    "md": "**Parameter count.** The paper gives none; the 83,653,863 is my derivation for the SD-VAE f8c4 config and equals the figure used on other pages. New parameters: 0."
+   }
+  ],
+  "checklist": [
+   "Run the skeleton of §6.1 at base width 128 and confirm 83,653,863 parameters (encoder 34,163,592, decoder 49,490,179, quant convs 72 + 20).",
+   "Forward a dummy batch of 256 × 256 images through `eqvae_forward` for many seeds and check that target and reconstruction shapes always agree (needs 32·s integer).",
+   "Count the branch frequencies over 10,000 draws: about 50% equivariance, 12.5% low-resolution plain, 37.5% full-size plain with the code's defaults.",
+   "On a trained SD-VAE measure the Appendix C.3 error for s = 0.25, 0.5, 0.75 and the three rotations; compare with Table 1 (0.89 and 0.69) knowing that Table 7 prints 0.93 and 0.80.",
+   "After a short fine-tune check that R-FID stays near 0.90 to 0.82 and that the R-FID of D(τ∘E(x)) at s = 0.5 drops from about 83 to about 7 (Fig. 3).",
+   "Confirm that the discriminator receives the transformed target as real and the detached reconstruction as fake.",
+   "Train a small DiT-B/2 for 400K iterations on the latents with and without EQ-VAE and compare with Table 2 (43.5 versus 34.1)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

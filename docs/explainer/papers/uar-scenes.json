@@ -1,0 +1,3141 @@
+{
+ "schema_version": 1,
+ "id": "uar-scenes",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv v2, 8 Oct 2025, ICCV 2025) and the official code; completion added symbol kinds/expressions, main graph, stage shapes/steps/attention/track/links, parameter expressions (match §4.4: 59,215,367) and anchors for Figures 1–3, 6, 7, 9 and 10.",
+   "Code pinned at UCR-Vision-and-Learning-Group/UAR-Scenes@8b911fb (the paper's 'project page' link; the tracker has no code link). The repo was read, not run; no checkpoints were downloaded. Its README marks 'Release opt.' as not done: the refinement demo uses MSE + SSIM + LPIPS against regenerated pseudo-views without U or Φ, and imports two missing modules; the page assembles the paper's pipeline (Eq. 6) from the released parts.",
+   "Parameter rows: the Gaussian attributes are exact in N = G·(H+2P)·(W+2P); the frozen Flash3D heads were counted with the §6.1 skeleton built from the repo's layer sizes (torchvision ResNet-50 with a 4-channel conv1, monodepth-style decoders) and derived by hand. UniDepth, SVD + CameraCtrl, BLIP-2 and LSeg are frozen and their sizes are not stated; they are not in the table. The ResNet-50 encoder row is a constant (no expression).",
+   "Paper vs code (page follows the paper for the loss, the code for shapes): MotionCtrl (paper) vs SVD + CameraCtrl with Plücker rays (code); 14 frames per LVDM call vs 'batch size of 10'; α = 0.85 and 1 − SSIM from the code; FST window L = 0.01 hard-coded; U scaled to [0, 1] by per-image min–max (assumption); scales clamped to S⁰ ± 0.01 (assumption). See doc §6.3.",
+   "H, W, padding P, Gaussians per pixel G, trajectory length M and class count K_c are sidebar inputs; G, H, W and P change the parameter chart.",
+   "Graph: the uncertainty branch (tags → LSeg → entropy) is grouped; the long edges into the loss (render Ĩ from 3.4, aligned pseudo-view from 3.7) are drawn as side 'skip' edges so they do not pass behind the uncertainty nodes; the style-reference edge from the input image to FST and the pose edge from the trajectory to the rasterizer are omitted (both are named in the target nodes) because they would cross other nodes; the camera features enter the LVDM as a side edge so they do not pass behind the rasterizer; fan labels are short or absent because they collide at the midpoint; shapes stay in the stage cards.",
+   "Tags: all from the existing vocabulary."
+  ],
+  "paper_url": "https://arxiv.org/abs/2503.15742"
+ },
+ "meta": {
+  "title": "#122 UAR-Scenes — Uncertainty-Aware Diffusion Guided Refinement of 3D Scenes",
+  "catalog_no": "122",
+  "short_name": "UAR-Scenes",
+  "byline": "Bose et al., ICCV 2025 · Paper: https://arxiv.org/abs/2503.15742 · Code: https://github.com/UCR-Vision-and-Learning-Group/UAR-Scenes",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2503.15742",
+   "pdf": "https://arxiv.org/pdf/2503.15742",
+   "code": "https://github.com/UCR-Vision-and-Learning-Group/UAR-Scenes/tree/8b911fb413d34e9103a4bce5113ae63d2c5c96cd"
+  },
+  "authors": [
+   "Bose et al."
+  ],
+  "summary": "Reconstructing a whole 3D scene from one photo is badly under-constrained: feed-forward models such as Flash3D render sharp images close to the input camera, but blurry and incoherent ones as soon as the camera moves into regions the photo never showed. Earlier fixes based on image diffusion models denoise each new view on its own or must fine-tune a large generative model, so their completions disagree from view to view, drift in colour, or are tied to one training distribution. UAR-Scenes keeps the Gaussians that Flash3D predicts and refines them for each scene at test time: a camera-controlled video diffusion model turns the blurry renders along a camera path into sharp, mutually consistent pseudo-views; a Fourier style transfer pulls their colours back to those of the input photo; and an uncertainty map, built from an object tagger and an open-vocabulary segmenter, tells the optimizer which pixels of the pseudo-views to trust. On RealEstate-10K, for a target frame drawn at random up to 30 frames away from the input, PSNR rises from 24.93 dB with Flash3D to 27.81 dB, and the gains carry over to the unseen KITTI driving data.",
+  "overview": [
+   {
+    "md": "The task is single-image 3D scene reconstruction evaluated by novel-view synthesis: from one RGB image with known intrinsics, build a 3D representation that can be rendered along a sequence of new camera poses [Stated, §3 \"Problem Formulation\"]. It matters for scene understanding, content creation, mixed reality and robot navigation, where several views are often not available [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Multi-view and sparse-view feed-forward reconstructors (pixelSplat with epipolar transformers, MVSplat with cost volumes, MuRF, DepthSplat) need two or more images; with one image they have nothing to match.\n- Single-image regressive reconstructors (Flash3D, Splatter Image, MINE, BTS, SV-MPI) predict a 3D representation in one forward pass. Flash3D lifts every pixel to depth-ordered layers of Gaussians using a pretrained metric depth estimator. They are trained with a pixel reconstruction loss (Eq. 1), which averages all plausible contents of unseen regions, so renders become blurry and incoherent, and the error grows the farther the camera moves from the input view (Table 1: Flash3D PSNR 28.46 at 5 frames, 25.94 at 10 frames, 24.93 for a random frame within ±30).\n- latentSplat adds a GAN decoder as a generative component, but GAN training is unstable and struggles with unbounded real scenes.\n- Text-guided inpainting and distillation of 2D diffusion priors (ReconFusion, DreamFusion-style methods) denoise each image separately, so they lack 3D correspondence and temporal continuity; consistency breaks for large viewpoint changes, and score distillation is known for mode collapse, content distortion and visible artifacts.\n- 2.5D formulations (BTS, KYN) cannot fully capture unseen regions and do not extend easily to unbounded scenes that never loop back.\n- Diffusion-based scene methods (CAT3D, GeNVS, ReconFusion, LM-Gaussian, ReconX, 3DGS-Enhancer) rely on expensive conditioning and fine-tune a generative model on a dataset instead of optimizing the Gaussians directly, which ties them to that training distribution; several are not publicly available.\n- Uncertainty for radiance fields (stochastic NeRFs, Bayes' Rays, Fisher-information view selection) is either expensive or does not scale to one estimate per Gaussian primitive."
+   },
+   {
+    "md": "The gap: a post-hoc refinement that can be put behind any existing single-image reconstructor, keeps what the reconstructor got right in observed regions, fills unseen regions with plausible content that stays consistent across a long camera path, and needs no 2D or 3D ground truth [Stated, §1]."
+   },
+   {
+    "md": "Core idea: treat the coarse Gaussians of a feed-forward model as the starting point of a per-scene optimization, and supervise them with pseudo-views from a camera-controlled video diffusion model, but only where those pseudo-views are trustworthy. Geometry comes from the reconstructor, texture for unseen regions comes from the video model, and a per-pixel uncertainty decides how much each pseudo-view pixel may pull on the Gaussians [Stated, §1, §3 \"Overview\"].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. UAR-Scenes, an uncertainty-aware refinement pipeline that takes an existing single-image-to-3D model and refines its Gaussians with adaptive densification and pruning; the authors describe it as the first optimization-based refinement of single-image 3D reconstruction [Stated, §1]. This addresses the blur of regressive models (first gap) while keeping their geometry, and it is post-hoc and self-supervised, so it needs no retraining of the reconstructor."
+   },
+   {
+    "md": "2. Pseudo-supervision from a camera-pose-controlled latent video diffusion model (LVDM) that generates temporally consistent posed views along the target trajectory [Stated, §1, §3.2]. Generating the whole trajectory jointly, at the exact cameras that the Gaussians are rendered from, addresses the per-image inconsistency of image-diffusion priors."
+   },
+   {
+    "md": "3. A semantic uncertainty quantification module: a multimodal LLM lists the objects in each pseudo-view, an open-vocabulary segmenter scores every pixel against those object names, and the per-pixel entropy of those scores becomes an uncertainty map that down-weights the reconstruction loss [Stated, §1, §3.3, Eq. 3–5]. This addresses hallucinated or over-saturated pseudo-view content and avoids per-Gaussian Hessians."
+   },
+   {
+    "md": "4. Fourier style transfer (FST) between the input image and each pseudo-view, which aligns colour and texture statistics before the pseudo-view is used as a target [Stated, §1, §3.4]. This addresses the over-saturated colours of the LVDM, which hurt PSNR and SSIM."
+   },
+   {
+    "md": "5. Experiments on RealEstate-10K (in domain for the baseline) and KITTI-v2 (out of domain for both) showing gains in PSNR, SSIM, LPIPS and FID [Stated, §1, §4]."
+   },
+   {
+    "md": "Start with one photo, called I, its camera intrinsics K, and a list of M target camera poses P₁ … P_M that describe where the viewer will move [Stated, §3]. UAR-Scenes never trains a network. Everything it learns is the set of 3D Gaussians of this one scene.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, coarse scene. A pretrained feed-forward model F, Flash3D, predicts the starting scene (§3.1). A frozen depth network (UniDepth) estimates the metric depth of every pixel; a ResNet U-Net then predicts, for every pixel, two Gaussians stacked along the pixel's viewing ray: the first at the estimated depth, the second behind it, so that something can exist in regions the front surface hides [Stated, §3.1; G = 2 Assumed, `configs/model/gaussian.yaml:L10`]. Each Gaussian is a small coloured, semi-transparent blob with a centre μ, a rotation R, three axis scales S, an opacity α and a colour. The image is padded by 32 pixels per side before this step, so the 256 × 384 input yields N = 2 × 320 × 448 = 286,720 Gaussians [Derived; padding Assumed, `configs/dataset/re10k.yaml`]. The paper calls this set φ, a matrix of N rows with d numbers each."
+   },
+   {
+    "md": "Step 2, render the coarse trajectory. The Gaussians are splatted into an image at every target pose with a differentiable rasterizer, which gives M renders Ĩ (§3.4 of this page). Near the input view these are sharp; far from it they are blurred, stretched or empty."
+   },
+   {
+    "md": "Step 3, pseudo-views from a video model. A latent video diffusion model G, whose camera can be steered, generates M frames at the same poses, conditioned on the first frame (§3.2 of the paper). In the released code the model is Stable Video Diffusion with a CameraCtrl pose adapter; the camera path is given as a per-pixel Plücker ray embedding, and sampling does not start from pure noise but from the encoded coarse renders with noise added, so the generated frames keep the layout of the renders and only redraw what is missing or blurred [Assumed, `denoise/camctrl_pipeline.py:L649–663`]. Because the frames are produced jointly as one video, they agree with each other much better than images denoised one by one. These frames are written Ĩ_p, \"pseudo ground truth\"."
+   },
+   {
+    "md": "Step 4, colour alignment. Video models tend to over-saturate colours. Fourier style transfer Φ replaces the lowest spatial frequencies of each pseudo-view's amplitude spectrum, which carry overall colour and brightness, with those of the input photo, and keeps the phase, which carries edges and layout [Stated, §3.4; FDA, ref. 54]."
+   },
+   {
+    "md": "Step 5, where to trust the pseudo-views. A multimodal LLM (BLIP-2) looks at each pseudo-view and lists the objects it sees, for example \"wall, window, floor, sofa\". The open-vocabulary segmenter LSeg compares every pixel's feature with the text embedding of each object name plus \"other\" and gives one score per class; a softmax turns these scores into class probabilities [Stated, §3.3, Eq. 3]. The Shannon entropy of a pixel's probabilities is low when one class clearly wins and high when the pixel could be anything (Eq. 4). Blurry ceilings, smeared stairs and invented textures get high entropy; clean, recognizable objects get low entropy (paper Fig. 3). This entropy map U is the per-pixel uncertainty."
+   },
+   {
+    "md": "Step 6, uncertainty-weighted refinement. The Gaussians are optimized so that their renders match the colour-aligned pseudo-views, with each pixel's squared error multiplied by its confidence 1 − U and an SSIM term for structure (Eq. 5–6). Uncertain pixels hardly pull at all, so the reconstructor's geometry survives there, while confident, sharp pseudo-view content flows into the Gaussians. The optimizer runs 1000 steps per scene, decays the learning rate of the centres from 1 × 10⁻³ to 2 × 10⁻⁵, keeps each scale within about 10⁻² of its starting value, and applies adaptive densification and pruning (ADP) from 3D Gaussian Splatting: Gaussians with large position gradients are cloned or split, nearly transparent ones are removed [Stated, §3.4, §4.1]. An analogy: Flash3D is a sketch, the video model is an artist who paints over it, and the uncertainty map is the editor who only lets the confident brush strokes through."
+   },
+   {
+    "md": "The final, refined Gaussians φ′ are rendered at any pose like ordinary 3D Gaussian Splatting; no network runs at display time."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| RealEstate-10K, target 5 frames from the input | PSNR / SSIM / LPIPS | Flash3D 28.46 / 0.899 / 0.100 | 28.67 / 0.902 / 0.095 | [Stated, Table 1] |\n| RealEstate-10K, target 10 frames from the input | PSNR / SSIM / LPIPS | Flash3D 25.94 / 0.857 / 0.133 | 26.54 / 0.861 / 0.112 | [Stated, Table 1] |\n| RealEstate-10K, random target within ±30 frames | PSNR / SSIM / LPIPS | Flash3D 24.93 / 0.833 / 0.160; MINE 24.75 / 0.820 / 0.179 | 27.81 / 0.887 / 0.107 | [Stated, Table 1] |\n| RealEstate-10K interpolation (pixelSplat protocol) | PSNR / SSIM / LPIPS | Flash3D 23.87 / 0.811 / 0.185; two-view MVSplat 26.39 / 0.869 / 0.128 | 26.37 / 0.871 / 0.125 | [Stated, Table 2] |\n| RealEstate-10K extrapolation (latentSplat protocol) | PSNR / SSIM / LPIPS / FID | Flash3D 24.10 / 0.815 / 0.185 / 4.02; latentSplat FID 2.97 | 24.37 / 0.819 / 0.144 / 2.55 | [Stated, Table 2] |\n| KITTI-v2, out of domain | PSNR / SSIM / LPIPS | Flash3D 21.96 / 0.826 / 0.132; MINE 21.90 / 0.828 / 0.112 | 22.31 / 0.844 / 0.128 | [Stated, Table 3] |\n| Ablation: add LVDM pseudo-views (random target) | PSNR / SSIM / LPIPS | baseline 24.93 / 0.833 / 0.160 | + LVDM 27.24 / 0.867 / 0.126 | [Stated, Table 4] |\n| Ablation: add FST colour alignment | PSNR / SSIM / LPIPS | + LVDM 27.24 / 0.867 / 0.126 | + LVDM-FST 27.33 / 0.869 / 0.119 | [Stated, Table 4] |\n| Ablation: add uncertainty weighting U | PSNR / SSIM / LPIPS | + LVDM-FST 27.33 / 0.869 / 0.119 | full UAR-Scenes 27.81 / 0.887 / 0.107 | [Stated, Table 4] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. The farther the target view is from the input, the larger the gain: +0.21 dB PSNR at 5 frames, +0.60 dB at 10 frames and +2.88 dB for a random frame within ±30, which is where Flash3D falls apart because much of the image lies outside the input's field of view (Table 1, §4.2). Averaged over the three settings the gain is about 1.23 dB, the \"around 1 dB\" the paper reports. Most of the gain comes from the video-diffusion pseudo-views (+2.31 dB in Table 4); colour alignment adds a little PSNR and a clearer LPIPS gain; uncertainty weighting adds another +0.48 dB and the largest SSIM step (0.869 → 0.887). In the generative extrapolation setting FID drops from 4.02 to 2.55, below latentSplat's GAN-based 2.97 (Table 2). Out of domain on KITTI the PSNR gain is a modest 0.35 dB (Table 3), and LPIPS stays behind MINE. Costs and limitations: every scene needs its own optimization of 1000 steps plus diffusion sampling with 50 steps, the LVDM batch had to be reduced to 10 for memory, and the whole pipeline chains four large frozen models (Flash3D with UniDepth, the video model, BLIP-2 and LSeg) on a 48 GB L40 GPU; no run time is reported [Stated, §4.1]. Plausible completions need not match the ground truth (Fig. 4, second row), and in two-view interpolation MVSplat is still marginally ahead in PSNR (26.39 vs 26.37, Table 2) [Stated, §4.3]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation. Section 3 walks through 12 stages in execution order: input and camera path (3.1), Flash3D's coarse Gaussians (3.2), the refinable Gaussian parameters (3.3), rendering (3.4), camera conditioning (3.5), the video-diffusion pseudo-views (3.6), Fourier style transfer (3.7), the three uncertainty stages, tagging, segmentation and entropy (3.8–3.10), the weighted loss (3.11) and the optimization loop with densification and pruning (3.12). Section 4 shows how they interact and where the parameters sit; section 6 has a runnable skeleton and every place where paper and released code differ."
+   }
+  ],
+  "venue": "ICCV 2025",
+  "year": 2025,
+  "focus": "Generative reconstruction with diffusion priors",
+  "tags": {
+   "task": [
+    "novel view synthesis",
+    "single-image 3D reconstruction"
+   ],
+   "family": [
+    "latent diffusion",
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "image → 3D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "VAE latent",
+    "depth",
+    "camera trajectory",
+    "pixels"
+   ]
+  },
+  "takeaways": [
+   "**Refine, don't retrain**: the Gaussians of a frozen single-image reconstructor (Flash3D) are optimized per scene for 1000 steps against video-diffusion pseudo-views; random-target PSNR on RealEstate-10K rises from 24.93 to 27.81 dB [Stated, Table 1].",
+   "**Video prior gives most of the gain**: camera-controlled LVDM pseudo-views alone add +2.31 dB (24.93 → 27.24) because all frames are denoised jointly at the render poses [Stated, Table 4].",
+   "**Trust only confident pixels**: BLIP-2 tags + LSeg scores → per-pixel entropy U; weighting the loss by 1 − U adds +0.48 dB and the largest SSIM step (0.869 → 0.887) [Stated, Eq. 4–6, Table 4].",
+   "**Fourier style transfer fixes LVDM colours** by swapping only the low-frequency amplitude with the input photo's (27.24 → 27.33 dB, LPIPS 0.126 → 0.119) [Stated, Table 4, Fig. 5].",
+   "**6.6 M numbers optimized**: 286,720 Gaussians × 23 values at 256 × 384 with padding; all networks stay frozen [Derived, §4.4]."
+  ],
+  "bibtex": "@article{bose2025uncertainty,\n  title={Uncertainty-Aware Diffusion Guided Refinement of 3D Scenes},\n  author={Bose, Sarosij and Dutta, Arindam and Nag, Sayak and Zhang, Junge and Li, Jiachen and Karydis, Konstantinos and Chowdhury, Amit K Roy},\n  journal={arXiv preprint arXiv:2503.15742},\n  year={2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 560\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"28\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">UAR-Scenes: refine single-image Gaussians with confident, colour-aligned video-diffusion pseudo-views</text>\n  <text x=\"20\" y=\"46\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">per-scene test-time optimization · shapes for RealEstate-10K, 256 × 384 renders, M = 14 trajectory frames</text>\n  <g data-claude-anchor=\"input\">\n    <rect x=\"20\" y=\"70\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"95\" y=\"94\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Input I, K [3.1]</text>\n    <text x=\"95\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">one RGB photo</text>\n    <text x=\"95\" y=\"129\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">padded 32 px/side</text>\n  </g>\n  <g data-claude-anchor=\"flash3d\">\n    <rect x=\"200\" y=\"70\" width=\"160\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"280\" y=\"94\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Flash3D F [3.2]</text>\n    <text x=\"280\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frozen: UniDepth +</text>\n    <text x=\"280\" y=\"129\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ResNet-50 U-Net, G = 2</text>\n  </g>\n  <g data-claude-anchor=\"gaussians\">\n    <rect x=\"390\" y=\"70\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"2\"/>\n    <text x=\"465\" y=\"94\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Gaussians φ [3.3]</text>\n    <text x=\"465\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">μ, R, S, α, SH</text>\n    <text x=\"465\" y=\"129\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">only thing optimized</text>\n  </g>\n  <g data-claude-anchor=\"raster\">\n    <rect x=\"570\" y=\"70\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.1\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"645\" y=\"94\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Rasterize [3.4]</text>\n    <text x=\"645\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">at poses P₁…P_M</text>\n    <text x=\"645\" y=\"129\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">renders Ĩ</text>\n  </g>\n  <g data-claude-anchor=\"adp\">\n    <rect x=\"1000\" y=\"70\" width=\"170\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"1085\" y=\"94\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Adam + ADP [3.12]</text>\n    <text x=\"1085\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1000 steps, clone /</text>\n    <text x=\"1085\" y=\"129\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">split / prune</text>\n  </g>\n  <g data-claude-anchor=\"traj\">\n    <rect x=\"20\" y=\"220\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"95\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Trajectory [3.1]</text>\n    <text x=\"95\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">poses P₁…P_M</text>\n    <text x=\"95\" y=\"279\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(M, 4, 4)</text>\n  </g>\n  <g data-claude-anchor=\"plucker\">\n    <rect x=\"200\" y=\"220\" width=\"160\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"280\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Camera embed [3.5]</text>\n    <text x=\"280\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Plücker rays +</text>\n    <text x=\"280\" y=\"279\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">pose encoder</text>\n  </g>\n  <g data-claude-anchor=\"lvdm\">\n    <rect x=\"390\" y=\"220\" width=\"170\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/>\n    <text x=\"475\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LVDM G [3.6]</text>\n    <text x=\"475\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">SVD, starts from noised</text>\n    <text x=\"475\" y=\"279\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">render latents, 50 steps</text>\n  </g>\n  <g data-claude-anchor=\"fst\">\n    <rect x=\"600\" y=\"220\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"675\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">FST Φ [3.7]</text>\n    <text x=\"675\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">low-freq amplitude</text>\n    <text x=\"675\" y=\"279\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">from input I</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"1000\" y=\"220\" width=\"170\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"1085\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Loss Eq. 6 [3.11]</text>\n    <text x=\"1085\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">‖(1−U)⊙(Ĩ − Φ(Ĩ_p))‖</text>\n    <text x=\"1085\" y=\"279\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ α SSIM term</text>\n  </g>\n  <g data-claude-anchor=\"tagger\">\n    <rect x=\"600\" y=\"380\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"675\" y=\"404\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">MLLM tags [3.8]</text>\n    <text x=\"675\" y=\"422\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">BLIP-2: wall, sofa, …</text>\n    <text x=\"675\" y=\"439\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ \"other\"</text>\n  </g>\n  <g data-claude-anchor=\"lseg\">\n    <rect x=\"790\" y=\"380\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"865\" y=\"404\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LSeg S [3.9]</text>\n    <text x=\"865\" y=\"422\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">pixel · text cosine</text>\n    <text x=\"865\" y=\"439\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(K_c, 256, 384)</text>\n  </g>\n  <g data-claude-anchor=\"entropy\">\n    <rect x=\"980\" y=\"380\" width=\"190\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"1075\" y=\"404\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Entropy U [3.10]</text>\n    <text x=\"1075\" y=\"422\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">−Σ p log p per pixel</text>\n    <text x=\"1075\" y=\"439\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">high = do not trust</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#u1)\">\n    <path d=\"M170,110 L198,110\"/>\n    <path d=\"M360,110 L388,110\"/>\n    <path d=\"M540,110 L568,110\"/>\n    <path d=\"M645,150 L645,185 L475,185 L475,218\"/>\n    <path d=\"M720,110 L960,110 L960,235 L998,235\"/>\n    <path d=\"M170,260 L198,260\"/>\n    <path d=\"M360,260 L388,260\"/>\n    <path d=\"M560,260 L598,260\"/>\n    <path d=\"M750,278 L998,278\"/>\n    <path d=\"M675,300 L675,378\"/>\n    <path d=\"M740,300 L840,378\"/>\n    <path d=\"M750,420 L788,420\"/>\n    <path d=\"M940,420 L978,420\"/>\n    <path d=\"M1085,380 L1085,302\"/>\n    <path d=\"M1085,220 L1085,152\"/>\n  </g>\n  <path d=\"M1085,70 L1085,58 L465,58 L465,68\" stroke=\"var(--cds-chart-categorical-4)\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\" fill=\"none\" marker-end=\"url(#u1)\"/>\n  <text x=\"775\" y=\"54\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">gradient update of φ → φ′ (repeat)</text>\n  <text x=\"185\" y=\"64\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1,4,320,448)</text>\n  <text x=\"374\" y=\"164\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(286720, 23)</text>\n  <text x=\"560\" y=\"180\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(14,3,256,384)</text>\n  <text x=\"850\" y=\"104\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ (14,3,256,384)</text>\n  <text x=\"374\" y=\"214\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(14,6,256,384)</text>\n  <text x=\"579\" y=\"252\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ_p</text>\n  <text x=\"870\" y=\"272\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Φ(Ĩ_p) (14,3,256,384)</text>\n  <text x=\"1092\" y=\"345\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">U (14,256,384)</text>\n  <text x=\"769\" y=\"412\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">tags</text>\n  <g font-size=\"11\">\n    <rect x=\"20\" y=\"500\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"512\" fill=\"var(--cds-text-secondary)\">frozen reconstructor / renderer</text>\n    <rect x=\"240\" y=\"500\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"260\" y=\"512\" fill=\"var(--cds-text-secondary)\">frozen video diffusion</text>\n    <rect x=\"420\" y=\"500\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"440\" y=\"512\" fill=\"var(--cds-text-secondary)\">frozen semantic / attention models</text>\n    <rect x=\"660\" y=\"500\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"680\" y=\"512\" fill=\"var(--cds-text-secondary)\">optimized per scene</text>\n    <rect x=\"820\" y=\"500\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"840\" y=\"512\" fill=\"var(--cds-text-secondary)\">fixed transforms / loss</text>\n    <line x1=\"980\" y1=\"507\" x2=\"1020\" y2=\"507\" stroke=\"var(--cds-chart-categorical-4)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"1026\" y=\"512\" fill=\"var(--cds-text-secondary)\">gradient path</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end UAR-Scenes (cf. paper Fig. 2). The frozen Flash3D model turns the input photo into coarse Gaussians φ; these are rendered along the target trajectory; the camera-controlled LVDM redraws the renders into consistent pseudo-views Ĩ_p; FST aligns their colours with the input; BLIP-2 tags and LSeg scores give an entropy map U; the uncertainty-weighted loss of Eq. 6 updates the Gaussians with Adam and adaptive densification and pruning. Shapes follow the released code (14 frames, 256 × 384). Bracketed numbers are §3 subsections.",
+   "number": "1",
+   "anchors": {
+    "input": "s3-1",
+    "flash3d": "s3-2",
+    "gaussians": "s3-3",
+    "raster": "s3-4",
+    "adp": "s3-12",
+    "traj": "s3-1",
+    "plucker": "s3-5",
+    "lvdm": "s3-6",
+    "fst": "s3-7",
+    "loss": "s3-11",
+    "tagger": "s3-8",
+    "lseg": "s3-9",
+    "entropy": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Flash3D: two depth-ordered Gaussians per padded pixel</text>\n  <g data-claude-anchor=\"unidepth\">\n    <rect x=\"20\" y=\"50\" width=\"150\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"95\" y=\"75\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">UniDepth [3.2]</text>\n    <text x=\"95\" y=\"93\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">metric depth D</text>\n  </g>\n  <g data-claude-anchor=\"resnet\">\n    <rect x=\"20\" y=\"150\" width=\"150\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"95\" y=\"175\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">ResNet-50 enc [3.2]</text>\n    <text x=\"95\" y=\"193\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">RGB + D/20</text>\n  </g>\n  <g data-claude-anchor=\"depthdec\">\n    <rect x=\"230\" y=\"110\" width=\"150\" height=\"50\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.1\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"305\" y=\"132\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">depth decoder</text>\n    <text x=\"305\" y=\"149\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">G−1 increments</text>\n  </g>\n  <g data-claude-anchor=\"gaussdec\">\n    <rect x=\"230\" y=\"200\" width=\"150\" height=\"50\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.1\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"305\" y=\"222\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">G Gaussian decoders</text>\n    <text x=\"305\" y=\"239\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">23 channels each</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#u2)\">\n    <path d=\"M95,110 L95,148\"/>\n    <path d=\"M170,180 L228,140\"/>\n    <path d=\"M170,190 L228,222\"/>\n    <path d=\"M170,80 L612,80 L616,163\"/>\n    <path d=\"M380,135 L594,176\"/>\n    <path d=\"M380,225 L598,190\"/>\n  </g>\n  <text x=\"200\" y=\"120\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">5 maps</text>\n  <g data-claude-anchor=\"ray\">\n    <line x1=\"470\" y1=\"250\" x2=\"860\" y2=\"70\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"462\" y=\"270\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">camera</text>\n    <circle cx=\"470\" cy=\"250\" r=\"5\" fill=\"var(--cds-text-primary)\"/>\n    <text x=\"760\" y=\"70\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">pixel ray K⁻¹p̃</text>\n    <ellipse cx=\"620\" cy=\"181\" rx=\"26\" ry=\"12\" transform=\"rotate(-25 620 181)\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"600\" y=\"215\" font-size=\"11\" fill=\"var(--cds-text-primary)\">layer 1 at d₁ = D</text>\n    <ellipse cx=\"740\" cy=\"126\" rx=\"30\" ry=\"14\" transform=\"rotate(-25 740 126)\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"745\" y=\"165\" font-size=\"11\" fill=\"var(--cds-text-primary)\">layer 2 at d₂ = d₁ + e^δ</text>\n  </g>\n  <text x=\"20\" y=\"290\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">N = G · 320 · 448 = 286,720 Gaussians, each μ = d·K⁻¹p̃ + Δ plus opacity, scale, rotation, SH colour</text>\n</svg>",
+   "caption": "Figure 2. Flash3D's coarse reconstruction (cf. paper §3.1; layout from the released code). UniDepth gives the first-layer depth; the depth decoder adds a positive increment for the hidden layer; one Gaussian decoder per layer predicts offsets, opacity, scale, rotation and colour.",
+   "number": "2",
+   "anchors": {
+    "unidepth": "s3-2",
+    "resnet": "s3-2",
+    "depthdec": "s3-2",
+    "gaussdec": "s3-2",
+    "ray": "s3-2"
+   },
+   "paper_ref": "cf. paper §3.1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 210\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One Gaussian = 23 numbers (d_g); N = 286,720 rows</text>\n  <g data-claude-anchor=\"row\">\n    <rect x=\"20\" y=\"50\" width=\"117\" height=\"50\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"78\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">μ (3)</text>\n    <rect x=\"137\" y=\"50\" width=\"39\" height=\"50\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"156\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">α</text>\n    <rect x=\"176\" y=\"50\" width=\"117\" height=\"50\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"234\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">S (3), clamped</text>\n    <rect x=\"293\" y=\"50\" width=\"156\" height=\"50\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"371\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">R quaternion (4)</text>\n    <rect x=\"449\" y=\"50\" width=\"117\" height=\"50\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"507\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SH DC (3)</text>\n    <rect x=\"566\" y=\"50\" width=\"314\" height=\"50\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"723\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SH degree-1 rest (9) [3.3]</text>\n  </g>\n  <text x=\"20\" y=\"130\" fill=\"var(--cds-text-secondary)\">activations at render time: μ as is · α = sigmoid · S = exp, then kept within S⁰ ± δ_s · R = normalize(q) · colour = SH(view dir)</text>\n  <text x=\"20\" y=\"152\" fill=\"var(--cds-text-secondary)\">learning rates (code): μ 1e−3 → 2e−5 · α 0.05 · S 0.005 · R 0.005 · SH DC 0.01 · SH rest 0.0005</text>\n  <text x=\"20\" y=\"182\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">width of each block ∝ number of values</text>\n</svg>",
+   "caption": "Figure 3. Layout of the refinable parameters of one Gaussian (cf. paper §3.4 \"Selective Optimization of Scales\"; learning rates from `configs/refine/opt.yaml`).",
+   "number": "3",
+   "anchors": {
+    "row": "s3-3"
+   },
+   "paper_ref": "cf. paper §3.4"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  G[\"Gaussians phi (286720, 23)\"] -->|\"project with pose T_m\"| P[\"2D means + covariances\"]\n  P -->|\"sort by depth, tile\"| S[\"per-pixel lists\"]\n  S -->|\"alpha-composite, bg 0.5\"| R[\"render (3, 256, 384)\"]\n  R -->|\"x 14 poses\"| V[\"renders (14, 3, 256, 384)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class P,S,R conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "G",
+      "label": "Gaussians phi (286720, 23)",
+      "type": "other"
+     },
+     {
+      "id": "P",
+      "label": "2D means + covariances",
+      "type": "conv"
+     },
+     {
+      "id": "S",
+      "label": "per-pixel lists",
+      "type": "conv"
+     },
+     {
+      "id": "R",
+      "label": "render (3, 256, 384)",
+      "type": "conv"
+     },
+     {
+      "id": "V",
+      "label": "renders (14, 3, 256, 384)",
+      "type": "render"
+     }
+    ],
+    "edges": [
+     {
+      "from": "G",
+      "to": "P",
+      "kind": "main",
+      "label": "project with pose T_m"
+     },
+     {
+      "from": "P",
+      "to": "S",
+      "kind": "main",
+      "label": "sort by depth, tile"
+     },
+     {
+      "from": "S",
+      "to": "R",
+      "kind": "main",
+      "label": "alpha-composite, bg 0.5"
+     },
+     {
+      "from": "R",
+      "to": "V",
+      "kind": "main",
+      "label": "x 14 poses"
+     }
+    ]
+   },
+   "caption": "Figure 4. Rendering the current Gaussians at every trajectory pose (cf. paper Fig. 2, \"Initial Coarse 3D Gaussians\").",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T[\"poses (14, 4, 4) + K\"] -->|\"rays o, d per pixel\"| PL[\"Plucker (1, 14, 6, 256, 384)\"]\n  PL -->|\"pixel-unshuffle x8\"| U[\"(14, 384, 32, 48)\"]\n  U -->|\"ResBlocks + temporal attn\"| F[\"pose features 320 / 640 / 1280 / 1280\"]\n  F -->|\"added to temporal attn q, k, v\"| D[\"SVD U-Net\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class U,F attn",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T",
+      "label": "poses (14, 4, 4) + K",
+      "type": "add"
+     },
+     {
+      "id": "PL",
+      "label": "Plucker (1, 14, 6, 256, 384)",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "(14, 384, 32, 48)",
+      "type": "attention"
+     },
+     {
+      "id": "F",
+      "label": "pose features 320 / 640 / 1280 / 1280",
+      "type": "attention"
+     },
+     {
+      "id": "D",
+      "label": "SVD U-Net",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T",
+      "to": "PL",
+      "kind": "main",
+      "label": "rays o, d per pixel"
+     },
+     {
+      "from": "PL",
+      "to": "U",
+      "kind": "main",
+      "label": "pixel-unshuffle x8"
+     },
+     {
+      "from": "U",
+      "to": "F",
+      "kind": "main",
+      "label": "ResBlocks + temporal attn"
+     },
+     {
+      "from": "F",
+      "to": "D",
+      "kind": "main",
+      "label": "added to temporal attn q, k, v"
+     }
+    ]
+   },
+   "caption": "Figure 5. Camera conditioning in the released code (CameraCtrl on SVD); the paper's MotionCtrl injects relative extrinsics into the U-Net instead (cf. paper §3.2).",
+   "number": "5",
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 250\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LVDM refinement of the coarse renders (released code)</text>\n  <g data-claude-anchor=\"vae-enc\">\n    <rect x=\"20\" y=\"60\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"90\" y=\"88\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VAE enc [3.6]</text>\n    <text x=\"90\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">renders ÷8</text>\n  </g>\n  <g data-claude-anchor=\"noise\">\n    <rect x=\"200\" y=\"60\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"270\" y=\"88\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">+ σ₅ · ε [3.6]</text>\n    <text x=\"270\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">partial noising</text>\n  </g>\n  <g data-claude-anchor=\"unet\">\n    <rect x=\"380\" y=\"60\" width=\"200\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/>\n    <text x=\"480\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SVD U-Net × 50 [3.6]</text>\n    <text x=\"480\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">spatial + temporal attn</text>\n    <text x=\"480\" y=\"119\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">CFG 7 → 3 per frame</text>\n  </g>\n  <g data-claude-anchor=\"vae-dec\">\n    <rect x=\"620\" y=\"60\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"690\" y=\"88\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VAE dec [3.6]</text>\n    <text x=\"690\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">pseudo-views Ĩ_p</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"300\" y=\"170\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.1\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"370\" y=\"193\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">source render y</text>\n    <text x=\"370\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">CLIP + VAE latent</text>\n  </g>\n  <g data-claude-anchor=\"pose\">\n    <rect x=\"500\" y=\"170\" width=\"160\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"580\" y=\"193\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">pose features [3.5]</text>\n    <text x=\"580\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">4 levels</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#u6)\">\n    <path d=\"M160,95 L198,95\"/>\n    <path d=\"M340,95 L378,95\"/>\n    <path d=\"M580,95 L618,95\"/>\n    <path d=\"M400,170 L440,132\"/>\n    <path d=\"M560,170 L530,132\"/>\n  </g>\n  <text x=\"179\" y=\"87\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(14,4,32,48)</text>\n  <text x=\"600\" y=\"87\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">z₀</text>\n  <text x=\"790\" y=\"99\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(14,3,256,384)</text>\n</svg>",
+   "caption": "Figure 6. Pseudo-view generation (cf. paper Fig. 2 \"LVDM, Generate M frames\"; details from `denoise/camctrl_pipeline.py`). The renders are encoded and partially noised, then denoised jointly with the source render and the camera features as conditions.",
+   "number": "6",
+   "anchors": {
+    "vae-enc": "s3-6",
+    "noise": "s3-6",
+    "unet": "s3-6",
+    "vae-dec": "s3-6",
+    "cond": "s3-6",
+    "pose": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 2, §3.2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 260\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u7\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">FST: swap the centred low-frequency amplitude block, keep the phase</text>\n  <g data-claude-anchor=\"amp-src\">\n    <rect x=\"40\" y=\"50\" width=\"150\" height=\"150\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"105\" y=\"115\" width=\"20\" height=\"20\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.6\"/>\n    <text x=\"115\" y=\"220\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">|ℱ(Ĩ_p)| pseudo-view [3.7]</text>\n  </g>\n  <g data-claude-anchor=\"amp-ref\">\n    <rect x=\"260\" y=\"50\" width=\"150\" height=\"150\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <rect x=\"325\" y=\"115\" width=\"20\" height=\"20\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.8\"/>\n    <text x=\"335\" y=\"220\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">|ℱ(I)| input image</text>\n  </g>\n  <g data-claude-anchor=\"amp-mix\">\n    <rect x=\"500\" y=\"50\" width=\"150\" height=\"150\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <rect x=\"565\" y=\"115\" width=\"20\" height=\"20\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.8\"/>\n    <text x=\"575\" y=\"220\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">mixed amplitude [3.7]</text>\n  </g>\n  <g data-claude-anchor=\"phase\">\n    <rect x=\"720\" y=\"80\" width=\"150\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"795\" y=\"110\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">× exp(i·∠ℱ(Ĩ_p))</text>\n    <text x=\"795\" y=\"130\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">inverse FFT</text>\n    <text x=\"795\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Φ(Ĩ_p) (3,256,384)</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#u7)\">\n    <path d=\"M345,125 C420,125 470,125 563,125\"/>\n    <path d=\"M650,125 L718,125\"/>\n  </g>\n  <text x=\"450\" y=\"115\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">copy (2b+1)² block, b = 2</text>\n  <text x=\"20\" y=\"250\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">centre of each square = zero frequency (after fftshift); block size exaggerated for visibility</text>\n</svg>",
+   "caption": "Figure 7. Fourier style transfer between input and pseudo-view (cf. paper Fig. 5 \"LVDM-FST\"; FDA, ref. 54).",
+   "number": "7",
+   "anchors": {
+    "amp-src": "s3-7",
+    "amp-ref": "s3-7",
+    "amp-mix": "s3-7",
+    "phase": "s3-7"
+   },
+   "paper_ref": "cf. paper Fig. 5, ref. 54"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  P[\"FST pseudo-view (3, 256, 384)\"] --> B[\"BLIP-2 FlanT5-XL, 8-bit\"]\n  SP[\"system prompt + 1 in-context example\"] --> B\n  B -->|\"wall, window, floor, sofa, lamp\"| S[\"split words, dedupe\"]\n  S -->|\"other first\"| C[\"K_c class names\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class B attn",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "P",
+      "label": "FST pseudo-view (3, 256, 384)",
+      "type": "other"
+     },
+     {
+      "id": "B",
+      "label": "BLIP-2 FlanT5-XL, 8-bit",
+      "type": "attention"
+     },
+     {
+      "id": "SP",
+      "label": "system prompt + 1 in-context example",
+      "type": "add"
+     },
+     {
+      "id": "S",
+      "label": "split words, dedupe",
+      "type": "other"
+     },
+     {
+      "id": "C",
+      "label": "K_c class names",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "P",
+      "to": "B",
+      "kind": "main"
+     },
+     {
+      "from": "SP",
+      "to": "B",
+      "kind": "main"
+     },
+     {
+      "from": "B",
+      "to": "S",
+      "kind": "main",
+      "label": "wall, window, floor, sofa, lamp"
+     },
+     {
+      "from": "S",
+      "to": "C",
+      "kind": "main",
+      "label": "other first"
+     }
+    ]
+   },
+   "caption": "Figure 8. Object tagging with an MLLM (cf. paper §3.3; prompts from `Uncertainty/blip2_caption_new.py`).",
+   "number": "8",
+   "paper_ref": "cf. paper §3.3"
+  },
+  {
+   "id": "fig-9",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 290\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u10\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">From class scores to uncertainty (one pixel, K_c = 6)</text>\n  <g data-claude-anchor=\"confident\">\n    <text x=\"40\" y=\"52\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">confident pixel [3.10]</text>\n    <rect x=\"40\" y=\"160\" width=\"30\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"80\" y=\"70\" width=\"30\" height=\"100\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"120\" y=\"164\" width=\"30\" height=\"6\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"160\" y=\"165\" width=\"30\" height=\"5\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"200\" y=\"166\" width=\"30\" height=\"4\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <rect x=\"240\" y=\"166\" width=\"30\" height=\"4\" fill=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"190\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">other wall window floor sofa lamp</text>\n    <text x=\"40\" y=\"210\" fill=\"var(--cds-text-primary)\">p(wall) ≈ 0.8 → low U, weight 1 − U high</text>\n  </g>\n  <g data-claude-anchor=\"uncertain\">\n    <text x=\"330\" y=\"52\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">uncertain pixel [3.10]</text>\n    <rect x=\"330\" y=\"140\" width=\"30\" height=\"30\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"370\" y=\"136\" width=\"30\" height=\"34\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"410\" y=\"142\" width=\"30\" height=\"28\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"450\" y=\"138\" width=\"30\" height=\"32\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"490\" y=\"141\" width=\"30\" height=\"29\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <rect x=\"530\" y=\"140\" width=\"30\" height=\"30\" fill=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"330\" y=\"190\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">other wall window floor sofa lamp</text>\n    <text x=\"330\" y=\"210\" fill=\"var(--cds-text-primary)\">near-uniform → U ≈ ln 6, weight ≈ 0</text>\n  </g>\n  <g data-claude-anchor=\"curve\">\n    <text x=\"630\" y=\"52\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">entropy, 2 classes</text>\n    <line x1=\"640\" y1=\"200\" x2=\"860\" y2=\"200\" stroke=\"var(--cds-chart-axis)\"/>\n    <line x1=\"640\" y1=\"200\" x2=\"640\" y2=\"70\" stroke=\"var(--cds-chart-axis)\"/>\n    <path d=\"M640,200 L662,159 L684,137 L706,123 L728,114 L750,110 L772,114 L794,123 L816,137 L838,159 L860,200\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"/>\n    <text x=\"750\" y=\"102\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">max ln 2 = 0.69 at p = 0.5</text>\n    <text x=\"640\" y=\"216\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">p = 0</text>\n    <text x=\"845\" y=\"216\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">p = 1</text>\n  </g>\n  <text x=\"20\" y=\"260\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">illustrative probabilities; curve H(p) = −p ln p − (1 − p) ln(1 − p) sampled at p = 0, 0.1, …, 1</text>\n</svg>",
+   "caption": "Figure 9. Entropy as uncertainty (cf. paper Fig. 3 and Eq. 4). Left: a pixel the segmenter is sure about; middle: an ambiguous pixel; right: the entropy of a two-class distribution.",
+   "number": "9",
+   "anchors": {
+    "confident": "s3-10",
+    "uncertain": "s3-10",
+    "curve": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 3, Eq. 4"
+  },
+  {
+   "id": "fig-10",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 230\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"u11\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Eq. 6: confident pixels pull, uncertain pixels are muted</text>\n  <g data-claude-anchor=\"render\">\n    <rect x=\"20\" y=\"50\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"90\" y=\"74\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">render Ĩ [3.4]</text>\n    <text x=\"90\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(3,256,384)</text>\n  </g>\n  <g data-claude-anchor=\"target\">\n    <rect x=\"20\" y=\"140\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"90\" y=\"164\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Φ(Ĩ_p) [3.7]</text>\n    <text x=\"90\" y=\"182\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(3,256,384)</text>\n  </g>\n  <g data-claude-anchor=\"diff\">\n    <rect x=\"220\" y=\"95\" width=\"120\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"280\" y=\"120\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Ĩ − Φ(Ĩ_p)</text>\n    <text x=\"280\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">residual</text>\n  </g>\n  <g data-claude-anchor=\"weight\">\n    <rect x=\"400\" y=\"95\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"470\" y=\"120\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">⊙ (1 − U) [3.11]</text>\n    <text x=\"470\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">U from [3.10]</text>\n  </g>\n  <g data-claude-anchor=\"ssim\">\n    <rect x=\"400\" y=\"170\" width=\"140\" height=\"50\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"470\" y=\"200\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">α (1 − SSIM)</text>\n  </g>\n  <g data-claude-anchor=\"sum\">\n    <rect x=\"610\" y=\"110\" width=\"140\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"680\" y=\"135\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">L (scalar) [3.11]</text>\n    <text x=\"680\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">mean over 14 frames</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#u11)\">\n    <path d=\"M160,78 L218,115\"/>\n    <path d=\"M160,168 L218,132\"/>\n    <path d=\"M340,123 L398,123\"/>\n    <path d=\"M540,123 L608,133\"/>\n    <path d=\"M540,195 L608,150\"/>\n    <path d=\"M160,185 L398,195\"/>\n  </g>\n  <text x=\"780\" y=\"140\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">∇ → Gaussians [3.12]</text>\n</svg>",
+   "caption": "Figure 10. The uncertainty-weighted, FST-aligned loss of Eq. 6 (cf. paper Fig. 2, \"Hadamard product\").",
+   "number": "10",
+   "anchors": {
+    "render": "s3-4",
+    "target": "s3-7",
+    "diff": "s3-11",
+    "weight": "s3-11",
+    "ssim": "s3-11",
+    "sum": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 2, Eq. 6"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  A[\"phi^(k) Gaussians\"] -->|\"render 14 views (3.4)\"| R[\"renders\"]\n  R -->|\"Eq. 6 with U, Phi(I_p)\"| L[\"loss\"]\n  L -->|\"backward\"| GR[\"gradients + 2D grad norms\"]\n  GR -->|\"Adam, lr_mu 1e-3 to 2e-5\"| B[\"updated phi\"]\n  B -->|\"every 100 steps\"| D[\"clone / split / prune; opacity reset at step 700\"]\n  D -.->|\"next step, 1000 in total\"| A\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class R conv\n  class L,D norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "A",
+      "label": "phi^(k) Gaussians",
+      "type": "other"
+     },
+     {
+      "id": "R",
+      "label": "renders",
+      "type": "conv"
+     },
+     {
+      "id": "L",
+      "label": "loss",
+      "type": "norm"
+     },
+     {
+      "id": "GR",
+      "label": "gradients + 2D grad norms",
+      "type": "norm"
+     },
+     {
+      "id": "B",
+      "label": "updated phi",
+      "type": "other"
+     },
+     {
+      "id": "D",
+      "label": "clone / split / prune; opacity reset at step 700",
+      "type": "norm"
+     }
+    ],
+    "edges": [
+     {
+      "from": "A",
+      "to": "R",
+      "kind": "main",
+      "label": "render 14 views (3.4)"
+     },
+     {
+      "from": "R",
+      "to": "L",
+      "kind": "main",
+      "label": "Eq. 6 with U, Phi(I_p)"
+     },
+     {
+      "from": "L",
+      "to": "GR",
+      "kind": "main",
+      "label": "backward"
+     },
+     {
+      "from": "GR",
+      "to": "B",
+      "kind": "main",
+      "label": "Adam, lr_mu 1e-3 to 2e-5"
+     },
+     {
+      "from": "B",
+      "to": "D",
+      "kind": "main",
+      "label": "every 100 steps"
+     },
+     {
+      "from": "D",
+      "to": "A",
+      "kind": "residual",
+      "label": "next step, 1000 in total"
+     }
+    ]
+   },
+   "caption": "Figure 11. The refinement loop with adaptive densification and pruning (cf. paper Fig. 2, \"ADP\"; schedule from the released code).",
+   "number": "11",
+   "paper_ref": "cf. paper Fig. 2, §4.1"
+  },
+  {
+   "id": "fig-12",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  I[\"photo I, K\"] --> F[\"Flash3D F (frozen) 3.2\"]\n  F --> PHI[\"Gaussians phi 3.3\"]\n  PHI --> RA[\"rasterize at poses 3.4\"]\n  RA -->|\"renders\"| G[\"LVDM G 3.6\"]\n  T[\"trajectory 3.1\"] --> CE[\"camera embed 3.5\"]\n  CE -.-> G\n  G -->|\"pseudo-views\"| FS[\"FST with photo style 3.7\"]\n  FS --> TG[\"BLIP-2 tags 3.8\"]\n  TG --> LS[\"LSeg 3.9\"]\n  LS --> EN[\"entropy U 3.10\"]\n  EN --> LO[\"loss Eq. 6 3.11\"]\n  FS -.-> LO\n  RA -.-> LO\n  LO -->|\"gradient\"| AD[\"Adam + ADP 3.12\"]\n  AD -.-> PHI\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class G,TG,LS attn\n  class F,RA conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "photo I, K",
+      "type": "other"
+     },
+     {
+      "id": "F",
+      "label": "Flash3D F (frozen) 3.2",
+      "type": "conv"
+     },
+     {
+      "id": "PHI",
+      "label": "Gaussians phi 3.3",
+      "type": "other"
+     },
+     {
+      "id": "RA",
+      "label": "rasterize at poses 3.4",
+      "type": "conv"
+     },
+     {
+      "id": "G",
+      "label": "LVDM G 3.6",
+      "type": "attention"
+     },
+     {
+      "id": "T",
+      "label": "trajectory 3.1",
+      "type": "other"
+     },
+     {
+      "id": "CE",
+      "label": "camera embed 3.5",
+      "type": "embed"
+     },
+     {
+      "id": "FS",
+      "label": "FST with photo style 3.7",
+      "type": "other"
+     },
+     {
+      "id": "TG",
+      "label": "BLIP-2 tags 3.8",
+      "type": "attention"
+     },
+     {
+      "id": "LS",
+      "label": "LSeg 3.9",
+      "type": "attention"
+     },
+     {
+      "id": "EN",
+      "label": "entropy U 3.10",
+      "type": "other"
+     },
+     {
+      "id": "LO",
+      "label": "loss Eq. 6 3.11",
+      "type": "loss"
+     },
+     {
+      "id": "AD",
+      "label": "Adam + ADP 3.12",
+      "type": "add"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "F",
+      "kind": "main"
+     },
+     {
+      "from": "F",
+      "to": "PHI",
+      "kind": "main"
+     },
+     {
+      "from": "PHI",
+      "to": "RA",
+      "kind": "main"
+     },
+     {
+      "from": "RA",
+      "to": "G",
+      "kind": "main",
+      "label": "renders"
+     },
+     {
+      "from": "T",
+      "to": "CE",
+      "kind": "main"
+     },
+     {
+      "from": "CE",
+      "to": "G",
+      "kind": "residual"
+     },
+     {
+      "from": "G",
+      "to": "FS",
+      "kind": "main",
+      "label": "pseudo-views"
+     },
+     {
+      "from": "FS",
+      "to": "TG",
+      "kind": "main"
+     },
+     {
+      "from": "TG",
+      "to": "LS",
+      "kind": "main"
+     },
+     {
+      "from": "LS",
+      "to": "EN",
+      "kind": "main"
+     },
+     {
+      "from": "EN",
+      "to": "LO",
+      "kind": "main"
+     },
+     {
+      "from": "FS",
+      "to": "LO",
+      "kind": "residual"
+     },
+     {
+      "from": "RA",
+      "to": "LO",
+      "kind": "residual"
+     },
+     {
+      "from": "LO",
+      "to": "AD",
+      "kind": "main",
+      "label": "gradient"
+     },
+     {
+      "from": "AD",
+      "to": "PHI",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 12. Information flow between the frozen models, the Gaussian parameters and the loss (cf. paper Fig. 2). Dashed edges are long-range inputs: camera features into the LVDM, the aligned pseudo-views and the renders into the loss, and the update of the Gaussians; FST also reads the input photo and LSeg also reads the aligned pseudo-view.",
+   "number": "12",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "render height (pixels)",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, §4.1] 256 × 384",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 128,
+   "max": 576,
+   "step": 32
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "render width (pixels)",
+   "kind": "input",
+   "display": "384",
+   "prov_text": "[Stated, §4.1]",
+   "value": 384,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 128,
+   "max": 1024,
+   "step": 32
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "padding added to each side of the input before Flash3D",
+   "kind": "input",
+   "display": "32",
+   "prov_text": "[Assumed, `configs/dataset/re10k.yaml` `pad_border_aug: 32`; `f3d_datasets/re10k.py:L54–55`]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/dataset/re10k.yaml` `pad_border_aug: 32`; `f3d_datasets/re10k.py:L54–55`"
+   },
+   "min": 0,
+   "max": 64,
+   "step": 8
+  },
+  {
+   "id": "H_p",
+   "latex": "H_{\\text{p}}",
+   "name": "padded input height H + 2P",
+   "kind": "derived",
+   "display": "320",
+   "prov_text": "[Derived] 256 + 64; matches the code comment `(1,320,448)` [Assumed, `long_scene_generation.py:L185`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H + 2*P"
+  },
+  {
+   "id": "W_p",
+   "latex": "W_{\\text{p}}",
+   "name": "padded input width W + 2P",
+   "kind": "derived",
+   "display": "448",
+   "prov_text": "[Derived] 384 + 64",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W + 2*P"
+  },
+  {
+   "id": "G",
+   "latex": "G",
+   "name": "Gaussians per pixel (depth-ordered layers)",
+   "kind": "input",
+   "display": "2",
+   "prov_text": "[Stated, §3.1] \"multiple sets of depth-ordered layered Gaussians\"; [Assumed, `configs/model/gaussian.yaml:L10`]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "number of Gaussians G·H_p·W_p",
+   "kind": "derived",
+   "display": "286720",
+   "prov_text": "[Derived] 2 × 320 × 448",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "G*H_p*W_p"
+  },
+  {
+   "id": "L_sh",
+   "latex": "L_{\\text{sh}}",
+   "name": "spherical-harmonics degree of the colour",
+   "kind": "const",
+   "display": "1",
+   "prov_text": "[Assumed, `configs/model/gaussian.yaml:L14` `max_sh_degree: 1`]",
+   "value": 1,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/model/gaussian.yaml:L14` `max_sh_degree: 1`"
+   }
+  },
+  {
+   "id": "d_g",
+   "latex": "d_{\\text{g}}",
+   "name": "numbers per Gaussian (offset/mean 3, opacity 1, scale 3, rotation 4, SH DC 3, SH rest 3((L_sh+1)²−1))",
+   "kind": "derived",
+   "display": "23",
+   "prov_text": "[Derived] 3 + 1 + 3 + 4 + 3 + 9; [Assumed, `models/decoder/gaussian_decoder.py:L6–36`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "14 + 3*((L_sh+1)^2 - 1)"
+  },
+  {
+   "id": "M",
+   "latex": "M",
+   "name": "trajectory frames per LVDM call (excluding the source frame)",
+   "kind": "input",
+   "display": "14",
+   "prov_text": "[Assumed, `long_scene_generation.py:L90`, `configs/config.yaml` `num_frames: 14`]; paper: M, Not specified",
+   "value": 14,
+   "prov": {
+    "label": "assumed",
+    "cite": "`long_scene_generation.py:L90`, `configs/config.yaml` `num_frames: 14`"
+   },
+   "min": 2,
+   "max": 25,
+   "step": 1
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "LVDM VAE down-sampling factor",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, SVD VAE; `denoise/camctrl_pipeline.py:L651` comment `[1, 15, 4, 32, 48]`]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "SVD VAE; `denoise/camctrl_pipeline.py:L651` comment `[1, 15, 4, 32, 48"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "LVDM latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, same comment]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "same comment"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height H/f",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 256 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width W/f",
+   "kind": "derived",
+   "display": "48",
+   "prov_text": "[Derived] 384 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f"
+  },
+  {
+   "id": "T_s",
+   "latex": "T_{\\text{s}}",
+   "name": "diffusion sampling steps",
+   "kind": "const",
+   "display": "50",
+   "prov_text": "[Stated, §4.1]; [Assumed, `configs/config.yaml` `denoise_steps: 50`]",
+   "value": 50,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "C_pl",
+   "latex": "C_{\\text{pl}}",
+   "name": "Plücker embedding channels per pixel",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Assumed, `long_scene_generation.py:L300`, CameraCtrl `ray_condition`]",
+   "value": 6,
+   "prov": {
+    "label": "assumed",
+    "cite": "`long_scene_generation.py:L300`, CameraCtrl `ray_condition`"
+   }
+  },
+  {
+   "id": "c_0",
+   "latex": "c_{\\text{0}}",
+   "name": "U-Net / pose-feature base width",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, `configs/camctrl.yaml` `pose_feature_dimensions: [320, 640, 1280, 1280]`]",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/camctrl.yaml` `pose_feature_dimensions: [320, 640, 1280, 1280"
+   }
+  },
+  {
+   "id": "K_c",
+   "latex": "K_{\\text{c}}",
+   "name": "segmentation classes: object tags + \"other\"",
+   "kind": "input",
+   "display": "6",
+   "prov_text": "[Stated, Eq. 3] N + 1 classes; value varies per image, 6 is an illustration [Assumed]",
+   "value": 6,
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 3"
+   },
+   "min": 2,
+   "max": 20,
+   "step": 1
+  },
+  {
+   "id": "D_e",
+   "latex": "D_{\\text{e}}",
+   "name": "LSeg pixel / CLIP text embedding width",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `misc/lseg.py:L99` comment `(1, 512, H // 2, W // 2)`]",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`misc/lseg.py:L99` comment `(1, 512, H // 2, W // 2)`"
+   }
+  },
+  {
+   "id": "n_pix",
+   "latex": "n_{\\text{pix}}",
+   "name": "pixels per uncertainty map",
+   "kind": "derived",
+   "display": "98304",
+   "prov_text": "[Derived] 256 × 384; LSeg input 768 × 512, output at half resolution [Assumed, `Uncertainty/lseg_openset_seg_new.py:L163`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H*W"
+  },
+  {
+   "id": "L_fst",
+   "latex": "L_{\\text{fst}}",
+   "name": "FST low-frequency window ratio",
+   "kind": "const",
+   "display": "0.01",
+   "prov_text": "[Assumed, `misc/fourier.py:L124` hard-codes `L=0.01`]; paper: Not specified",
+   "value": 0.01,
+   "prov": {
+    "label": "assumed",
+    "cite": "`misc/fourier.py:L124` hard-codes `L=0.01`"
+   }
+  },
+  {
+   "id": "b_fst",
+   "latex": "b_{\\text{fst}}",
+   "name": "half-width of the swapped frequency block, ⌊min(H, W)·L⌋",
+   "kind": "derived",
+   "display": "2",
+   "prov_text": "[Derived] ⌊256 × 0.01⌋ = 2",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "floor(min(H, W)*L_fst)"
+  },
+  {
+   "id": "S_opt",
+   "latex": "S_{\\text{opt}}",
+   "name": "refinement steps per scene",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §4.1]; [Assumed, `long_scene_generation.py:L52`]",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "delta_s",
+   "latex": "delta_{\\text{s}}",
+   "name": "allowed change of each Gaussian scale",
+   "kind": "const",
+   "display": "0.01",
+   "prov_text": "[Stated, §3.4] \"order of magnitude of 10⁻²\"; exact rule [Assumed]",
+   "value": 0.01,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "RealEstate-10K, 256 × 384, Flash3D backbone, 14-frame trajectory (released code)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Input image I, K",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "padded by P per side"
+   },
+   {
+    "id": "traj",
+    "label": "Camera trajectory",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "poses P₁…P_M"
+   },
+   {
+    "id": "f3d",
+    "label": "Flash3D F (frozen)",
+    "type": "conv",
+    "stage": "s3-2",
+    "sublabel": "UniDepth + ResNet-50 U-Net, G layers"
+   },
+   {
+    "id": "gs",
+    "label": "Gaussians φ",
+    "type": "repr",
+    "stage": "s3-3",
+    "sublabel": "μ, R, S, α, SH · optimized"
+   },
+   {
+    "id": "rast",
+    "label": "Rasterize",
+    "type": "render",
+    "stage": "s3-4",
+    "sublabel": "alpha-composite at each pose"
+   },
+   {
+    "id": "pl",
+    "label": "Plücker + pose encoder",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "6 channels per pixel"
+   },
+   {
+    "id": "lvdm",
+    "label": "Camera-controlled LVDM",
+    "type": "diffusion",
+    "stage": "s3-6",
+    "sublabel": "SVD, from noised render latents, 50 steps"
+   },
+   {
+    "id": "fst",
+    "label": "Fourier style transfer Φ",
+    "type": "preprocess",
+    "stage": "s3-7",
+    "sublabel": "low-freq amplitude from I"
+   },
+   {
+    "id": "tag",
+    "label": "MLLM object tags",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "BLIP-2 + \"other\""
+   },
+   {
+    "id": "lseg",
+    "label": "LSeg logits",
+    "type": "attention",
+    "stage": "s3-9",
+    "sublabel": "pixel · text cosine"
+   },
+   {
+    "id": "ent",
+    "label": "Entropy U",
+    "type": "other",
+    "stage": "s3-10",
+    "sublabel": "−Σ p log p, scaled to [0, 1]"
+   },
+   {
+    "id": "loss",
+    "label": "Uncertainty-weighted loss",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "‖(1−U)⊙(Ĩ − Φ(Ĩ_p))‖ + α SSIM term"
+   },
+   {
+    "id": "adp",
+    "label": "Adam + ADP",
+    "type": "other",
+    "stage": "s3-12",
+    "sublabel": "1000 steps, clone / split / prune"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "f3d",
+    "shape": [
+     "1",
+     "3",
+     "H_p",
+     "W_p"
+    ]
+   },
+   {
+    "from": "f3d",
+    "to": "gs",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   {
+    "from": "gs",
+    "to": "rast",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   {
+    "from": "traj",
+    "to": "pl",
+    "shape": [
+     "M",
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "rast",
+    "to": "lvdm",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "pl",
+    "to": "lvdm",
+    "kind": "skip",
+    "label": "camera"
+   },
+   {
+    "from": "lvdm",
+    "to": "fst",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ],
+    "label": "Ĩ_p"
+   },
+   {
+    "from": "fst",
+    "to": "tag"
+   },
+   {
+    "from": "fst",
+    "to": "lseg"
+   },
+   {
+    "from": "tag",
+    "to": "lseg",
+    "label": "K_c names"
+   },
+   {
+    "from": "lseg",
+    "to": "ent",
+    "shape": [
+     "K_c",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "ent",
+    "to": "loss"
+   },
+   {
+    "from": "fst",
+    "to": "loss",
+    "kind": "skip",
+    "label": "Φ(Ĩ_p)"
+   },
+   {
+    "from": "rast",
+    "to": "loss",
+    "kind": "skip",
+    "label": "Ĩ"
+   },
+   {
+    "from": "loss",
+    "to": "adp",
+    "label": "∇φ"
+   },
+   {
+    "from": "adp",
+    "to": "gs",
+    "kind": "grad",
+    "label": "update φ"
+   }
+  ],
+  "groups": [
+   {
+    "id": "unc",
+    "label": "Semantic uncertainty (frozen BLIP-2 + LSeg)",
+    "nodes": [
+     "tag",
+     "lseg",
+     "ent"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Input image, intrinsics and target camera trajectory",
+   "purpose": "Collects what the method is given: one RGB image I, its intrinsics K and the extrinsics P₁ … P_M of the camera path along which the scene will be viewed [Stated, §3 \"Problem Formulation\"]. The image is padded so that the reconstructor can place Gaussians just outside the visible frame.",
+   "input": {
+    "md": "I `(1, 3, H, W) = (1, 3, 256, 384)`; K `(3, 3)`; poses `(M, 4, 4)` relative to the source camera, M = 14 in the code [Assumed, `long_scene_generation.py:L90, L153–165`].",
+    "shape": [
+     "1",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "poses",
+      "shape": [
+       "M",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Pad I by P = 32 pixels on every side (the padded pixels are filled by the dataset transform) and shift the principal point of K by P; express all target poses relative to the source camera; the source pose is the identity [Assumed, `f3d_datasets/re10k.py:L54–55, L254–271`, `models/model.py:L309–311`].",
+   "output": {
+    "md": "Padded image `(1, 3, 320, 448)`, `K_pad`, poses `(14, 4, 4)`.",
+    "shape": [
+     "1",
+     "3",
+     "H_p",
+     "W_p"
+    ],
+    "extra": [
+     {
+      "name": "poses",
+      "shape": [
+       "M",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "connections": "The padded image goes to Flash3D (3.2); the poses go to the rasterizer (3.4) and the camera embedding (3.5); the unpadded image is the style reference for FST (3.7).",
+   "plain": "The method receives a single photo and a planned camera path, such as a walk-through of a room. Nothing else is known about the scene: no second photo and no depth sensor. The photo is given an extra 32-pixel border before it reaches the reconstructor; Gaussians predicted for border pixels lie just outside the original field of view, which gives a small head start on content that becomes visible when the camera turns. The camera path is stored as one rotation and translation per frame relative to the input camera, the form needed both to render the Gaussians and to steer the video model.",
+   "why": "The setting is chosen to be as hard as possible: single-image reconstruction is \"fundamentally ill-posed\" and the paper deliberately avoids methods that need several views [Stated, Abstract, §1]. The padding is inherited from Flash3D rather than introduced here, and the paper gives no ablation of it. Using the same poses for rendering and for the video model is essential: the pseudo-views must be pixel-aligned with the renders for the per-pixel loss of 3.11 to make sense, which is why the paper stresses that camera control puts \"the pseudo views and the noisy rendered views ... in the same camera space\" [Stated, §3 \"Overview\", §4.1]. Evaluating at 5, 10 and random ±30 frames (Table 1) measures how quickly quality decays with camera distance.",
+   "example": "256 × 384 → padded 320 × 448 = 143,360 pixels, 1.46× the visible 98,304 [Derived]; with G = 2 this gives the 286,720 Gaussians of 3.2. Poses: 14 matrices of 4 × 4, i.e. 224 numbers.",
+   "pitfalls": [
+    "Shift the principal point when padding; otherwise every Gaussian is offset by 32 pixels in the renders.",
+    "The code concatenates the target poses and then reverses their order with `.flip(0)` before building the Plücker embedding [Assumed, `long_scene_generation.py:L290`], while the renders keep the original order; check that frame m of the video corresponds to pose m.",
+    "KITTI uses a single intrinsics matrix for all frames, RealEstate-10K one per frame [Assumed, `long_scene_generation.py:L211`]."
+   ],
+   "equations": [
+    {
+     "latex": "I^{\\mathrm{pad}} = \\mathrm{pad}_P(I)\\in\\mathbb{R}^{3\\times(H+2P)\\times(W+2P)},\\qquad\nK^{\\mathrm{pad}} = K + \\begin{bmatrix}0&0&P\\\\0&0&P\\\\0&0&0\\end{bmatrix},\\qquad\n\\mathcal{P}_{1\\ldots M}=\\{T_m\\in SE(3)\\}_{m=1}^{M}",
+     "where": "`I_pad` is the padded image with H_p = 320 rows and W_p = 448 columns; `K_pad` is the intrinsics matrix whose principal point moves by P because the image origin moved; `T_m` is the 4 × 4 rigid transform from the source camera to target camera m. The target cameras of RealEstate-10K come from the dataset's video poses; evaluation uses the frame 5 or 10 steps away and one random frame within ±30 [Stated, Table 1]."
+    }
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef prepare_inputs(img, K, poses, P=32):\n    B, C, H, W = img.shape\n    assert (B, C) == (1, 3) and poses.shape[1:] == (4, 4)\n    x = F.pad(img, (P, P, P, P), mode=\"replicate\")\n    Kp = K.clone(); Kp[0, 2] += P; Kp[1, 2] += P\n    assert x.shape == (1, 3, H + 2 * P, W + 2 * P)\n    return x, Kp, poses",
+   "prov": {
+    "label": "stated",
+    "cite": "§3 \"Problem Formulation\""
+   },
+   "nodes": [
+    "img",
+    "traj"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-4",
+     "s3-5",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "H_p*W_p",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "input photo",
+     "shape": [
+      "1",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "pad P pixels per side",
+     "shape": [
+      "1",
+      "3",
+      "H_p",
+      "W_p"
+     ],
+     "op": "shift principal point by P",
+     "type": "preprocess"
+    },
+    {
+     "label": "target poses relative to source",
+     "shape": [
+      "M",
+      "4",
+      "4"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Coarse 3D Gaussians from the frozen Flash3D model F",
+   "purpose": "The pretrained deterministic reconstructor F turns the image into the initial set of Gaussians φ [Stated, §3.1]. UAR-Scenes uses Flash3D and does not change or train it; the paper stresses that any feed-forward reconstructor could take its place [Stated, §1].",
+   "input": {
+    "md": "Padded image `(1, 3, 320, 448)` and `K_pad`.",
+    "shape": [
+     "1",
+     "3",
+     "H_p",
+     "W_p"
+    ]
+   },
+   "operations": "UniDepth predicts metric depth D for every pixel. The ResNet-50 encoder takes the image concatenated with D/20 (4 channels, conv1 replaced) and produces five feature maps from 1/2 to 1/32 resolution. A depth decoder predicts G − 1 positive depth increments (exp of a clamped output), which are added cumulatively to D, giving G depths per pixel in front-to-back order. G Gaussian decoders (same U-Net layout, 1 × 1 output conv) each predict 23 channels per pixel: a 3D offset, opacity (sigmoid), three scales (exp × 0.01), a rotation quaternion (normalized), SH DC colour and 9 SH coefficients of degree 1. Each Gaussian's centre is its pixel's ray times its depth, plus the offset [Stated, §3.1; Assumed, `models/encoder/unidepth_encoder.py:L48–95`, `models/decoder/resnet_decoder.py`, `models/decoder/gaussian_decoder.py:L39–108`].",
+   "output": {
+    "md": "φ = N = 286,720 Gaussians with d_g = 23 numbers each.",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   "connections": "φ initializes the refinable parameters (3.3). The depth map D is also used by the code's (gradient-free) warping term (see §6.3).",
+   "plain": "Flash3D is a quick way to get a first 3D guess from one photo. It first asks a strong depth estimator how far away every pixel is, then places a small coloured blob at that distance along the pixel's line of sight, and a second blob somewhat farther back in case something is hidden there. A convolutional network looks at the image and the depth together and decides each blob's exact position, size, orientation, transparency and colour. The result looks right from the input camera but is guesswork elsewhere: regions behind objects or outside the photo get few, stretched or wrongly coloured blobs, and the training loss of Eq. 1 encourages averaging, so they render blurry [Stated, §3.1 \"Challenges\"].",
+   "why": "UAR-Scenes uses a regressive model as the starting point because such models capture the observed geometry well and fast; the generative prior is only needed for what they cannot see [Stated, §1, §3 \"Overview\"]. Starting from Flash3D rather than from random Gaussians means the optimization only has to repair, not to build. The paper identifies two weaknesses that the remaining stages address: depth-based lifting alone is insufficient under large camera motion, and the MSE part of Eq. 1 \"drives the model to average out pixels in unseen regions\" [Stated, §3.1]. The evidence is the baseline row of Table 4 (24.93 dB at a random target) and the decay of Flash3D in Table 1 from 28.46 dB at 5 frames to 24.93 dB at random targets. The paper gives no ablation with another backbone. Cost: one forward pass of UniDepth and the U-Net per scene, negligible next to the diffusion sampling.",
+   "example": "Encoder features for 320 × 448: 64 × 160 × 224, 256 × 80 × 112, 512 × 40 × 56, 1024 × 20 × 28, 2048 × 10 × 14 [Derived]. Each Gaussian decoder outputs 23 × 320 × 448; two of them give 2 × 143,360 = 286,720 Gaussians × 23 = 6,594,560 numbers [Derived]. Trainable weights of the frozen Flash3D heads: ResNet-50 encoder 25,560,232 (2,049,000 of them in the unused classification layer), depth decoder 9,012,081, two Gaussian decoders 18,048,494 [Derived, skeleton count, §4.4].",
+   "pitfalls": [
+    "The code builds two separate Gaussian decoders, one per layer (`one_gauss_decoder: false`), each predicting all 23 channels [Assumed, `models/encoder/unidepth_encoder.py:L37–41`]; a single decoder with 46 channels would have a different parameter count.",
+    "Scales are `exp(x) · 0.01` and the depth increments are `exp(clamp(x, −10, 6))` [Assumed, `gaussian_decoder.py:L97`, `resnet_decoder.py:L126–128`]; refinement must start from the activated values, not the raw outputs.",
+    "The ResNet input is normalized with `(x − 0.45)/0.225` before conv1 and the depth is divided by 20 [Assumed, `resnet_encoder.py:L86`, `unidepth_encoder.py:L66`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{\\mathrm{rec}} = \\|\\tilde{\\mathcal I}-\\mathcal I_{\\mathrm{gt}}\\|_2+\\alpha\\,\\mathrm{SSIM}(\\tilde{\\mathcal I},\\mathcal I_{\\mathrm{gt}}),\\qquad\n\\mu_{g,p} = d_{g,p}\\,K^{-1}\\tilde{p} + \\Delta_{g,p},\\quad d_{1,p}=D_p,\\; d_{g,p}=d_{g-1,p}+e^{\\delta_{g,p}}",
+     "where": "Eq. 1 is the loss with which Flash3D was trained beforehand: the rendered image Ĩ is compared with the ground-truth image I_gt by an L2 error plus α times an SSIM term (α weights structural similarity; Not specified in the paper). The second part is how a Gaussian centre is formed: `p̃` is pixel p in homogeneous coordinates, `K⁻¹ p̃` its viewing ray, `d_{g,p}` the depth of layer g (the first layer uses the UniDepth depth D_p, deeper layers add a positive increment `e^{δ}`), and `Δ_{g,p}` a small predicted 3D offset. Because each layer is at least as deep as the previous one, the second Gaussian can represent surfaces hidden behind the first."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass Flash3DFrozen(nn.Module):\n    \"\"\"F(.): image -> N = G*Hp*Wp Gaussians with d_g = 23 numbers. Weights frozen in UAR-Scenes.\"\"\"\n    def __init__(self, depth_net, encoder, depth_dec, gauss_decs, G=2):\n        super().__init__()\n        self.depth_net, self.enc, self.depth_dec, self.gauss_decs, self.G = depth_net, encoder, depth_dec, gauss_decs, G\n\n    @torch.no_grad()\n    def forward(self, x, K_inv):\n        B, _, Hp, Wp = x.shape\n        D = self.depth_net(x)                                        # (B, 1, Hp, Wp) metric depth\n        feats = self.enc(torch.cat([x, D / 20.0], 1))                # 5 maps, 1/2 ... 1/32\n        inc = torch.exp(self.depth_dec(feats).clamp(-10, 6))         # (B, G-1, Hp, Wp)\n        depths = torch.cumsum(torch.cat([D, inc], 1), 1)             # (B, G, Hp, Wp)\n        g = torch.stack([dec(feats) for dec in self.gauss_decs], 1)  # (B, G, 23, Hp, Wp)\n        assert depths.shape == (B, self.G, Hp, Wp) and g.shape == (B, self.G, 23, Hp, Wp)\n        return depths, g",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "f3d"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "UniDepth metric depth D",
+     "shape": [
+      "1",
+      "1",
+      "H_p",
+      "W_p"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "ResNet-50 on RGB + D/20",
+     "shape": [
+      "1",
+      "2048",
+      "H_p/32",
+      "W_p/32"
+     ],
+     "op": "5 feature maps",
+     "type": "conv"
+    },
+    {
+     "label": "depth decoder: G−1 increments",
+     "shape": [
+      "1",
+      "G",
+      "H_p",
+      "W_p"
+     ],
+     "op": "cumsum of exp",
+     "type": "conv"
+    },
+    {
+     "label": "G Gaussian decoders",
+     "shape": [
+      "1",
+      "G",
+      "d_g",
+      "H_p",
+      "W_p"
+     ],
+     "op": "offset, α, S, q, SH",
+     "type": "conv"
+    },
+    {
+     "label": "back-project + offset",
+     "shape": [
+      "N",
+      "d_g"
+     ],
+     "op": "μ = d·K⁻¹p̃ + Δ",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Refinable Gaussian parameters φ with selective scale optimization",
+   "purpose": "Turns Flash3D's output into free, optimizable per-Gaussian parameters γ_n = (μ_n, R_n, S_n, α_n) plus colour, the only quantities UAR-Scenes changes [Stated, §3, §3.4]. Scales are constrained to stay near their initial values.",
+   "input": {
+    "md": "N = 286,720 Gaussians from 3.2.",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   "operations": "Store each attribute as an `nn.Parameter` in pre-activation form as 3D Gaussian Splatting does: means (3), quaternion (4, normalized when used), log-scales (3, exp when used), opacity logit (1, sigmoid when used), SH DC (3) and SH rest (9) [Assumed, `misc/refiner.py:L234–326`]. Limit the scales to a range of about 10⁻² around the Flash3D scales [Stated, §3.4]; this page clamps the activated scale to `[S⁰ − δ_s, S⁰ + δ_s]` with δ_s = 0.01 [Assumed, rule not given].",
+   "output": {
+    "md": "φ as parameter tensors with `(N, 3)`, `(N, 4)`, `(N, 3)`, `(N, 1)`, `(N, 1, 3)`, `(N, 3, 3)` entries, d_g = 23 numbers per Gaussian.",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   "connections": "Rendered by 3.4; updated by 3.12, which can also add and remove rows (ADP).",
+   "plain": "After Flash3D has made its guess, the network is set aside and every number describing every blob becomes a free variable that can be nudged directly: where the blob sits, how it is turned, how big it is along each axis, how opaque it is and what colour it has. Optimizing the blobs directly, rather than the network that produced them, means the fix is specific to this scene and cannot be undone by the network's averaging habit. Sizes are only allowed to change a little, because the blob sizes from Flash3D are tuned to cover the image without gaps, and growing or shrinking them freely makes the optimization unstable.",
+   "why": "The paper reports that \"naive refinement of all the parameters leads to distorted renderings\": optimizing the scales without limits makes the gradients explode, because the optimizer fits many tiny Gaussians per pixel during warm-up and their number grows rapidly [Stated, §3.4]. Restricting the scales to a band of order 10⁻² around the initial values avoids this. The paper gives no ablation with numbers for this choice (no ablation in the paper; the claim is qualitative). Optimizing the Gaussians directly is also the stated difference from CAT3D, ReconFusion, ReconX and similar methods, which instead fine-tune a diffusion model on a dataset and are tied to its distribution [Stated, §2]. The trade-off: 6.6 million free numbers per scene and a full per-scene optimization instead of one forward pass.",
+   "example": "Means 3 × 286,720 = 860,160; opacity 286,720; scales 860,160; rotations 1,146,880; SH DC 860,160; SH rest 2,580,480; total 6,594,560 numbers, 26.4 MB in fp32 [Derived]. Adam keeps two more copies, about 79 MB for parameters and optimizer state together [Derived].",
+   "pitfalls": [
+    "The code's demo config lists `params: [\"opacity\", \"rotation\", \"features_dc\", \"features_rest\"]` with `params_all: true` [Assumed, `configs/config.yaml`]; the paper optimizes μ, R, S and α. Decide explicitly which groups are free.",
+    "A clamp on activated scales blocks the gradient at the boundary; a reparameterization `S = S⁰ + δ_s·tanh(u)` keeps gradients alive [Assumed; alternative].",
+    "After densification (3.12) the reference scales S⁰ must be cloned or split along with the Gaussians."
+   ],
+   "equations": [
+    {
+     "latex": "\\phi=\\{\\gamma_n\\}_{n=1}^{N},\\quad \\gamma_n=(\\mu_n,R_n,S_n,\\alpha_n,c_n),\\qquad\n\\Sigma_n = R_n S_n S_n^{\\top} R_n^{\\top},\\qquad\nS_n\\in[\\,S_n^{0}-\\delta_s,\\;S_n^{0}+\\delta_s\\,]",
+     "where": "`μ_n` is the centre, `R_n` the rotation from the normalized quaternion, `S_n` the diagonal scale matrix, `α_n` the opacity, `c_n` the SH colour coefficients (the paper's γ_n lists only the first four; colour is optimized in the code, see §6.3). `Σ_n` is the 3D covariance that shapes the blob. The clamp keeps each scale within δ_s of its Flash3D value S⁰_n."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass GaussianScene(nn.Module):\n    def __init__(self, mu, q, log_s, alpha_logit, sh_dc, sh_rest, delta_s=1e-2):\n        super().__init__()\n        N = mu.shape[0]\n        assert q.shape == (N, 4) and log_s.shape == (N, 3) and alpha_logit.shape == (N, 1)\n        assert sh_dc.shape == (N, 1, 3) and sh_rest.shape == (N, 3, 3)\n        self.mu, self.q, self.log_s = nn.Parameter(mu), nn.Parameter(q), nn.Parameter(log_s)\n        self.alpha_logit, self.sh_dc, self.sh_rest = nn.Parameter(alpha_logit), nn.Parameter(sh_dc), nn.Parameter(sh_rest)\n        self.register_buffer(\"s0\", log_s.exp().detach().clone())\n        self.delta_s = delta_s\n\n    def scales(self):\n        s = self.log_s.exp()\n        out = torch.maximum(torch.minimum(s, self.s0 + self.delta_s), (self.s0 - self.delta_s).clamp_min(1e-6))\n        assert out.shape == self.mu.shape\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §3.4"
+   },
+   "nodes": [
+    "gs"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-12"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "means μ",
+     "shape": [
+      "N",
+      "3"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "rotation quaternion",
+     "shape": [
+      "N",
+      "4"
+     ],
+     "op": "normalize",
+     "type": "repr"
+    },
+    {
+     "label": "scales",
+     "shape": [
+      "N",
+      "3"
+     ],
+     "op": "exp, clamp to S⁰ ± δ_s",
+     "type": "repr"
+    },
+    {
+     "label": "opacity",
+     "shape": [
+      "N",
+      "1"
+     ],
+     "op": "sigmoid",
+     "type": "repr"
+    },
+    {
+     "label": "SH colour",
+     "shape": [
+      "N",
+      "3*(L_sh+1)^2"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Differentiable rendering along the trajectory",
+   "purpose": "Splats the current Gaussians into an image at every trajectory pose, giving the renders Ĩ that are both the LVDM's starting point (3.6) and the prediction compared with the pseudo-views in the loss (3.11) [Stated, §3.1, Eq. 5].",
+   "input": {
+    "md": "φ (N rows), intrinsics K (unpadded, 256 × 384 target), poses `(M, 4, 4)`.",
+    "shape": [
+     "N",
+     "d_g"
+    ],
+    "extra": [
+     {
+      "name": "poses",
+      "shape": [
+       "M",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Standard 3D Gaussian Splatting: project every Gaussian, compute its 2D covariance, sort by depth, and alpha-composite front to back per pixel; background colour grey (0.5, 0.5, 0.5); clamp to [0, 1] [Stated, ref. 49; Assumed, `misc/refiner.py:L801–907`, `configs/model/gaussian.yaml` `bg_colour`]. The rasterizer also returns screen-space means (for ADP gradients), radii and a visibility mask.",
+   "output": {
+    "md": "Renders Ĩ `(M, 3, H, W) = (14, 3, 256, 384)`, plus screen-space means `(N, 3)` and radii `(N,)` per view.",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Renders feed the LVDM (3.6) and the loss (3.11); screen-space gradients feed ADP (3.12).",
+   "plain": "Rendering asks: what would a camera at this pose see? Each blob is flattened onto the image as an ellipse, and ellipses are layered from front to back like semi-transparent stickers. Because this process is smooth, the optimizer can ask how each blob's colour, position or size should change to make a pixel closer to its target, which is what makes per-scene refinement possible. At the start, the renders are Flash3D's blurry far views; as refinement proceeds they become the method's output.",
+   "why": "The paper inherits Gaussian splatting from Flash3D, and its real-time differentiable rasterization makes 1000 optimization steps over 14 views per scene feasible on one GPU [Stated, §4.1]. The renders also serve as the LVDM's starting latents in the code, which keeps the generated content aligned with the existing geometry. There is no ablation of the renderer in the paper (no ablation in the paper). Cost: one rasterization per view and step, cheap next to the diffusion model.",
+   "example": "14 views × 256 × 384 × 3 = 4,128,768 values per trajectory, 16.5 MB in fp32 [Derived]. With ~286,720 Gaussians and typical splat radii of a few pixels, the per-pixel lists are short; the cost is dominated by sorting.",
+   "pitfalls": [
+    "The code passes the world-to-camera matrix where the variable name says `c2w` and sets the camera centre to `−t` instead of `−Rᵀt` [Assumed, `misc/refiner.py:L204–231`]; this only matters for view-dependent SH colours, but check the convention.",
+    "Rendered values are clamped to [0, 1], which zeroes gradients for saturated pixels.",
+    "Render at the unpadded 256 × 384 with the unpadded intrinsics; the padding exists only to place Gaussians."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde{\\mathcal I}_m(p)=\\sum_{i\\in\\mathcal N(p)} c_i\\,\\alpha_i'\\prod_{j<i}(1-\\alpha_j'),\\qquad\n\\alpha_i'=\\alpha_i\\exp\\!\\big(-\\tfrac12(p-\\pi_m(\\mu_i))^{\\top}\\Sigma_{i,m}^{2D\\,-1}(p-\\pi_m(\\mu_i))\\big)",
+     "where": "For pixel p of frame m, the Gaussians covering p are sorted from near to far; each contributes its colour `c_i` times its effective opacity `α'_i`, times the light that still passes all nearer Gaussians. `π_m(μ_i)` is the projection of the centre into camera m and `Σ^{2D}_{i,m}` the projected covariance. Every term is differentiable, so the loss gradient reaches every Gaussian parameter."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef render_trajectory(rasterize, scene, K, poses, H=256, W=384):\n    \"\"\"rasterize(scene, K, T, H, W) -> (3, H, W); e.g. diff-gaussian-rasterization.\"\"\"\n    views = torch.stack([rasterize(scene, K, T, H, W) for T in poses])\n    assert views.shape == (poses.shape[0], 3, H, W)\n    return views.clamp(0, 1)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 5"
+   },
+   "nodes": [
+    "rast"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-1"
+    ],
+    "to": [
+     "s3-6",
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "project means, 2D covariances",
+     "shape": [
+      "N",
+      "2"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "sort by depth per tile",
+     "shape": [
+      "N"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "alpha-composite, bg 0.5",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "all poses",
+     "shape": [
+      "M",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Camera conditioning for the video model (Plücker rays and pose encoder)",
+   "purpose": "Encodes the trajectory poses so the video model generates frames exactly at those cameras, aligned with the renders [Stated, §3.2]. The paper uses MotionCtrl, which feeds the relative extrinsics into the U-Net; the released code uses a CameraCtrl pose encoder on per-pixel Plücker rays [Assumed, `long_scene_generation.py:L290–301`, `configs/camctrl.yaml`].",
+   "input": {
+    "md": "Poses `(M, 4, 4)` (camera-to-world), intrinsics `(fx, fy, cx, cy)` per frame.",
+    "shape": [
+     "M",
+     "4",
+     "4"
+    ]
+   },
+   "operations": "For every pixel of every frame compute the ray direction d (from K⁻¹ and the rotation) and origin o (camera centre), and form the 6-vector (o × d, d). The pose encoder pixel-unshuffles by 8 (6·64 = 384 input channels), applies 2 residual blocks and temporal self-attention per level, and outputs features with 320, 640, 1280, 1280 channels that are added to the U-Net's temporal attention queries, keys and values [Assumed, `configs/camctrl.yaml` `pose_encoder_kwargs`, `attention_processor_kwargs`].",
+   "output": {
+    "md": "Plücker embedding `(1, M, 6, H, W) = (1, 14, 6, 256, 384)`; pose features at four U-Net levels, e.g. `(1, 320, 14, 32, 48)` at the first [Derived].",
+    "shape": [
+     "1",
+     "M",
+     "C_pl",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "pose features, level 1",
+      "shape": [
+       "1",
+       "c_0",
+       "M",
+       "h",
+       "w"
+      ]
+     }
+    ]
+   },
+   "connections": "Feeds the LVDM denoiser (3.6).",
+   "plain": "A video model left to itself decides on its own how the camera moves, which would make its frames useless as targets for renders at fixed poses. The camera embedding tells it, for every pixel of every frame, along which line in space that pixel looks. With that information the generated frames show the scene from the same viewpoints as the renders, so the two can be compared pixel by pixel.",
+   "why": "Plain LVDMs \"cannot generate denoised images with user-specified camera pose trajectories\" [Stated, §3.2]; a camera-conditioned model is required to put pseudo-views and renders \"in the same camera space\" [Stated, §3 \"Overview\", §4.1]. Per-pixel Plücker rays carry the intrinsics as well as the extrinsics and give the network spatially dense conditioning; MotionCtrl's matrix-based conditioning is the paper's choice. The paper gives no ablation comparing camera-conditioning schemes (no ablation in the paper); the LVDM as a whole is ablated in Table 4 (+2.31 dB). Cost: a small pose encoder next to the frozen SVD U-Net.",
+   "example": "14 × 256 × 384 pixels × 6 = 8,257,536 values [Derived]; pixel-unshuffle by 8 → `(14, 384, 32, 48)`, matching the latent grid of 3.6 [Derived].",
+   "pitfalls": [
+    "The code reverses the frame order of the poses (`.flip(0)`) but not of the renders [Assumed, `long_scene_generation.py:L290`]; verify on a sideways trajectory.",
+    "CameraCtrl expects poses relative to the first frame with the first translation at zero (`zero_t_first_frame: true`) [Assumed, `configs/camctrl.yaml`].",
+    "Scale ambiguity: Flash3D's metric depth and RealEstate-10K's SfM poses differ in scale; the code rescales poses by depth (`scale_pose_by_depth`) [Assumed, `models/model.py:L244–287`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{pl}_{m}(p)=\\big(o_m\\times d_m(p),\\;d_m(p)\\big)\\in\\mathbb R^{6},\\quad d_m(p)=\\frac{R_m K^{-1}\\tilde p}{\\|R_m K^{-1}\\tilde p\\|},\\qquad\n\\mathcal C_{(R,T)}=E_{\\mathrm{pose}}(\\mathrm{pl}_{1\\ldots M})",
+     "where": "`o_m` is the centre of camera m, `d_m(p)` the unit ray through pixel p, and `o × d` the moment of the ray, which together with d identifies the ray uniquely regardless of where along it the origin is taken. `E_pose` is the pose encoder, and `C_(R,T)` the resulting camera embedding that enters the denoiser of Eq. 2."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\ndef plucker(K, c2w, H, W):\n    M = c2w.shape[0]\n    ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    pix = torch.stack([xs, ys, torch.ones_like(xs)], -1).reshape(-1, 3)\n    d = torch.einsum(\"mij,nj->mni\", c2w[:, :3, :3], (torch.linalg.inv(K) @ pix.T).T)\n    d = d / d.norm(dim=-1, keepdim=True)\n    o = c2w[:, None, :3, 3].expand_as(d)\n    emb = torch.cat([torch.cross(o, d, dim=-1), d], -1).reshape(M, H, W, 6).permute(0, 3, 1, 2)\n    assert emb.shape == (M, 6, H, W)\n    return emb",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "pl"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "M*H*W",
+    "width": "C_pl",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "ray direction and origin per pixel",
+     "shape": [
+      "M",
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Plücker (o × d, d)",
+     "shape": [
+      "M",
+      "C_pl",
+      "H",
+      "W"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "pixel-unshuffle ×f",
+     "shape": [
+      "M",
+      "C_pl*f^2",
+      "h",
+      "w"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "ResBlocks + temporal attention",
+     "shape": [
+      "1",
+      "c_0",
+      "M",
+      "h",
+      "w"
+     ],
+     "op": "4 levels 320…1280",
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Pseudo-view generation with the camera-controlled LVDM G",
+   "purpose": "Generates M pseudo-views Ĩ_p along the trajectory that are sharp, plausible and consistent with each other; they replace the missing ground truth as 2D supervision [Stated, §1, §3.2, §4.1].",
+   "input": {
+    "md": "Renders Ĩ `(14, 3, 256, 384)` from 3.4; conditioning image y (the render of the source frame); camera features from 3.5.",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "pose features",
+      "shape": [
+       "1",
+       "c_0",
+       "M",
+       "h",
+       "w"
+      ]
+     }
+    ]
+   },
+   "operations": "In the code: encode y with CLIP and the VAE (its latent is concatenated to every frame's latent, 8 input channels); encode the renders with the VAE to `(14, 4, 32, 48)`; add Gaussian noise at the 6th sigma of the 50-step Euler schedule; run the 50 denoising steps of the SVD U-Net with pose features and classifier-free guidance whose scale falls from 7 on the first frame to 3 on the last; decode with the VAE [Assumed, `denoise/camctrl_pipeline.py:L606–760`, `long_scene_generation.py:L302–315`]. The paper states the LVDM's training objective (Eq. 2), 50 sampling steps and a reduced batch size of 10 [Stated, §3.2, §4.1].",
+   "output": {
+    "md": "Pseudo-views Ĩ_p `(14, 3, 256, 384)` in [0, 1].",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Go to FST (3.7) and from there to the loss (3.11) and the uncertainty stages (3.8–3.10).",
+   "plain": "A video diffusion model has seen millions of real videos, so it knows what rooms, streets and furniture look like when a camera moves through them. Here it receives the blurry fly-through of the coarse scene, partially noised, together with the exact camera path, and is asked to turn it into a believable video. Because all frames are denoised together, the model keeps objects consistent from frame to frame, which an image model processing frames one by one cannot do. The result is a set of sharp, plausible views of what the scene probably looks like where the photo had no information.",
+   "why": "Image-diffusion priors denoise \"each image separately\", which breaks multi-view consistency under large viewpoint changes, and distillation-based priors suffer from mode collapse and content distortion [Stated, §1, §2]; a video model's temporal attention couples the frames. Using a pretrained, unmodified model avoids the dataset-specific fine-tuning of CAT3D or ReconFusion [Stated, §2]. The evidence is the largest single gain of the ablation: adding the LVDM raises PSNR from 24.93 to 27.24 dB, SSIM from 0.833 to 0.867 and lowers LPIPS from 0.160 to 0.126 (Table 4). The trade-offs: the generated colours are over-saturated (Fig. 5), which motivates 3.7, the frames can contain implausible regions, which motivates 3.8–3.10, and 50 sampling steps on 14 frames are the most expensive part of the pipeline; the paper had to reduce the batch to 10 [Stated, §4.1].",
+   "example": "Latents `(1, 14, 4, 32, 48)` = 86,016 numbers; with the image latent concatenated the U-Net input is `(2, 14, 8, 32, 48)` under classifier-free guidance [Derived]. 50 steps × 2 (guidance) = 100 U-Net passes per trajectory [Derived]. Guidance per frame m: 3 + 4·½(1 + cos(π m / 13)), i.e. 7.0 for the first frame and 3.0 for the last [Derived].",
+   "pitfalls": [
+    "The code adds noise only at the 6th sigma but still loops over all 50 timesteps from the largest one, so the starting noise level and the scheduler disagree [Assumed, `denoise/camctrl_pipeline.py:L658–711`]; to resume correctly, skip the first 5 timesteps.",
+    "The demo regenerates pseudo-views at every optimization step from the current renders [Assumed, `long_scene_generation.py:L134–315`], while the uncertainty scripts work on pseudo-views saved once [Assumed, `Uncertainty/lseg_openset_seg_new.py:L101–113`]; see §6.3.",
+    "SVD is trained at 576 × 1024; running it at 256 × 384 is outside its training resolution."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbb{E}_{x_0^{1..M},\\,y,\\,\\epsilon_t^{1..M}\\sim\\mathcal N(0,I)}\\Big\\|\\epsilon_t^{1..M}-\\epsilon_\\theta\\big(z_t^{1..M},t,y,\\mathcal C_{(R,T)}\\big)\\Big\\|_2,\\qquad\nz^{1..M}_{\\mathrm{start}}=\\mathcal E(\\tilde{\\mathcal I}^{1..M})+\\sigma_{5}\\,\\epsilon",
+     "where": "Eq. 2 is how the camera-controlled video model was trained (by its authors, not here): given noisy latents `z_t` of M frames at noise level t, the conditioning image y and the camera embedding `C_(R,T)`, the network `ε_θ` predicts the added noise `ε_t`. The second expression is the code's sampling start: instead of pure noise, the VAE encoding `ℰ` of the renders plus noise of standard deviation `σ_5`, so the output keeps the renders' layout (SDEdit-style refinement)."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\n@torch.no_grad()\ndef generate_pseudo_views(vae_enc, vae_dec, unet_step, renders, y_lat, pose_feats, sigmas, steps=50, start_idx=5):\n    M, _, H, W = renders.shape\n    z = vae_enc(renders * 2 - 1)                                  # (M, 4, H/8, W/8)\n    z = z + sigmas[start_idx] * torch.randn_like(z)\n    for i in range(start_idx, steps):                             # resume from the matching timestep\n        z = unet_step(z, i, y_lat, pose_feats)                    # CFG + Euler step\n    out = ((vae_dec(z) + 1) / 2).clamp(0, 1)\n    assert z.shape == (M, 4, H // 8, W // 8) and out.shape == renders.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§1, §3.2, §4.1"
+   },
+   "nodes": [
+    "lvdm"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "M*h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "attention": {
+    "heads": "8",
+    "queries": "M",
+    "keys": "M",
+    "toy_tokens": 8,
+    "note": "Temporal self-attention of the video U-Net: at every latent position the M frames attend to each other, which is what keeps the pseudo-views mutually consistent; camera features are added to its queries, keys and values (CameraCtrl). Head count of the pose encoder's temporal attention (8); illustrative."
+   },
+   "steps": [
+    {
+     "label": "VAE encode renders",
+     "shape": [
+      "M",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "add noise at σ₅",
+     "shape": [
+      "M",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "SDEdit-style start",
+     "type": "sample"
+    },
+    {
+     "label": "concat source-image latent",
+     "shape": [
+      "M",
+      "2*C_z",
+      "h",
+      "w"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "SVD U-Net × T_s steps",
+     "shape": [
+      "M",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "CFG 7 → 3 per frame",
+     "type": "diffusion"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "M",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "pseudo-views Ĩ_p",
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Fourier style transfer Φ: colour alignment with the input image",
+   "purpose": "Aligns the colour and texture statistics of each pseudo-view with the input image, removing the LVDM's over-saturation before the pseudo-view is used as a target [Stated, §3.4 \"Texture alignment with FST\"; FDA, ref. 54].",
+   "input": {
+    "md": "Pseudo-view Ĩ_p `(3, 256, 384)`; input image I `(3, 256, 384)`.",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "input image I",
+      "shape": [
+       "3",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "2D FFT of both images per channel; amplitude and phase of each; in the centred spectrum, replace the pseudo-view's amplitude in the `(2b+1) × (2b+1)` block around the zero frequency with the input image's, b = ⌊min(H, W)·L⌋; recombine with the pseudo-view's phase; inverse FFT and keep the real part [Assumed, `misc/fourier.py:L43–86, L114–129`].",
+   "output": {
+    "md": "Φ(Ĩ_p) `(3, 256, 384)` (real-valued, clamp to [0, 1] before use).",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "The aligned pseudo-views are the targets in the loss (3.11) and the inputs of tagging and segmentation (3.8–3.9; paper Fig. 3 computes U on the FST output).",
+   "plain": "The video model draws plausible rooms, but often in too vivid or slightly wrong colours, as if a photo filter had been applied. Pixel metrics such as PSNR punish this heavily even when the content is right. Fourier style transfer is a cheap, training-free colour correction: it copies the overall colour \"mood\" of the input photo onto each generated view without moving any edges, so the Gaussians learn the generated content but the input's colours.",
+   "why": "The paper notes that LVDM images can be plausible yet \"hurt the performance quantitatively in metrics like PSNR and SSIM\", especially indoors [Stated, §3.4, Fig. 5]. FST changes only the low-frequency amplitude, so it cannot introduce new structure, unlike a learned colour-transfer network. Evidence: adding FST to the LVDM pseudo-views improves PSNR from 27.24 to 27.33, SSIM from 0.867 to 0.869 and LPIPS from 0.126 to 0.119 (Table 4); Fig. 5 shows the over-saturated LVDM frame and its corrected version. The gain is the smallest of the three components. The trade-off: the input image and a far-away pseudo-view may legitimately differ in lighting, which FST overrides; the code also contains a histogram-matching alternative that is not used in the paper [Assumed, `misc/svd.py:L234–300`].",
+   "example": "b = ⌊256 × 0.01⌋ = 2, so a 5 × 5 block of 25 of the 98,304 frequencies per channel is swapped [Derived]; with FDA's default L = 0.1 it would be b = 25, a 51 × 51 block [Derived].",
+   "pitfalls": [
+    "`fourier_adapt` ignores its `L` argument and always uses 0.01 [Assumed, `misc/fourier.py:L114–124`].",
+    "The torch version `FDA_source_to_target` uses `torch.rfft`, removed from current PyTorch; use `torch.fft.fft2` as in the numpy path.",
+    "Do not `fftshift` twice: the numpy path shifts, swaps the centre block and shifts back, while the torch path swaps the four corners of the unshifted spectrum; both mean the same frequencies."
+   ],
+   "equations": [
+    {
+     "latex": "\\Phi(\\tilde{\\mathcal I}_p)=\\mathcal F^{-1}\\!\\Big(\\big[\\mathbf 1_{\\beta}\\cdot|\\mathcal F(\\mathcal I)| + (1-\\mathbf 1_{\\beta})\\cdot|\\mathcal F(\\tilde{\\mathcal I}_p)|\\big]\\;e^{\\,i\\,\\angle\\mathcal F(\\tilde{\\mathcal I}_p)}\\Big),\\qquad b=\\lfloor\\min(H,W)\\,L\\rfloor",
+     "where": "`ℱ` is the per-channel 2D Fourier transform, `|·|` the amplitude, `∠` the phase, and `1_β` a mask that is 1 on the low-frequency block of half-width b around the centre and 0 elsewhere. Low-frequency amplitudes encode global colour, brightness and smooth shading; the phase encodes where edges and objects are. Swapping only the low-frequency amplitude therefore gives the pseudo-view the input's colour palette while keeping its content."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import math, torch\n\ndef fst(pseudo, ref, L=0.01):\n    C, H, W = pseudo.shape\n    assert ref.shape == (C, H, W)\n    Fp, Fr = torch.fft.fft2(pseudo), torch.fft.fft2(ref)\n    a = torch.fft.fftshift(Fp.abs(), dim=(-2, -1)).clone()\n    a_r = torch.fft.fftshift(Fr.abs(), dim=(-2, -1))\n    b, ch, cw = int(math.floor(min(H, W) * L)), H // 2, W // 2\n    a[:, ch - b:ch + b + 1, cw - b:cw + b + 1] = a_r[:, ch - b:ch + b + 1, cw - b:cw + b + 1]\n    out = torch.fft.ifft2(torch.polar(torch.fft.ifftshift(a, dim=(-2, -1)), Fp.angle())).real\n    assert out.shape == (C, H, W)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4 \"Texture alignment with FST\"; FDA, ref. 54"
+   },
+   "nodes": [
+    "fst"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-1"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "frequencies"
+   },
+   "steps": [
+    {
+     "label": "FFT of pseudo-view and input",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "swap centred amplitude block",
+     "shape": [
+      "3",
+      "2*b_fst+1",
+      "2*b_fst+1"
+     ],
+     "op": "keep phase",
+     "type": "other"
+    },
+    {
+     "label": "inverse FFT, real part",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Object tagging of each pseudo-view with a multimodal LLM",
+   "purpose": "Lists the objects visible in each pseudo-view, even partially visible ones, so that the segmenter of 3.9 knows which classes to look for [Stated, §3.3 \"Uncertainty Distillation\"].",
+   "input": {
+    "md": "One FST-aligned pseudo-view `(3, 256, 384)`.",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "BLIP-2 (FlanT5-XL, loaded in 8-bit) is primed with a system prompt (\"You are an object tagging machine ...\") and one in-context example (an image with the answer \"fridge, flower vase, granite countertop, table, wall clock, fruit basket\"), then asked for each pseudo-view [Assumed, `Uncertainty/blip2_caption_new.py:L48–150`]. The answer is split into single words, duplicates are removed, and \"other\" is inserted as the first class [Assumed, `Uncertainty/lseg_openset_seg_new.py:L128–151`].",
+   "output": {
+    "md": "A list of K_c class names per pseudo-view, e.g. `[\"other\", \"wall\", \"window\", \"floor\", \"sofa\", \"lamp\"]` [Assumed, illustration].",
+    "shape": [
+     "K_c"
+    ]
+   },
+   "connections": "Class names go to the LSeg text encoder (3.9).",
+   "plain": "Before you can ask \"is this pixel clearly a sofa?\", you need to know that a sofa might be in the picture. An open-vocabulary segmenter can recognize any named object, but it needs the names. A multimodal language model looks at each generated view and writes down the objects it sees. Generated views of well-defined scenes give a clean, short list; views with smeared or invented content give a vague or wrong list, and both cases show up later as uncertainty.",
+   "why": "Fixed class vocabularies (e.g. ADE20K's 150 classes) would force every pixel into classes that may not be present, inflating entropy everywhere; per-image tags keep the class set small and relevant. Using an MLLM avoids training anything for uncertainty and works for any scene type [Stated, §1, §3.3]. The paper gives no separate ablation of the tagger (no ablation in the paper); the uncertainty module as a whole adds +0.48 dB PSNR (Table 4). The trade-off is a 3.9 B-parameter-class language model call per pseudo-view and sensitivity to its wording; the class count varies from image to image, so entropy values of different images live on different scales (§6.3).",
+   "example": "One trajectory: 14 pseudo-views → 14 BLIP-2 generations; a 5-tag answer gives K_c = 6 classes. In the code the tags are generated offline and stored next to each saved pseudo-view as a `.txt` file [Assumed, `Uncertainty/lseg_openset_seg_new.py:L114–126`].",
+   "pitfalls": [
+    "Multi-word tags are split into single words (\"flower vase\" → \"flower\", \"vase\"), which changes the class set [Assumed, `lseg_openset_seg_new.py:L128–136`].",
+    "The released tagging script stores captions under keys for source, tgt5, tgt10 and a random frame only [Assumed, `blip2_caption_new.py:L102–150`]; the full trajectory needs all frames.",
+    "Images whose tag file is empty are skipped in the code, so they would get no uncertainty map; fall back to U = 0 or to a fixed vocabulary."
+   ],
+   "equations": [
+    {
+     "latex": "O=\\{O_1,\\dots,O_{K_c-1}\\}=\\mathrm{MLLM}(\\tilde{\\mathcal I}_p),\\qquad \\mathcal C=\\{\\text{\"other\"}\\}\\cup O,\\quad |\\mathcal C|=K_c",
+     "where": "`O` are the object tags returned by the multimodal LLM; adding the background class \"other\" gives the K_c classes (the paper's N + 1) that the segmenter scores."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "def make_classes(answer: str):\n    words = []\n    for line in answer.replace(\",\", \"\\n\").splitlines():\n        for w in line.strip().split():\n            if w and w not in words:\n                words.append(w)\n    classes = [\"other\"] + [w for w in words if w != \"other\"]\n    assert classes[0] == \"other\" and len(classes) == len(set(classes))\n    return classes",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Uncertainty Distillation\""
+   },
+   "nodes": [
+    "tag"
+   ],
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "K_c",
+    "width": "1",
+    "length_label": "class names"
+   },
+   "steps": [
+    {
+     "label": "BLIP-2 with prompt + in-context example",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "split, dedupe tags",
+     "shape": [
+      "K_c-1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "prepend \"other\"",
+     "shape": [
+      "K_c"
+     ],
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Open-vocabulary segmentation logits with LSeg",
+   "purpose": "Scores every pixel of the pseudo-view against every class name, producing the per-pixel class logits o_t of Eq. 3 [Stated, §3.3, Eq. 3; LSeg, ref. 24].",
+   "input": {
+    "md": "Pseudo-view resized to 768 × 512; K_c class names.",
+    "shape": [
+     "3",
+     "2*H",
+     "2*W"
+    ],
+    "extra": [
+     {
+      "name": "class names",
+      "shape": [
+       "K_c"
+      ]
+     }
+    ]
+   },
+   "operations": "LSeg's dense image encoder (CLIP ViT-L/16 at 384, DPT-style decoder) produces a D_e = 512-dimensional feature per pixel at half the input resolution; the CLIP text encoder embeds each class name; both are L2-normalized and their cosine similarity is the logit [Assumed, `Uncertainty/lseg_openset_seg_new.py:L61–69, L155–184`].",
+   "output": {
+    "md": "Logits `(K_c, 256, 384)`, i.e. n = 98,304 pixels × K_c.",
+    "shape": [
+     "K_c",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Logits go to the entropy (3.10).",
+   "plain": "LSeg has learned to put image pixels and words in the same feature space, so a pixel on a sofa lies close to the word \"sofa\". For each pixel we measure how close it is to each listed object name. A pixel that is close to one name and far from the others is easy to label; a pixel that is about equally close to all of them is ambiguous, which is what a blurry or nonsensical region looks like.",
+   "why": "Earlier uncertainty methods for radiance fields need variational inference, extra networks or Hessians per primitive and do not scale to hundreds of thousands of Gaussians [Stated, §2]. Measuring uncertainty in 2D on the pseudo-views, with off-the-shelf semantic models, needs no training and costs one forward pass per view [Stated, §2, §3.3]. The paper gives no ablation of the segmenter choice (no ablation in the paper); the effect of the whole uncertainty path is in Table 4 (PSNR 27.33 → 27.81, LPIPS 0.119 → 0.107) and Fig. 3. The trade-off: semantic confidence is a proxy for photometric reliability; a sharp but wrong object can still get low uncertainty.",
+   "example": "768 × 512 input → features `(1, 512, 256, 384)` → logits `(6, 256, 384)` = 589,824 values for K_c = 6 [Derived]. The half-resolution output matches the render size, so no resampling is needed.",
+   "pitfalls": [
+    "The code uses raw cosines without LSeg's temperature (logit scale); the softmax of numbers in [−1, 1] is nearly uniform, so the entropy is high almost everywhere [Assumed, `lseg_openset_seg_new.py:L178–187`]. Normalize U afterwards (3.10) or multiply by a temperature.",
+    "Images are resized to 768 × 512 without keeping the aspect ratio of other datasets (KITTI is much wider).",
+    "The same LSeg network must encode text and image (`net.clip_pretrained.encode_text`); mixing CLIP checkpoints breaks the shared space."
+   ],
+   "equations": [
+    {
+     "latex": "o_t=\\mathcal S(\\tilde{\\mathcal I}_p,O)\\in\\mathbb R^{n\\times(N+1)},\\qquad o_t(p,c)=\\frac{f(p)^{\\top}t_c}{\\|f(p)\\|\\,\\|t_c\\|}",
+     "where": "`S` is the segmenter, `n` the number of pixels, N + 1 = K_c the classes, `f(p)` the dense image feature of pixel p and `t_c` the text embedding of class c. A high cosine means the pixel looks like the named object."
+    }
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef lseg_logits(img_feat, text_feat):\n    \"\"\"img_feat (D_e, h, w) from LSeg's image encoder; text_feat (K_c, D_e) from its CLIP text encoder.\"\"\"\n    D, h, w = img_feat.shape\n    K = text_feat.shape[0]\n    f = F.normalize(img_feat, dim=0)\n    t = F.normalize(text_feat, dim=-1)\n    logits = torch.einsum(\"dhw,kd->khw\", f, t)\n    assert logits.shape == (K, h, w)\n    return logits",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 3; LSeg, ref. 24"
+   },
+   "nodes": [
+    "lseg"
+   ],
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-8"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "n_pix",
+    "width": "D_e",
+    "length_label": "pixels"
+   },
+   "attention": {
+    "heads": "1",
+    "queries": "n_pix",
+    "keys": "K_c",
+    "toy_tokens": 6,
+    "note": "Not a learned attention: each pixel feature is compared with the K_c class-name embeddings by cosine similarity; the row-wise softmax of these scores is the class distribution whose entropy is U. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "resize to 768 × 512",
+     "shape": [
+      "3",
+      "2*H",
+      "2*W"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "LSeg dense CLIP features",
+     "shape": [
+      "D_e",
+      "H",
+      "W"
+     ],
+     "op": "ViT-L/16 + DPT",
+     "type": "attention"
+    },
+    {
+     "label": "CLIP text embeddings",
+     "shape": [
+      "K_c",
+      "D_e"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "cosine similarity",
+     "shape": [
+      "K_c",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Per-pixel entropy uncertainty map U",
+   "purpose": "Converts the class scores of each pixel into one uncertainty value: the Shannon entropy of the class distribution [Stated, §3.3, Eq. 4].",
+   "input": {
+    "md": "Logits `(K_c, 256, 384)`.",
+    "shape": [
+     "K_c",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Softmax over classes; entropy with natural log (ε = 10⁻¹⁰ inside the log) [Assumed, `lseg_openset_seg_new.py:L186–189`]; scale to [0, 1]. The paper does not state the scaling; this page uses per-image min–max, the normalization the code applies to its uncertainty overlay [Assumed, `lseg_openset_seg_new.py:L28–30`; alternative: divide by ln K_c].",
+   "output": {
+    "md": "U `(256, 384)` per pseudo-view, `(14, 256, 384)` per trajectory.",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   "connections": "U weights the loss (3.11).",
+   "plain": "Entropy measures how undecided a choice is. If the segmenter is sure a pixel is \"window\", the entropy is near zero; if it cannot tell \"window\" from \"wall\" from \"other\", the entropy is high. Paper Fig. 3 shows the result on a real pseudo-view: clean furniture and walls come out confident, the blurry ceiling and stairs come out uncertain. Those uncertain pixels will barely influence the 3D scene, so the optimizer is not told to copy the video model's guesses where the video model itself produced mush.",
+   "why": "The paper motivates the module by the observation that LVDM pseudo-views \"can generate over-saturated textures\" and other errors that, when used directly as targets, \"lead to the degradation of the composition of the scenes\" [Stated, §3.3]. Entropy is a principled, parameter-free reliability measure: uniform class distributions mean low confidence [Stated, §3.3]. Evidence: with U the full method gains +0.48 dB PSNR, +0.018 SSIM and −0.012 LPIPS over LVDM-FST (Table 4), the largest SSIM gain of any component. Trade-off: entropy depends on K_c and on the logit temperature, so its absolute value is not comparable between images without normalization; the module needs two large models per pseudo-view.",
+   "example": "K_c = 6: maximum entropy ln 6 = 1.79 nats; for two equally likely classes and four negligible ones U = ln 2 = 0.69, i.e. 0.39 of the maximum [Derived]. Without scaling, 1 − U would be negative for any pixel with U > 1.",
+   "pitfalls": [
+    "Raw entropies above 1 make (1 − U) negative and turn the loss into a reward for being wrong; always scale U to [0, 1] (see §6.3).",
+    "Min–max scaling per image makes the least uncertain pixel of every image fully trusted, even in a bad pseudo-view.",
+    "The code saves U as `.npy` with shape `(1, 256, 384)`; squeeze the leading axis before broadcasting."
+   ],
+   "equations": [
+    {
+     "latex": "p_{i,j,c}=\\frac{e^{o_t(i,j,c)}}{\\sum_{c'}e^{o_t(i,j,c')}},\\qquad\n\\mathcal U_{(i,j)}=-\\sum_{c}p_{i,j,c}\\log p_{i,j,c},\\qquad 0\\le\\mathcal U_{(i,j)}\\le\\log K_c",
+     "where": "`p_{i,j,c}` is the probability that pixel (i, j) belongs to class c; `U_(i,j)` is its entropy, 0 when one class has all the probability and log K_c when all classes are equally likely. Scaling by the range maps it to [0, 1] so that 1 − U is a valid confidence weight in Eq. 5."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch\n\ndef entropy_map(logits, eps=1e-10):\n    K, h, w = logits.shape\n    p = logits.softmax(0)\n    U = -(p * torch.log(p + eps)).sum(0)\n    U = (U - U.min()) / (U.max() - U.min() + eps)     # page assumption: per-image min-max to [0, 1]\n    assert U.shape == (h, w) and float(U.min()) >= 0 and float(U.max()) <= 1 + 1e-6\n    return U",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 4"
+   },
+   "nodes": [
+    "ent"
+   ],
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "n_pix",
+    "width": "K_c",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "softmax over classes",
+     "shape": [
+      "K_c",
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "−Σ p log p",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "op": "0 … log K_c",
+     "type": "other"
+    },
+    {
+     "label": "scale to [0, 1]",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "op": "page assumption: min–max",
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Uncertainty-weighted, FST-aligned reconstruction loss",
+   "purpose": "Measures how far the current renders are from the aligned pseudo-views, counting each pixel in proportion to how trustworthy it is [Stated, §3.3 \"Uncertainty-Weighted Reconstruction\", §3.4 \"Refinement Objective\", Eq. 5–6].",
+   "input": {
+    "md": "Renders Ĩ `(14, 3, 256, 384)`, aligned pseudo-views Φ(Ĩ_p) `(14, 3, 256, 384)`, U `(14, 256, 384)`.",
+    "shape": [
+     "M",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "Φ(Ĩ_p)",
+      "shape": [
+       "M",
+       "3",
+       "H",
+       "W"
+      ]
+     },
+     {
+      "name": "U",
+      "shape": [
+       "M",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Per frame: weighted squared error with weight (1 − U) broadcast over the colour channels; SSIM term between render and aligned pseudo-view; sum, then average over frames [Stated, Eq. 6]. In the code's demo loss α = 0.85 and the SSIM term is 1 − SSIM [Assumed, `long_scene_generation.py:L366–385`].",
+   "output": {
+    "md": "A scalar loss.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Its gradient flows through the renderer (3.4) into the Gaussian parameters (3.3); the optimizer is 3.12.",
+   "plain": "The loss is the instruction given to the optimizer: \"make your renders look like these improved views, but only where the improved views can be trusted.\" Each pixel's error is multiplied by a confidence between 0 and 1; uncertain pixels contribute almost nothing, so the Gaussians there keep what Flash3D predicted, while confident pixels pull the Gaussians toward the sharper, completed content. The SSIM part compares local patterns of brightness and contrast, which keeps edges and textures crisp rather than merely matching average colours.",
+   "why": "Using the plain loss of Eq. 1 with pseudo-views would copy every hallucination and colour error of the video model into the scene, and the MSE part would again average conflicting content into blur [Stated, §3.1 \"Challenges\", §3.3]. Weighting by 1 − U emphasizes \"the confident areas in the image\" [Stated, §3.3], and applying Φ first removes the colour bias [Stated, §3.4]. Evidence, Table 4 on random targets: pseudo-views alone 27.24 dB; with Φ 27.33 dB; with Φ and U 27.81 dB, SSIM 0.887, LPIPS 0.107. The trade-off: pixels that are uncertain in every pseudo-view receive almost no supervision and stay as blurry as Flash3D left them.",
+   "example": "Per frame 3 × 98,304 = 294,912 weighted residuals; for 14 frames 4,128,768 [Derived]. If a third of the pixels have U ≈ 1, the effective number of supervised pixels drops to about two thirds, and the gradient on Gaussians that project only there is close to zero.",
+   "pitfalls": [
+    "The paper's `+ α SSIM` must be `+ α (1 − SSIM)` (or `− α SSIM`) to be minimized.",
+    "`‖·‖₂` in the paper versus mean squared error in the code: the norm is not squared and not averaged; the choice changes the balance with the SSIM term.",
+    "The released demo loss adds 0.1 × LPIPS and a 0.1-weighted warping term whose inputs are both detached, so the warping term never produces a gradient [Assumed, `long_scene_generation.py:L219–230, L385`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}^{\\Phi}_{\\mathrm{uw\\text{-}rec}}=\\Big\\|\\big(1-\\mathcal U_{(i,j)}\\big)\\odot\\big(\\tilde{\\mathcal I}-\\Phi(\\tilde{\\mathcal I}_p)\\big)\\Big\\|_2+\\alpha\\,\\mathrm{SSIM}\\big(\\tilde{\\mathcal I},\\Phi(\\tilde{\\mathcal I}_p)\\big)",
+     "where": "`Ĩ` is the render, `Φ(Ĩ_p)` the colour-aligned pseudo-view, `⊙` the element-wise product and `(1 − U)` the per-pixel confidence. The first term is the reconstruction error with uncertain pixels muted; the second, weighted by α, rewards structural similarity (as written in the paper it is added, which for a loss to be minimized should read α(1 − SSIM), see §6.3). Eq. 5 is the same without Φ. Note that the SSIM term is not weighted by U."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef ssim(x, y, C1=0.01 ** 2, C2=0.03 ** 2):\n    mx, my = F.avg_pool2d(x, 3, 1, 1), F.avg_pool2d(y, 3, 1, 1)\n    sxx = F.avg_pool2d(x * x, 3, 1, 1) - mx ** 2\n    syy = F.avg_pool2d(y * y, 3, 1, 1) - my ** 2\n    sxy = F.avg_pool2d(x * y, 3, 1, 1) - mx * my\n    return (((2 * mx * my + C1) * (2 * sxy + C2)) / ((mx ** 2 + my ** 2 + C1) * (sxx + syy + C2))).mean()\n\ndef uw_fst_loss(renders, targets, U, alpha=0.85):\n    M, C, H, W = renders.shape\n    assert targets.shape == renders.shape and U.shape == (M, H, W)\n    w = (1 - U).clamp(0, 1)[:, None]                              # (M, 1, H, W)\n    l2 = ((w * (renders - targets)) ** 2).mean()\n    return l2 + alpha * (1 - ssim(renders, targets))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Uncertainty-Weighted Reconstruction\", §3.4 \"Refinement Objective\", Eq. 5–6"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-7",
+     "s3-10"
+    ],
+    "to": [
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "M*H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "residual Ĩ − Φ(Ĩ_p)",
+     "shape": [
+      "M",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "⊙ (1 − U)",
+     "shape": [
+      "M",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "broadcast over RGB",
+     "type": "other"
+    },
+    {
+     "label": "squared norm",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "+ α SSIM term",
+     "shape": [
+      "1"
+     ],
+     "op": "α = 0.85 (code)",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Iterative refinement with Adam and adaptive densification and pruning",
+   "purpose": "Optimizes φ → φ′ by gradient descent on Eq. 6 for 1000 steps, adding Gaussians where the scene is under-reconstructed and removing useless ones, so that unobserved regions can gain new primitives while observed ones are mostly preserved [Stated, §1, §3.4, §4.1].",
+   "input": {
+    "md": "φ from 3.3, the loss of 3.11, screen-space gradients and radii from 3.4.",
+    "shape": [
+     "N",
+     "d_g"
+    ]
+   },
+   "operations": "Adam with one parameter group per attribute (ε = 1e−15); the means' learning rate decays log-linearly from 1 × 10⁻³ to 2 × 10⁻⁵ [Stated, §4.1; Assumed, `misc/refiner.py:L89–111, L466–492`]. ADP from 3DGS: accumulate the norm of each Gaussian's 2D position gradient; every 100 steps, clone Gaussians whose mean gradient exceeds 0.01 and whose largest scale is small, split large ones into 2 samples with scales divided by 1.6, and prune those with opacity below 0.01 or too large on screen or in the world; reset opacities to at most 0.01 every 700 steps [Assumed, `long_scene_generation.py:L61–63, L403–416`, `misc/refiner.py:L527–530, L666–733`]. Batch size 2 [Stated, §4.1].",
+   "output": {
+    "md": "Refined Gaussians φ′ (N′ rows; N′ can differ from N after ADP).",
+    "shape": [
+     "'N′'",
+     "d_g"
+    ]
+   },
+   "connections": "φ′ is rendered at any pose for evaluation (Table 1–3) and, in the iterative variant, re-enters 3.4 for the next step.",
+   "plain": "Each step renders the trajectory, compares with the trusted parts of the pseudo-views and moves every blob a little. Densification adds blobs where the optimizer keeps pushing hard on the same blob, a sign that one blob cannot represent the detail there; pruning removes blobs that have become invisible. In observed areas Flash3D's blobs already fit and receive small, confident gradients, so they mostly stay; in newly revealed areas new blobs appear and take on the generated content. After 1000 steps the scene is ordinary 3D Gaussian Splatting and renders without any network.",
+   "why": "Direct optimization of the Gaussians, rather than fine-tuning a diffusion model, is what makes the method post-hoc and distribution-independent [Stated, §1, §2]. ADP is needed because a fixed set of per-pixel Gaussians from one view cannot cover regions that only become visible from other cameras; the paper describes ADP as \"expanding or shrinking Gaussians depending on whether the region is over-constructed or not\" [Stated, §1]. The learning-rate decay and limited scales prevent the distortions reported for naive refinement [Stated, §3.4]. The paper gives no ablation of ADP or the schedule (no ablation in the paper); the result of the whole loop is the gap between Flash3D and UAR-Scenes in Table 1 (random targets 24.93 → 27.81 dB). Cost: 1000 steps per scene, each rendering and back-propagating through the trajectory on an L40 [Stated, §4.1]; no timing is reported.",
+   "example": "1000 steps × 14 frames = 14,000 renders and back-propagations per trajectory [Derived]. The learning rate of the means at step 500 is √(10⁻³ × 2 × 10⁻⁵) ≈ 1.41 × 10⁻⁴ [Derived]. Densification events at steps 100, 200, …, 1000 (10 events) and one opacity reset at step 700 [Derived].",
+   "pitfalls": [
+    "The released demo increments no step counter (`self.step` stays 0), refers to an undefined `self.opt.adp`, and applies ADP to `self.renderer.gaussians` instead of the refined point cloud; it also imports modules (`refine_gau_utils2/3`) that are not in the repository [Assumed, `long_scene_generation.py:L33–34, L403–416`]. Re-implement the loop.",
+    "In the demo the optimizer steps once per sweep over all trajectories, accumulating gradients across them [Assumed, `long_scene_generation.py:L145–420`]; with several trajectories per scene this is a batch, matching \"batch size of 2\" only if two trajectories are used.",
+    "After every clone, split or prune, rebuild the optimizer state and the reference scales S⁰ for the selected rows."
+   ],
+   "equations": [
+    {
+     "latex": "\\phi^{(k+1)}=\\mathrm{ADP}\\Big(\\mathrm{Adam}\\big(\\phi^{(k)},\\nabla_{\\phi}\\mathcal L^{\\Phi}_{\\mathrm{uw\\text{-}rec}}\\big)\\Big),\\quad k=0,\\dots,999,\\qquad\n\\eta_\\mu(k)=\\exp\\!\\big((1-\\tfrac{k}{K})\\ln 10^{-3}+\\tfrac{k}{K}\\ln(2\\cdot10^{-5})\\big)",
+     "where": "`φ^(k)` are the Gaussians after k steps; Adam applies one update from the gradient of the loss; ADP may then change the number of Gaussians. `η_μ(k)` is the learning rate of the means at step k, decaying smoothly in log space over K steps (the paper's 1000; the code's config uses `position_lr_max_steps: 400`, see §6.3)."
+    }
+   ],
+   "figures": [
+    "fig-11"
+   ],
+   "code": "import math, torch\n\ndef expon_lr(step, lr0=1e-3, lr1=2e-5, K=1000):\n    t = min(max(step / K, 0.0), 1.0)\n    return math.exp(math.log(lr0) * (1 - t) + math.log(lr1) * t)\n\ndef refine(scene, render_all, loss_fn, targets, U, steps=1000, densify_every=100, densify=None):\n    opt = torch.optim.Adam(scene.param_groups(), eps=1e-15)\n    for k in range(steps):\n        opt.param_groups[0][\"lr\"] = expon_lr(k)\n        renders = render_all(scene)\n        assert renders.shape == targets.shape\n        loss = loss_fn(renders, targets, U)\n        opt.zero_grad(); loss.backward(); opt.step()\n        if densify is not None and (k + 1) % densify_every == 0:\n            scene, opt = densify(scene, opt)\n    return scene",
+   "prov": {
+    "label": "stated",
+    "cite": "§1, §3.4, §4.1"
+   },
+   "nodes": [
+    "adp"
+   ],
+   "links": {
+    "from": [
+     "s3-11",
+     "s3-4"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "backward through rasterizer",
+     "shape": [
+      "N",
+      "d_g"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "Adam step, lr_μ decays",
+     "shape": [
+      "N",
+      "d_g"
+     ],
+     "op": "1e−3 → 2e−5",
+     "type": "other"
+    },
+    {
+     "label": "every 100 steps: clone / split / prune",
+     "shape": [
+      "'N′'",
+      "d_g"
+     ],
+     "op": "grad ≥ 0.01, opacity < 0.01",
+     "type": "other"
+    },
+    {
+     "label": "repeat S_opt steps",
+     "shape": [
+      "'N′'",
+      "d_g"
+     ],
+     "type": "io"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "model",
+   "value": "Flash3D, pretrained on RealEstate-10K (`model_re10k_v2.pth`), frozen",
+   "group": "Backbone F",
+   "prov_text": "[Stated, §3.1]; [Assumed, `configs/config.yaml` `ckpt_path`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "depth network",
+   "value": "UniDepth v1, ViT-L/14",
+   "group": "Backbone F",
+   "prov_text": "[Stated, §3.1, ref. 50]; [Assumed, `configs/model/depth/unidepth.yaml`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, ref. 50"
+   }
+  },
+  {
+   "name": "U-Net",
+   "value": "ResNet-50 encoder with RGB + depth/20 input, decoder widths (32, 32, 64, 128, 256)",
+   "group": "Backbone F",
+   "prov_text": "[Stated, §3.1] \"U-Net with ResNet blocks\"; [Assumed, `configs/model/backbone/resnet.yaml`, `models/encoder/unidepth_encoder.py:L64–68`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "training loss",
+   "value": "‖Ĩ − I_gt‖₂ + α·SSIM (Eq. 1); used only to pretrain F",
+   "group": "Backbone F",
+   "prov_text": "[Stated, §3.1, Eq. 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 1"
+   }
+  },
+  {
+   "name": "model",
+   "value": "MotionCtrl in the paper; SVD img2vid + CameraCtrl pose adapter in the code",
+   "group": "LVDM G",
+   "prov_text": "[Stated, §3.2, §4.1]; [Assumed, `configs/config.yaml` `checkpoint`, `pose_adaptor_ckpt`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.1"
+   }
+  },
+  {
+   "name": "sampling",
+   "value": "50 steps, batch reduced to 10",
+   "group": "LVDM G",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "start latent",
+   "value": "VAE latents of the coarse renders + noise at the 6th sigma of the schedule",
+   "group": "LVDM G",
+   "prov_text": "[Assumed, `denoise/camctrl_pipeline.py:L649–663`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`denoise/camctrl_pipeline.py:L649–663`"
+   }
+  },
+  {
+   "name": "guidance",
+   "value": "per-frame cosine schedule from 7 (first frame) to 3 (last frame); noise augmentation 0.02",
+   "group": "LVDM G",
+   "prov_text": "[Assumed, `denoise/camctrl_pipeline.py:L686–699`, `__call__` default]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`denoise/camctrl_pipeline.py:L686–699`, `__call__` default"
+   }
+  },
+  {
+   "name": "method",
+   "value": "FDA: swap the centred low-frequency amplitude block of the pseudo-view with the input image's, keep phase",
+   "group": "FST Φ",
+   "prov_text": "[Stated, §3.4, ref. 54]; [Assumed, `misc/fourier.py:L43–86`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, ref. 54"
+   }
+  },
+  {
+   "name": "tagger",
+   "value": "BLIP-2 FlanT5-XL, 8-bit, system prompt + one in-context example",
+   "group": "Uncertainty",
+   "prov_text": "[Stated, §3.3, ref. 23]; [Assumed, `Uncertainty/blip2_caption_new.py:L48–95`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, ref. 23"
+   }
+  },
+  {
+   "name": "segmenter",
+   "value": "LSeg, CLIP ViT-L/16 at 384, cosine similarity to each class text",
+   "group": "Uncertainty",
+   "prov_text": "[Stated, §3.3, ref. 24]; [Assumed, `Uncertainty/lseg_openset_seg_new.py:L61–69, L176–189`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, ref. 24"
+   }
+  },
+  {
+   "name": "entropy",
+   "value": "softmax over classes of the cosine scores, natural log, ε = 1e−10",
+   "group": "Uncertainty",
+   "prov_text": "[Stated, Eq. 4]; [Assumed, `Uncertainty/lseg_openset_seg_new.py:L186–189`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 4"
+   }
+  },
+  {
+   "name": "weights",
+   "value": "α (SSIM) Not specified in the paper; 0.85 in the code",
+   "group": "Loss",
+   "prov_text": "[Stated, Eq. 5–6]; [Assumed, `configs/loss/reconstruction.yaml`, `long_scene_generation.py:L385`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 5–6"
+   }
+  },
+  {
+   "name": "steps / batch",
+   "value": "1000 steps per scene, batch size 2",
+   "group": "Optimizer",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "learning rates",
+   "value": "means 1e−3 → 2e−5 (log-linear decay); SH DC 0.01, SH rest 0.0005, opacity 0.05, scale 0.005, rotation 0.005; Adam ε 1e−15",
+   "group": "Optimizer",
+   "prov_text": "means [Stated, §4.1]; others [Assumed, `configs/refine/opt.yaml`, `misc/refiner.py:L466–484`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "scales",
+   "value": "kept within about 10⁻² of the Flash3D values",
+   "group": "Optimizer",
+   "prov_text": "[Stated, §3.4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "densification",
+   "value": "every 100 steps; gradient threshold 0.01; clone if small, split into 2 if large (percent_dense 0.01); prune opacity < 0.01; opacity reset every 700 steps",
+   "group": "ADP",
+   "prov_text": "[Stated, §1, ref. 49]; [Assumed, `long_scene_generation.py:L61–63, L403–416`, `misc/refiner.py:L666–720`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§1, ref. 49"
+   }
+  },
+  {
+   "name": "GPU",
+   "value": "one NVIDIA L40, 48 GB",
+   "group": "Hardware",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  }
+ ],
+ "config_note": "Tensors follow the released code: images `(M, 3, H, W)` in [0, 1] for the M frames of one trajectory, Gaussians as rows of a matrix `(N, d_g)`. The paper uses N both for the number of Gaussians (§3 \"Problem Formulation\") and for the number of object tags (Eq. 3); this page keeps N for Gaussians and writes K_c = (number of tags) + 1 for the segmentation classes. The paper's LVDM is MotionCtrl; the released code uses Stable Video Diffusion with a CameraCtrl pose adapter; LVDM shapes on this page follow the code (see §6.3). The code is pinned at UCR-Vision-and-Learning-Group/UAR-Scenes commit `8b911fb`; values found only there are [Assumed] with file and line. The README lists \"Release opt.\" as not done, so the released code contains the Flash3D backbone, a refinement demo (`long_scene_generation.py`) that does not apply U or Φ, and separate scripts for tagging, segmentation, entropy and Fourier transfer; the page assembles the paper's pipeline from these parts.",
+ "stages_intro": "UAR-Scenes runs in 12 stages. Stages 3.1–3.2 produce the coarse scene, 3.3–3.4 define what is optimized and how it is rendered, 3.5–3.7 produce colour-aligned pseudo-views, 3.8–3.10 turn each pseudo-view into an uncertainty map, and 3.11–3.12 are the loss and the optimization loop. Worked examples use RealEstate-10K at 256 × 384, the code's M = 14 frames per trajectory, G = 2 and SH degree 1.",
+ "interactions": {
+  "intro": "UAR-Scenes has no training phase of its own: Flash3D, the video model, BLIP-2 and LSeg are all used frozen as their authors released them, and the only optimization is per scene, over the Gaussians. Information flows one way through the frozen models (renders → pseudo-views → aligned targets and uncertainty) and comes back to the Gaussians only through the gradient of the loss. The two cheap steps, FST and entropy, are what make the expensive generative output safe to use as a target.",
+  "roles": [
+   {
+    "component": "Input and trajectory (3.1)",
+    "text": "one photo, its intrinsics and the camera path to be rendered."
+   },
+   {
+    "component": "Flash3D F (3.2)",
+    "text": "frozen regressive prior; supplies geometry and the initial Gaussians."
+   },
+   {
+    "component": "Gaussian parameters φ (3.3)",
+    "text": "the only optimized quantities; scales constrained."
+   },
+   {
+    "component": "Rasterizer (3.4)",
+    "text": "differentiable renders at every pose, the bridge between 3D and the 2D targets."
+   },
+   {
+    "component": "Camera embedding (3.5)",
+    "text": "aligns the video model's frames with the render poses."
+   },
+   {
+    "component": "LVDM G (3.6)",
+    "text": "frozen generative prior; turns blurry renders into sharp, consistent pseudo-views."
+   },
+   {
+    "component": "FST Φ (3.7)",
+    "text": "training-free colour alignment with the input image."
+   },
+   {
+    "component": "MLLM tagger (3.8)",
+    "text": "names the objects present in each pseudo-view."
+   },
+   {
+    "component": "LSeg (3.9)",
+    "text": "scores each pixel against the names."
+   },
+   {
+    "component": "Entropy U (3.10)",
+    "text": "per-pixel uncertainty from the class scores."
+   },
+   {
+    "component": "Weighted loss (3.11)",
+    "text": "the supervision signal, Eq. 6."
+   },
+   {
+    "component": "Adam + ADP (3.12)",
+    "text": "updates, grows and prunes the Gaussians for 1000 steps."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Pretrained components (not trained here): Flash3D trained on RealEstate-10K with Eq. 1 [Stated, §3.1]; the camera-controlled LVDM trained with Eq. 2 by its authors [Stated, §3.2]; BLIP-2 and LSeg as released."
+     },
+     {
+      "md": "Per-scene refinement (this paper's \"training\"): run 3.1–3.3 once to get φ."
+     },
+     {
+      "md": "Render the trajectory (3.4), build the camera embedding (3.5), sample the pseudo-views with 50 steps (3.6), apply Φ (3.7)."
+     },
+     {
+      "md": "For each pseudo-view, tag (3.8), segment (3.9) and compute U (3.10)."
+     },
+     {
+      "md": "For k = 0 … 999: render, compute Eq. 6 (3.11), Adam step, ADP every 100 steps, opacity reset at step 700 (3.12)."
+     },
+     {
+      "md": "In the code's demo, step 3 is repeated inside every iteration of step 5 on the current renders (without steps 4 and Φ); see §6.3."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Load φ′."
+     },
+     {
+      "md": "For any requested pose, rasterize φ′ (3.4) at 256 × 384 (or any resolution)."
+     },
+     {
+      "md": "No network runs at display time; evaluation compares these renders with the held-out frames (Table 1–3)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-12"
+  ]
+ },
+ "params": [
+  {
+   "name": "Gaussian means μ (optimized)",
+   "value": 860160,
+   "how": "3·N, N = G·H_p·W_p = 2 × 320 × 448",
+   "expr": "3*N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·N, N = G·H_p·W_p = 2 × 320 × 448"
+   }
+  },
+  {
+   "name": "Gaussian opacities α (optimized)",
+   "value": 286720,
+   "how": "N",
+   "expr": "N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "N"
+   }
+  },
+  {
+   "name": "Gaussian scales S (optimized, clamped)",
+   "value": 860160,
+   "how": "3·N",
+   "expr": "3*N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·N"
+   }
+  },
+  {
+   "name": "Gaussian rotations R (optimized)",
+   "value": 1146880,
+   "how": "4·N (quaternion)",
+   "expr": "4*N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4·N (quaternion)"
+   }
+  },
+  {
+   "name": "Gaussian SH DC colour (optimized)",
+   "value": 860160,
+   "how": "3·N",
+   "expr": "3*N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·N"
+   }
+  },
+  {
+   "name": "Gaussian SH rest, degree L_sh (optimized)",
+   "value": 2580480,
+   "how": "3·((L_sh+1)² − 1)·N = 9·N",
+   "expr": "3*((L_sh+1)^2 - 1)*N",
+   "nodes": [
+    "gs"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·((L_sh+1)² − 1)·N = 9·N"
+   }
+  },
+  {
+   "name": "Flash3D ResNet-50 encoder, 4-channel input (frozen)",
+   "value": 25560232,
+   "how": "torchvision ResNet-50 25,557,032 + 64 × 49 extra conv1 weights + 64 conv1 biases; includes the unused 2,049,000-parameter classifier",
+   "nodes": [
+    "f3d"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "torchvision ResNet-50 25,557,032 + 64 × 49 extra conv1 weights + 64 conv1 biases; includes the unused 2,049,000-parameter classifier"
+   }
+  },
+  {
+   "name": "Flash3D depth-offset decoder (frozen)",
+   "value": 9012081,
+   "how": "Σ ConvBlocks 9·c_in·c_out + c_out with decoder widths (16, 32, 64, 128, 256) and skips from (64, 256, 512, 1024, 2048) = 9,011,936, + 3 × 3 output conv 145·(G − 1)",
+   "expr": "9011936 + 145*(G-1)",
+   "nodes": [
+    "f3d"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "Σ ConvBlocks 9·c_in·c_out + c_out with decoder widths (16, 32, 64, 128, 256) and skips from (64, 256, 512, 1024, 2048) = 9,011,936, + 3 × 3 output conv 145·(G − 1)"
+   }
+  },
+  {
+   "name": "Flash3D Gaussian decoders (frozen)",
+   "value": 18048494,
+   "how": "G × (9,023,488 ConvBlocks with widths (32, 32, 64, 128, 256) + 1 × 1 output conv 33·d_g)",
+   "expr": "G*(9023488 + 33*d_g)",
+   "nodes": [
+    "f3d"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "G × (9,023,488 ConvBlocks with widths (32, 32, 64, 128, 256) + 1 × 1 output conv 33·d_g)"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter counts. The quantities UAR-Scenes optimizes are the Gaussian attributes, N·d_g = 6,594,560 numbers for one RealEstate-10K scene before densification [Derived]. The table also lists the weights of Flash3D's ResNet U-Net heads, which are frozen; they were counted by building the skeleton of §6.1 with the layer sizes of the released configs (`configs/model/backbone/resnet.yaml`, `models/decoder/resnet_decoder.py`) and checked by hand in the last column. UniDepth (ViT-L/14), Stable Video Diffusion with the CameraCtrl pose encoder, BLIP-2 FlanT5-XL and LSeg are also frozen; their sizes are Not specified in the paper or the repository and are not included in the total.\n\nTotal 59,215,367 = optimized Gaussians 6,594,560 + frozen Flash3D heads 52,620,807 [Derived]. The decoder sums follow from the ConvBlock rule (3 × 3 conv with bias): for the Gaussian decoder the ten blocks contribute 4,718,848 + 2,949,376 + 295,040 + 737,408 + 73,792 + 184,384 + 18,464 + 27,680 + 9,248 + 9,248 = 9,023,488, and the 1 × 1 output conv 32 · 23 + 23 = 759 [Derived]. The depth decoder shares the first eight blocks (9,004,992) and ends with 32 → 16 (4,624) and 16 → 16 (2,320) blocks and a 16 → 1 3 × 3 conv (145) [Derived]. The optimized Gaussians are 11.1% of this table but are the only part that changes; with ADP their number N′ grows or shrinks per scene. Memory for the optimized part with Adam state is about 79 MB in fp32 [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Input and trajectory",
+    "input": "I `(1, 3, 256, 384)`, K, poses `(14, 4, 4)`",
+    "ops": "pad 32 px, shift principal point",
+    "output": "`(1, 3, 320, 448)`, poses",
+    "prov": "[Stated, §3]; padding [Assumed, code]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Flash3D F (frozen)",
+    "input": "`(1, 3, 320, 448)`",
+    "ops": "UniDepth depth, ResNet-50 U-Net, 2 depth-ordered layers, back-projection",
+    "output": "`(286720, 23)`",
+    "prov": "[Stated, §3.1, Eq. 1]; sizes [Assumed, configs]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Refinable Gaussians φ",
+    "input": "`(286720, 23)`",
+    "ops": "parameters μ, q, log S, logit α, SH; scales within ±δ_s",
+    "output": "φ",
+    "prov": "[Stated, §3.4]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Rasterization",
+    "input": "φ, poses",
+    "ops": "project, sort, alpha-composite, bg 0.5",
+    "output": "`(14, 3, 256, 384)`",
+    "prov": "[Stated, ref. 49]; [Assumed, `misc/refiner.py`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Camera embedding",
+    "input": "poses, K",
+    "ops": "Plücker rays (o × d, d), pose encoder",
+    "output": "`(1, 14, 6, 256, 384)` → 4 feature levels",
+    "prov": "[Stated, §3.2]; Plücker [Assumed, code]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "LVDM G",
+    "input": "renders `(14, 3, 256, 384)`, y, camera features",
+    "ops": "VAE encode, add σ₅ noise, 50 steps, CFG 7 → 3, decode",
+    "output": "`(14, 3, 256, 384)`",
+    "prov": "[Stated, §3.2, Eq. 2, §4.1]; start latent [Assumed, code]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "FST Φ",
+    "input": "Ĩ_p, I `(3, 256, 384)`",
+    "ops": "FFT, swap 5 × 5 low-frequency amplitude block, inverse FFT",
+    "output": "`(3, 256, 384)`",
+    "prov": "[Stated, §3.4]; L [Assumed, code]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "MLLM tagging",
+    "input": "`(3, 256, 384)`",
+    "ops": "BLIP-2 prompt + in-context example, split words, add \"other\"",
+    "output": "K_c names",
+    "prov": "[Stated, §3.3]; prompts [Assumed, code]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "LSeg logits",
+    "input": "`(3, 512, 768)`, K_c names",
+    "ops": "dense CLIP features, cosine with text embeddings",
+    "output": "`(K_c, 256, 384)`",
+    "prov": "[Stated, Eq. 3]; [Assumed, code]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Entropy U",
+    "input": "`(K_c, 256, 384)`",
+    "ops": "softmax, −Σ p log p, scale to [0, 1]",
+    "output": "`(256, 384)`",
+    "prov": "[Stated, Eq. 4]; scaling [Assumed]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Weighted loss",
+    "input": "renders, Φ(Ĩ_p) `(14, 3, 256, 384)`, U `(14, 256, 384)`",
+    "ops": "‖(1 − U) ⊙ (Ĩ − Φ(Ĩ_p))‖ + α SSIM term",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 5–6]; α [Assumed, code]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Adam + ADP",
+    "input": "φ, gradients",
+    "ops": "1000 steps, lr_μ 1e−3 → 2e−5, densify every 100, prune, opacity reset 700",
+    "output": "φ′ `(N′, 23)`",
+    "prov": "[Stated, §3.4, §4.1]; ADP schedule [Assumed, code]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for one RealEstate-10K scene, 256 × 384 renders, M = 14 trajectory frames, G = 2."
+ },
+ "impl": {
+  "intro": "The official repository (UCR-Vision-and-Learning-Group/UAR-Scenes, commit `8b911fb`) contains the Flash3D backbone (`models/`), a 3DGS optimizer with densification (`misc/refiner.py`), a camera-controlled SVD pipeline that starts from rendered latents (`denoise/camctrl_pipeline.py`), a refinement demo (`long_scene_generation.py`), BLIP-2 tagging and LSeg entropy scripts (`Uncertainty/`), FDA (`misc/fourier.py`) and data splits. The README marks \"Release opt.\" as not done: the demo uses plain MSE + SSIM + LPIPS losses against freshly generated pseudo-views and does not combine U and Φ as in Eq. 6, and it imports two modules that are missing. The repository was read, not run; no checkpoints were downloaded. The skeleton below assembles the paper's pipeline with small stand-ins for the four frozen foundation models; Flash3D's ResNet U-Net heads are built at full size to count their parameters, and a tiny end-to-end pass on a 56 × 88 image (padded to 64 × 96) runs all asserts on CPU.",
+  "full_code": "\"\"\"UAR-Scenes skeleton (paper arXiv 2503.15742v2 + official code UCR-Vision-and-Learning-Group/UAR-Scenes @ 8b911fb).\n\nRunnable on CPU with tiny sizes. Frozen foundation models (UniDepth, SVD/CameraCtrl, BLIP-2, LSeg) are\nreplaced by small stand-ins with the same input/output shapes; the Flash3D ResNet U-Net heads, the\nGaussian parameter set, Fourier style transfer, entropy, the uncertainty-weighted loss and the\nrefinement loop follow the paper and code.  Run:  python3 skeleton.py\n\"\"\"\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\nimport torchvision\n\ntorch.manual_seed(0)\n\n\n# ----------------------------------------------------------------------------- 3.1 input\ndef pad_input(img, P):\n    \"\"\"Flash3D pads the source image by P pixels per side so Gaussians can sit outside the frustum.\"\"\"\n    B, C, H, W = img.shape\n    out = F.pad(img, (P, P, P, P), mode=\"replicate\")\n    assert out.shape == (B, C, H + 2 * P, W + 2 * P)\n    return out\n\n\n# ----------------------------------------------------------------------------- 3.2 Flash3D (frozen)\nclass ConvBlock(nn.Module):\n    def __init__(self, cin, cout):\n        super().__init__()\n        self.pad, self.conv, self.act = nn.ReflectionPad2d(1), nn.Conv2d(cin, cout, 3), nn.ELU()\n\n    def forward(self, x):\n        return self.act(self.conv(self.pad(x)))\n\n\nclass UDecoder(nn.Module):\n    \"\"\"Monodepth-style decoder used by Flash3D for both the depth-offset head and the Gaussian heads.\"\"\"\n    def __init__(self, enc_ch, dec_ch, cout, out_k=1):\n        super().__init__()\n        self.convs = nn.ModuleDict()\n        for i in range(4, -1, -1):\n            cin = enc_ch[-1] if i == 4 else dec_ch[i + 1]\n            self.convs[f\"up{i}0\"] = ConvBlock(cin, dec_ch[i])\n            cin = dec_ch[i] + (enc_ch[i - 1] if i > 0 else 0)\n            self.convs[f\"up{i}1\"] = ConvBlock(cin, dec_ch[i])\n        self.out = nn.Conv2d(dec_ch[0], cout, out_k, padding=out_k // 2,\n                             padding_mode=\"reflect\" if out_k == 3 else \"zeros\")\n\n    def forward(self, feats):\n        x = feats[-1]\n        for i in range(4, -1, -1):\n            x = F.interpolate(self.convs[f\"up{i}0\"](x), scale_factor=2, mode=\"nearest\")\n            if i > 0:\n                x = torch.cat([x, feats[i - 1]], 1)\n            x = self.convs[f\"up{i}1\"](x)\n        return self.out(x)\n\n\nclass Flash3DHeads(nn.Module):\n    \"\"\"ResNet-50 encoder (RGB + depth/20 input) + depth-offset decoder + one Gaussian decoder per layer.\"\"\"\n    D_G = 23  # offset 3 + opacity 1 + scale 3 + rotation 4 + SH DC 3 + SH rest 9 (degree 1)\n\n    def __init__(self, G=2):\n        super().__init__()\n        self.G = G\n        r = torchvision.models.resnet50(weights=None)\n        r.conv1 = nn.Conv2d(4, 64, 7, 2, 3)  # code replaces conv1 with a 4-channel conv (bias=True default)\n        self.enc = r\n        enc_ch = [64, 256, 512, 1024, 2048]\n        self.depth_dec = UDecoder(enc_ch, [16, 32, 64, 128, 256], G - 1, out_k=3)\n        self.gauss_dec = nn.ModuleList([UDecoder(enc_ch, [32, 32, 64, 128, 256], self.D_G) for _ in range(G)])\n\n    def encode(self, x):\n        e = self.enc\n        f0 = e.conv1(x)\n        x = e.relu(e.bn1(f0))\n        f1 = e.layer1(e.maxpool(x)); f2 = e.layer2(f1); f3 = e.layer3(f2); f4 = e.layer4(f3)\n        return [f0, f1, f2, f3, f4]\n\n    def forward(self, img, depth):\n        B, _, H, W = img.shape\n        assert depth.shape == (B, 1, H, W)\n        feats = self.encode(torch.cat([img, depth / 20.0], 1))\n        inc = torch.exp(self.depth_dec(feats).clamp(-10, 6))                  # (B, G-1, H, W)\n        depths = torch.cumsum(torch.cat([depth, inc], 1), 1)                    # layered, depth-ordered\n        g = torch.stack([d(feats) for d in self.gauss_dec], 1)                  # (B, G, 23, H, W)\n        assert depths.shape == (B, self.G, H, W) and g.shape == (B, self.G, self.D_G, H, W)\n        return depths, g\n\n\ndef backproject(depths, g, K_inv):\n    \"\"\"Pixel rays * depth + predicted offset -> N = G*H*W Gaussians with (mu, q, s, alpha, sh).\"\"\"\n    B, G, H, W = depths.shape\n    ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    pix = torch.stack([xs, ys, torch.ones_like(xs)], 0).reshape(3, -1)          # (3, HW)\n    rays = (K_inv @ pix).reshape(3, H, W)\n    mu = depths[:, :, None] * rays[None, None] + g[:, :, 0:3]                    # (B, G, 3, H, W)\n    flat = lambda t: t.permute(0, 1, 3, 4, 2).reshape(B, G * H * W, -1)\n    gs = dict(mu=flat(mu), alpha_logit=flat(g[:, :, 3:4]), log_s=flat(g[:, :, 4:7]) + math.log(0.01),  # exp(.) * scale_lambda 0.01\n              q=flat(g[:, :, 7:11]), sh_dc=flat(g[:, :, 11:14]), sh_rest=flat(g[:, :, 14:23]))\n    assert gs[\"mu\"].shape == (B, G * H * W, 3) and gs[\"sh_rest\"].shape == (B, G * H * W, 9)\n    return gs\n\n\n# ----------------------------------------------------------------------------- 3.3 refinable parameters\nclass GaussianScene(nn.Module):\n    \"\"\"phi in R^{N x d}: the only thing UAR-Scenes optimizes. Scales are kept within +-delta_s of their init.\"\"\"\n    def __init__(self, gs, delta_s=1e-2):\n        super().__init__()\n        self.mu = nn.Parameter(gs[\"mu\"][0].clone())\n        self.q = nn.Parameter(gs[\"q\"][0].clone())\n        self.log_s = nn.Parameter(gs[\"log_s\"][0].clone())\n        self.alpha_logit = nn.Parameter(gs[\"alpha_logit\"][0].clone())\n        self.sh_dc = nn.Parameter(gs[\"sh_dc\"][0].clone())\n        self.sh_rest = nn.Parameter(gs[\"sh_rest\"][0].clone())\n        self.register_buffer(\"s0\", gs[\"log_s\"][0].exp().clone())\n        self.delta_s = delta_s\n\n    @property\n    def N(self):\n        return self.mu.shape[0]\n\n    def scales(self):\n        s = self.log_s.exp()\n        return torch.maximum(torch.minimum(s, self.s0 + self.delta_s), (self.s0 - self.delta_s).clamp_min(1e-6))\n\n    def opacity(self):\n        return torch.sigmoid(self.alpha_logit)\n\n    def colour(self):\n        return (0.28209479 * self.sh_dc + 0.5).clamp(0, 1)                     # view-independent part\n\n\n# ----------------------------------------------------------------------------- 3.4 differentiable rendering\ndef render(scene, K, T_cw, H, W):\n    \"\"\"Stand-in for diff-gaussian-rasterization: isotropic screen-space splats, soft depth-weighted blend.\"\"\"\n    N = scene.N\n    mu_c = (T_cw[:3, :3] @ scene.mu.T + T_cw[:3, 3:]).T                         # (N, 3) camera frame\n    z = mu_c[:, 2:3].clamp_min(1e-3)\n    uv = (K[:2, :2] @ (mu_c[:, :2] / z).T + K[:2, 2:]).T                         # (N, 2) pixels\n    sig = (K[0, 0] * scene.scales().mean(1, keepdim=True) / z).clamp(0.5, 8)    # (N, 1) pixel radius\n    ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    grid = torch.stack([xs, ys], -1).reshape(-1, 2)                              # (HW, 2)\n    d2 = ((grid[:, None] - uv[None]) ** 2).sum(-1)                               # (HW, N)\n    w = scene.opacity().T * torch.exp(-0.5 * d2 / sig.T ** 2) * torch.exp(-z.T)  # nearer splats weigh more\n    img = (w @ scene.colour()) / (w.sum(1, keepdim=True) + 1e-6)\n    out = img.T.reshape(3, H, W)\n    assert out.shape == (3, H, W)\n    return out\n\n\n# ----------------------------------------------------------------------------- 3.5 camera conditioning\ndef plucker(K, c2w, H, W):\n    \"\"\"6-channel Plücker ray embedding (o x d, d) per pixel and frame, as CameraCtrl's ray_condition.\"\"\"\n    M = c2w.shape[0]\n    ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    pix = torch.stack([xs, ys, torch.ones_like(xs)], -1).reshape(-1, 3)        # (HW, 3)\n    d_cam = (torch.linalg.inv(K) @ pix.T).T\n    d = torch.einsum(\"mij,nj->mni\", c2w[:, :3, :3], d_cam)\n    d = d / d.norm(dim=-1, keepdim=True)\n    o = c2w[:, None, :3, 3].expand_as(d)\n    emb = torch.cat([torch.cross(o, d, dim=-1), d], -1).reshape(M, H, W, 6).permute(0, 3, 1, 2)\n    assert emb.shape == (M, 6, H, W)\n    return emb\n\n\n# ----------------------------------------------------------------------------- 3.6 LVDM (stand-in)\nclass TinyLVDM(nn.Module):\n    \"\"\"Shape stand-in for camera-controlled SVD: encode renders -> noise at sigma_5 -> T denoising steps.\"\"\"\n    def __init__(self, f=8, C_z=4, T=4):\n        super().__init__()\n        self.f, self.C_z, self.T = f, C_z, T\n        self.enc = nn.Conv2d(3, C_z, f, f)\n        self.dec = nn.ConvTranspose2d(C_z, 3, f, f)\n        self.eps = nn.Conv3d(2 * C_z + 6 * f * f, C_z, 1)                     # latent + image latent + pose\n\n    @torch.no_grad()\n    def forward(self, renders, cond_img, pose_emb, sigma0=1.0):\n        M, _, H, W = renders.shape\n        z = self.enc(renders * 2 - 1) + sigma0 * torch.randn(M, self.C_z, H // self.f, W // self.f)\n        zc = self.enc(cond_img[None] * 2 - 1).expand(M, -1, -1, -1)\n        pe = F.pixel_unshuffle(pose_emb, self.f)                                # (M, 6 f^2, h, w)\n        for t in range(self.T):\n            x = torch.cat([z, zc, pe], 1).permute(1, 0, 2, 3)[None]             # (1, C, M, h, w)\n            z = z - (1.0 / self.T) * self.eps(x)[0].permute(1, 0, 2, 3)\n        out = (self.dec(z).clamp(-1, 1) + 1) / 2\n        assert out.shape == renders.shape\n        return out\n\n\n# ----------------------------------------------------------------------------- 3.7 Fourier style transfer\ndef fst(pseudo, ref, L=0.01):\n    \"\"\"FDA: replace the low-frequency amplitude of the pseudo-view with that of the input image; keep phase.\"\"\"\n    C, H, W = pseudo.shape\n    Fp, Fr = torch.fft.fft2(pseudo), torch.fft.fft2(ref)\n    amp, pha = Fp.abs(), Fp.angle()\n    a_s, a_t = torch.fft.fftshift(amp, dim=(-2, -1)), torch.fft.fftshift(Fr.abs(), dim=(-2, -1))\n    b = int(math.floor(min(H, W) * L)); ch, cw = H // 2, W // 2\n    a_s = a_s.clone(); a_s[:, ch - b:ch + b + 1, cw - b:cw + b + 1] = a_t[:, ch - b:ch + b + 1, cw - b:cw + b + 1]\n    out = torch.fft.ifft2(torch.polar(torch.fft.ifftshift(a_s, dim=(-2, -1)), pha)).real\n    assert out.shape == (C, H, W)\n    return out\n\n\n# ----------------------------------------------------------------------------- 3.8-3.10 semantic uncertainty\ndef tag_objects(img):\n    \"\"\"Stand-in for BLIP-2 (FlanT5-XL) object tagging; returns one-word tags, 'other' first.\"\"\"\n    return [\"other\", \"wall\", \"window\", \"floor\", \"sofa\", \"lamp\"]\n\n\nclass TinyLSeg(nn.Module):\n    \"\"\"Stand-in for LSeg: per-pixel D_e-dim features, cosine similarity with text embeddings of the tags.\"\"\"\n    def __init__(self, D_e=512, vocab=64):\n        super().__init__()\n        self.img = nn.Conv2d(3, D_e, 2, 2)                                       # LSeg output is at 1/2 resolution\n        self.txt = nn.Embedding(vocab, D_e)\n\n    def forward(self, img, tags):\n        f = F.normalize(self.img(img[None]), dim=1)[0]                          # (D_e, H/2, W/2)\n        t = F.normalize(self.txt(torch.tensor([hash(s) % 64 for s in tags])), dim=-1)  # (N+1, D_e)\n        logits = torch.einsum(\"dhw,cd->chw\", f, t)\n        assert logits.shape == (len(tags), img.shape[1] // 2, img.shape[2] // 2)\n        return logits\n\n\ndef entropy_map(logits, normalize=\"minmax\"):\n    \"\"\"Eq. 4: per-pixel Shannon entropy of softmax over N+1 classes, then scaled to [0, 1] (see 6.3).\"\"\"\n    p = logits.softmax(0)\n    U = -(p * torch.log(p + 1e-10)).sum(0)\n    if normalize == \"minmax\":\n        U = (U - U.min()) / (U.max() - U.min() + 1e-10)\n    elif normalize == \"log\":\n        U = U / math.log(logits.shape[0])\n    assert U.shape == logits.shape[1:]\n    return U\n\n\n# ----------------------------------------------------------------------------- 3.11 loss\ndef ssim(x, y, C1=0.01 ** 2, C2=0.03 ** 2):\n    mu_x, mu_y = F.avg_pool2d(x, 3, 1, 1), F.avg_pool2d(y, 3, 1, 1)\n    sxx = F.avg_pool2d(x * x, 3, 1, 1) - mu_x ** 2\n    syy = F.avg_pool2d(y * y, 3, 1, 1) - mu_y ** 2\n    sxy = F.avg_pool2d(x * y, 3, 1, 1) - mu_x * mu_y\n    return (((2 * mu_x * mu_y + C1) * (2 * sxy + C2)) / ((mu_x ** 2 + mu_y ** 2 + C1) * (sxx + syy + C2))).mean()\n\n\ndef uw_fst_loss(render_img, target, U, alpha=0.85):\n    \"\"\"Eq. 6: ||(1-U) * (I_render - Phi(I_p))||_2 + alpha * (1 - SSIM). (paper writes +alpha*SSIM; see 6.3)\"\"\"\n    assert render_img.shape == target.shape and U.shape == render_img.shape[-2:]\n    w = (1 - U).clamp(0, 1)\n    l2 = ((w * (render_img - target)) ** 2).mean()\n    return l2 + alpha * (1 - ssim(render_img[None], target[None]))\n\n\n# ----------------------------------------------------------------------------- 3.12 refinement loop + ADP\ndef expon_lr(step, lr0=1e-3, lr1=2e-5, max_steps=1000):\n    t = min(max(step / max_steps, 0), 1)\n    return math.exp(math.log(lr0) * (1 - t) + math.log(lr1) * t)\n\n\ndef densify_and_prune(scene, grad_acc, denom, thr=0.01, min_opacity=0.01):\n    g = (grad_acc / denom.clamp_min(1)).squeeze(1)\n    keep = scene.opacity().squeeze(1) >= min_opacity\n    clone = (g >= thr) & keep\n    with torch.no_grad():\n        for name in [\"mu\", \"q\", \"log_s\", \"alpha_logit\", \"sh_dc\", \"sh_rest\"]:\n            p = getattr(scene, name)\n            setattr(scene, name, nn.Parameter(torch.cat([p[keep], p[clone]], 0)))\n        scene.s0 = torch.cat([scene.s0[keep], scene.s0[clone]], 0)\n    return scene\n\n\ndef refine(scene, cams, K, H, W, pseudo, U, steps=3, adp_every=2):\n    def make_opt():\n        return torch.optim.Adam([\n            {\"params\": [scene.mu], \"lr\": 1e-3, \"name\": \"xyz\"},\n            {\"params\": [scene.sh_dc], \"lr\": 1e-2}, {\"params\": [scene.sh_rest], \"lr\": 1e-2 / 20},\n            {\"params\": [scene.alpha_logit], \"lr\": 5e-2}, {\"params\": [scene.log_s], \"lr\": 5e-3},\n            {\"params\": [scene.q], \"lr\": 5e-3}], eps=1e-15)\n    opt = make_opt()\n    grad_acc, denom = torch.zeros(scene.N, 1), torch.zeros(scene.N, 1)\n    for step in range(steps):\n        opt.param_groups[0][\"lr\"] = expon_lr(step)\n        loss = sum(uw_fst_loss(render(scene, K, T, H, W), pseudo[m], U[m]) for m, T in enumerate(cams)) / len(cams)\n        opt.zero_grad(); loss.backward()\n        grad_acc += scene.mu.grad.norm(dim=-1, keepdim=True); denom += 1\n        opt.step()\n        if (step + 1) % adp_every == 0:\n            scene = densify_and_prune(scene, grad_acc, denom)\n            opt = make_opt(); grad_acc, denom = torch.zeros(scene.N, 1), torch.zeros(scene.N, 1)\n    return scene, loss.item()\n\n\n# ----------------------------------------------------------------------------- full pipeline\ndef look_at_cams(M, shift=0.05):\n    cams = []\n    for m in range(M):\n        T = torch.eye(4); T[0, 3] = -shift * (m + 1)                            # world->camera, sideways move\n        cams.append(T)\n    return cams\n\n\ndef main():\n    H, W, P, G, M = 56, 88, 4, 2, 3   # padded 64 x 96 (multiples of 32 for the ResNet U-Net)\n    img = torch.rand(1, 3, H, W)\n    K = torch.tensor([[40.0, 0, W / 2], [0, 40.0, H / 2], [0, 0, 1]])\n    Kp = K.clone(); Kp[0, 2] += P; Kp[1, 2] += P\n    # 3.1-3.2\n    x = pad_input(img, P)\n    depth = 2.0 + torch.rand(1, 1, H + 2 * P, W + 2 * P)                        # UniDepth stand-in\n    heads = Flash3DHeads(G).eval()\n    with torch.no_grad():\n        depths, g = heads(x, depth)\n    gs = backproject(depths, g, torch.linalg.inv(Kp))\n    # 3.3\n    scene = GaussianScene(gs)\n    assert scene.N == G * (H + 2 * P) * (W + 2 * P)\n    # 3.4 coarse renders along the trajectory\n    cams = look_at_cams(M)\n    with torch.no_grad():\n        renders = torch.stack([render(scene, K, T, H, W) for T in cams])        # (M, 3, H, W)\n    assert renders.shape == (M, 3, H, W)\n    # 3.5-3.6 pseudo-views\n    c2w = torch.stack([torch.linalg.inv(T) for T in cams])\n    pe = plucker(K, c2w, H, W)\n    pseudo = TinyLVDM()(renders, img[0], pe)\n    # 3.7 FST\n    pseudo = torch.stack([fst(p, img[0]) for p in pseudo]).clamp(0, 1)\n    # 3.8-3.10 uncertainty\n    lseg = TinyLSeg()\n    U = []\n    for p in pseudo:\n        tags = tag_objects(p)\n        logits = lseg(p, tags)\n        Um = F.interpolate(entropy_map(logits)[None, None], size=(H, W), mode=\"bilinear\")[0, 0]\n        U.append(Um)\n    U = torch.stack(U).detach()                                                # targets carry no gradient\n    assert U.shape == (M, H, W) and float(U.max().detach()) <= 1.0 + 1e-5\n    # 3.11-3.12\n    scene, loss = refine(scene, cams, K, H, W, pseudo, U)\n    print(f\"forward OK: N0={G*(H+2*P)*(W+2*P)}, N_after_ADP={scene.N}, final loss={loss:.4f}\")\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\ndef param_report():\n    heads = Flash3DHeads(G=2)\n    enc, enc_fc = count(heads.enc), count(heads.enc.fc)\n    rows = {\n        \"ResNet-50 encoder (4-channel input), incl. unused fc\": enc,\n        \"  of which fc\": enc_fc,\n        \"depth-offset decoder\": count(heads.depth_dec),\n        \"Gaussian decoder (per layer)\": count(heads.gauss_dec[0]),\n        \"Gaussian decoders (G=2)\": count(heads.gauss_dec),\n        \"Flash3D heads total\": count(heads),\n    }\n    for k, v in rows.items():\n        print(f\"{k:55s} {v:>12,d}\")\n    Hp, Wp, G, d = 256 + 64, 384 + 64, 2, 23\n    N = G * Hp * Wp\n    print(f\"Gaussians N = {G}*{Hp}*{Wp} = {N:,d}; refinable scalars N*d = {N*d:,d}\")\n    for name, k in [(\"means\", 3), (\"opacity\", 1), (\"scales\", 3), (\"rotations\", 4), (\"SH DC\", 3), (\"SH rest\", 9)]:\n        print(f\"  {name:10s} {k}*N = {k*N:,d}\")\n\n\nif __name__ == \"__main__\":\n    main()\n    param_report()",
+  "notes": [
+   "Initialization: the Gaussians start from Flash3D's predictions (3.2); nothing is randomly initialized at refinement time. Flash3D's own output convs were initialized with per-attribute Xavier gains and biases (opacity, log(0.02) scale bias, offset scale 0.2 in the RealEstate experiment config) [Assumed, `models/decoder/resnet_decoder.py:L41–49`, `configs/model/gaussian.yaml`, `configs/experiment/layered_re10k.yaml`].",
+   "Activations of the optimized parameters: scale exp, opacity sigmoid, rotation L2-normalized quaternion; SH colours evaluated per view direction with degree L_sh [Assumed, `misc/refiner.py:L243–251`].",
+   "Normalization: none in the optimization itself. Flash3D's encoder normalizes the image as (x − 0.45)/0.225 and uses BatchNorm in the ResNet (pre-BN feature order); its decoders use ELU without normalization [Assumed, `resnet_encoder.py:L86–100`, `layers.py:L42–54`]. U is scaled to [0, 1] (page assumption, 3.10).",
+   "Positional encoding: none in the Gaussians or Flash3D (position is explicit in μ). Camera positions reach the video model through the Plücker ray embedding (3.5) and the pose encoder's temporal position encoding over 14 frames [Assumed, `configs/camctrl.yaml` `temporal_position_encoding_max_len: 14`].",
+   "Learning-rate schedule: log-linear decay of the means' learning rate; constant rates for the other groups [Assumed, `misc/refiner.py:L89–111, L466–492`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Video model",
+    "md": "Video model: MotionCtrl (paper) vs SVD + CameraCtrl (code). The paper names MotionCtrl and describes Plücker embeddings injected into cross-attention [Stated, §3.2, §4.1]; MotionCtrl's camera module uses flattened extrinsics, while Plücker rays are CameraCtrl's. The code loads `stabilityai/stable-video-diffusion-img2vid` with a CameraCtrl pose adapter (`CameraCtrl_svd.ckpt`) and 14 frames [Assumed, `configs/config.yaml`, `long_scene_generation.py:L612–623`]. The page follows the code for shapes. Test: swap the LVDM and compare Table 4's \"+ LVDM\" row."
+   },
+   {
+    "title": "Loss actually used",
+    "md": "Loss actually used. Eq. 6 weights an L2 term by (1 − U) after Φ; the released demo minimizes MSE + 0.85(1 − SSIM) + 0.1 LPIPS + 0.1 warping against unaligned pseudo-views with no U [Assumed, `long_scene_generation.py:L366–386`]. The page follows the paper and takes α = 0.85 from the code. Test: run Table 4 with both losses."
+   },
+   {
+    "title": "Sign and form of the SSIM term",
+    "md": "Sign and form of the SSIM term. Eq. 1, 5 and 6 add α·SSIM, which a minimizer would decrease; the page uses α(1 − SSIM) as in the code. The paper's ‖·‖₂ is presumably a mean squared error per pixel."
+   },
+   {
+    "title": "Scaling of U",
+    "md": "Scaling of U. Raw entropy lies in [0, ln K_c] and exceeds 1 whenever K_c ≥ 3 and the scores are flat, which makes (1 − U) negative. The code saves raw entropy and min–max normalizes only for visualization [Assumed, `Uncertainty/lseg_openset_seg_new.py:L28–30, L186–235`]. The page assumes per-image min–max; alternatives: divide by ln K_c, or use exp(−U). Test: compare the three on Table 4's last row."
+   },
+   {
+    "title": "LSeg temperature",
+    "md": "LSeg temperature. LSeg is trained with a learned logit scale; the code applies softmax to raw cosines [Assumed, `lseg_openset_seg_new.py:L178–187`], giving nearly uniform probabilities. If a temperature was used in the paper's experiments, it is Not specified."
+   },
+   {
+    "title": "Pseudo-views fixed or regenerated",
+    "md": "Pseudo-views fixed or regenerated. The uncertainty scripts read pseudo-views saved once per scene [Assumed, `lseg_openset_seg_new.py:L101–113`]; the demo regenerates them from the current renders at every one of the 1000 steps [Assumed, `long_scene_generation.py:L134–315`], which with BLIP-2 and LSeg per view would be very expensive. The page assumes one generation per trajectory, then 1000 optimization steps. Test: regenerate every 100 steps and compare."
+   },
+   {
+    "title": "Trajectory length M and \"batch size of 10\"",
+    "md": "Trajectory length M and \"batch size of 10\". The paper reduces the LVDM batch to 10 [Stated, §4.1]; the code generates 14 frames per call. Whether 10 is a frame count or a number of trajectories is Not specified."
+   },
+   {
+    "title": "Selective scale optimization",
+    "md": "Selective scale optimization. \"Optimizing the scales within a fixed range which we vary in an order of magnitude of 10⁻² from the initial scales\" [Stated, §3.4] does not say whether the range is absolute, relative or in log space. The page clamps the activated scale to S⁰ ± 0.01 [Assumed]; alternatives: S⁰·(1 ± 0.01), or a tanh reparameterization."
+   },
+   {
+    "title": "Optimized attributes",
+    "md": "Optimized attributes. The paper lists γ_n = (μ, R, S, α) [Stated, §3.4]; colour must also change for the LVDM's texture to enter the scene, and the code's config names opacity, rotation and the two SH groups [Assumed, `configs/config.yaml` `params`]. The page optimizes all six groups."
+   },
+   {
+    "title": "Learning-rate horizon",
+    "md": "Learning-rate horizon. The paper decays the means' learning rate over the 1000 steps [Stated, §4.1]; the config sets `position_lr_max_steps: 400` [Assumed, `configs/refine/opt.yaml`], which would reach 2 × 10⁻⁵ at step 400."
+   },
+   {
+    "title": "ADP schedule in the released code",
+    "md": "ADP schedule in the released code. `density_start_iter` and `density_end_iter` are both 0, the step counter is never incremented, and densification is applied to a different Gaussian object [Assumed, `configs/refine/opt.yaml`, `long_scene_generation.py:L403–416`]. The page uses standard 3DGS ADP every 100 steps with the code's thresholds."
+   },
+   {
+    "title": "Noise start of the LVDM",
+    "md": "Noise start of the LVDM. The code adds noise at the 6th sigma but runs all 50 timesteps from the first [Assumed, `denoise/camctrl_pipeline.py:L658–711`]; whether the paper's results used this or pure-noise sampling is Not specified."
+   },
+   {
+    "title": "Frame order",
+    "md": "Frame order. Poses are reversed with `.flip(0)` before the Plücker embedding while the rendered video is not [Assumed, `long_scene_generation.py:L290`]; this may be a convention of CameraCtrl's pose order or a bug."
+   },
+   {
+    "title": "Spherical-harmonics degree",
+    "md": "Spherical-harmonics degree. Flash3D's config uses degree 1 [Assumed, `configs/model/gaussian.yaml`]; the demo constructs the refiner's renderer with degree 2 and the `SceneRefiner` with degree 0 [Assumed, `long_scene_generation.py:L46, L597`]. The page uses 1 (23 numbers per Gaussian)."
+   },
+   {
+    "title": "Notation clash",
+    "md": "Notation clash. The paper uses N for the number of Gaussians and for the number of object tags [Stated, §3, Eq. 3]; the page writes K_c for the classes. The figure caption of paper Fig. 2 cites ADP as ref. 49 (3DGS) while §1 cites ref. 6 (Gaussian Splatting SLAM)."
+   }
+  ],
+  "checklist": [
+   "Run `skeleton.py`: a 56 × 88 image padded to 64 × 96 passes through the full-size Flash3D heads, 12,288 Gaussians, renders, Plücker embedding, LVDM stand-in, FST, tagging and LSeg stand-ins, entropy, Eq. 6 and three refinement steps with ADP, with all asserts (done on CPU).",
+   "Parameter counts: ResNet-50 encoder with 4-channel conv1 25,560,232; depth decoder 9,012,081; Gaussian decoder 9,024,247 each; Gaussians 286,720 × 23 = 6,594,560 at 256 × 384 (done; matches the hand derivation in §4.4).",
+   "Instantiate the repo's `ResnetDecoder` and `ResnetDepthDecoder` from `configs/model/gaussian.yaml` and compare with 9,024,247 and 9,012,081 (not done here).",
+   "FST: with L = 0.01 at 256 × 384 exactly 25 frequencies per channel change; the output of an image with itself as reference equals the input.",
+   "Entropy: for logits with one dominant class U → 0; for equal logits U = ln K_c before scaling.",
+   "Check frame alignment of renders and LVDM outputs on a pure sideways trajectory (see §6.3, item 13).",
+   "Reproduce Table 4 on RealEstate-10K random targets: 24.93 → 27.24 → 27.33 → 27.81 dB.",
+   "Reproduce Table 1 (5 / 10 / random frames: 28.67 / 26.54 / 27.81 dB) and Table 3 on KITTI-v2 (22.31 dB)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

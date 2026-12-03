@@ -1,0 +1,2722 @@
+{
+ "schema_version": 1,
+ "id": "unpose",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Completion added: symbol kinds (W_o, H_o, m, G, K_r inputs; M symbolic; H_z derived), one configuration, main graph of the nine stages, stage shapes/steps/track/links, parameter expressions for the three rows (match the §6.1 skeleton's counts, total 91,620 at the slider defaults), anchors for four SVG figures.",
+   "Built from the paper alone (arXiv 2508.15972 v1, main text and appendix): no official code exists. The project page's code button is commented out and points to UnPosePE/UnPosePE.github.io, which holds only the web page. No Claude Doc. The skeleton replaces frozen networks (Wonder3D, VGGT, FoundationPose refiner, MASt3R) with small stand-ins.",
+   "Sizes of the building blocks (256 × 256 Wonder3D views, 4 × 32 × 32 latents, conv_out 320 → 4 with 3 × 3 kernel, 160 × 160 refiner crops, 640 × 480 frames) are [Assumed] from the cited works and datasets.",
+   "G (Gaussians) and K_r (real keyframes) are Not specified in the paper; their slider defaults (10,000 and 16) are illustrative, so the parameter totals are illustrative too.",
+   "Paper issues recorded in §6.3: minus sign before the covariance term in Eq. 3 (variance algebra and the skeleton check need +2ab); C(p) called uncertainty but used as a certainty weight; letter C reused for the colour residual; Table 2 total 13.49 s excludes the 1.70 s backend; reconstruction speed/accuracy ratios in §4.1 only roughly match Table 3; Chamfer distance marked ↑ in Table 1.",
+   "Graph: the generated images also feed the alignment directly and the pose graph's refined poses loop back to mapping; both are described in stages 3.1, 3.4 and 3.8 instead of drawn, to keep the layout acyclic. The gate edge pose → relocalization is the failure path of the tracking loop (unlabelled to avoid fan-out label overlap).",
+   "Tags: new 'object pose estimation' (task) and 'RGB-D video → 6D pose + 3D' (modality); others are existing vocabulary."
+  ],
+  "paper_url": "https://arxiv.org/abs/2508.15972"
+ },
+ "meta": {
+  "title": "#138 UnPose — Uncertainty-Guided Diffusion Priors for Zero-Shot Pose Estimation",
+  "catalog_no": "138",
+  "short_name": "UnPose",
+  "byline": "Jiang et al., CoRL 2025 · Paper: https://arxiv.org/abs/2508.15972 · Code: none released (the project page's code button is disabled) · Project: https://frankzhaodong.github.io/UnPose",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2508.15972",
+   "pdf": "https://arxiv.org/pdf/2508.15972",
+   "project": "https://frankzhaodong.github.io/UnPose"
+  },
+  "authors": [
+   "Jiang et al."
+  ],
+  "summary": "A robot that must grasp an object it has never seen needs the object's position and orientation in space, its 6D pose, but most pose estimators assume a textured CAD model of the object or many pre-recorded reference views with known cameras. Recent model-free methods avoid this by letting an image-to-3D diffusion model imagine the whole object from one photo, yet they trust every imagined surface equally and never correct it, so hidden parts that the generator invented wrongly spoil the pose. UnPose starts from a single colour-and-depth frame, lets a multi-view diffusion model imagine six views around the object, and measures for every pixel of those imagined views how unsure the model was. It builds a Gaussian-splat model of the object from the real and imagined views, weights each pixel by that certainty, estimates the pose by comparing renderings of this model with the camera image, and keeps correcting the model and the camera poses in a pose graph as new real views arrive. On the LM-O benchmark with a single reference view, the average ADD score rises from 34.00 for FoundationPose, the strongest baseline, to 50.11.",
+  "overview": [
+   {
+    "md": "The task is 6D object pose estimation for robot manipulation: given RGB-D frames from a camera whose own motion is known and a segmentation mask of the target object, estimate the rotation and translation of the object relative to the camera in every frame, for objects that were never seen in training [Stated, §1, §3]. The pose feeds grasp planning, so it must be accurate even when the visible side of the object is small and the important part, such as a mug's handle, is hidden [Stated, §4.3].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The paper groups earlier approaches into four families and names the limitation of each [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Instance-level methods (PVN3D, FFB6D, Pix2Pose, CosyPose) are trained and tested on the same objects with textured CAD models; they do not transfer to new objects.\n- Category-level methods (NOCS and successors) generalize to new instances of known categories, but need costly category annotations and stop at the predefined classes.\n- Category-agnostic, \"zero-shot\" methods (FreeZe, SAM-6D, ZeroPose, GigaPose) handle new objects, but still render reference views from the ground-truth CAD model at test time; FoundationPose can instead use a neural model reconstructed from reference images with known cameras. Retrieval from CAD repositories (GS-Pose) depends on finding a close match.\n- Model-free methods use reference images or reconstructions: OnePose, Gen6D and NOPE need posed or anchor reference views and degrade with small overlap or occlusion; Any6D and HIPPO (from the same group) reconstruct the object with an image-to-3D diffusion model, but never correct the generated geometry, so diffusion hallucinations in unseen regions stay in the model. GOM fuses diffusion priors with multi-view data, but alternates between diffusion and a NeRF, which gives suboptimal reconstructions and is slow."
+   },
+   {
+    "md": "The common gap, in the paper's words, is that existing pipelines \"fail to quantify this epistemic uncertainty\": a surface the generator invented for the back of the object is treated as reliably as one seen by the camera, so the system cannot decide how much to trust the prior versus new observations [Stated, §1]. Bayesian tools that would provide this confidence, such as deep ensembles or Bayesian neural networks, are too expensive for a large diffusion model sampled over many steps [Stated, §2.3]."
+   },
+   {
+    "md": "Core idea: treat the multi-view diffusion model as a probabilistic sensor. A cheap Bayesian approximation of its last layer, carried through every denoising step, gives a variance for each generated pixel; that variance decides how strongly each imagined pixel shapes the object model and the pose graph, so the prior fills unseen regions at first and fades out wherever real observations arrive [Stated, §1, §3.1–3.4].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A fully model-free pipeline [Stated, §1]. From one RGB-D frame and a mask, UnPose builds a complete object model with no CAD model, no category training and no posed reference views, and keeps refining it as the robot moves. This addresses the dependence of zero-shot methods on CAD models and of reference-view methods on posed images. Nothing is trained: the diffusion model, the geometry network and the pose refiner are used as released."
+   },
+   {
+    "md": "2. Uncertainty-guided refinement [Stated, §3.1–3.2]. Pixel-wise epistemic uncertainty of the multi-view diffusion model is obtained without retraining, by a last-layer Laplace approximation and variance propagation through the deterministic sampler (adapted from BayesDiff). It modulates the confidence of the geometry network, weights the 3D Gaussian splatting loss and enters the pose-graph weights. This addresses the uniform trust that Any6D, HIPPO and GOM give to hallucinated content."
+   },
+   {
+    "md": "3. Pose estimation as an incremental factor graph over real and generated views [Stated, §3.4]. Generated views become fixed virtual keyframes; real keyframes, loop closures and relocalization come from a dense matcher and image retrieval; a Gauss-Newton solve keeps the object model globally consistent. This replaces GOM's alternating diffusion-NeRF optimization and the one-shot reconstructions of HIPPO and Any6D."
+   },
+   {
+    "md": "4. Experiments on YCB-Video, LM-O, T-LESS and TYO-L with 1, 8 and 16 reference views, reconstruction against BundleSDF, GOM and Wonder3D, a runtime breakdown, and a real robot grasping demonstration [Stated, §4, App. B–C]."
+   },
+   {
+    "md": "Step 1, imagine the object from one view. The first RGB-D frame is cropped to the object using its mask. Wonder3D, a multi-view diffusion model, turns the colour crop into k = 6 views from fixed directions around the object (front, sides and back), together with normal maps. It runs DDIM, a deterministic sampler, for 50 steps: starting from random noise, each step asks the network for its noise estimate and removes it [Stated, §3.1, Eq. 2].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, ask the generator how sure it is. A trained network gives one answer, with no error bar. The Laplace approximation places a Gaussian distribution around the trained weights of the network's last layer, with a spread set by how strongly the training data pinned each weight down. Because only the last layer is uncertain and it is linear in its inputs, the variance of the noise estimate for every pixel follows in closed form, without retraining [Stated, §3.1, Eq. 1]. The paper names this variance Var(ε), where ε is the predicted noise."
+   },
+   {
+    "md": "Step 3, carry the doubt to the final image. One DDIM step is a weighted sum of the current noisy image and the noise estimate, so the variance of the next image is a weighted sum of the current variance, the noise-estimate variance and their covariance. The covariance has no closed form; it is estimated by perturbing the current image S = 20 times according to its variance and running the network on each copy. After all 50 steps, the variance of the final image is the pixel-wise uncertainty Var(Î) of each generated view, high on surfaces the input view could not see [Stated, §3.1, Eq. 3–4, Fig. 3]."
+   },
+   {
+    "md": "Step 4, put the imagined views in the real world. The generated views have no metric scale. The real crop and the six generated views are fed to VGGT, a feed-forward 3D network that returns a point cloud per view, a confidence per pixel and the relative camera poses. Each confidence is divided by the diffusion variance and exponentiated, so pixels the generator was unsure about lose weight. The generated point cloud is scaled to match the spread of the real depth point cloud (by comparing the principal-component variances of both clouds) and locked onto it with iterative closest point (ICP) [Stated, §3.1]."
+   },
+   {
+    "md": "Step 5, build the object model. The real frame and the six aligned virtual frames form the first pose graph. A 3D Gaussian splatting (3DGS) field is optimized to reproduce their depth and colour; each Gaussian is a round blob with a position, a colour, a radius and an opacity, as in SplaTAM. The rendering error of each pixel is multiplied by its certainty, so imagined pixels shape the model only where they are trusted, and only pixels the model already covers count [Stated, §3.2, Eq. 5]."
+   },
+   {
+    "md": "Step 6, estimate the pose. For each new frame, the pose refinement network of FoundationPose compares a rendering of the 3DGS model at the current pose guess with the observed RGB-D crop and predicts a correction, repeated a few times. The only change from FoundationPose is that the rendering comes from the splat model rather than a CAD or pre-built model [Stated, §3.3]."
+   },
+   {
+    "md": "Step 7, keep the model consistent. Each new frame is matched to its nearest keyframe (real or virtual) with MASt3R, a dense 3D matcher; when the overlap drops below a threshold, the frame becomes a new keyframe. Global image codes (ASMK) find loop closures. A pose graph then minimizes the distances between matched 3D points across keyframes, with each match weighted by its confidence and the diffusion certainty, using Gauss-Newton; the virtual keyframes stay fixed so that real frames cannot drag the imagined views around. The corrected real poses go back to the 3DGS mapping, which re-fits the model, now dominated by real data where it exists [Stated, §3.4, Eq. 6]."
+   },
+   {
+    "md": "Step 8, recover from failure. When matches to the keyframes collapse or the observed depth no longer fits the model, the frame is compared with all keyframes through their global codes, the best candidates are optimized together with it, and tracking resumes. Because the model is complete, even unobserved sides help as weak cues [Stated, §3.4]."
+   },
+   {
+    "md": "Analogy: an experienced sculptor is shown one photo of a mug and carves a full clay model, marking with chalk the parts she guessed. As the mug is turned and new photos arrive, chalked areas are reshaped first and photographed areas are trusted; the clay model, in turn, is what is used to judge how the mug is oriented in each new photo."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| LM-O, 1 reference view, mean of 5 objects | ADD / ADD-S ↑ | GigaPose 19.25 / 34.77; SAM6D 29.16 / 61.69; FoundationPose 34.00 / 71.28 | 50.11 / 84.20 | [Stated, Table 5] |\n| LM-O, 8 reference views | ADD / ADD-S ↑ | FoundationPose 40.79 / 82.60; SAM6D 37.00 / 70.35 | 67.27 / 91.58 | [Stated, Table 5] |\n| LM-O, 16 reference views | ADD / ADD-S ↑ | FoundationPose 84.29 / 97.08; SAM6D 82.65 / 93.00 | 85.00 / 98.19 | [Stated, Table 5] |\n| YCB-Video, 1 reference view, mean of 6 objects | ADD / ADD-S ↑ | GigaPose 13.58 / 24.44; SAM6D 19.93 / 43.04; FoundationPose 30.34 / 74.58 | 47.92 / 82.72 | [Stated, Table 6] |\n| YCB-Video, 16 reference views | ADD / ADD-S ↑ | FoundationPose 71.2 / 95.56; SAM6D 72.06 / 97.02 | 74.39 / 96.65 | [Stated, Table 6] |\n| T-LESS, 1 view | ADD / ADD-S ↑ | FoundationPose 16.6 / 82.2 | 32.5 / 89.2 | [Stated, Table 4a] |\n| TYO-L, 1 view | ADD / ADD-S ↑ | FoundationPose 42.2 / 82.7 | 55.3 / 88.2 | [Stated, Table 4b] |\n| Reconstruction from 1 view, mean of 6 YCB-V objects | Chamfer distance ↓ | BundleSDF 0.0345; GOM 0.0823; Wonder3D 0.0157 | 0.016 | [Stated, Table 3]; means [Derived] |\n| Reconstruction from 1 view, same objects | time (s) ↓ | BundleSDF 104.77; GOM 28.42; Wonder3D with NeuS 128.82 | 13.13 | [Stated, Table 3]; means [Derived] |\n| Ablation: uncertainty estimation, 16 / 8 images | PSNR ↑, CD ↓ | without: 29.80, 0.027 / 29.3, 0.034 | with: 35.70, 0.023 / 32.90, 0.032 | [Stated, Table 1] |\n| Ablation: bundle adjustment (pose graph), 16 / 8 images | PSNR ↑, CD ↓ | without: 26.11, 0.035 / 30.1, 0.038 | with: 35.70, 0.023 / 32.90, 0.032 | [Stated, Table 1] |\n| Ablation: diffused frames in the pose graph, 16 / 8 images | PSNR ↑, CD ↓ | without: 35.5, 0.024 / 28.5, 0.046 | with: 35.70, 0.023 / 32.90, 0.032 | [Stated, Table 1] |\n| Runtime per component | seconds | uncertainty estimation 12.08 | rest of initialization 1.07, mapping 0.22, pose 0.12, backend 1.70 | [Stated, Table 2] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. The gain is largest when views are scarce: with one reference view UnPose adds 16.11 ADD points over FoundationPose on LM-O (50.11 against 34.00) and 17.58 on YCB-Video (47.92 against 30.34), which the paper summarizes as 36.6% better than FoundationPose and 71.66% better than GigaPose on average [Stated, §4.1, Tables 5–6]; [Derived]. With 16 views every method has the full object and the margins shrink to about one point; on YCB-Video SAM6D's ADD-S (97.02) is even slightly above UnPose's 96.65, so \"consistently outperforms\" holds for ADD but not for every cell [Stated, Table 6]. In single-view reconstruction UnPose matches Wonder3D's accuracy (mean Chamfer distance 0.016 against 0.0157) at a tenth of its time, and is more accurate and faster than BundleSDF and GOM; the paper reports this as 7× and 2× faster and 2.3× and 3.8× more accurate, figures read from Fig. 7 that the per-object means of Table 3 only roughly reproduce [Stated, §4.1, Table 3]; [Derived]. The ablations isolate the two ideas: removing uncertainty drops PSNR from 35.70 to 29.80 with 16 images, removing the pose graph to 26.11, and with only 8 images the diffused frames in the pose graph matter most (CD 0.046 without, 0.032 with), which the paper summarizes as gains of about 20% and 15% [Stated, Table 1, §4.2]. Costs and limitations: uncertainty estimation takes 12.08 s of the 13.49 s total, because it needs S = 20 network calls at each of 50 steps, so the system is not real-time; correspondences from MASt3R fail on textureless objects; only single objects are modelled; camera poses must come from an external SLAM system and masks from a segmenter [Stated, Table 2, §6]. The ablation table reports appearance and geometry only; no pose-accuracy ablation is given."
+   }
+  ],
+  "focus": "Pose, localization and mapping",
+  "venue": "CoRL 2025",
+  "year": 2025,
+  "tags": {
+   "task": [
+    "object pose estimation",
+    "single-image 3D reconstruction",
+    "multi-view 3D reconstruction"
+   ],
+   "family": [
+    "diffusion",
+    "latent diffusion",
+    "SLAM"
+   ],
+   "modality": [
+    "RGB-D video → 6D pose + 3D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "point cloud",
+    "depth"
+   ]
+  },
+  "takeaways": [
+   "**Uncertain diffusion prior**: Wonder3D imagines k = 6 views from one RGB-D frame; a last-layer Laplace approximation and variance propagation through 50 DDIM steps (S = 20 samples per step) give pixel-wise epistemic uncertainty without retraining [Stated, §3.1, Eq. 1–4].",
+   "**Certainty everywhere downstream**: VGGT confidences are modulated as exp(Ĉ / Var(Î)), the isotropic 3DGS loss and the MASt3R pose-graph weights use the certainty, and diffusion keyframes stay fixed while real keyframes are optimized [Stated, §3.1–3.4, Eq. 5–6].",
+   "**Main result**: with one reference view, mean ADD on LM-O 50.11 vs 34.00 for FoundationPose and on YCB-Video 47.92 vs 30.34; margins shrink to about one point with 16 views [Stated, Tables 5–6].",
+   "**Cost**: nothing is trained, but uncertainty estimation takes 12.08 s of the 13.49 s total; no code is released [Stated, Table 2, §6]."
+  ],
+  "bibtex": "@inproceedings{jiang2025unpose,\n  title = {UnPose: Uncertainty-Guided Diffusion Priors for Zero-Shot Pose Estimation},\n  author = {Jiang, Zhaodong and Sinha, Ashish and Cao, Tongtong and Ren, Yuan and Liu, Bingbing and Xu, Binbin},\n  booktitle = {Conference on Robot Learning (CoRL)},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 600\" role=\"img\" aria-label=\"UnPose pipeline: multi-view diffusion of the first RGB-D frame, last-layer Laplace uncertainty, DDIM variance propagation, real-world alignment with VGGT, PCA scale and ICP, isotropic 3DGS mapping, render-and-compare pose estimation, keyframe selection with MASt3R and ASMK, uncertainty-weighted pose graph optimization, relocalization\" font-size=\"12\">\n<defs><marker id=\"f1-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">UnPose: diffusion priors with uncertainty, fused with real RGB-D views (cf. paper Fig. 2)</text>\n<text x=\"20\" y=\"48\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Initialization, once per object from the first frame (paper §3.1)</text>\n<text x=\"20\" y=\"330\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Tracking and mapping loop, every new RGB-D frame (paper §3.2–3.4)</text>\n<g data-claude-anchor=\"diff\">\n<rect x=\"20\" y=\"58\" width=\"220\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"130.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Multi-view diffusion [3.1]</text>\n<text x=\"130.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Wonder3D, frozen, DDIM 50 steps</text>\n<text x=\"130.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">first RGB-D crop → k = 6 views</text>\n<text x=\"130.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(6, 3, 256, 256)</text>\n</g>\n<g data-claude-anchor=\"lla\">\n<rect x=\"272\" y=\"58\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"377.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Last-layer Laplace [3.2]</text>\n<text x=\"377.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">p(ε | x_t) ≈ N(ε_θ, Σ)</text>\n<text x=\"377.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Var(ε_t) = diag Σ</text>\n<text x=\"377.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">no retraining</text>\n</g>\n<g data-claude-anchor=\"prop\">\n<rect x=\"514\" y=\"58\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"619.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Variance through DDIM [3.3]</text>\n<text x=\"619.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Var(xₜ₋₁) from Var(xₜ), Var(ε)</text>\n<text x=\"619.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Cov(x, ε) by S = 20 samples</text>\n<text x=\"619.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ Var(Î): (6, 256, 256)</text>\n</g>\n<g data-claude-anchor=\"align\">\n<rect x=\"756\" y=\"58\" width=\"224\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"868.0\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Real-world alignment [3.4]</text>\n<text x=\"868.0\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">VGGT points + confidence Ĉ</text>\n<text x=\"868.0\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">C = exp(Ĉ / Var(Î))</text>\n<text x=\"868.0\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">PCA scale s, ICP → T_C0Ck</text>\n</g>\n<g data-claude-anchor=\"map\">\n<rect x=\"756\" y=\"200\" width=\"224\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"868.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">3DGS mapping [3.5]</text>\n<text x=\"868.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">isotropic Gaussians: 8 numbers</text>\n<text x=\"868.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">loss Σ C(p)·[S(p) > 0.99]·</text>\n<text x=\"868.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(L1 depth + 0.5 L1 colour)</text>\n</g>\n<g data-claude-anchor=\"pose\">\n<rect x=\"20\" y=\"342\" width=\"220\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"130.0\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">6D pose estimation [3.6]</text>\n<text x=\"130.0\" y=\"377\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">FoundationPose refiner, frozen</text>\n<text x=\"130.0\" y=\"391\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">render 3DGS vs observed crop</text>\n<text x=\"130.0\" y=\"405\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ T_OC per frame</text>\n</g>\n<g data-claude-anchor=\"kf\">\n<rect x=\"272\" y=\"342\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"377.0\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Keyframes + loops [3.7]</text>\n<text x=\"377.0\" y=\"377\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">MASt3R matches to closest KF</text>\n<text x=\"377.0\" y=\"391\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">few inliers → new keyframe</text>\n<text x=\"377.0\" y=\"405\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ASMK retrieval for loops</text>\n</g>\n<g data-claude-anchor=\"pgo\">\n<rect x=\"514\" y=\"342\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"619.0\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Pose graph optimization [3.8]</text>\n<text x=\"619.0\" y=\"377\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Σ ‖(X̃ᵢ − Tᵢⱼ X̃ⱼ)/w‖_ρ</text>\n<text x=\"619.0\" y=\"391\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">w = σ²/q, ∞ if q, C too low</text>\n<text x=\"619.0\" y=\"405\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">diffusion frames fixed</text>\n</g>\n<g data-claude-anchor=\"reloc\">\n<rect x=\"756\" y=\"342\" width=\"224\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"868.0\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Relocalization [3.9]</text>\n<text x=\"868.0\" y=\"377\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">on correspondence drop or</text>\n<text x=\"868.0\" y=\"391\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">model-vs-depth mismatch:</text>\n<text x=\"868.0\" y=\"405\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ASMK top-k → joint optimization</text>\n</g>\n<path d=\"M240 104 L272 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"246\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x_t</text>\n<path d=\"M482 104 L514 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"484\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Var(ε)</text>\n<path d=\"M724 104 L756 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"726\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Î, Var(Î)</text>\n<path d=\"M868 150 L868 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"874\" y=\"180\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">initial graph</text>\n<path d=\"M756 246 L130 246 L130 342\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"300\" y=\"240\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">3DGS field Q_o (render RGB-D)</text>\n<path d=\"M240 388 L272 388\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"244\" y=\"382\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">T_OC</text>\n<path d=\"M482 388 L514 388\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"486\" y=\"382\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">edges E</text>\n<path d=\"M619 342 L619 300 L800 300 L800 292\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"630\" y=\"316\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">refined real KF poses</text>\n<path d=\"M868 342 L868 292\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#f1-a)\"></path>\n<path d=\"M130 480 L130 434\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"136\" y=\"466\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">new RGB-D frame + mask</text>\n<rect x=\"20\" y=\"500\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"52\" y=\"510\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">pre-trained network (frozen)</text>\n<rect x=\"250\" y=\"500\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"282\" y=\"510\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">probabilistic / geometric step</text>\n<rect x=\"480\" y=\"500\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"512\" y=\"510\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">optimized 3DGS field</text>\n<rect x=\"710\" y=\"500\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"742\" y=\"510\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">triggered on failure</text>\n<text x=\"20\" y=\"546\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Camera poses T_WC come from an off-the-shelf SLAM system; object masks from an instance segmenter. Nothing in UnPose is trained:</text>\n<text x=\"20\" y=\"564\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">it optimizes only the 3DGS field and the real keyframe poses. Shapes for one object, k = 6 diffused views of 256 × 256 pixels.</text>\n</svg>",
+   "caption": "Figure 1. UnPose end to end (cf. paper Fig. 2). Initialization from the first frame: multi-view diffusion [3.1], last-layer Laplace uncertainty [3.2] and its propagation through DDIM [3.3], real-world alignment with VGGT, PCA scale and ICP [3.4], and the initial 3DGS field [3.5]. Every new frame: render-and-compare pose estimation [3.6], keyframe and loop detection [3.7], the uncertainty-weighted pose graph [3.8] that sends refined poses back to mapping, and relocalization on failure [3.9].",
+   "number": "1",
+   "anchors": {
+    "diff": "s3-1",
+    "lla": "s3-2",
+    "prop": "s3-3",
+    "align": "s3-4",
+    "map": "s3-5",
+    "pose": "s3-6",
+    "kf": "s3-7",
+    "pgo": "s3-8",
+    "reloc": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  IN[\"RGB-D frame + mask (640x480)\"] --> CROP[\"object crop (3,256,256)\"]\n  CROP --> COND[\"condition encoder\"]\n  NZ[\"noise (6,4,32,32)\"] --> UNET[\"Wonder3D multi-view U-Net, frozen\"]\n  COND --> UNET\n  UNET -->|\"eps (6,4,32,32)\"| DDIM[\"DDIM step, Eq. 2\"]\n  DDIM -->|\"x_t-1, 50 steps\"| UNET\n  DDIM -->|\"x_0\"| VAE[\"VAE decoder\"]\n  VAE -->|\"(6,3,256,256)\"| OUT[\"generated views to 3.4\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class UNET attn\n  class DDIM,CROP norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "RGB-D frame + mask (640x480)",
+      "type": "io"
+     },
+     {
+      "id": "CROP",
+      "label": "object crop (3,256,256)",
+      "type": "norm"
+     },
+     {
+      "id": "COND",
+      "label": "condition encoder",
+      "type": "embed"
+     },
+     {
+      "id": "NZ",
+      "label": "noise (6,4,32,32)",
+      "type": "sample"
+     },
+     {
+      "id": "UNET",
+      "label": "Wonder3D multi-view U-Net, frozen",
+      "type": "attention"
+     },
+     {
+      "id": "DDIM",
+      "label": "DDIM step, Eq. 2",
+      "type": "diffusion"
+     },
+     {
+      "id": "VAE",
+      "label": "VAE decoder",
+      "type": "vae"
+     },
+     {
+      "id": "OUT",
+      "label": "generated views to 3.4",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "CROP",
+      "kind": "main"
+     },
+     {
+      "from": "CROP",
+      "to": "COND",
+      "kind": "main"
+     },
+     {
+      "from": "NZ",
+      "to": "UNET",
+      "kind": "main"
+     },
+     {
+      "from": "COND",
+      "to": "UNET",
+      "kind": "main"
+     },
+     {
+      "from": "UNET",
+      "to": "DDIM",
+      "kind": "main",
+      "label": "eps (6,4,32,32)"
+     },
+     {
+      "from": "DDIM",
+      "to": "UNET",
+      "kind": "main",
+      "label": "x_t-1, 50 steps"
+     },
+     {
+      "from": "DDIM",
+      "to": "VAE",
+      "kind": "main",
+      "label": "x_0"
+     },
+     {
+      "from": "VAE",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(6,3,256,256)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Multi-view diffusion of the first observation (cf. paper Fig. 2, §3.1): Wonder3D is used as released; only the DDIM loop is instrumented for uncertainty.",
+   "number": "2",
+   "paper_ref": "cf. paper Fig. 2, §3.1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  XT[\"x_t (6,4,32,32)\"] --> BODY[\"frozen U-Net body\"]\n  BODY -->|\"phi (6,320,32,32)\"| W[\"conv_out W (mean weights)\"]\n  BODY -->|\"phi^2\"| VW[\"conv with weight variances\"]\n  W -->|\"E[eps] (6,4,32,32)\"| OUT[\"to DDIM step 3.3\"]\n  VW -->|\"Var(eps) (6,4,32,32)\"| OUT\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class BODY attn\n  class W,VW conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "XT",
+      "label": "x_t (6,4,32,32)",
+      "type": "io"
+     },
+     {
+      "id": "BODY",
+      "label": "frozen U-Net body",
+      "type": "attention"
+     },
+     {
+      "id": "W",
+      "label": "conv_out W (mean weights)",
+      "type": "conv"
+     },
+     {
+      "id": "VW",
+      "label": "conv with weight variances",
+      "type": "conv"
+     },
+     {
+      "id": "OUT",
+      "label": "to DDIM step 3.3",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "XT",
+      "to": "BODY",
+      "kind": "main"
+     },
+     {
+      "from": "BODY",
+      "to": "W",
+      "kind": "main",
+      "label": "phi (6,320,32,32)"
+     },
+     {
+      "from": "BODY",
+      "to": "VW",
+      "kind": "main",
+      "label": "phi^2"
+     },
+     {
+      "from": "W",
+      "to": "OUT",
+      "kind": "main",
+      "label": "E[eps] (6,4,32,32)"
+     },
+     {
+      "from": "VW",
+      "to": "OUT",
+      "kind": "main",
+      "label": "Var(eps) (6,4,32,32)"
+     }
+    ]
+   },
+   "caption": "Figure 3. Last-layer Laplace (cf. paper Eq. 1, Fig. 3): the mean uses the trained last layer, the variance a convolution of squared features with the weight variances.",
+   "number": "3",
+   "paper_ref": "cf. paper Eq. 1, Fig. 3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 400\" role=\"img\" aria-label=\"Uncertainty through DDIM: at each step the mean latent goes through the frozen denoiser; S perturbed latents estimate the covariance between latent and noise prediction; the last-layer Laplace gives the variance of the noise prediction; the variance update follows the DDIM step\" font-size=\"12\">\n<defs><marker id=\"fu-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">One DDIM step with variance propagation (cf. paper Eq. 1–4, Fig. 3)</text>\n<g data-claude-anchor=\"state\">\n<rect x=\"20\" y=\"60\" width=\"190\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"115.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">state at step t</text>\n<text x=\"115.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">E[x_t], Var(x_t)</text>\n<text x=\"115.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(6, 4, 32, 32) each</text>\n</g>\n<g data-claude-anchor=\"mc\">\n<rect x=\"240\" y=\"60\" width=\"220\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"350.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">S = 20 samples [3.3]</text>\n<text x=\"350.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">x_t,i ~ N(E[x_t], Var(x_t))</text>\n<text x=\"350.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(20, 6, 4, 32, 32)</text>\n</g>\n<g data-claude-anchor=\"unet\">\n<rect x=\"490\" y=\"60\" width=\"200\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"590.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">frozen U-Net body [3.1]</text>\n<text x=\"590.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">features φ(x_t,i, t)</text>\n<text x=\"590.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(·, 320, 32, 32)</text>\n</g>\n<g data-claude-anchor=\"lla\">\n<rect x=\"720\" y=\"60\" width=\"240\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"840.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">conv_out + Laplace [3.2]</text>\n<text x=\"840.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mean ε_θ = W φ</text>\n<text x=\"840.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Var(ε) = conv(φ², σ²_W)</text>\n</g>\n<g data-claude-anchor=\"cov\">\n<rect x=\"240\" y=\"200\" width=\"220\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"350.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cov(x_t, ε_t) [3.3]</text>\n<text x=\"350.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">mean(x ⊙ ε) − E[x] ⊙ mean(ε)</text>\n<text x=\"350.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Eq. 4</text>\n</g>\n<g data-claude-anchor=\"upd\">\n<rect x=\"490\" y=\"200\" width=\"470\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"725.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDIM mean and variance update [3.3]</text>\n<text x=\"725.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">E[xₜ₋₁] = a E[x_t] + b E[ε];  a = √ᾱₜ₋₁ / √ᾱₜ</text>\n<text x=\"725.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Var(xₜ₋₁) = a² Var(x_t) + 2ab Cov + b² Var(ε)   (Eq. 2–3)</text>\n</g>\n<path d=\"M210 100 L240 100\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<path d=\"M460 100 L490 100\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<path d=\"M690 100 L720 100\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<text x=\"698\" y=\"94\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">φ</text>\n<path d=\"M350 140 L350 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<text x=\"356\" y=\"175\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x_t,i</text>\n<path d=\"M840 140 L840 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<text x=\"846\" y=\"175\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">E[ε], Var(ε)</text>\n<path d=\"M780 140 L420 190\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<text x=\"600\" y=\"168\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">ε_θ(x_t,i)</text>\n<path d=\"M460 240 L490 240\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fu-a)\"></path>\n<path d=\"M725 280 L725 320 L115 320 L115 140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#fu-a)\"></path>\n<text x=\"250\" y=\"340\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">t ← t − 1, 50 steps; at t = 0: Var(x₀) → decode → Var(Î)</text>\n<rect x=\"20\" y=\"362\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"52\" y=\"372\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">frozen Wonder3D weights</text>\n<rect x=\"280\" y=\"362\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"312\" y=\"372\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">uncertainty bookkeeping (no training)</text>\n</svg>",
+   "caption": "Figure 4. One DDIM step with variance propagation (cf. paper Eq. 1–4, Fig. 3): S perturbed latents give the covariance, the last-layer Laplace gives Var(ε), and the variance follows the linear DDIM update.",
+   "number": "4",
+   "anchors": {
+    "state": "s3-3",
+    "mc": "s3-3",
+    "unet": "s3-1",
+    "lla": "s3-2",
+    "cov": "s3-3",
+    "upd": "s3-3"
+   },
+   "paper_ref": "cf. paper Eq. 1–4, Fig. 3"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 360\" role=\"img\" aria-label=\"Real-world alignment: the real frame and six diffused views go through VGGT, which returns point maps, confidences and relative poses; confidences are modulated by the diffusion variance; the diffused point cloud is scaled by matching PCA eigenvalues to the real depth point cloud and refined with ICP\" font-size=\"12\">\n<defs><marker id=\"fa-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Real-world alignment of the diffused views (cf. paper §3.1, Fig. 2)</text>\n<g data-claude-anchor=\"in\">\n<rect x=\"20\" y=\"60\" width=\"200\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"120.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">inputs</text>\n<text x=\"120.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">real view I⁰ (RGB-D + mask)</text>\n<text x=\"120.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">diffused Î₁…Î₆</text>\n<text x=\"120.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Var(Î₁…₆) from [3.3]</text>\n</g>\n<g data-claude-anchor=\"vggt\">\n<rect x=\"250\" y=\"60\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"355.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VGGT, frozen [3.4]</text>\n<text x=\"355.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">point maps P̂₁…₆</text>\n<text x=\"355.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">confidences Ĉ₁…₆</text>\n<text x=\"355.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">relative poses T_C0Ck</text>\n</g>\n<g data-claude-anchor=\"conf\">\n<rect x=\"490\" y=\"60\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"595.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">confidence modulation [3.4]</text>\n<text x=\"595.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">C = exp(Ĉ / Var(Î))</text>\n<text x=\"595.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">high variance → low weight</text>\n<text x=\"595.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(6, H, W)</text>\n</g>\n<g data-claude-anchor=\"pca\">\n<rect x=\"250\" y=\"200\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"355.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">PCA scale [3.4]</text>\n<text x=\"355.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">eigenvalues of cov(P̂), cov(P⁰)</text>\n<text x=\"355.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">λ⁰ ≈ s² λ̂</text>\n<text x=\"355.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">s = mean √(λ⁰ / λ̂)</text>\n</g>\n<g data-claude-anchor=\"icp\">\n<rect x=\"490\" y=\"200\" width=\"210\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"595.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">ICP [3.4]</text>\n<text x=\"595.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">s·P̂ vs depth points P⁰</text>\n<text x=\"595.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">rigid T refined</text>\n<text x=\"595.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">fast robust ICP</text>\n</g>\n<g data-claude-anchor=\"graph\">\n<rect x=\"730\" y=\"130\" width=\"230\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"845.0\" y=\"148\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">initial pose graph [3.5]</text>\n<text x=\"845.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">1 real + 6 virtual keyframes</text>\n<text x=\"845.0\" y=\"179\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">metric scale, world frame</text>\n<text x=\"845.0\" y=\"193\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">keeps C for every pixel</text>\n</g>\n<path d=\"M220 106 L250 106\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<path d=\"M460 106 L490 106\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"468\" y=\"100\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĉ</text>\n<path d=\"M355 152 L355 200\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"361\" y=\"180\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">P̂</text>\n<path d=\"M460 246 L490 246\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"470\" y=\"240\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">s</text>\n<path d=\"M700 106 L730 160\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"712\" y=\"128\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">C</text>\n<path d=\"M700 246 L730 196\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"708\" y=\"232\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">s, T</text>\n<path d=\"M120 152 L120 246 L250 246\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#fa-a)\"></path>\n<text x=\"30\" y=\"270\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">P⁰ from depth D₀</text>\n<rect x=\"20\" y=\"318\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"52\" y=\"328\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">frozen network</text>\n<rect x=\"220\" y=\"318\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"252\" y=\"328\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">closed-form / ICP</text>\n<rect x=\"420\" y=\"318\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"452\" y=\"328\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">pose graph state</text>\n</svg>",
+   "caption": "Figure 5. Real-world alignment (cf. paper §3.1, Fig. 2): VGGT outputs, confidence modulation by the diffusion variance, PCA scale and ICP.",
+   "number": "5",
+   "anchors": {
+    "in": "s3-3",
+    "vggt": "s3-4",
+    "conf": "s3-4",
+    "pca": "s3-4",
+    "icp": "s3-4",
+    "graph": "s3-5"
+   },
+   "paper_ref": "cf. paper §3.1, Fig. 2"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  KF[\"keyframes: RGB-D + pose + certainty C\"] --> R[\"render isotropic 3DGS: colour, depth, silhouette\"]\n  GS[\"3DGS field (G,8)\"] --> R\n  R --> M[\"mask: S(p) > 0.99\"]\n  M --> L[\"sum C(p) (L1 depth + 0.5 L1 colour), Eq. 5\"]\n  L -->|\"gradients\"| GS\n  GS -->|\"render for 3.6\"| OUT[\"pose estimation\"]\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class M norm\n  class GS mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "KF",
+      "label": "keyframes: RGB-D + pose + certainty C",
+      "type": "io"
+     },
+     {
+      "id": "R",
+      "label": "render isotropic 3DGS: colour, depth, silhouette",
+      "type": "render"
+     },
+     {
+      "id": "GS",
+      "label": "3DGS field (G,8)",
+      "type": "repr"
+     },
+     {
+      "id": "M",
+      "label": "mask: S(p) > 0.99",
+      "type": "norm"
+     },
+     {
+      "id": "L",
+      "label": "sum C(p) (L1 depth + 0.5 L1 colour), Eq. 5",
+      "type": "loss"
+     },
+     {
+      "id": "OUT",
+      "label": "pose estimation",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "KF",
+      "to": "R",
+      "kind": "main"
+     },
+     {
+      "from": "GS",
+      "to": "R",
+      "kind": "main"
+     },
+     {
+      "from": "R",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "GS",
+      "kind": "main",
+      "label": "gradients"
+     },
+     {
+      "from": "GS",
+      "to": "OUT",
+      "kind": "main",
+      "label": "render for 3.6"
+     }
+    ]
+   },
+   "caption": "Figure 6. Certainty-weighted 3DGS mapping (cf. paper §3.2, Eq. 5).",
+   "number": "6",
+   "paper_ref": "cf. paper §3.2, Eq. 5"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  GS[\"3DGS field Q_o\"] -->|\"render at T_OC(n)\"| RND[\"rendered RGB-D crop (6,160,160)\"]\n  OBS[\"observed RGB-D crop (6,160,160)\"] --> ENC2[\"shared encoder\"]\n  RND --> ENC1[\"shared encoder\"]\n  ENC1 --> CAT[\"concat + patch tokens + pos. emb.\"]\n  ENC2 --> CAT\n  CAT --> TR[\"transformer\"]\n  TR -->|\"dR, dt\"| UPD[\"T_OC(n+1)\"]\n  UPD -->|\"iterate\"| GS\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class TR attn\n  class ENC1,ENC2 conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "GS",
+      "label": "3DGS field Q_o",
+      "type": "repr"
+     },
+     {
+      "id": "RND",
+      "label": "rendered RGB-D crop (6,160,160)",
+      "type": "render"
+     },
+     {
+      "id": "OBS",
+      "label": "observed RGB-D crop (6,160,160)",
+      "type": "io"
+     },
+     {
+      "id": "ENC2",
+      "label": "shared encoder",
+      "type": "conv"
+     },
+     {
+      "id": "ENC1",
+      "label": "shared encoder",
+      "type": "conv"
+     },
+     {
+      "id": "CAT",
+      "label": "concat + patch tokens + pos. emb.",
+      "type": "concat"
+     },
+     {
+      "id": "TR",
+      "label": "transformer",
+      "type": "attention"
+     },
+     {
+      "id": "UPD",
+      "label": "T_OC(n+1)",
+      "type": "add"
+     }
+    ],
+    "edges": [
+     {
+      "from": "GS",
+      "to": "RND",
+      "kind": "main",
+      "label": "render at T_OC(n)"
+     },
+     {
+      "from": "OBS",
+      "to": "ENC2",
+      "kind": "main"
+     },
+     {
+      "from": "RND",
+      "to": "ENC1",
+      "kind": "main"
+     },
+     {
+      "from": "ENC1",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "ENC2",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "CAT",
+      "to": "TR",
+      "kind": "main"
+     },
+     {
+      "from": "TR",
+      "to": "UPD",
+      "kind": "main",
+      "label": "dR, dt"
+     },
+     {
+      "from": "UPD",
+      "to": "GS",
+      "kind": "main",
+      "label": "iterate"
+     }
+    ]
+   },
+   "caption": "Figure 7. Render-and-compare with FoundationPose's refiner on 3DGS renderings (cf. paper §3.3).",
+   "number": "7",
+   "paper_ref": "cf. paper §3.3"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  F[\"new frame + T_OC\"] --> NN[\"closest keyframe (real or virtual)\"]\n  NN --> MA[\"MASt3R matching\"]\n  MA -->|\"inliers < threshold\"| KF[\"new keyframe K_i + edges\"]\n  MA -->|\"enough inliers\"| SKIP[\"not a keyframe\"]\n  KF --> AS[\"ASMK code, retrieval\"]\n  AS -->|\"loop edges\"| E[\"edge set E to 3.8\"]\n  KF --> E\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class NN,SKIP norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "F",
+      "label": "new frame + T_OC",
+      "type": "io"
+     },
+     {
+      "id": "NN",
+      "label": "closest keyframe (real or virtual)",
+      "type": "norm"
+     },
+     {
+      "id": "MA",
+      "label": "MASt3R matching",
+      "type": "attention"
+     },
+     {
+      "id": "KF",
+      "label": "new keyframe K_i + edges",
+      "type": "other"
+     },
+     {
+      "id": "SKIP",
+      "label": "not a keyframe",
+      "type": "norm"
+     },
+     {
+      "id": "AS",
+      "label": "ASMK code, retrieval",
+      "type": "pool"
+     },
+     {
+      "id": "E",
+      "label": "edge set E to 3.8",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "F",
+      "to": "NN",
+      "kind": "main"
+     },
+     {
+      "from": "NN",
+      "to": "MA",
+      "kind": "main"
+     },
+     {
+      "from": "MA",
+      "to": "KF",
+      "kind": "main",
+      "label": "inliers < threshold"
+     },
+     {
+      "from": "MA",
+      "to": "SKIP",
+      "kind": "main",
+      "label": "enough inliers"
+     },
+     {
+      "from": "KF",
+      "to": "AS",
+      "kind": "main"
+     },
+     {
+      "from": "AS",
+      "to": "E",
+      "kind": "main",
+      "label": "loop edges"
+     },
+     {
+      "from": "KF",
+      "to": "E",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 8. Keyframe and loop-edge selection (cf. paper §3.4).",
+   "number": "8",
+   "paper_ref": "cf. paper §3.4"
+  },
+  {
+   "id": "fig-9",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 980 400\" role=\"img\" aria-label=\"Pose graph: six virtual keyframes from diffusion with fixed poses and per-pixel certainty, real keyframes added when few MASt3R inliers match the closest keyframe, loop edges from ASMK retrieval, and a Gauss-Newton solve that moves only the real keyframes\" font-size=\"12\">\n<defs><marker id=\"fp-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Uncertainty-weighted pose graph (cf. paper §3.4, Eq. 6)</text>\n<g data-claude-anchor=\"virtual\">\n<rect x=\"60\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"85\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V1</text>\n<rect x=\"130\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"155\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V2</text>\n<rect x=\"200\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"225\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V3</text>\n<rect x=\"270\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"295\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V4</text>\n<rect x=\"340\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"365\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V5</text>\n<rect x=\"410\" y=\"70\" width=\"50\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"435\" y=\"95\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">V6</text>\n<text x=\"60\" y=\"130\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">virtual keyframes from diffusion [3.4]: poses fixed, weights carry C</text>\n</g>\n<g data-claude-anchor=\"real\">\n<rect x=\"140\" y=\"230\" width=\"90\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"185\" y=\"255\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">K0 (first)</text>\n<rect x=\"300\" y=\"230\" width=\"90\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"345\" y=\"255\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">K1</text>\n<rect x=\"460\" y=\"230\" width=\"90\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"505\" y=\"255\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">K2</text>\n<rect x=\"620\" y=\"230\" width=\"90\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"665\" y=\"255\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">K3</text>\n<text x=\"140\" y=\"356\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">real keyframes [3.7]: added when MASt3R inliers to the closest keyframe fall below a threshold</text>\n</g>\n<g data-claude-anchor=\"edges\">\n<path d=\"M230 250 L300 250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\"></path>\n<path d=\"M390 250 L460 250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\"></path>\n<path d=\"M550 250 L620 250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\"></path>\n<path d=\"M85 110 L185 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M155 110 L185 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M225 110 L345 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M295 110 L345 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M365 110 L505 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M435 110 L665 230\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" fill=\"none\"></path>\n<path d=\"M665 270 C 640 320, 220 320, 185 270\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\" fill=\"none\"></path>\n<text x=\"330\" y=\"312\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">loop edge (ASMK retrieval) [3.7]</text>\n</g>\n<g data-claude-anchor=\"solve\">\n<rect x=\"740\" y=\"60\" width=\"220\" height=\"150\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"850.0\" y=\"78\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Gauss-Newton [3.8]</text>\n<text x=\"850.0\" y=\"95\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">E_g = Σ_ij Σ_mn ‖r / w‖_ρ</text>\n<text x=\"850.0\" y=\"109\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">r = X̃ᵢ − Tᵢⱼ X̃ⱼ (MASt3R pts)</text>\n<text x=\"850.0\" y=\"123\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">w = σ²/q; ∞ if q < q_min</text>\n<text x=\"850.0\" y=\"137\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">or C < c_min</text>\n<text x=\"850.0\" y=\"151\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">sparse Cholesky (CUDA)</text>\n<text x=\"850.0\" y=\"165\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ real poses to mapping [3.5]</text>\n</g>\n<rect x=\"20\" y=\"372\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"52\" y=\"382\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">virtual keyframe (fixed)</text>\n<rect x=\"250\" y=\"372\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"282\" y=\"382\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">real keyframe (optimized)</text>\n<path d=\"M480 378 L506 378\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\" fill=\"none\"></path>\n<text x=\"512\" y=\"382\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">virtual–real edge</text>\n</svg>",
+   "caption": "Figure 9. Uncertainty-weighted pose graph (cf. paper §3.4, Eq. 6): virtual keyframes from diffusion are fixed, real keyframes are optimized by Gauss-Newton.",
+   "number": "9",
+   "anchors": {
+    "virtual": "s3-4",
+    "real": "s3-7",
+    "edges": "s3-7",
+    "solve": "s3-8"
+   },
+   "paper_ref": "cf. paper §3.4, Eq. 6"
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  F[\"frame + T_OC\"] --> CHK{\"few correspondences or depth-model mismatch?\"}\n  CHK -->|\"no\"| OK[\"continue tracking\"]\n  CHK -->|\"yes\"| RET[\"ASMK retrieval, top-k by Euclidean distance\"]\n  RET --> JO[\"joint optimization with candidates\"]\n  JO -->|\"recovered T_OC\"| OK\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class CHK norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "F",
+      "label": "frame + T_OC",
+      "type": "io"
+     },
+     {
+      "id": "CHK",
+      "label": "few correspondences or depth-model mismatch?",
+      "type": "norm"
+     },
+     {
+      "id": "OK",
+      "label": "continue tracking",
+      "type": "io"
+     },
+     {
+      "id": "RET",
+      "label": "ASMK retrieval, top-k by Euclidean distance",
+      "type": "pool"
+     },
+     {
+      "id": "JO",
+      "label": "joint optimization with candidates",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "F",
+      "to": "CHK",
+      "kind": "main"
+     },
+     {
+      "from": "CHK",
+      "to": "OK",
+      "kind": "main",
+      "label": "no"
+     },
+     {
+      "from": "CHK",
+      "to": "RET",
+      "kind": "main",
+      "label": "yes"
+     },
+     {
+      "from": "RET",
+      "to": "JO",
+      "kind": "main"
+     },
+     {
+      "from": "JO",
+      "to": "OK",
+      "kind": "main",
+      "label": "recovered T_OC"
+     }
+    ]
+   },
+   "caption": "Figure 10. Relocalization (cf. paper §3.4).",
+   "number": "10",
+   "paper_ref": "cf. paper §3.4"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  F0[\"first RGB-D frame\"] --> DIFF[\"diffusion + uncertainty 3.1-3.3\"]\n  DIFF -->|\"6 views, Var\"| AL[\"alignment 3.4\"]\n  AL -->|\"initial graph\"| MAP[\"3DGS mapping 3.5\"]\n  FN[\"new RGB-D frame\"] --> POSE[\"pose 3.6\"]\n  MAP -->|\"renders\"| POSE\n  POSE --> KF[\"keyframes 3.7\"]\n  KF --> PGO[\"pose graph 3.8\"]\n  AL -->|\"fixed virtual KFs, C\"| PGO\n  PGO -->|\"refined real poses\"| MAP\n  POSE -.->|\"failure\"| REL[\"relocalization 3.9\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class DIFF,POSE attn\n  class MAP mlp",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "F0",
+      "label": "first RGB-D frame",
+      "type": "io"
+     },
+     {
+      "id": "DIFF",
+      "label": "diffusion + uncertainty 3.1-3.3",
+      "type": "attention"
+     },
+     {
+      "id": "AL",
+      "label": "alignment 3.4",
+      "type": "preprocess"
+     },
+     {
+      "id": "MAP",
+      "label": "3DGS mapping 3.5",
+      "type": "mlp"
+     },
+     {
+      "id": "FN",
+      "label": "new RGB-D frame",
+      "type": "io"
+     },
+     {
+      "id": "POSE",
+      "label": "pose 3.6",
+      "type": "attention"
+     },
+     {
+      "id": "KF",
+      "label": "keyframes 3.7",
+      "type": "preprocess"
+     },
+     {
+      "id": "PGO",
+      "label": "pose graph 3.8",
+      "type": "loss"
+     },
+     {
+      "id": "REL",
+      "label": "relocalization 3.9",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "F0",
+      "to": "DIFF",
+      "kind": "main"
+     },
+     {
+      "from": "DIFF",
+      "to": "AL",
+      "kind": "main",
+      "label": "6 views, Var"
+     },
+     {
+      "from": "AL",
+      "to": "MAP",
+      "kind": "main",
+      "label": "initial graph"
+     },
+     {
+      "from": "FN",
+      "to": "POSE",
+      "kind": "main"
+     },
+     {
+      "from": "MAP",
+      "to": "POSE",
+      "kind": "main",
+      "label": "renders"
+     },
+     {
+      "from": "POSE",
+      "to": "KF",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "PGO",
+      "kind": "main"
+     },
+     {
+      "from": "AL",
+      "to": "PGO",
+      "kind": "main",
+      "label": "fixed virtual KFs, C"
+     },
+     {
+      "from": "PGO",
+      "to": "MAP",
+      "kind": "main",
+      "label": "refined real poses"
+     },
+     {
+      "from": "POSE",
+      "to": "REL",
+      "kind": "residual",
+      "label": "failure"
+     }
+    ]
+   },
+   "caption": "Figure 11. Information flow (cf. paper Fig. 2): the initialization feeds a tracking-and-mapping loop in which the pose graph and the 3DGS model refine each other.",
+   "number": "11",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "W_o",
+   "latex": "W_{\\text{o}}",
+   "name": "observed image width",
+   "kind": "input",
+   "display": "640",
+   "prov_text": "[Assumed, YCB-Video / LM-O camera resolution]",
+   "value": 640,
+   "prov": {
+    "label": "assumed",
+    "cite": "YCB-Video / LM-O camera resolution"
+   },
+   "min": 320,
+   "max": 1280,
+   "step": 32
+  },
+  {
+   "id": "H_o",
+   "latex": "H_{\\text{o}}",
+   "name": "observed image height",
+   "kind": "input",
+   "display": "480",
+   "prov_text": "[Assumed, YCB-Video / LM-O camera resolution]",
+   "value": 480,
+   "prov": {
+    "label": "assumed",
+    "cite": "YCB-Video / LM-O camera resolution"
+   },
+   "min": 240,
+   "max": 960,
+   "step": 16
+  },
+  {
+   "id": "m",
+   "latex": "m",
+   "name": "objects with masks in the scene",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, §3.1] symbol; 1 for one target",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "min": 1,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "id": "k",
+   "latex": "k",
+   "name": "generated (diffused) views",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Stated, §3.1]",
+   "value": 6,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "H_d",
+   "latex": "H_{\\text{d}}",
+   "name": "side of a generated view",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, Wonder3D generates 256 × 256 views]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "Wonder3D generates 256 × 256 views"
+   }
+  },
+  {
+   "id": "f_vae",
+   "latex": "f_{\\text{vae}}",
+   "name": "VAE downsampling factor",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, Wonder3D builds on Stable Diffusion]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "Wonder3D builds on Stable Diffusion"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, Stable Diffusion VAE]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "Stable Diffusion VAE"
+   }
+  },
+  {
+   "id": "H_z",
+   "latex": "H_{\\text{z}}",
+   "name": "latent side",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] H_d / f_vae = 256 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_d/f_vae"
+  },
+  {
+   "id": "T_d",
+   "latex": "T_{\\text{d}}",
+   "name": "DDIM denoising steps",
+   "kind": "const",
+   "display": "50",
+   "prov_text": "[Stated, §3.1]",
+   "value": 50,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "Monte Carlo samples per step",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Stated, §3.1]",
+   "value": 20,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "C_l",
+   "latex": "C_{\\text{l}}",
+   "name": "channels entering the U-Net's last layer",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, Stable Diffusion U-Net `conv_out`]",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "Stable Diffusion U-Net `conv_out`"
+   }
+  },
+  {
+   "id": "k_c",
+   "latex": "k_{\\text{c}}",
+   "name": "kernel size of the last layer",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Assumed, Stable Diffusion U-Net `conv_out`]",
+   "value": 3,
+   "prov": {
+    "label": "assumed",
+    "cite": "Stable Diffusion U-Net `conv_out`"
+   }
+  },
+  {
+   "id": "G",
+   "latex": "G",
+   "name": "Gaussians in one object's 3DGS field",
+   "kind": "input",
+   "display": "10000",
+   "prov_text": "Not specified; 10,000 is an illustrative slider default",
+   "value": 10000,
+   "prov": {
+    "label": "unspecified"
+   },
+   "min": 1000,
+   "max": 200000,
+   "step": 1000
+  },
+  {
+   "id": "K_r",
+   "latex": "K_{\\text{r}}",
+   "name": "real keyframes",
+   "kind": "input",
+   "display": "16",
+   "prov_text": "Not specified; at most one per reference view, 16 in the densest setting [Assumed]",
+   "value": 16,
+   "prov": {
+    "label": "unspecified"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "N_c",
+   "latex": "N_{\\text{c}}",
+   "name": "side of the refiner's RGB-D crops",
+   "kind": "const",
+   "display": "160",
+   "prov_text": "[Assumed, FoundationPose refiner input]",
+   "value": 160,
+   "prov": {
+    "label": "assumed",
+    "cite": "FoundationPose refiner input"
+   }
+  },
+  {
+   "id": "M",
+   "latex": "M",
+   "name": "MASt3R matches per keyframe pair",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "[Stated, §3.4] symbol only",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Paper pipeline (Wonder3D 6 views, S = 20, 50 DDIM steps)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "diff",
+    "label": "Multi-view diffusion",
+    "type": "diffusion",
+    "stage": "s3-1",
+    "sublabel": "Wonder3D, DDIM 50 steps, frozen"
+   },
+   {
+    "id": "lla",
+    "label": "Last-layer Laplace",
+    "type": "other",
+    "stage": "s3-2",
+    "sublabel": "Var(ε) per latent pixel, Eq. 1"
+   },
+   {
+    "id": "prop",
+    "label": "Variance through DDIM",
+    "type": "sample",
+    "stage": "s3-3",
+    "sublabel": "S = 20 samples, Eq. 3–4"
+   },
+   {
+    "id": "align",
+    "label": "Real-world alignment",
+    "type": "preprocess",
+    "stage": "s3-4",
+    "sublabel": "VGGT, exp(Ĉ/Var), PCA scale, ICP"
+   },
+   {
+    "id": "map",
+    "label": "3DGS mapping",
+    "type": "render",
+    "stage": "s3-5",
+    "sublabel": "isotropic Gaussians, Eq. 5"
+   },
+   {
+    "id": "pose",
+    "label": "6D pose (render-and-compare)",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "FoundationPose refiner, frozen"
+   },
+   {
+    "id": "kf",
+    "label": "Keyframes + loops",
+    "type": "preprocess",
+    "stage": "s3-7",
+    "sublabel": "MASt3R inliers, ASMK"
+   },
+   {
+    "id": "pgo",
+    "label": "Pose graph optimization",
+    "type": "loss",
+    "stage": "s3-8",
+    "sublabel": "Huber, w = σ²/q, Gauss-Newton"
+   },
+   {
+    "id": "reloc",
+    "label": "Relocalization",
+    "type": "other",
+    "stage": "s3-9",
+    "sublabel": "on tracking failure"
+   }
+  ],
+  "edges": [
+   {
+    "from": "diff",
+    "to": "lla",
+    "shape": [
+     "k",
+     "C_z",
+     "H_z",
+     "H_z"
+    ],
+    "label": "x_t"
+   },
+   {
+    "from": "lla",
+    "to": "prop",
+    "shape": [
+     "k",
+     "C_z",
+     "H_z",
+     "H_z"
+    ],
+    "label": "Var(ε)"
+   },
+   {
+    "from": "prop",
+    "to": "align",
+    "shape": [
+     "k",
+     "H_d",
+     "H_d"
+    ],
+    "label": "Var(Î)"
+   },
+   {
+    "from": "align",
+    "to": "map",
+    "label": "1 + k keyframes, C"
+   },
+   {
+    "from": "map",
+    "to": "pose",
+    "shape": [
+     "6",
+     "N_c",
+     "N_c"
+    ],
+    "label": "render"
+   },
+   {
+    "from": "pose",
+    "to": "kf",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "kf",
+    "to": "pgo",
+    "shape": [
+     "K_r+k",
+     "4",
+     "4"
+    ],
+    "label": "keyframes"
+   },
+   {
+    "from": "pose",
+    "to": "reloc",
+    "kind": "gate"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Multi-view diffusion of the first observation (Eq. 2)",
+   "purpose": "Multi-view generator: turns the single observed view of the object into k = 6 views around it, the \"diffusion prior\" that fills the unseen sides [Stated, §3.1].",
+   "input": {
+    "md": "The first frame I⁰ = {I₀ ∈ R^{w×h×3}, D₀ ∈ R^{w×h}, M ∈ {0,1}^{w×h×m}}: colour, depth and m object masks [Stated, §3.1]; for one object the colour crop resized to `(3, H_d, H_d) = (3, 256, 256)` [Assumed, Wonder3D input].",
+    "shape": [
+     "3",
+     "H_d",
+     "H_d"
+    ],
+    "extra": [
+     {
+      "name": "RGB-D frame",
+      "shape": [
+       "H_o",
+       "W_o",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Encode the crop as the condition; draw latent noise for 6 views; run T_d = 50 DDIM steps of Wonder3D's multi-view U-Net (cross-view attention couples the views); decode the latents with the VAE into colour images (and normal maps) [Stated, §3.1, Eq. 2]; [Assumed, Wonder3D architecture].",
+   "output": {
+    "md": "Six generated views Î₁:k `(k, 3, H_d, H_d) = (6, 3, 256, 256)` and, internally, the latent trajectory `(k, C_z, H_z, H_z) = (6, 4, 32, 32)` at every step.",
+    "shape": [
+     "k",
+     "3",
+     "H_d",
+     "H_d"
+    ],
+    "extra": [
+     {
+      "name": "latent",
+      "shape": [
+       "k",
+       "C_z",
+       "H_z",
+       "H_z"
+      ]
+     }
+    ]
+   },
+   "connections": "From the first frame; the latents and the network go to 3.2–3.3, the images to the alignment (3.4).",
+   "plain": "One view of an object leaves most of its surface unseen. A multi-view diffusion model has learned from large 3D datasets what objects usually look like from other sides, so it can produce a plausible back, left and right of the object that are consistent with each other. These generated views play the role that CAD models or posed reference photos play in earlier pose estimators: they give the system a complete object from the start, so the first pose estimate is already made against a whole shape. Because the generator is deterministic DDIM, each step is a fixed weighted combination of the current latent and the network's noise estimate, which later lets the uncertainty be tracked step by step.",
+   "why": "Earlier model-free systems that reconstruct from diffusion priors (HIPPO, Any6D, GOM) show that such priors help with occlusion and small overlap, but they keep the generated geometry unchanged or fuse it slowly through a NeRF [Stated, §2.2]. UnPose keeps the generator but surrounds it with uncertainty and refinement. The value of the prior shows in the ablation of Table 1: with only 8 real images, removing the diffused frames from the pose graph lowers PSNR from 32.90 to 28.5 and raises Chamfer distance from 0.032 to 0.046, while with 16 images it barely matters (35.70 vs 35.5) [Stated, Table 1, §4.2]. Its cost is time: Wonder3D with its NeuS reconstruction takes about 128 s per object in Table 3, which UnPose avoids by replacing the NeuS step with alignment and 3DGS; the paper gives no separate time for the diffusion sampling itself, which is part of the 12.08 s of uncertainty estimation [Stated, Table 2, Table 3]. Wonder3D's fixed orthographic view layout is not discussed; VGGT re-estimates the view poses anyway (3.4).",
+   "example": "A 640 × 480 frame with the object covering 180 × 140 pixels: the crop is padded to a square and resized to 256 × 256. The generator works on 6 latents of 4 × 32 × 32 = 4,096 numbers each, 24,576 in total, for 50 steps, then decodes 6 images of 256 × 256 pixels [Derived].",
+   "pitfalls": [
+    "In Eq. 2, α denotes the cumulative product of the per-step factors (DDIM's convention); using the per-step α_t of DDPM gives a wrong sampler.",
+    "Wonder3D generates colour and normal domains with a switch; the paper does not say whether normals are used downstream (§6.3).",
+    "Classifier-free guidance, if enabled in Wonder3D, combines two noise predictions; the variance propagation of 3.3 then has to propagate through that combination (§6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "x_{t-1} = \\sqrt{\\alpha_{t-1}}\\,\\frac{x_t-\\sqrt{1-\\alpha_t}\\,\\epsilon_\\theta(x_t,t)}{\\sqrt{\\alpha_t}} + \\sqrt{1-\\alpha_{t-1}-\\sigma_t^2}\\;\\epsilon_\\theta(x_t,t)",
+     "where": "x_t is the noisy latent of all views at step t; ε_θ(x_t, t) is the network's estimate of the noise in it, with θ the frozen weights; α_t is the noise schedule (in DDIM's notation the cumulative signal fraction, often written ᾱ_t), and σ_t the optional injected noise, zero for the deterministic sampler. The first term is the network's guess of the clean latent, rescaled to the next noise level; the second re-adds the predicted noise at the next level's strength. Writing a = √α_{t−1}/√α_t and b = √(1 − α_{t−1} − σ_t²) − √α_{t−1}√(1 − α_t)/√α_t, the step is the linear combination x_{t−1} = a x_t + b ε_θ, which is what makes the variance propagation of 3.3 possible."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import math\nimport torch\n\ndef ddim_step(x, eps, ab_t, ab_prev, sigma=0.0):\n    # Eq. 2 as x_{t-1} = a x_t + b eps; x, eps: (k, C_z, H_z, H_z)\n    a = math.sqrt(ab_prev) / math.sqrt(ab_t)\n    b = math.sqrt(1 - ab_prev - sigma ** 2) - math.sqrt(ab_prev) * math.sqrt(1 - ab_t) / math.sqrt(ab_t)\n    out = a * x + b * eps\n    assert out.shape == x.shape == (6, 4, 32, 32)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "diff"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "k*H_z*H_z",
+    "width": "C_z",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "mask crop, resize",
+     "shape": [
+      "3",
+      "H_d",
+      "H_d"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "noise for k views",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "ε_θ(x_t, t): multi-view U-Net",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "op": "frozen, cross-view attention",
+     "type": "attention"
+    },
+    {
+     "label": "DDIM step x_{t−1} = a x_t + b ε",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "op": "Eq. 2, × T_d = 50",
+     "type": "diffusion"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "k",
+      "3",
+      "H_d",
+      "H_d"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Pixel-wise uncertainty by last-layer Laplace (Eq. 1)",
+   "purpose": "Last-layer Laplace approximation (LLLA): turns the frozen network's single noise prediction into a Gaussian distribution, giving a variance for every latent pixel at every step without retraining [Stated, §3.1, Eq. 1].",
+   "input": {
+    "md": "The noisy latent x_t `(6, 4, 32, 32)` and step t; the features φ that enter the U-Net's last layer, `(6, C_l, H_z, H_z) = (6, 320, 32, 32)` [Assumed, Stable Diffusion U-Net].",
+    "shape": [
+     "k",
+     "C_z",
+     "H_z",
+     "H_z"
+    ],
+    "extra": [
+     {
+      "name": "φ",
+      "shape": [
+       "k",
+       "C_l",
+       "H_z",
+       "H_z"
+      ]
+     }
+    ]
+   },
+   "operations": "Fit once: a Gaussian posterior over the last layer's weights, centred on the trained weights, with precision given by the prior plus a curvature (Hessian or generalized Gauss-Newton) estimate on training-like data [Stated, §3.1]; [Assumed, BayesDiff; alternatives: Kronecker-factored]. Predict: the mean is the ordinary output; because the last layer is linear in its weights, the output variance is a quadratic form of the features with the weight covariance; the diagonal gives per-pixel variances [Stated, Eq. 1].",
+   "output": {
+    "md": "E[ε_t] and Var(ε_t), each `(6, 4, 32, 32)`.",
+    "shape": [
+     "k",
+     "C_z",
+     "H_z",
+     "H_z"
+    ],
+    "extra": [
+     {
+      "name": "Var(ε)",
+      "shape": [
+       "k",
+       "C_z",
+       "H_z",
+       "H_z"
+      ]
+     }
+    ]
+   },
+   "connections": "Called inside every step of 3.3, on the mean latent and on each Monte Carlo sample.",
+   "plain": "A neural network trained on many examples answers confidently even for inputs unlike anything it has seen. The Laplace approximation asks how sharply the training data fixed each weight: a weight that many examples agree on gets a narrow distribution, a weight that hardly mattered gets a wide one. If the network is then fed features it rarely saw, such as those for the hidden back of an unusual object, the uncertain weights spread its answer, and the variance of the predicted noise grows. Restricting this to the last layer keeps it cheap: the trained network runs once, and the variance is a simple computation on its last features. This is epistemic uncertainty, about the model's knowledge, not sensor noise.",
+   "why": "Deep ensembles and Bayesian neural networks give such uncertainty but require several trained models or a retrained probabilistic network, which is impractical for a large diffusion model [Stated, §2.3]. A post-hoc Laplace approximation on one layer needs no retraining (Kristiadi et al. show that \"being Bayesian, even just a bit\" fixes overconfidence), and BayesDiff showed it works for diffusion models [Stated, §2.3, §3.1]. Paper Fig. 3 and Fig. 9 show the effect qualitatively: variance is high on views far from the input. The ablation \"w/o Uncertainty Estimation\" in Table 1, which removes the variance from all later weights, lowers PSNR from 35.70 to 29.80 with 16 images and from 32.90 to 29.3 with 8, and raises Chamfer distance from 0.023 to 0.027 and from 0.032 to 0.034 [Stated, Table 1]. The cost is small per call, but it is paid inside the Monte Carlo loop of 3.3.",
+   "example": "Stable Diffusion's last layer is a 3 × 3 convolution from 320 channels to 4: 320 · 4 · 9 + 4 = 11,524 weights, so a diagonal posterior stores 11,524 variances [Derived]. For one output pixel, the variance sums 320 · 9 = 2,880 squared features, each times its weight variance, plus the bias variance [Derived]; the skeleton checks the parameter count.",
+   "pitfalls": [
+    "The predictive variance must use the same features φ as the mean; computing them under a different dropout or precision gives mismatched pairs.",
+    "The prior precision controls the overall scale of the variance; the paper does not state it, and C = exp(Ĉ / Var) in 3.4 is very sensitive to that scale (§6.3).",
+    "A diagonal posterior ignores weight correlations; it underestimates variance compared with a full or Kronecker-factored posterior."
+   ],
+   "equations": [
+    {
+     "latex": "p(\\epsilon_t\\mid x_t,t)\\approx\\mathcal N\\big(\\epsilon_\\theta(x_t,t),\\,\\Sigma_{\\epsilon_t}\\big),\\qquad\n\\mathrm{Var}(\\epsilon_t)=\\mathrm{diag}(\\Sigma_{\\epsilon_t}),\\quad\n\\Sigma_{\\epsilon_t}=J_W\\,\\Sigma_W\\,J_W^\\top",
+     "where": "ε_θ(x_t, t) is the frozen network's prediction, used unchanged as the mean. Σ_W is the posterior covariance of the last-layer weights W, and J_W the derivative of the output with respect to them, which for a linear layer is just the input features φ. For a diagonal Σ_W and the 3 × 3 output convolution, the variance at each output pixel and channel is a convolution of φ² with the weight variances, plus the bias variance (the skeleton implements exactly this). The paper defers the derivation to BayesDiff and Kristiadi et al."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\nimport torch.nn.functional as F\n\ndef llla_predict(phi, W, b, var_W, var_b):\n    # phi (V, 320, 32, 32); W, var_W (4, 320, 3, 3); b, var_b (4,)\n    mean = F.conv2d(phi, W, b, padding=1)\n    var = F.conv2d(phi ** 2, var_W, padding=1) + var_b.view(1, -1, 1, 1)\n    assert mean.shape == var.shape == (phi.shape[0], 4, 32, 32)\n    return mean, var",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 1"
+   },
+   "nodes": [
+    "lla"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "k*H_z*H_z",
+    "width": "C_z",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "features φ before conv_out",
+     "shape": [
+      "k",
+      "C_l",
+      "H_z",
+      "H_z"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "mean ε_θ = conv_out(φ)",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "φ² ∗ σ²_W + σ²_b",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "op": "diagonal Laplace posterior",
+     "type": "conv"
+    },
+    {
+     "label": "Var(ε_t) = diag Σ",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Uncertainty propagation through DDIM (Eq. 3–4)",
+   "purpose": "Variance propagation: carries the per-step noise-prediction variance through the 50 sampling steps to a variance of the final generated views, Var(Î) [Stated, §3.1, Eq. 3–4].",
+   "input": {
+    "md": "Mean and variance of x_t `(6, 4, 32, 32)` each (at t = T: the drawn noise, variance 0); the LLLA predictor of 3.2.",
+    "shape": [
+     "k",
+     "C_z",
+     "H_z",
+     "H_z"
+    ],
+    "extra": [
+     {
+      "name": "Var(x_t)",
+      "shape": [
+       "k",
+       "C_z",
+       "H_z",
+       "H_z"
+      ]
+     }
+    ]
+   },
+   "operations": "Per step: draw S = 20 samples x_{t,i} around the mean with the current variance; run the predictor on each; estimate Cov(x_t, ε_t) by Eq. 4; update mean and variance by the linear DDIM step [Stated, §3.1]. The variance of ε over the samples combines the Laplace variance and the spread of the mean predictions (law of total variance) [Assumed, BayesDiff]. At the end, Var(x₀) is turned into pixel variance Var(Î) by decoding latent samples [Stated, §3.1]; [Assumed, BayesDiff for latent models].",
+   "output": {
+    "md": "Mean latent x₀ `(6, 4, 32, 32)` with Var(x₀) of the same shape, and pixel-wise uncertainty Var(Î)₁:k `(k, H_d, H_d) = (6, 256, 256)` [Stated, §3.1].",
+    "shape": [
+     "k",
+     "H_d",
+     "H_d"
+    ],
+    "extra": [
+     {
+      "name": "x₀ mean",
+      "shape": [
+       "k",
+       "C_z",
+       "H_z",
+       "H_z"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.1–3.2; Var(Î) goes to the confidence modulation (3.4), the mapping weights (3.5) and the pose-graph weights (3.8).",
+   "plain": "The generator's doubt at one step is not the doubt in the final image: the image is the result of 50 small corrections, and an error early on can be amplified or washed out later. Because each DDIM step is a fixed mix of the current latent and the noise estimate, the spread of the next latent can be computed from the spread of the current one and of the estimate, provided one knows how the two move together. That joint movement (covariance) is estimated by shaking the current latent 20 times within its spread and watching how the network's answer follows. After the last step, decoding several latents drawn within the final spread shows which pixels of the generated images vary, usually the sides the input photo never saw.",
+   "why": "A brute-force alternative would sample many weight sets and rerun the whole 50-step sampler for each, multiplying the cost by the number of samples; propagating mean and variance needs S = 20 cheap last-layer predictions per step on top of the network passes [Stated, §3.1]. The price is still the bottleneck: uncertainty estimation takes 12.08 s of the 13.49 s total pipeline time (Table 2), which the paper names as the obstacle to real-time use and proposes to remove by training a diffusion model that predicts its own variance [Stated, Table 2, §6]. The paper chose S = 20 and 50 steps \"to balance the quality of the uncertainty estimates and computational cost\" but reports no ablation of S. The toy check in the skeleton supports the equations: with independent weight samples per step the propagated variance matches the sampled one (mean ratio 1.05), while one weight sample reused for all steps gives about five times more variance than propagated, a correlation across steps that the step-wise scheme ignores (§6.3).",
+   "example": "Per step: 20 samples × 6 views = 120 latents of 4 × 32 × 32 through the predictor, plus the mean pass; over 50 steps that is 50 · 20 = 1,000 Monte Carlo predictions per view set [Derived]. Memory for the samples: 20 · 24,576 = 491,520 numbers per step, about 2 MB in float32 [Derived]; the U-Net activations dominate.",
+   "pitfalls": [
+    "Var(x_T) is zero because the starting noise is drawn once and fixed; at the first step all samples coincide and the covariance is zero.",
+    "Clamp the variance at zero after each update; a noisy covariance estimate can make it slightly negative.",
+    "If the network runs with the S samples batched, keep the step index t identical for all; the samples differ only in x_t."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Var}(x_{t-1})=\\frac{\\alpha_{t-1}}{\\alpha_t}\\mathrm{Var}(x_t)\n+2\\,\\frac{\\sqrt{\\alpha_{t-1}}}{\\sqrt{\\alpha_t}}\\Big(\\sqrt{1-\\alpha_{t-1}-\\sigma_t^2}-\\frac{\\sqrt{\\alpha_{t-1}}}{\\sqrt{\\alpha_t}}\\sqrt{1-\\alpha_t}\\Big)\\mathrm{Cov}(x_t,\\epsilon_t)\n+\\Big(\\sqrt{1-\\alpha_{t-1}-\\sigma_t^2}-\\frac{\\sqrt{\\alpha_{t-1}}}{\\sqrt{\\alpha_t}}\\sqrt{1-\\alpha_t}\\Big)^2\\mathrm{Var}(\\epsilon_t)"
+    },
+    {
+     "latex": "\\mathrm{Cov}\\big(x_t,\\epsilon_\\theta(x_t,t)\\big)\\approx\\frac1S\\sum_{i=1}^{S}x_{t,i}\\odot\\epsilon_\\theta(x_{t,i},t)-\\mathbb E[x_t]\\odot\\frac1S\\sum_{i=1}^{S}\\epsilon_\\theta(x_{t,i},t)",
+     "where": "The first equation is the variance of a x_t + b ε for the DDIM coefficients a and b of 3.1: the old variance scaled by a², the noise-prediction variance scaled by b², and twice ab times their covariance. The paper prints a minus sign before the covariance term; the variance of a sum requires plus 2ab, and the skeleton's brute-force check agrees with the plus sign (§6.3). The second equation estimates the covariance from S samples: the average product of each perturbed latent with its prediction, minus the product of the averages; ⊙ is element-wise multiplication, so only per-pixel (diagonal) covariances are tracked."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef propagate(mean, var, predict, a, b, S=20):\n    # mean, var: (6, 4, 32, 32); predict(x) -> (E[eps|x], Var[eps|x]) for a batch of latents\n    xs = mean + var.sqrt() * torch.randn(S, *mean.shape)\n    m, v = predict(xs.flatten(0, 1))\n    m, v = m.view(S, *mean.shape), v.view(S, *mean.shape)\n    E_eps, Var_eps = m.mean(0), v.mean(0) + m.var(0, unbiased=False)\n    cov = (xs * m).mean(0) - mean * E_eps                      # Eq. 4\n    new_mean = a * mean + b * E_eps\n    new_var = (a * a * var + 2 * a * b * cov + b * b * Var_eps).clamp(min=0)   # Eq. 3\n    assert new_mean.shape == new_var.shape == mean.shape\n    return new_mean, new_var",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 3–4"
+   },
+   "nodes": [
+    "prop"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-4",
+     "s3-5",
+     "s3-8"
+    ]
+   },
+   "repeat": "T_d",
+   "track": {
+    "length": "k*H_z*H_z",
+    "width": "C_z",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "S samples x_t,i ~ N(E, Var)",
+     "shape": [
+      "S",
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "LLLA on each sample",
+     "shape": [
+      "S",
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "op": "3.2",
+     "type": "other"
+    },
+    {
+     "label": "Cov(x_t, ε_t), Eq. 4",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "mean and Var update, Eq. 3",
+     "shape": [
+      "k",
+      "C_z",
+      "H_z",
+      "H_z"
+     ],
+     "op": "a², 2ab, b²",
+     "type": "add"
+    },
+    {
+     "label": "t = 0: decode samples → Var(Î)",
+     "shape": [
+      "k",
+      "H_d",
+      "H_d"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Real-world alignment: VGGT, confidence modulation, PCA scale and ICP",
+   "purpose": "Alignment: gives the generated views metric scale and real-world poses, and attaches a certainty to every generated pixel [Stated, §3.1].",
+   "input": {
+    "md": "The real frame I⁰ (colour, depth, mask), the generated views Î₁:k `(6, 3, 256, 256)` and their uncertainty Var(Î)₁:k `(6, 256, 256)`.",
+    "shape": [
+     "k",
+     "3",
+     "H_d",
+     "H_d"
+    ],
+    "extra": [
+     {
+      "name": "Var(Î)",
+      "shape": [
+       "k",
+       "H_d",
+       "H_d"
+      ]
+     },
+     {
+      "name": "depth D₀",
+      "shape": [
+       "H_o",
+       "W_o"
+      ]
+     }
+    ]
+   },
+   "operations": "Run VGGT on the real and generated views; it returns per-view point maps P̂₁:k, confidence maps Ĉ₁:k and relative poses T_{C0Ci} [Stated, §3.1]. Modulate the confidences: C₁:k = exp(Ĉ₁:k / Var(Î₁:k)). Back-project the masked depth D₀ into the real point cloud P⁰. Compute the covariance of both clouds, match their eigenvalues to recover the scale s, then refine the rigid transform with fast robust ICP [Stated, §3.1]. The real view plus the six aligned virtual views form the initial pose graph.",
+   "output": {
+    "md": "Metric, world-aligned virtual keyframes: poses T_{C0Ck} for k = 6, point maps `(6, H_v, W_v, 3)` and certainties C `(6, H_v, W_v)` at VGGT's output resolution (Not specified), plus the scale s.",
+    "shape": [
+     "k",
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "certainty C",
+      "shape": [
+       "k",
+       "H_d",
+       "H_d"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.1 and 3.3; initializes the pose graph (3.8) and the 3DGS mapping (3.5).",
+   "plain": "The generator draws pictures, not measurements: it does not know how big the object is or exactly where its virtual cameras sit. VGGT, a network that reconstructs 3D points and cameras from a handful of images in one pass, places all seven views (one real, six generated) in a common 3D frame. The real depth image says how large the object really is, so the generated point cloud is stretched until its spread along its main axes matches the real cloud, and then ICP slides and turns it until the surfaces coincide. Along the way each generated pixel gets a combined certainty: high only if VGGT is confident about its 3D point and the diffusion model was sure about its colour.",
+   "why": "Earlier diffusion-prior pipelines (HIPPO, Any6D) recover scale from the observed depth in a similar spirit but carry no per-pixel trust, so a hallucinated back surface gets the same weight as the observed front [Stated, §2.2]. Folding the diffusion variance into VGGT's confidence lets one number steer every later step. The PCA scale is a closed-form, outlier-tolerant first guess for ICP, which only converges from a good start. The paper gives no ablation of the alignment itself; the uncertainty ablation of Table 1 (PSNR 35.70 → 29.80 at 16 images) covers this stage together with 3.5 and 3.8. The runtime of this whole step, excluding uncertainty, is 1.07 s (\"Remaining Initialization\") [Stated, Table 2].",
+   "example": "VGGT on 7 views; the real cloud from a 180 × 140-pixel mask has about 25,200 points [Derived]. Suppose the generated cloud has principal variances 0.25, 0.09, 0.0225 and the real one 0.0036, 0.0013, 0.00032 (in m²); then s ≈ mean(0.12, 0.12, 0.12) = 0.12, the scale recovered by the skeleton's toy test, which then aligns the clouds to 10⁻⁸ m by ICP [Derived].",
+   "pitfalls": [
+    "exp(Ĉ / Var) overflows easily: VGGT confidences are ≥ 1 and small variances make the exponent large. Clamp the exponent or normalize the variance (§6.3).",
+    "Var(Î) is at 256 × 256 while VGGT works at its own resolution; resample one to the other before dividing.",
+    "Eigenvalue matching is blind to the axis order when two principal variances are close; ICP must start from the centroid alignment and the VGGT relative pose, not from PCA axes alone."
+   ],
+   "equations": [
+    {
+     "latex": "C_{1:k}=\\exp\\!\\Big(\\frac{\\hat C_{1:k}}{\\mathrm{Var}(\\hat I_{1:k})}\\Big),\\qquad\n\\lambda_j(P^0)\\approx s^2\\,\\lambda_j(\\hat P),\\quad s=\\frac13\\sum_{j=1}^{3}\\sqrt{\\lambda_j(P^0)/\\lambda_j(\\hat P)}",
+     "where": "Ĉ is VGGT's own confidence for each pixel's 3D point, Var(Î) the diffusion uncertainty from 3.3, and C the combined certainty used downstream: dividing by the variance shrinks the exponent where the generator was unsure, so exp(·) drops towards 1 there and grows quickly where both networks agree. λ_j are the eigenvalues of a point cloud's 3 × 3 covariance; scaling a cloud by s multiplies them by s², which gives s. The averaging over the three eigenvalues is [Assumed]; the paper only says the eigenvalues are matched."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\ndef align_scale_and_conf(P_hat, P0, C_hat, var_img, cap=30.0):\n    # P_hat (N1, 3) generated points, P0 (N0, 3) real depth points; C_hat, var_img (6, H, W)\n    C = torch.exp((C_hat / (var_img + 1e-6)).clamp(max=cap))\n    ev_hat = torch.linalg.eigvalsh(torch.cov(P_hat.T))\n    ev0 = torch.linalg.eigvalsh(torch.cov(P0.T))\n    s = (ev0 / ev_hat).sqrt().mean()\n    assert C.shape == C_hat.shape and s.ndim == 0\n    return C, s",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "align"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "k*H_d*H_d",
+    "width": "1",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "VGGT on 1 + k views",
+     "shape": [
+      "k+1",
+      "'H_v'",
+      "'W_v'",
+      "3"
+     ],
+     "op": "point maps, Ĉ, T_C0Ck",
+     "type": "attention"
+    },
+    {
+     "label": "C = exp(Ĉ / Var(Î))",
+     "shape": [
+      "k",
+      "H_d",
+      "H_d"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "depth → P⁰",
+     "shape": [
+      "'N_0'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "PCA eigenvalues → scale s",
+     "shape": [
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ICP → rigid T",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "initial pose graph",
+     "shape": [
+      "k",
+      "4",
+      "4"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "3D Gaussian splatting mapping with certainty weights (Eq. 5)",
+   "purpose": "Object map: a compact 3DGS field Q_o in the object's own frame, fitted to the real and virtual keyframes, rendered for pose estimation and updated whenever keyframe poses change [Stated, §3.2].",
+   "input": {
+    "md": "Keyframes with poses (1 real + 6 virtual at start; more real ones later), their RGB-D images and certainty maps C(p) (diffusion-derived for virtual frames; for real frames Not specified, presumably 1).",
+    "shape": [
+     "k+1",
+     "4",
+     "H_d",
+     "H_d"
+    ],
+    "extra": [
+     {
+      "name": "certainty C",
+      "shape": [
+       "k",
+       "H_d",
+       "H_d"
+      ]
+     }
+    ]
+   },
+   "operations": "Each Gaussian is isotropic, storing an RGB colour, a 3D position, a scalar radius and an opacity, following SplaTAM [Stated, §3.2]. Render colour, depth and silhouette by depth-sorted alpha compositing; compare with each keyframe; minimize the certainty-weighted loss of Eq. 5 over the pixels whose silhouette exceeds 0.99 [Stated, Eq. 5]. Optimizer, iterations and how Gaussians are added are Not specified (SplaTAM adds Gaussians where the silhouette is low).",
+   "output": {
+    "md": "The 3DGS field: G Gaussians × 8 numbers, `(G, 8)`; renders `(3, H, W)` colour, `(H, W)` depth and silhouette.",
+    "shape": [
+     "G",
+     "8"
+    ]
+   },
+   "connections": "From 3.4 (initial keyframes) and 3.8 (refined real poses); renders go to pose estimation (3.6) and relocalization checks (3.9).",
+   "plain": "The object model is a cloud of soft, round, coloured blobs. To fit it, the system renders the blobs from every keyframe camera and nudges their positions, sizes, colours and opacities until the renderings reproduce what each keyframe shows. Pixels from imagined views count only as much as the generator trusted them, so a confident generated front surface shapes the model while a doubtful generated back surface only fills the gap until a real view of the back arrives, at which point the real pixels, with full weight, dominate. Only pixels the model already covers are compared, which keeps the depth error from punishing empty regions.",
+   "why": "Gaussian splatting renders fast enough to be used inside the pose loop; the paper chooses it over GOM's NeRF, whose alternating optimization with the diffusion model is slow and gives \"suboptimal reconstruction quality\" [Stated, §2.2]. Isotropic Gaussians (8 numbers each instead of 14 for anisotropic ones with rotation and three scales) follow SplaTAM, which found them sufficient for RGB-D mapping. Evidence: removing uncertainty from mapping and the rest of the pipeline drops PSNR from 35.70 to 29.80 (16 images), and the single-view reconstruction matches Wonder3D's Chamfer distance at a tenth of the time (Table 3) [Stated, Table 1, Table 3]. Mapping costs 0.22 s per update [Stated, Table 2]. The isotropic choice itself has no ablation in the paper.",
+   "example": "With G = 10,000 Gaussians the field holds 80,000 numbers [Derived]. One 640 × 480 keyframe has 307,200 pixels; with the object covering 180 × 140 pixels, about 25,200 of them can pass the silhouette test [Derived]. The skeleton fits 300 Gaussians to a 32 × 32 view and reduces the loss from 45.7 to 5.4 in 60 Adam steps.",
+   "pitfalls": [
+    "The silhouette threshold 0.99 excludes almost every pixel early on; SplaTAM uses it for tracking, and mapping typically uses all pixels inside the mask. The paper applies it to mapping (§6.3).",
+    "Do not reuse the colour-residual letter C for the certainty in code; keep two names.",
+    "Store the field in the object frame F_O so that the pose T_OC alone moves it between frames."
+   ],
+   "equations": [
+    {
+     "latex": "L_t=\\sum_p C(p)\\,\\big[S(p)>0.99\\big]\\,\\Big(L_1\\big(D(p)\\big)+0.5\\,L_1\\big(C_{rgb}(p)\\big)\\Big)",
+     "where": "The sum runs over pixels p of a keyframe. C(p) is the certainty from 3.4 (the paper calls it \"the uncertainty at pixel p\", but it multiplies the loss, so larger must mean more trusted). S(p) is the rendered silhouette, the accumulated opacity, and the bracket is 1 only where the model already covers the pixel well. D(p) and C_rgb(p) are the depth and colour residuals between rendering and keyframe; the paper reuses the letter C for the colour residual, renamed here. Colour counts half as much as depth."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef mapping_loss(color, depth, sil, gt_color, gt_depth, certainty, thr=0.99):\n    # color (3,H,W), depth/sil/gt_depth/certainty (H,W); Eq. 5\n    H, W = depth.shape\n    assert color.shape == gt_color.shape == (3, H, W) and certainty.shape == (H, W)\n    m = (sil > thr).float() * certainty\n    return (m * ((depth - gt_depth).abs() + 0.5 * (color - gt_color).abs().sum(0))).sum()",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "map"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-8"
+    ],
+    "to": [
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "G",
+    "width": "8",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "isotropic Gaussians",
+     "shape": [
+      "G",
+      "8"
+     ],
+     "op": "xyz, RGB, radius, opacity",
+     "type": "repr"
+    },
+    {
+     "label": "render colour, depth, silhouette",
+     "shape": [
+      "5",
+      "H_o",
+      "W_o"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "mask S(p) > 0.99",
+     "shape": [
+      "H_o",
+      "W_o"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Σ C(p)(L1 D + 0.5 L1 C)",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 5",
+     "type": "loss"
+    },
+    {
+     "label": "gradient step on the field",
+     "shape": [
+      "G",
+      "8"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "6D pose estimation by render-and-compare",
+   "purpose": "Pose estimator: estimates the object-to-camera transform T_OC for each new frame by comparing a rendering of the 3DGS model with the observation, using FoundationPose's pose refinement network [Stated, §3.3].",
+   "input": {
+    "md": "A cropped RGB-D observation and an RGB-D rendering of Q_o at the current pose guess, each `(6, N_c, N_c) = (6, 160, 160)` (RGB plus depth-derived channels) [Assumed, FoundationPose]; the guess comes from the previous pose and the known camera motion T_WC [Assumed].",
+    "shape": [
+     "6",
+     "N_c",
+     "N_c"
+    ],
+    "extra": [
+     {
+      "name": "rendered crop",
+      "shape": [
+       "6",
+       "N_c",
+       "N_c"
+      ]
+     }
+    ]
+   },
+   "operations": "Both crops pass through a Siamese (weight-shared) convolutional encoder; the feature maps are concatenated, cut into patches with positional embeddings and processed by a transformer that outputs a rotation and translation update; the update is applied and the comparison repeated [Stated, §3.3]. Only the source of the rendering changes: the 3DGS field replaces FoundationPose's CAD or neural object model [Stated, §3.3].",
+   "output": {
+    "md": "T_OC ∈ SE(3) for the frame (a 4 × 4 matrix).",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "connections": "From 3.5 (renders) and the new frame; to keyframe selection (3.7); its failure signal feeds 3.9.",
+   "plain": "Pose estimation is done by \"render and compare\": imagine the object at a guessed pose, look at the difference to the camera picture, and correct the guess. FoundationPose trained a network on a huge synthetic dataset to predict that correction from the two images, for any object, as long as a 3D model is available to render. UnPose supplies that model itself, the 3DGS field, which is complete from the first frame thanks to the generated views and improves as real views accumulate. A better model yields renderings closer to reality, so the same refiner produces more accurate poses.",
+   "why": "Training a new pose network is unnecessary: FoundationPose's refiner is state of the art in speed and accuracy and works for unseen objects [Stated, §3.3]. FoundationPose itself needs either a CAD model or posed reference images to build its neural object model, which is exactly what UnPose replaces [Stated, §2.2]. Evidence: with one reference view, the same refiner on UnPose's model reaches ADD 50.11 on LM-O against 34.00 for FoundationPose with its own reconstruction, and 47.92 against 30.34 on YCB-Video [Stated, Table 5, Table 6]. The pose step costs 0.12 s per frame [Stated, Table 2]. The paper gives no ablation that swaps the refiner.",
+   "example": "A 640 × 480 frame; the object's bounding box is enlarged and resized to 160 × 160 for both the observation and the rendering; FoundationPose's network sees two 160 × 160 crops per iteration [Assumed, FoundationPose]. The result is a 4 × 4 transform; its rotation has 3 degrees of freedom and its translation 3.",
+   "pitfalls": [
+    "FoundationPose was trained on renderings of textured meshes; 3DGS renderings of a half-observed object differ in appearance, and the refiner's robustness to that gap is not measured.",
+    "Render at the same intrinsics and crop as the observation; the refiner assumes pixel-aligned inputs.",
+    "FoundationPose's pose-hypothesis generation and scoring network are not mentioned; for the first frame the object frame is defined by the alignment of 3.4, so no global search is needed [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "T_{OC}^{(n+1)}=\\Delta T\\big(f_\\phi(\\mathrm{render}(Q_o,T_{OC}^{(n)})),\\,f_\\phi(I_{crop})\\big)\\cdot T_{OC}^{(n)}",
+     "where": "f_φ is the shared encoder, render(Q_o, T) the RGB-D rendering of the splat model at pose T, I_crop the observed crop, and ΔT the transformer's predicted correction. Iterating moves the rendering towards the observation; n counts refinement iterations (Not specified in UnPose)."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch\n\ndef refine_pose(T, render, crop, refiner, iters=3):\n    # T (4,4) object-to-camera; render(T) -> (6,160,160); crop (6,160,160); refiner -> (dR (3,3), dt (3,))\n    for _ in range(iters):\n        dR, dt = refiner(render(T)[None], crop[None])\n        D = torch.eye(4); D[:3, :3] = dR; D[:3, 3] = dt\n        T = D @ T\n    assert T.shape == (4, 4)\n    return T",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "pose"
+   ],
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_c*N_c",
+    "width": "6",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "render Q_o at T_OC",
+     "shape": [
+      "6",
+      "N_c",
+      "N_c"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "Siamese encoder (shared)",
+     "shape": [
+      "2",
+      "'C_f'",
+      "'h'",
+      "'w'"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "concat, patch tokens + pos. emb.",
+     "shape": [
+      "'n_p'",
+      "'D_f'"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "transformer → ΔR, Δt",
+     "shape": [
+      "6"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "T_OC ← ΔT · T_OC (iterate)",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Keyframe selection and loop detection (MASt3R, ASMK)",
+   "purpose": "Front end of the backend: decides which frames enter the pose graph and which keyframe pairs are linked [Stated, §3.4].",
+   "input": {
+    "md": "The new frame with its estimated T_OCi; the existing keyframes (real and virtual).",
+    "shape": [
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "frame",
+      "shape": [
+       "H_o",
+       "W_o",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Find the closest existing keyframe; match the two with MASt3R; if the number of matching inliers is below a threshold (Not specified), add the frame as keyframe K_i with a bidirectional edge to the closest keyframe K_{i−1}, updating the edge set E [Stated, §3.4]. Encode every keyframe with Aggregated Selective Match Kernels (ASMK) features and query the database to propose loop-closure edges, as in MASt3R-SLAM [Stated, §3.4].",
+   "output": {
+    "md": "Updated keyframe set and edge set E, with per-edge MASt3R matches (M matches with 3D points and confidences q).",
+    "shape": [
+     "K_r+k",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "From 3.6; to the pose graph (3.8) and the retrieval database used by relocalization (3.9).",
+   "plain": "Not every frame is useful: a frame that sees what an existing keyframe already shows adds cost but no information. MASt3R, a network that matches pixels between two images and lifts them to 3D, measures the overlap with the nearest keyframe; when overlap drops, the frame becomes a new keyframe linked to its neighbour. Because generated views are keyframes too, a real frame of the object's back can link directly to the generated back view, which is what lets the prior be checked and corrected. ASMK, a compact image-retrieval code, finds older keyframes that look similar so that the graph can close loops.",
+   "why": "The design is taken from MASt3R-SLAM, a dense SLAM system built on the same matcher and retrieval, which handles wide baselines better than sparse feature matching [Stated, §3.4]. Linking real frames to virtual keyframes is the specific UnPose choice; Table 1 shows its value with sparse observations (8 images: PSNR 28.5 without diffused frames in the graph, 32.90 with) [Stated, Table 1]. The paper names the dependence on MASt3R correspondences as its main limitation: textureless objects produce few reliable matches [Stated, §6]. Keyframe and loop thresholds have no ablation.",
+   "example": "In the 16-view setting the object is seen from 16 directions; with the initial frame and the 6 virtual views, the graph can grow to 1 + 6 + up to 15 keyframes, each new one adding two directed edges to its neighbour plus loop edges [Derived].",
+   "pitfalls": [
+    "Compare against virtual keyframes as well as real ones when looking for the closest keyframe; otherwise the prior is never linked.",
+    "MASt3R matches between a real photograph and a generated image can be unreliable where the generation is wrong; the certainty C enters only later, in the weights of 3.8.",
+    "Keep ASMK codes of virtual keyframes in the retrieval database so that relocalization can use them (3.9)."
+   ],
+   "equations": [
+    {
+     "latex": "K_i \\leftarrow F_{C_i}\\ \\text{ if }\\ \\big|\\mathrm{inliers}_{\\mathrm{MASt3R}}(F_{C_i},K_{\\mathrm{closest}})\\big|<\\tau_{kf},\\qquad\nE\\leftarrow E\\cup\\{(K_i,K_{i-1}),(K_{i-1},K_i)\\}\\cup\\mathcal L_{\\mathrm{ASMK}}(K_i)",
+     "where": "τ_kf is the inlier threshold, K_closest the nearest keyframe among real and virtual ones, and L_ASMK the loop edges proposed by retrieval. Few inliers mean the frame sees enough new surface to be worth adding."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\ndef maybe_add_keyframe(n_inliers, thr, keyframes, frame, edges, closest):\n    # returns updated keyframe list and edge list (bidirectional edge to the closest keyframe)\n    if n_inliers < thr:\n        keyframes.append(frame)\n        i = len(keyframes) - 1\n        edges += [(i, closest), (closest, i)]\n    assert all(0 <= a < len(keyframes) and 0 <= b < len(keyframes) for a, b in edges)\n    return keyframes, edges",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "kf"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "K_r+k",
+    "width": "1",
+    "length_label": "keyframes"
+   },
+   "steps": [
+    {
+     "label": "closest keyframe (real or virtual)",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "MASt3R matches",
+     "shape": [
+      "M",
+      "6"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "inliers < threshold → new keyframe",
+     "shape": [
+      "K_r+k",
+      "4",
+      "4"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ASMK code, retrieval",
+     "shape": [
+      "'D_asmk'"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "edges E (bidirectional + loops)",
+     "shape": [
+      "'|E|'",
+      "2"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Geometric pose graph optimization with diffusion uncertainty (Eq. 6)",
+   "purpose": "Backend optimization: corrects all real keyframe poses jointly so that matched 3D points agree across the graph, with weights from match confidence and diffusion certainty [Stated, §3.4, Eq. 6].",
+   "input": {
+    "md": "Keyframe poses (virtual ones fixed), edge set E, and for each edge (i, j) the MASt3R matches m with 3D points X̃ᵢ^{i,m}, X̃ⱼ^{j,n}, confidences q_{m,n} and certainties C_{m,n}.",
+    "shape": [
+     "K_r+k",
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "matches per edge",
+      "shape": [
+       "M",
+       "6"
+      ]
+     }
+    ]
+   },
+   "operations": "Build the residual between each matched pair after transforming one point into the other's frame; divide by the per-match weight; apply the Huber norm; minimize by Gauss-Newton with sparse Cholesky factorization in CUDA, keeping all diffusion-frame poses fixed [Stated, §3.4]. Send refined real poses to mapping (3.5).",
+   "output": {
+    "md": "Refined poses of the real keyframes (SE(3), 6 degrees of freedom each), sent to 3.5.",
+    "shape": [
+     "K_r",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "From 3.7 (edges, matches) and 3.4 (virtual keyframes, C); to 3.5 (re-mapping) and back to tracking.",
+   "plain": "Each pose estimate from 3.6 has small errors, and they add up as the camera moves around the object. The pose graph looks at all keyframes together: if keyframe A and keyframe B saw the same point, the point should land at the same place when both are put into one frame. The solver shifts and turns the real keyframes until these agreements are as good as possible, trusting confident matches more and ignoring matches on generated pixels the diffusion model was unsure about. The generated views are held still; they serve as anchors that describe the whole object, so real frames attach to them rather than pulling them around.",
+   "why": "Without a global optimization, errors accumulate and the 3DGS model becomes blurred from misaligned views; Table 1 shows this is the largest single effect, PSNR 35.70 → 26.11 and Chamfer distance 0.023 → 0.035 with 16 images when bundle adjustment is removed [Stated, Table 1]. Fixing the virtual frames avoids \"ambiguity between virtual and real frames\": real views carry metric depth and should decide, while letting generated poses move would let the solver hide real errors in the prior [Stated, §3.4]. The weighting comes from MASt3R-SLAM, extended with the diffusion certainty. With 16 images the diffused frames matter little (35.5 vs 35.70 PSNR), with 8 images they matter a lot (28.5 vs 32.90) [Stated, Table 1]. The backend costs 1.70 s [Stated, Table 2].",
+   "example": "Toy graph from the skeleton: 6 fixed virtual and 3 real keyframes, 8 edges with 120 matches each, weights from random q and C; five Gauss-Newton iterations reduce the energy from about 2 · 10⁴ to 10⁻²⁰ and recover the real poses to 10⁻¹³ m. In the paper's 16-view setting there are up to 16 real keyframes, i.e. 6 · 16 = 96 pose unknowns [Derived].",
+   "pitfalls": [
+    "Keep the virtual poses out of the unknown vector; adding them with a strong prior is not the same and lets them drift.",
+    "The Huber norm with Gauss-Newton needs iteratively reweighted least squares; using the exact Hessian of the linear Huber branch gives near-singular systems (the skeleton's first attempt diverged this way).",
+    "MASt3R points are in each keyframe's camera frame at the network's scale; with RGB-D the metric depth should replace or rescale them [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "E_g=\\sum_{(i,j)\\in E}\\ \\sum_{(m,n)\\in\\mathbf m_{i,j}}\\left\\lVert\\frac{\\tilde X_i^{i,m}-T_{ij}\\tilde X_j^{j,n}}{w(q_{m,n},C_{m,n},\\sigma_g^2)}\\right\\rVert_\\rho,\\qquad\nw(q,C,\\sigma^2)=\\begin{cases}\\infty & q<q_{min}\\ \\text{or}\\ C<c_{min}\\\\ \\sigma^2/q & \\text{otherwise}\\end{cases}",
+     "where": "X̃ᵢ^{i,m} is the 3D point of match m in keyframe i's frame, T_ij the relative pose taking points from j to i, and m_{i,j} the set of matches. The weight w acts as a standard deviation: σ_g² is a base variance, divided by the match confidence q, so confident matches pull harder; w = ∞ removes a match whose confidence or diffusion certainty is too low. ‖·‖_ρ is the Huber norm, quadratic for small residuals and linear for large ones, so outliers cannot dominate. As printed, C enters only through the cut-off; how C also scales w (the paper says the weighting is extended \"to include diffusion uncertainties\") is Not specified (§6.3)."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch\n\ndef weighted_residuals(Xi, Xj, Ri, ti, Rj, tj, q, C, sigma2, q_min, c_min):\n    # Xi, Xj (M, 3) matched points in keyframes i and j; poses world<-keyframe; Eq. 6 residual / w\n    w = sigma2 / q\n    w = torch.where((q < q_min) | (C < c_min), torch.full_like(w, float(\"inf\")), w)\n    r = ((Xi @ Ri.T + ti) - (Xj @ Rj.T + tj)) * (1.0 / w)[:, None]\n    assert r.shape == Xi.shape\n    return r",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Eq. 6"
+   },
+   "nodes": [
+    "pgo"
+   ],
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-4"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "K_r",
+    "width": "6",
+    "length_label": "keyframes"
+   },
+   "steps": [
+    {
+     "label": "residual X̃ᵢ − Tᵢⱼ X̃ⱼ",
+     "shape": [
+      "M",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "÷ w(q, C, σ²); ∞ drops a match",
+     "shape": [
+      "M",
+      "3"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Huber ‖·‖_ρ, sum over E",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 6",
+     "type": "loss"
+    },
+    {
+     "label": "Gauss-Newton, sparse Cholesky",
+     "shape": [
+      "6*K_r"
+     ],
+     "op": "virtual poses fixed",
+     "type": "other"
+    },
+    {
+     "label": "refined real poses → mapping",
+     "shape": [
+      "K_r",
+      "4",
+      "4"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Relocalization",
+   "purpose": "Failure recovery: detects tracking loss and recovers the object pose from the keyframe database [Stated, §3.4].",
+   "input": {
+    "md": "The current frame and its pose estimate; the ASMK database of keyframes (real and virtual).",
+    "shape": [
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "frame",
+      "shape": [
+       "H_o",
+       "W_o",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Detect failure by (a) a sharp drop in frame-to-keyframe correspondences or (b) a large geometric discrepancy between the observed point cloud and the model rendered at the current pose. Then retrieve the top-k candidate keyframes with ASMK, rank them by Euclidean distance, and jointly optimize them with the current frame to recover its pose; tracking resumes [Stated, §3.4].",
+   "output": {
+    "md": "A recovered T_OC for the current frame.",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "connections": "Triggered from 3.6/3.7; uses the database of 3.7 and the model of 3.5; returns to normal tracking.",
+   "plain": "Tracking can break when the object is occluded, moves quickly or the robot's hand blocks it. Two alarms catch this: the frame suddenly matches few keyframe points, or the depth seen by the camera no longer fits the model at the predicted pose. The system then looks up which stored keyframes most resemble the current frame and works out the pose from them. Because the model is complete, even a view of a side seen only through generated keyframes can be recognised, which the paper describes as unobserved parts serving as weak priors.",
+   "why": "Retrieval-based relocalization is standard in SLAM (it follows the same ASMK machinery as loop closure); the UnPose twist is that the database includes generated views of unobserved sides [Stated, §3.4]. The paper gives no ablation and no failure statistics for relocalization; the robot demonstration (paper Fig. 4, Fig. 11) shows tracking through viewpoint changes without reporting relocalization events [Stated, §4.3, App. C].",
+   "example": "With 1 real and 6 virtual keyframes after initialization, a frame of the object's back retrieves the generated back views first; joint optimization with them gives a first pose, which 3.6 then refines against the 3DGS rendering.",
+   "pitfalls": [
+    "A large model-versus-depth discrepancy can come from the model being wrong in an uncertain region rather than from a tracking failure; compare only where certainty is high [Assumed].",
+    "Ranking by Euclidean distance assumes normalized ASMK codes.",
+    "After recovery, add the frame as a keyframe so the graph contains the new link."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{fail}=\\big[n_{corr}<\\tau_c\\big]\\ \\vee\\ \\big[d(P_{obs},\\,\\mathrm{render}(Q_o,T_{OC}))>\\tau_g\\big],\\qquad\n\\mathcal K^\\star=\\mathrm{top}\\text{-}k\\ \\text{of}\\ \\lVert a(F)-a(K)\\rVert_2",
+     "where": "n_corr is the number of correspondences to the keyframes, d a point-cloud distance between the observed depth and the rendered model, τ_c and τ_g thresholds (Not specified), and a(·) the ASMK code of an image. The k of top-k is not the number of generated views; its value is Not specified."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch\n\ndef retrieve_topk(query, database, k=3):\n    # query (D,), database (K, D) ASMK-like codes -> indices of the k closest keyframes\n    d = torch.cdist(query[None], database)[0]\n    idx = torch.topk(-d, k).indices\n    assert idx.shape == (k,)\n    return idx",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "reloc"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7",
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "K_r+k",
+    "width": "1",
+    "length_label": "keyframes"
+   },
+   "steps": [
+    {
+     "label": "failure test (correspondences, depth vs model)",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ASMK top-k retrieval",
+     "shape": [
+      "'k_top'"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "joint optimization with candidates",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "generator",
+   "value": "Wonder3D, frozen, k = 6 views, DDIM, 50 steps",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "method",
+   "value": "BayesDiff-style last-layer Laplace (LLLA) on the noise prediction, diagonal of the covariance",
+   "group": "Uncertainty",
+   "prov_text": "[Stated, §3.1, Eq. 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 1"
+   }
+  },
+  {
+   "name": "Monte Carlo samples",
+   "value": "S = 20 per step",
+   "group": "Uncertainty",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "Laplace prior precision, Hessian approximation",
+   "value": "Not specified",
+   "group": "Uncertainty",
+   "prov_text": "—"
+  },
+  {
+   "name": "network",
+   "value": "VGGT, frozen; confidence C = exp(Ĉ / Var(Î))",
+   "group": "Alignment",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "scale and pose",
+   "value": "PCA eigenvalue matching, then fast robust ICP",
+   "group": "Alignment",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "Gaussians",
+   "value": "isotropic: RGB, 3D position, scalar radius, opacity (SplaTAM)",
+   "group": "Mapping",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "loss",
+   "value": "certainty-weighted, silhouette S(p) > 0.99, L1 depth + 0.5 · L1 colour",
+   "group": "Mapping",
+   "prov_text": "[Stated, §3.2, Eq. 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 5"
+   }
+  },
+  {
+   "name": "optimizer, iterations, densification",
+   "value": "Not specified",
+   "group": "Mapping",
+   "prov_text": "—"
+  },
+  {
+   "name": "network",
+   "value": "FoundationPose pose refiner, frozen, input rendered from 3DGS",
+   "group": "Pose",
+   "prov_text": "[Stated, §3.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "refinement iterations",
+   "value": "Not specified",
+   "group": "Pose",
+   "prov_text": "—"
+  },
+  {
+   "name": "matcher, retrieval",
+   "value": "MASt3R; ASMK codes",
+   "group": "Backend",
+   "prov_text": "[Stated, §3.4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "keyframe inlier threshold, q_min, c_min, σ_g², Huber width",
+   "value": "Not specified",
+   "group": "Backend",
+   "prov_text": "—"
+  },
+  {
+   "name": "solver",
+   "value": "Gauss-Newton, sparse Cholesky in CUDA; diffusion frames fixed",
+   "group": "Backend",
+   "prov_text": "[Stated, §3.4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "camera poses",
+   "value": "ORB-SLAM3 (off the shelf); masks from an instance segmenter",
+   "group": "Inputs",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  }
+ ],
+ "config_note": "Shapes follow one object in a 640 × 480 RGB-D stream (YCB-Video and LM-O) with k = 6 generated views. No official code is released, so values that come only from the cited building blocks (Wonder3D, Stable Diffusion, FoundationPose) are [Assumed] with the source named; sizes the paper does not fix stay symbolic.",
+ "stages_intro": "The walkthrough follows one object. Stages 3.1–3.4 run once, on the first RGB-D frame; 3.5 builds the first object model and is re-run whenever the pose graph changes; 3.6–3.8 run for every new frame; 3.9 runs only when tracking fails. Every network in the pipeline is pre-trained and frozen: UnPose optimizes only the 3DGS field and the real keyframe poses.",
+ "interactions": {
+  "intro": "UnPose has no trained component of its own. It chains four frozen networks (Wonder3D, VGGT, FoundationPose's refiner, MASt3R) and two optimizations (3DGS mapping and the pose graph), and the diffusion variance is the thread that ties them: it modulates VGGT's confidence, weights the mapping loss and gates the pose-graph matches. Information flows in a loop: the model rendered by 3DGS gives the pose, the pose decides keyframes, keyframes and matches give the graph, and the graph's refined poses re-fit the model. Virtual keyframes are fixed anchors; real keyframes move. As real views accumulate, their full-weight pixels outweigh the down-weighted generated pixels, so the representation drifts from prior to observation exactly where observations exist.",
+  "roles": [
+   {
+    "component": "Multi-view diffusion (3.1)",
+    "text": "complete object prior from one view; six virtual views."
+   },
+   {
+    "component": "Last-layer Laplace (3.2)",
+    "text": "per-step, per-pixel variance of the noise prediction."
+   },
+   {
+    "component": "Variance propagation (3.3)",
+    "text": "variance of the final generated images, Var(Î)."
+   },
+   {
+    "component": "Real-world alignment (3.4)",
+    "text": "metric scale, poses and certainty of the virtual views."
+   },
+   {
+    "component": "3DGS mapping (3.5)",
+    "text": "the object model, fitted with certainty weights."
+   },
+   {
+    "component": "Pose estimation (3.6)",
+    "text": "render-and-compare object pose per frame."
+   },
+   {
+    "component": "Keyframes and loops (3.7)",
+    "text": "which frames and links enter the graph."
+   },
+   {
+    "component": "Pose graph (3.8)",
+    "text": "global consistency of real keyframes, uncertainty-gated."
+   },
+   {
+    "component": "Relocalization (3.9)",
+    "text": "recovery from tracking failure."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Nothing is trained. Wonder3D, VGGT, the FoundationPose refiner and MASt3R are used with their released weights [Stated, §1, §3]."
+     },
+     {
+      "md": "The only fitting outside the online loop is the Laplace posterior of Wonder3D's last layer (a curvature estimate on data, no gradient updates to the weights) [Stated, §3.1]; [Assumed, BayesDiff procedure].",
+      "equations": [
+       {
+        "latex": "\\Sigma_W^{-1}=\\lambda_0 I+\\sum_{n}J_W(x_n)^\\top J_W(x_n)\\qquad(\\text{diagonal: }1/\\sigma_W^2=\\lambda_0+\\sum_n \\phi_n^2)"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "First frame: crop the object with its mask; run Wonder3D with uncertainty (3.1–3.3), 12.08 s [Stated, Table 2]."
+     },
+     {
+      "md": "Align the six views with VGGT, PCA scale and ICP; modulate confidences (3.4); 1.07 s."
+     },
+     {
+      "md": "Fit the 3DGS field to 1 real + 6 virtual keyframes (3.5); 0.22 s."
+     },
+     {
+      "md": "Each new frame: estimate T_OC by render-and-compare (3.6), 0.12 s."
+     },
+     {
+      "md": "Match to the closest keyframe with MASt3R; add a keyframe and edges if needed; look for loops with ASMK (3.7)."
+     },
+     {
+      "md": "Run the pose graph (3.8), 1.70 s, and send refined poses to mapping (3.5)."
+     },
+     {
+      "md": "On failure, relocalize (3.9)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-11"
+  ]
+ },
+ "params": [
+  {
+   "name": "3DGS field (isotropic Gaussians)",
+   "value": 80000,
+   "how": "8 · G = (3 position + 3 RGB + 1 radius + 1 opacity) · 10,000",
+   "nodes": [
+    "map"
+   ],
+   "expr": "8*G",
+   "prov": {
+    "label": "derived",
+    "formula": "8 · G = (3 position + 3 RGB + 1 radius + 1 opacity) · 10,000"
+   }
+  },
+  {
+   "name": "Real keyframe poses",
+   "value": 96,
+   "how": "6 · K_r = 6 · 16",
+   "nodes": [
+    "pgo"
+   ],
+   "expr": "6*K_r",
+   "prov": {
+    "label": "derived",
+    "formula": "6 · K_r = 6 · 16"
+   }
+  },
+  {
+   "name": "Last-layer Laplace variances",
+   "value": 11524,
+   "how": "C_l · C_z · k_c² + C_z = 320 · 4 · 9 + 4",
+   "nodes": [
+    "lla"
+   ],
+   "expr": "C_l*C_z*k_c^2+C_z",
+   "prov": {
+    "label": "derived",
+    "formula": "C_l · C_z · k_c² + C_z = 320 · 4 · 9 + 4"
+   }
+  }
+ ],
+ "params_note": "UnPose trains no network; the table counts the numbers it estimates itself. The 3DGS field and keyframe poses are per object and grow with G and K_r, which the paper does not state (slider defaults are illustrative); the Laplace row is the posterior variance of Wonder3D's last layer, assuming Stable Diffusion's `conv_out` (320 → 4 channels, 3 × 3). Counts were checked by instantiating the skeleton modules (`IsoGaussians`, the stand-in `conv_out`) and summing `numel()`. The frozen networks (Wonder3D, VGGT, FoundationPose refiner, MASt3R) are not counted; the paper reports no parameter counts.\n\nThe total, 91,620, is 80,000 + 96 + 11,524. The per-object state is tiny compared with the frozen networks; the cost of UnPose is compute (network passes for uncertainty), not parameters.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Multi-view diffusion",
+    "input": "RGB-D frame + mask; crop `(3, 256, 256)`",
+    "ops": "Wonder3D, DDIM 50 steps (Eq. 2)",
+    "output": "`(6, 3, 256, 256)`",
+    "prov": "[Stated, §3.1]; sizes [Assumed, Wonder3D]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Last-layer Laplace",
+    "input": "`(6, 4, 32, 32)` latent",
+    "ops": "p(ε | x_t) ≈ N(ε_θ, Σ), diag",
+    "output": "`(6, 4, 32, 32)` mean and variance",
+    "prov": "[Stated, Eq. 1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Variance through DDIM",
+    "input": "mean, variance `(6, 4, 32, 32)`",
+    "ops": "S = 20 samples, Cov (Eq. 4), Var update (Eq. 3)",
+    "output": "Var(Î) `(6, 256, 256)`",
+    "prov": "[Stated, Eq. 3–4]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Real-world alignment",
+    "input": "1 real + 6 generated views, Var(Î)",
+    "ops": "VGGT; C = exp(Ĉ / Var); PCA scale; ICP",
+    "output": "6 posed virtual keyframes + C",
+    "prov": "[Stated, §3.1]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "3DGS mapping",
+    "input": "keyframes, C",
+    "ops": "isotropic Gaussians; Σ C·[S > 0.99]·(L1 D + 0.5 L1 C)",
+    "output": "`(G, 8)` field",
+    "prov": "[Stated, §3.2, Eq. 5]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Pose estimation",
+    "input": "crops `(6, 160, 160)` × 2",
+    "ops": "FoundationPose refiner on 3DGS renders",
+    "output": "T_OC `(4, 4)`",
+    "prov": "[Stated, §3.3]; crop [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Keyframes and loops",
+    "input": "frame, keyframes",
+    "ops": "MASt3R inliers < threshold; ASMK",
+    "output": "keyframes, edges E",
+    "prov": "[Stated, §3.4]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Pose graph",
+    "input": "E, matches, q, C",
+    "ops": "Huber, w = σ²/q or ∞; Gauss-Newton; virtual fixed",
+    "output": "`(K_r, 4, 4)` real poses",
+    "prov": "[Stated, Eq. 6]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Relocalization",
+    "input": "frame, ASMK database",
+    "ops": "failure test; top-k retrieval; joint optimization",
+    "output": "T_OC `(4, 4)`",
+    "prov": "[Stated, §3.4]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for one object, k = 6 generated views of 256 × 256, latents 4 × 32 × 32."
+ },
+ "impl": {
+  "intro": "No official code is released: the project page's code link is commented out and points to the project-page repository itself (UnPosePE/UnPosePE.github.io, which holds only the web page). The page is therefore built from the paper alone. The skeleton below replaces each frozen network with a small stand-in (a convolutional ε-network whose last layer has Stable Diffusion's `conv_out` size, a tiny Siamese refiner for shapes only) and implements the parts UnPose adds: LLLA variance, DDIM variance propagation with the Monte Carlo covariance, confidence modulation, PCA scale and ICP, an isotropic Gaussian renderer with the Eq. 5 loss, the Eq. 6 pose graph with fixed virtual keyframes, and retrieval. It runs on CPU in a few seconds and checks the propagated variance against brute-force weight sampling.",
+  "full_code": "\"\"\"UnPose skeleton (Jiang et al., CoRL 2025): uncertainty-aware multi-view diffusion (last-layer Laplace +\nDDIM variance propagation), confidence modulation, PCA-scale + ICP alignment, isotropic 3DGS mapping with the\ncertainty-weighted loss, a render-and-compare pose stand-in, and the uncertainty-weighted pose graph (Gauss-Newton,\ndiffusion frames fixed). No official code exists; pre-trained networks (Wonder3D, VGGT, FoundationPose refiner,\nMASt3R) are replaced by tiny stand-ins so that every step runs on CPU with shape asserts.\"\"\"\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\ntorch.manual_seed(0)\nk_v, S_mc, T_ddim = 6, 20, 50          # views, Monte Carlo samples, DDIM steps [Stated, §3.1]\nC_lat, H_lat = 4, 32                    # latent channels and side for a 256 px view [Assumed, Wonder3D / SD]\nC_l, k_c = 320, 3                        # channels into the last conv and its kernel [Assumed, SD U-Net conv_out]\n\n\n# ------------------------------------------------------------------ 3.1 multi-view denoiser stand-in\nclass EpsNet(nn.Module):\n    \"\"\"Stand-in for Wonder3D's multi-view U-Net: body -> features phi, last layer conv_out (LLLA target).\"\"\"\n\n    def __init__(self, c_feat=C_l):\n        super().__init__()\n        self.body = nn.Sequential(nn.Conv2d(C_lat + 1, 64, 3, padding=1), nn.SiLU(), nn.Conv2d(64, c_feat, 3, padding=1), nn.SiLU())\n        self.conv_out = nn.Conv2d(c_feat, C_lat, k_c, padding=1)\n\n    def features(self, x, t):\n        tt = torch.full_like(x[:, :1], float(t) / 1000.0)\n        return self.body(torch.cat([x, tt], 1))\n\n    def forward(self, x, t):\n        return self.conv_out(self.features(x, t))\n\n\n# ------------------------------------------------------------------ 3.2 last-layer Laplace: Var(eps | x_t)\nclass LastLayerLaplace(nn.Module):\n    \"\"\"Diagonal Gaussian posterior over conv_out's weights; predictive variance of eps per latent pixel (Eq. 1).\"\"\"\n\n    def __init__(self, net, prior_prec=1.0):\n        super().__init__()\n        w = net.conv_out\n        self.register_buffer(\"var_w\", torch.full_like(w.weight, 1.0 / prior_prec))\n        self.register_buffer(\"var_b\", torch.full_like(w.bias, 1.0 / prior_prec))\n\n    def fit(self, net, xs, ts, prior_prec=1.0):\n        # diagonal GGN for an identity-likelihood regression head: sum of squared input activations\n        H_w, H_b = torch.zeros_like(self.var_w), torch.zeros_like(self.var_b)\n        for x, t in zip(xs, ts):\n            phi = net.features(x, t)\n            patches = F.unfold(phi, k_c, padding=1)                  # (B, C_l*k*k, H*W)\n            H_w += (patches ** 2).sum((0, 2)).view(1, C_l, k_c, k_c).expand_as(H_w)\n            H_b += phi.shape[0] * phi.shape[2] * phi.shape[3]\n        self.var_w = 1.0 / (prior_prec + H_w)\n        self.var_b = 1.0 / (prior_prec + H_b)\n\n    def predict(self, net, x, t):\n        phi = net.features(x, t)\n        mean = net.conv_out(phi)\n        var = F.conv2d(phi ** 2, self.var_w, padding=1) + self.var_b.view(1, -1, 1, 1)\n        assert mean.shape == var.shape == x.shape\n        return mean, var\n\n\n# ------------------------------------------------------------------ 3.3 DDIM with variance propagation (Eq. 2-4)\ndef ddim_coeffs(ab_t, ab_prev, sigma=0.0):\n    a = math.sqrt(ab_prev) / math.sqrt(ab_t)\n    b = math.sqrt(1 - ab_prev - sigma ** 2) - math.sqrt(ab_prev) * math.sqrt(1 - ab_t) / math.sqrt(ab_t)\n    return a, b                                                     # x_{t-1} = a x_t + b eps   (Eq. 2)\n\n\ndef ddim_with_uncertainty(net, lla, x_T, alphas_bar, steps, S=S_mc):\n    V = x_T.shape[0]\n    mean, var = x_T.clone(), torch.zeros_like(x_T)                  # x_T is drawn, then fixed: Var(x_T) = 0\n    for i in range(len(steps) - 1):\n        t, tp = steps[i], steps[i + 1]\n        a, b = ddim_coeffs(float(alphas_bar[t]), float(alphas_bar[tp]))\n        xs = mean + var.sqrt() * torch.randn(S, *mean.shape)       # x_{t,i} ~ N(E[x_t], Var(x_t))\n        m_eps, v_eps = lla.predict(net, xs.flatten(0, 1), t)\n        m_eps, v_eps = m_eps.view(S, *mean.shape), v_eps.view(S, *mean.shape)\n        E_eps = m_eps.mean(0)\n        Var_eps = v_eps.mean(0) + m_eps.var(0, unbiased=False)       # law of total variance\n        cov = (xs * m_eps).mean(0) - mean * E_eps                     # Eq. 4 (Monte Carlo)\n        mean = a * mean + b * E_eps\n        var = (a * a * var + 2 * a * b * cov + b * b * Var_eps).clamp(min=0)   # Eq. 3 (sign: + 2ab)\n    assert mean.shape == var.shape == (V, C_lat, H_lat, H_lat)\n    return mean, var\n\n\n# ------------------------------------------------------------------ 3.4 confidence modulation, PCA scale, ICP\ndef modulate_confidence(C_hat, var_img, eps=1e-6, cap=30.0):\n    # C = exp(C_hat / Var(I_hat)); clamp the exponent so it cannot overflow\n    C = torch.exp((C_hat / (var_img + eps)).clamp(max=cap))\n    assert C.shape == C_hat.shape\n    return C\n\n\ndef pca_scale(P_hat, P0):\n    ev_hat = torch.linalg.eigvalsh(torch.cov(P_hat.T))\n    ev0 = torch.linalg.eigvalsh(torch.cov(P0.T))\n    return (ev0 / ev_hat).sqrt().mean()                             # eigenvalues scale with s^2\n\n\ndef kabsch(A, B, w=None):\n    w = torch.ones(A.shape[0]) if w is None else w\n    w = w / w.sum()\n    ca, cb = (w[:, None] * A).sum(0), (w[:, None] * B).sum(0)\n    Hm = ((A - ca) * w[:, None]).T @ (B - cb)\n    U, _, Vt = torch.linalg.svd(Hm)\n    d = torch.sign(torch.det(Vt.T @ U.T))\n    R = Vt.T @ torch.diag(torch.tensor([1.0, 1.0, d])) @ U.T\n    return R, cb - R @ ca\n\n\ndef icp(src, dst, iters=30, w=None):\n    R, t = torch.eye(3), dst.mean(0) - src.mean(0)                 # start from centroid alignment\n    for _ in range(iters):\n        cur = src @ R.T + t\n        nn_idx = torch.cdist(cur, dst).argmin(1)\n        R, t = kabsch(src, dst[nn_idx], w)\n    return R, t\n\n\n# ------------------------------------------------------------------ 3.5 isotropic 3DGS field and Eq. 5\nclass IsoGaussians(nn.Module):\n    \"\"\"Per Gaussian: position (3), RGB (3), log radius (1), opacity logit (1) = 8 numbers [Stated, §3.2].\"\"\"\n\n    def __init__(self, G, init_pts=None):\n        super().__init__()\n        self.mu = nn.Parameter(init_pts.clone() if init_pts is not None else torch.randn(G, 3) * 0.1)\n        self.rgb = nn.Parameter(torch.rand(G, 3))\n        self.log_r = nn.Parameter(torch.full((G, 1), math.log(0.02)))\n        self.op = nn.Parameter(torch.zeros(G, 1))\n\n    def render(self, R, t, K, H, W):\n        Xc = self.mu @ R.T + t                                       # (G, 3) camera frame\n        z = Xc[:, 2:3].clamp(min=1e-3)\n        uv = (Xc[:, :2] / z) * torch.stack([K[0, 0], K[1, 1]]) + torch.stack([K[0, 2], K[1, 2]])\n        r_px = self.log_r.exp() * K[0, 0] / z                        # isotropic: projected radius\n        order = torch.argsort(z[:, 0])\n        uv, r_px, z, rgb, op = uv[order], r_px[order], z[order], self.rgb[order].sigmoid(), self.op[order].sigmoid()\n        ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n        pix = torch.stack([xs, ys], -1).view(-1, 2)                  # (HW, 2)\n        d2 = ((pix[:, None, :] - uv[None]) ** 2).sum(-1)             # (HW, G)\n        alpha = (op[:, 0][None] * torch.exp(-0.5 * d2 / (r_px[:, 0][None] ** 2))).clamp(max=0.99)\n        T = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1 - alpha[:, :-1]], 1), 1)\n        w = alpha * T\n        color = (w @ rgb).T.view(3, H, W)\n        depth = (w @ z).view(H, W)\n        sil = w.sum(1).view(H, W)\n        assert color.shape == (3, H, W) and depth.shape == sil.shape == (H, W)\n        return color, depth, sil\n\n\ndef mapping_loss(color, depth, sil, gt_color, gt_depth, certainty, thr=0.99):\n    # Eq. 5: sum_p C(p) [S(p) > 0.99] (L1 depth + 0.5 L1 colour)\n    m = (sil > thr).float() * certainty\n    l = (depth - gt_depth).abs() + 0.5 * (color - gt_color).abs().sum(0)\n    return (m * l).sum()\n\n\n# ------------------------------------------------------------------ 3.6 pose refiner stand-in (FoundationPose)\nclass SiameseRefinerStub(nn.Module):\n    \"\"\"Shape stand-in only: rendered and observed RGB-D crops -> shared encoder -> concat -> transformer -> (dR, dt).\"\"\"\n\n    def __init__(self, c=64, crop=160, patch=16):\n        super().__init__()\n        self.enc = nn.Sequential(nn.Conv2d(6, c, 7, 2, 3), nn.ReLU(), nn.Conv2d(c, c, 3, 2, 1), nn.ReLU())\n        self.tok = nn.Conv2d(2 * c, 128, patch // 4, patch // 4)\n        self.n_tok = (crop // patch) ** 2\n        self.pos = nn.Parameter(torch.zeros(1, self.n_tok, 128))\n        self.tr = nn.TransformerEncoder(nn.TransformerEncoderLayer(128, 4, 256, batch_first=True), 2)\n        self.rot, self.trans = nn.Linear(128, 6), nn.Linear(128, 3)\n\n    def forward(self, rendered, observed):\n        B = rendered.shape[0]\n        assert rendered.shape == observed.shape == (B, 6, 160, 160)\n        f = torch.cat([self.enc(rendered), self.enc(observed)], 1)  # shared weights (Siamese)\n        x = self.tok(f).flatten(2).transpose(1, 2) + self.pos\n        x = self.tr(x).mean(1)\n        dR, dt = self.rot(x), self.trans(x)\n        assert dR.shape == (B, 6) and dt.shape == (B, 3)\n        return dR, dt\n\n\n# ------------------------------------------------------------------ 3.8 pose graph (Eq. 6)\ndef hat(w):\n    O = torch.zeros((), dtype=w.dtype)\n    return torch.stack([torch.stack([O, -w[2], w[1]]), torch.stack([w[2], O, -w[0]]), torch.stack([-w[1], w[0], O])])\n\n\ndef se3_exp(xi):\n    w, v = xi[:3], xi[3:]\n    th = ((w * w).sum() + 1e-12).sqrt()                              # smooth at w = 0 (autograd-safe)\n    Wh = hat(w)\n    A = torch.sinc(th / math.pi)                                     # sin(th)/th, stable near 0\n    Bc = 0.5 * torch.sinc(th / (2 * math.pi)) ** 2                    # (1 - cos th)/th^2 = 2 sin^2(th/2)/th^2\n    R = torch.eye(3, dtype=xi.dtype) + A * Wh + Bc * Wh @ Wh\n    return R, v\n\n\ndef match_weight(q, C, sigma2, q_min=1.5, c_min=0.1):\n    # w(q, C, sigma^2) = sigma^2 / q, or infinity when q < q_min or C < c_min; C folded in as sigma^2 / (q C)\n    w = sigma2 / (q * C)\n    return torch.where((q < q_min) | (C < c_min), torch.full_like(w, float(\"inf\")), w)\n\n\ndef huber(r, delta=1.0):\n    a = r.abs()\n    return torch.where(a <= delta, 0.5 * r ** 2, delta * (a - 0.5 * delta))\n\n\ndef pose_graph_gn(poses, fixed, edges, iters=10):\n    \"\"\"poses: list of (R, t) world<-keyframe; fixed: bool per keyframe; edges: (i, j, Xi, Xj, w) with Xi ~ T_ij Xj.\"\"\"\n    free = [k for k, f in enumerate(fixed) if not f]\n    n = 6 * len(free)\n\n    def apply(delta):\n        cur = list(poses)\n        for a, k in enumerate(free):\n            dR, dt = se3_exp(delta[6 * a:6 * a + 6])\n            R, t = poses[k]\n            cur[k] = (dR @ R, dR @ t + dt)\n        return cur\n\n    def residuals(delta):\n        cur = apply(delta)\n        rs = []\n        for i, j, Xi, Xj, w in edges:\n            Ri, ti = cur[i]; Rj, tj = cur[j]\n            rs.append(((Xi @ Ri.T + ti) - (Xj @ Rj.T + tj)) * (1.0 / w)[:, None])  # world-frame residual / w; w = inf drops a match\n        return torch.cat(rs).flatten()\n\n    def energy(delta):\n        return float(huber(residuals(delta)).sum())\n\n    zero = torch.zeros(n, dtype=torch.float64)\n    for _ in range(iters):\n        r = residuals(zero)\n        J = torch.autograd.functional.jacobian(residuals, zero)           # (M*3, n)\n        wh = torch.where(r.abs() <= 1.0, torch.ones_like(r), 1.0 / r.abs())  # Huber as iteratively reweighted least squares\n        H = J.T @ (wh[:, None] * J)\n        g = J.T @ (wh * r)\n        step = -torch.linalg.solve(H + 1e-9 * torch.eye(n, dtype=H.dtype), g)  # Gauss-Newton (dense here; sparse Cholesky in the paper)\n        poses = apply(step)\n    return poses, energy(zero)\n\n\n# ------------------------------------------------------------------ 3.9 relocalization retrieval\ndef retrieve_topk(query, database, k=3):\n    d = torch.cdist(query[None], database)[0]                         # Euclidean distance between ASMK-like codes\n    return torch.topk(-d, k).indices\n\n\n# ------------------------------------------------------------------ demo / checks\nif __name__ == \"__main__\":\n    # 3.1-3.3 toy diffusion with uncertainty\n    net = EpsNet().eval()\n    for p in net.parameters():\n        p.requires_grad_(False)\n    n_last = sum(p.numel() for p in net.conv_out.parameters())\n    print(\"conv_out (LLLA) parameters:\", n_last)\n    assert n_last == C_l * C_lat * k_c * k_c + C_lat == 11524\n    lla = LastLayerLaplace(net)\n    betas = torch.linspace(0.00085 ** 0.5, 0.012 ** 0.5, 1000) ** 2       # SD scaled-linear schedule [Assumed]\n    ab = torch.cumprod(1 - betas, 0)\n    lla.fit(net, [torch.randn(2, C_lat, H_lat, H_lat) for _ in range(3)], [999, 500, 10], prior_prec=50.0)\n    T_toy = 6                                                           # toy run: 6 of the 50 DDIM steps\n    steps = torch.linspace(999, 0, T_toy).long().tolist()\n    x_T = torch.randn(k_v, C_lat, H_lat, H_lat)\n    with torch.no_grad():\n        m, v = ddim_with_uncertainty(net, lla, x_T, ab, steps, S=S_mc)\n    print(\"latent mean\", tuple(m.shape), \"var\", tuple(v.shape), \"mean var %.3e\" % v.mean())\n    # brute-force check: sample conv_out weights from the Laplace posterior and run deterministic DDIM.\n    # (a) fresh weights at every step = the independence BayesDiff's propagation assumes; (b) one weight sample per run.\n    W0, b0 = net.conv_out.weight.clone(), net.conv_out.bias.clone()\n\n    def sampled_runs(fresh_each_step, n=60):\n        outs = []\n        with torch.no_grad():\n            for _ in range(n):\n                x = x_T.clone()\n                for i in range(len(steps) - 1):\n                    if fresh_each_step or i == 0:\n                        net.conv_out.weight.copy_(W0 + lla.var_w.sqrt() * torch.randn_like(W0))\n                        net.conv_out.bias.copy_(b0 + lla.var_b.sqrt() * torch.randn_like(b0))\n                    a_, b_ = ddim_coeffs(float(ab[steps[i]]), float(ab[steps[i + 1]]))\n                    x = a_ * x + b_ * net(x, steps[i])\n                outs.append(x)\n            net.conv_out.weight.copy_(W0); net.conv_out.bias.copy_(b0)\n        return torch.stack(outs).var(0)\n\n    for name, fresh in ((\"fresh weights per step\", True), (\"one weight sample per run\", False)):\n        v_mc = sampled_runs(fresh)\n        corr = torch.corrcoef(torch.stack([v.flatten(), v_mc.flatten()]))[0, 1]\n        ratio = v.mean() / v_mc.mean()\n        print(\"propagated vs sampled Var(x0), %s: corr %.3f, mean ratio %.3f\" % (name, corr, ratio))\n        if fresh:\n            assert corr > 0.5 and 0.6 < ratio < 1.6\n\n    # 3.4 confidence modulation + PCA scale + ICP\n    Hc = 64\n    C_hat = 1 + torch.rand(k_v, Hc, Hc) * 4\n    var_img = torch.rand(k_v, Hc, Hc) * 2 + 0.05\n    C = modulate_confidence(C_hat, var_img)\n    assert C.shape == (k_v, Hc, Hc)\n    P_hat = torch.randn(2000, 3) * torch.tensor([0.5, 0.3, 0.15])\n    s_true = 0.12\n    Rg, _ = se3_exp(torch.tensor([0.15, -0.1, 0.2, 0.0, 0.0, 0.0]))\n    P0 = (s_true * P_hat) @ Rg.T + torch.tensor([0.02, -0.01, 0.6])\n    s = pca_scale(P_hat, P0)\n    R, t = icp(s * P_hat, P0)\n    err = ((s * P_hat) @ R.T + t - P0).norm(dim=1).mean()\n    print(\"PCA scale %.4f (true %.2f), ICP mean error %.2e\" % (s, s_true, err))\n    assert abs(s - s_true) / s_true < 0.02 and err < 1e-3\n\n    # 3.5 isotropic Gaussians + Eq. 5 on a 32x32 view\n    G, Hr = 300, 32\n    K = torch.tensor([[40.0, 0, 16], [0, 40.0, 16], [0, 0, 1]])\n    gt = IsoGaussians(G, init_pts=torch.randn(G, 3) * 0.08)\n    with torch.no_grad():\n        gt_c, gt_d, gt_s = gt.render(torch.eye(3), torch.tensor([0, 0, 0.6]), K, Hr, Hr)\n    field = IsoGaussians(G, init_pts=gt.mu.detach() + 0.01 * torch.randn(G, 3))\n    n_gs = sum(p.numel() for p in field.parameters())\n    print(\"3DGS parameters for G=%d: %d\" % (G, n_gs))\n    assert n_gs == 8 * G\n    opt = torch.optim.Adam(field.parameters(), lr=5e-3)\n    cert = torch.ones(Hr, Hr)\n    losses = []\n    for it in range(60):\n        c, d, sl = field.render(torch.eye(3), torch.tensor([0, 0, 0.6]), K, Hr, Hr)\n        L = mapping_loss(c, d, sl, gt_c, gt_d, cert, thr=0.5)\n        opt.zero_grad(); L.backward(); opt.step(); losses.append(float(L.detach()))\n    print(\"mapping loss %.3f -> %.3f\" % (losses[0], losses[-1]))\n    assert losses[-1] < losses[0]\n\n    # 3.6 refiner stand-in shapes\n    ref = SiameseRefinerStub()\n    dR, dt = ref(torch.randn(2, 6, 160, 160), torch.randn(2, 6, 160, 160))\n\n    # 3.8 pose graph: 6 diffusion keyframes fixed + 3 real keyframes, toy correspondences\n    torch.manual_seed(1)\n    torch.set_default_dtype(torch.float64)\n    Xw = torch.randn(400, 3) * 0.1\n    true = [se3_exp(torch.randn(6) * 0.3) for _ in range(9)]\n    fixed = [True] * 6 + [False] * 3\n\n    def to_cam(Xw_, Rt):\n        R_, t_ = Rt\n        return (Xw_ - t_) @ R_                                       # world -> keyframe\n    edges = []\n    pairs = [(6, 0), (6, 1), (7, 2), (7, 6), (8, 3), (8, 7), (8, 4), (6, 5)]\n    for i, j in pairs:\n        idx = torch.randperm(400)[:120]\n        Xi, Xj = to_cam(Xw[idx], true[i]), to_cam(Xw[idx], true[j])\n        q = 1.0 + 4 * torch.rand(120)\n        Cm = torch.rand(120) + 0.2 if j < 6 else torch.ones(120)     # diffusion certainty on virtual frames\n        w = match_weight(q, Cm, sigma2=0.01)\n        edges.append((i, j, Xi, Xj, w))\n    init = [true[k] if fixed[k] else (se3_exp(torch.randn(6) * 0.05)[0] @ true[k][0], true[k][1] + 0.02 * torch.randn(3)) for k in range(9)]\n    _, E0 = pose_graph_gn(init, fixed, edges, iters=0)\n    est, E1 = pose_graph_gn(init, fixed, edges, iters=5)\n    terr = max(float((est[k][1] - true[k][1]).norm()) for k in range(6, 9))\n    print(\"pose graph energy %.3e -> %.3e, max real-keyframe translation error %.2e\" % (E0, E1, terr))\n    assert E1 < E0 * 1e-3 and terr < 1e-3\n\n    # 3.9 retrieval\n    db = torch.randn(20, 64)\n    top = retrieve_topk(db[7] + 0.01 * torch.randn(64), db, k=3)\n    assert int(top[0]) == 7\n    print(\"relocalization top-3:\", top.tolist())\n    print(\"ALL CHECKS PASSED\")",
+  "notes": [
+   "Gaussians: initialized from the aligned real and virtual point clouds of 3.4 [Assumed, SplaTAM-style initialization from back-projected depth]; opacity and radius parameterized through sigmoid and log, colour through sigmoid in the skeleton [Assumed].",
+   "Object frame F_O: defined at initialization by the first real frame after alignment; all keyframe poses are relative to it [Stated, §3].",
+   "Laplace: prior precision Not specified; it sets the overall scale of Var(Î) and therefore of C = exp(Ĉ / Var) (§6.3).",
+   "Positional encodings: only inside the frozen networks (Wonder3D, VGGT, FoundationPose transformer, MASt3R), unchanged.",
+   "Pose graph: Gauss-Newton on SE(3) with left-multiplied increments; Huber via iteratively reweighted least squares in the skeleton."
+  ],
+  "ambiguities": [
+   {
+    "title": "Sign in Eq",
+    "md": "Sign in Eq. 3. The paper prints −2 before the covariance term; the variance of a x + b ε is a² Var(x) + 2ab Cov + b² Var(ε). The page uses +2ab. Test: the skeleton's brute-force check (independent weight samples per step) matches the propagated variance with +2ab (mean ratio 1.05)."
+   },
+   {
+    "title": "Step-wise independence",
+    "md": "Step-wise independence. Propagating variance step by step assumes the noise-prediction errors of different steps are independent given x_t. A single Laplace weight sample is shared by all steps, which correlates them; in the toy check this makes the true variance about five times larger than propagated. Ranking of pixels by uncertainty is preserved (correlation 0.83), which is what the weights downstream use. Test: compare both on Wonder3D."
+   },
+   {
+    "title": "Latent versus pixel variance",
+    "md": "Latent versus pixel variance. Wonder3D is a latent diffusion model; Eq. 2–4 act on latents, but the paper speaks of pixel-wise uncertainty Var(Î). The conversion (decoding latent samples drawn with Var(x₀), as BayesDiff does for latent models) is [Assumed]. Test: decode N samples and compare with a first-order decoder Jacobian estimate."
+   },
+   {
+    "title": "Classifier-free guidance",
+    "md": "Classifier-free guidance. Wonder3D may sample with guidance; the variance of a guided prediction ε_u + w(ε_c − ε_u) involves both branches. The paper does not say how this is handled. Test: run with guidance scale 1 versus the default."
+   },
+   {
+    "title": "Normal maps",
+    "md": "Normal maps. Wonder3D also generates normals; whether they enter VGGT, mapping or matching is Not specified."
+   },
+   {
+    "title": "Confidence modulation",
+    "md": "Confidence modulation. C = exp(Ĉ / Var(Î)) is unbounded and scale-dependent; whether Var is normalized, which resolution is used, and the certainty of real-frame pixels (presumably 1 or VGGT's confidence) are Not specified. The skeleton clamps the exponent at 30."
+   },
+   {
+    "title": "Certainty naming",
+    "md": "Certainty naming. In Eq. 5 C(p) is called \"the uncertainty\", yet it multiplies the loss and is the modulated confidence of 3.4; the page treats it as a certainty. The same letter is used for the colour residual; the page renames that one."
+   },
+   {
+    "title": "Silhouette threshold in mapping",
+    "md": "Silhouette threshold in mapping. S(p) > 0.99 is SplaTAM's tracking mask; applying it to mapping would stop new regions from being added. Whether UnPose also densifies in low-silhouette regions is Not specified."
+   },
+   {
+    "title": "Diffusion certainty in Eq",
+    "md": "Diffusion certainty in Eq. 6. As printed, C appears only in the cut-off c_min; the text says the weighting is extended to include diffusion uncertainties. The skeleton gates by c_min and uses w = σ²/q; a variant w = σ²/(q C) is equally plausible. Thresholds q_min, c_min, σ_g² and the Huber width are Not specified."
+   },
+   {
+    "title": "Runtime total",
+    "md": "Runtime total. Table 2 lists 12.08 + 1.07 + 0.22 + 0.12 + 1.70 s but reports a total of 13.49 s, which equals the sum without the backend (1.70 s); the backend presumably runs asynchronously or only on keyframes."
+   },
+   {
+    "title": "Reconstruction ratios",
+    "md": "Reconstruction ratios. The text claims 7× / 2× faster and 2.3× / 3.8× more accurate than BundleSDF / GOM; the per-object means of Table 3 give about 8.0× / 2.2× faster and 2.2× / 5.1× more accurate. Fig. 7 may use another subset. Table 1 also marks Chamfer distance with ↑ although lower is better, and Table 3 states CD \"as 10⁻³\", which does not match the printed magnitudes."
+   },
+   {
+    "title": "Pose-graph group",
+    "md": "Pose-graph group. T_ij is written as a rigid transform; MASt3R-SLAM optimizes Sim(3). With metric RGB-D, SE(3) is assumed here."
+   }
+  ],
+  "checklist": [
+   "`python3 skeleton.py` prints ALL CHECKS PASSED (LLLA, variance propagation, alignment, mapping, pose graph, retrieval).",
+   "`conv_out` stand-in has 11,524 parameters; the isotropic field has 8 · G.",
+   "Propagated Var(x₀) matches brute-force sampling with fresh weights per step (mean ratio within 0.6–1.6, correlation > 0.5).",
+   "PCA scale recovers the true scale within 2%; ICP aligns to below 10⁻³.",
+   "The Eq. 5 loss decreases when fitting the field to one view.",
+   "Pose graph keeps virtual keyframes fixed and recovers the real ones from a perturbed start.",
+   "Paper numbers to reproduce: LM-O 1 view ADD 50.11 / ADD-S 84.20; YCB-V 1 view 47.92 / 82.72 (Tables 5–6); ablation PSNR 35.70 / 29.80 / 26.11 / 35.5 at 16 images (Table 1)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

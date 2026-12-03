@@ -1,0 +1,2534 @@
+{
+ "schema_version": 1,
+ "id": "stable-virtual-camera",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-24",
+  "notes": [
+   "Pinned multiview Seva model counted on the meta device; temporal-convolution extension only described in the paper.",
+   "No checkpoint or GPU inference executed."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2503.14489v2"
+ },
+ "meta": {
+  "title": "Stable Virtual Camera — Generative View Synthesis with Diffusion Models",
+  "short_name": "Stable Virtual Camera",
+  "byline": "Zhou et al., 2025 · Paper: https://arxiv.org/abs/2503.14489v2",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2503.14489v2",
+   "pdf": "https://arxiv.org/pdf/2503.14489v2",
+   "code": "https://github.com/Stability-AI/stable-virtual-camera/tree/fe19948e9b7bea261ab2db780a59656131404a83",
+   "project": "https://stable-virtual-camera.github.io/"
+  },
+  "year": 2025,
+  "authors": [
+   "Zhou et al."
+  ],
+  "summary": "Stable Virtual Camera (SEVA) learns to generate multiple posed scene views together rather than first optimizing a reusable 3D field [Stated, §§2–3]. It adapts a Stable Diffusion 2.1 U-Net with Plücker camera conditioning, image embeddings, joint spatial-view attention at selected sites and a separate view-axis mixer. Its procedural sampler turns a finite-context model into a tool for long trajectories by generating anchor images first and conditioning nearby targets on them [Stated, Figs. 4–5].",
+  "overview": [
+   {
+    "md": "**Two meanings of consistency.** Inside one forward pass, views can exchange features directly. Across two unrelated calls there is no hidden activation cache that forces agreement. SEVA's second pass introduces shared **images and poses** at those boundaries; it does not carry a NeRF, Gaussian scene, or K/V cache from a previous batch. This matters especially on a returning trajectory: the nearest anchor in space may be much farther back in time than the previous clip [Stated, §§3.2–3.3]."
+   },
+   {
+    "md": "**Read the paper and the release separately.** The paper describes a 1.3B multiview model and a separate 1.5B variant with optional temporal convolutions. The pinned Seva constructor has 1,263,968,004 parameters and view-axis transformer mixing, but not the optional video convolution pathway. Counts exclude the encoder and CLIP. Numeric settings tagged Assumed are from the pinned release, not guessed training settings. Source aliases: `model` = `seva/model.py`, `eval` = `seva/eval.py`, `transformer` = `seva/modules/transformer.py`, `sampler` = `seva/sampling.py`."
+   },
+   {
+    "md": "**Engineering workbook (§§4.8–4.13).** Follow a Plücker ray through calibration and both CFG branches, trace the two U-Net attention paths, plan a 44-frame trajectory, and check the discrete denoiser and Euler update against toy values."
+   }
+  ],
+  "catalog_no": "79",
+  "focus": "Baseline",
+  "venue": "ICCV 2025",
+  "takeaways": [
+   "Semantic CLIP context is averaged across input images, but ray and VAE conditions stay per view [Stated, Fig. 4] [Assumed, eval:L1172–1207].",
+   "Close views need different information sharing than arbitrary camera sets; SEVA combines scene-wide joint attention with a same-location view mixer [Assumed, transformer:L215–247].",
+   "Long trajectories use spatial memory and endpoint-conditioned interpolation rather than one oversized diffusion call [Stated, §§3.2–3.3]."
+  ],
+  "tags": {
+   "task": [
+    "novel view synthesis"
+   ],
+   "family": [
+    "latent diffusion",
+    "U-Net",
+    "transformer"
+   ],
+   "modality": [
+    "image → video"
+   ],
+   "representation": [
+    "VAE latent",
+    "camera trajectory"
+   ]
+  }
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 820 415\" role=\"img\" aria-label=\"Stable Virtual Camera stage map\" font-family=\"system-ui\">\n<text x=\"18\" y=\"35\" font-size=\"24\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Stable Virtual Camera · from inputs to output</text>\n<text x=\"18\" y=\"59\" font-size=\"13\" fill=\"var(--cds-text-secondary)\">Read left to right, then down. Select a box to open its stage. Shapes label stage outputs.</text>\n<g data-claude-anchor=\"m1\"><rect x=\"18\" y=\"77\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/>\n<text x=\"31\" y=\"96\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.1] Pick camera and image slots</text>\n<text x=\"31\" y=\"113\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, 4, 4)</text></g>\n<text x=\"400\" y=\"107\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m2\"><rect x=\"428\" y=\"77\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"96\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.2] Build dense Plücker conditioning</text>\n<text x=\"441\" y=\"113\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, 6, h, h)</text></g>\n<g data-claude-anchor=\"m3\"><rect x=\"18\" y=\"139\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"31\" y=\"158\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.3] Encode observations in two spaces</text>\n<text x=\"31\" y=\"175\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, P, C, h, h)</text></g>\n<text x=\"400\" y=\"169\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m4\"><rect x=\"428\" y=\"139\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"158\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.4] Replace observed latents and append channels</text>\n<text x=\"441\" y=\"175\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, 11, h, h)</text></g>\n<g data-claude-anchor=\"m5\"><rect x=\"18\" y=\"201\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-good)\"/>\n<text x=\"31\" y=\"220\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.5] Build a camera-modulated U-Net pyramid</text>\n<text x=\"31\" y=\"237\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B*T, 4*D, s, s)</text></g>\n<text x=\"400\" y=\"231\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m6\"><rect x=\"428\" y=\"201\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-1)\"/>\n<text x=\"441\" y=\"220\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.6] Mix spatial tokens, then mix the view axis</text>\n<text x=\"441\" y=\"237\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B*T, 4*D, s, s)</text></g>\n<g data-claude-anchor=\"m7\"><rect x=\"18\" y=\"263\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"31\" y=\"282\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.7] Consume skips and emit the latent prediction</text>\n<text x=\"31\" y=\"299\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, T, C, h, h)</text></g>\n<text x=\"400\" y=\"293\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m8\"><rect x=\"428\" y=\"263\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n<text x=\"441\" y=\"282\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.8] Take classifier-free Euler steps</text>\n<text x=\"441\" y=\"299\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, N, 3, R, R)</text></g>\n<g data-claude-anchor=\"m9\"><rect x=\"18\" y=\"325\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-3)\"/>\n<text x=\"31\" y=\"344\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.9] Generate anchor frames and retrieve memory</text>\n<text x=\"31\" y=\"361\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, Q, 4, 4)</text></g>\n<text x=\"400\" y=\"355\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"428\" y=\"325\" width=\"375\" height=\"49\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-5)\"/>\n<text x=\"441\" y=\"344\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">[3.10] Fill set or trajectory chunks</text>\n<text x=\"441\" y=\"361\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">→ (B, Q, 3, R, R)</text></g>\n<text x=\"18\" y=\"406\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">Purple: inputs · blue: attention · green: convolutions · teal: rendering · orange: sampling</text></svg>",
+   "caption": "Figure 1. Conditioning, denoising and procedural windowing (cf. paper Figs. 4–5). The model consumes each window separately.",
+   "number": "1",
+   "anchors": {
+    "m1": "s3-1",
+    "m2": "s3-2",
+    "m3": "s3-3",
+    "m4": "s3-4",
+    "m5": "s3-5",
+    "m6": "s3-6",
+    "m7": "s3-7",
+    "m8": "s3-8",
+    "m9": "s3-9",
+    "m10": "s3-10"
+   }
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, P, 3, R, R)\"| n0[\"Load posed observations\"]\n  n0 -->|\"(B, P, 3, R, R)\"| n1[\"Choose target viewpoints\"]\n  n1 -->|\"(B, N, 4, 4)\"| n2[\"Assemble window\"]\n  n2 -->|\"(B, T, 4, 4)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n0",
+      "label": "Load posed observations",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n1",
+      "label": "Choose target viewpoints",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "n2",
+      "label": "Assemble window",
+      "type": "other",
+      "stage": "s3-1"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-1"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, P, 3, R, R)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, P, 3, R, R)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, N, 4, 4)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Pick camera and image slots: input, intermediate tensors and output.",
+   "number": "2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, 4, 4)\"| n0[\"Normalize scene scale\"]\n  n0 -->|\"(B, T, 4, 4)\"| n1[\"Unproject each feature cell\"]\n  n1 -->|\"(B, T, 3, h, h)\"| n2[\"Append line moments\"]\n  n2 -->|\"(B, T, 6, h, h)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n0",
+      "label": "Normalize scene scale",
+      "type": "norm",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n1",
+      "label": "Unproject each feature cell",
+      "type": "other",
+      "stage": "s3-2"
+     },
+     {
+      "id": "n2",
+      "label": "Append line moments",
+      "type": "other",
+      "stage": "s3-2"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-2"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, 3, h, h)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, 6, h, h)"
+     }
+    ]
+   },
+   "caption": "Figure 3. Build dense Plücker conditioning: input, intermediate tensors and output.",
+   "number": "3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, P, 3, R, R)\"| n0[\"Encode observations with 2D VAE\"]\n  n0 -->|\"(B, P, C, h, h)\"| n1[\"Get image embeddings\"]\n  n1 -->|\"(B, P, G)\"| n2[\"Average and broadcast\"]\n  n2 -->|\"(B, P, C, h, h)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n0",
+      "label": "Encode observations with 2D VAE",
+      "type": "vae",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n1",
+      "label": "Get image embeddings",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "n2",
+      "label": "Average and broadcast",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-3"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, P, 3, R, R)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, P, C, h, h)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, P, G)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, P, C, h, h)"
+     }
+    ]
+   },
+   "caption": "Figure 4. Encode observations in two spaces: input, intermediate tensors and output.",
+   "number": "4"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, h)\"| n0[\"Prepare target noise\"]\n  n0 -->|\"(B, T, C, h, h)\"| n1[\"Replace observed rows\"]\n  n1 -->|\"(B, T, C, h, h)\"| n2[\"Join mask and Plücker grid\"]\n  n2 -->|\"(B, T, 11, h, h)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n0",
+      "label": "Prepare target noise",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n1",
+      "label": "Replace observed rows",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "n2",
+      "label": "Join mask and Plücker grid",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-4"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, 11, h, h)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Replace observed latents and append channels: input, intermediate tensors and output.",
+   "number": "5"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B*T, 11, h, h)\"| n0[\"Lift input channels\"]\n  n0 -->|\"(B*T, D, h, h)\"| n1[\"Pool spatial resolution\"]\n  n1 -->|\"(B*T, 2*D, h/2, h/2)\"| n2[\"Apply dense camera affine\"]\n  n2 -->|\"(B*T, 4*D, s, s)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n0",
+      "label": "Lift input channels",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n1",
+      "label": "Pool spatial resolution",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "n2",
+      "label": "Apply dense camera affine",
+      "type": "other",
+      "stage": "s3-5"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-5"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B*T, 11, h, h)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B*T, D, h, h)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B*T, 2*D, h/2, h/2)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B*T, 4*D, s, s)"
+     }
+    ]
+   },
+   "caption": "Figure 6. Build a camera-modulated U-Net pyramid: input, intermediate tensors and output.",
+   "number": "6"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B*T, 4*D, s, s)\"| n0[\"Project spatial tokens\"]\n  n0 -->|\"(B*T, s^2, 4*D)\"| n1[\"Joint attention at chosen site\"]\n  n1 -->|\"(B, J, 4*D)\"| n2[\"Mix same-site view tokens\"]\n  n2 -->|\"(B*s^2, T, 4*D)\"| n3[\"Restore features\"]\n  n3 -->|\"(B*T, 4*D, s, s)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n0",
+      "label": "Project spatial tokens",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n1",
+      "label": "Joint attention at chosen site",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n2",
+      "label": "Mix same-site view tokens",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "n3",
+      "label": "Restore features",
+      "type": "other",
+      "stage": "s3-6"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B*T, 4*D, s, s)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B*T, s^2, 4*D)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, J, 4*D)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B*s^2, T, 4*D)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B*T, 4*D, s, s)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Mix spatial tokens, then mix the view axis: input, intermediate tensors and output.",
+   "number": "7"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B*T, 4*D, s, s)\"| n0[\"Pop the matching skip\"]\n  n0 -->|\"(B*T, 8*D, s, s)\"| n1[\"Restore latent resolution\"]\n  n1 -->|\"(B*T, D, h, h)\"| n2[\"Emit four channels\"]\n  n2 -->|\"(B, T, C, h, h)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n0",
+      "label": "Pop the matching skip",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n1",
+      "label": "Restore latent resolution",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "n2",
+      "label": "Emit four channels",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-7"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B*T, 4*D, s, s)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B*T, 8*D, s, s)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B*T, D, h, h)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     }
+    ]
+   },
+   "caption": "Figure 8. Consume skips and emit the latent prediction: input, intermediate tensors and output.",
+   "number": "8"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, T, C, h, h)\"| n0[\"Scale denoiser input\"]\n  n0 -->|\"(B, T, C, h, h)\"| n1[\"Combine clean estimates\"]\n  n1 -->|\"(B, T, C, h, h)\"| n2[\"Carry the next state\"]\n  n2 -->|\"(B, T, C, h, h)\"| n3[\"Decode target rows\"]\n  n3 -->|\"(B, N, 3, R, R)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n0",
+      "label": "Scale denoiser input",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n1",
+      "label": "Combine clean estimates",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n2",
+      "label": "Carry the next state",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "n3",
+      "label": "Decode target rows",
+      "type": "other",
+      "stage": "s3-8"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n2",
+      "to": "n3",
+      "kind": "main",
+      "label": "(B, T, C, h, h)"
+     },
+     {
+      "from": "n3",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, N, 3, R, R)"
+     }
+    ]
+   },
+   "caption": "Figure 9. Take classifier-free Euler steps: input, intermediate tensors and output.",
+   "number": "9"
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, N, 3, R, R)\"| n0[\"Choose sparse covering anchors\"]\n  n0 -->|\"(B, anchors, 4, 4)\"| n1[\"Generate initial anchor images\"]\n  n1 -->|\"(B, anchors, 3, R, R)\"| n2[\"Retrieve nearby previous anchors\"]\n  n2 -->|\"(B, Q, 4, 4)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n0",
+      "label": "Choose sparse covering anchors",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n1",
+      "label": "Generate initial anchor images",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "n2",
+      "label": "Retrieve nearby previous anchors",
+      "type": "other",
+      "stage": "s3-9"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, N, 3, R, R)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, anchors, 4, 4)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, anchors, 3, R, R)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, Q, 4, 4)"
+     }
+    ]
+   },
+   "caption": "Figure 10. Generate anchor frames and retrieve memory: input, intermediate tensors and output.",
+   "number": "10"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  a[\"Input\"]\n  a -->|\"(B, Q, 4, 4)\"| n0[\"Partition targets\"]\n  n0 -->|\"(B, chunks, 4, 4)\"| n1[\"Attach shared evidence\"]\n  n1 -->|\"(B, T, 4, 4)\"| n2[\"Stitch at stable indices\"]\n  n2 -->|\"(B, Q, 3, R, R)\"| end_node[\"Output\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "Input",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n0",
+      "label": "Partition targets",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n1",
+      "label": "Attach shared evidence",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "n2",
+      "label": "Stitch at stable indices",
+      "type": "other",
+      "stage": "s3-10"
+     },
+     {
+      "id": "end_node",
+      "label": "Output",
+      "type": "other",
+      "stage": "s3-10"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "n0",
+      "kind": "main",
+      "label": "(B, Q, 4, 4)"
+     },
+     {
+      "from": "n0",
+      "to": "n1",
+      "kind": "main",
+      "label": "(B, chunks, 4, 4)"
+     },
+     {
+      "from": "n1",
+      "to": "n2",
+      "kind": "main",
+      "label": "(B, T, 4, 4)"
+     },
+     {
+      "from": "n2",
+      "to": "end_node",
+      "kind": "main",
+      "label": "(B, Q, 3, R, R)"
+     }
+    ]
+   },
+   "caption": "Figure 11. Fill set or trajectory chunks: input, intermediate tensors and output.",
+   "number": "11"
+  },
+  {
+   "id": "fig-21",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 820 282\" role=\"img\" aria-label=\"Set synthesis and trajectory synthesis use different neighborhoods\" font-family=\"system-ui\">\n<text x=\"18\" y=\"32\" font-size=\"21\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Set synthesis and trajectory synthesis use different neighborhoods</text>\n<text x=\"18\" y=\"72\" font-size=\"12\" font-weight=\"700\" fill=\"var(--cds-text-secondary)\">UNORDERED SET</text>\n<g data-claude-anchor=\"m9\"><rect x=\"18\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"29\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Sample distributed anchors</text><text x=\"29\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Scene or dataset path prior</text></g>\n<text x=\"262\" y=\"115\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"283\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"294\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Assign target to close anchor</text><text x=\"294\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Spatial neighborhood</text></g>\n<text x=\"527\" y=\"115\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"548\" y=\"82\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"559\" y=\"103\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Append observed RGB</text><text x=\"559\" y=\"122\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">gt + nearest by default</text></g>\n<text x=\"18\" y=\"172\" font-size=\"12\" font-weight=\"700\" fill=\"var(--cds-text-secondary)\">ORDERED TRAJECTORY</text>\n<g data-claude-anchor=\"m9\"><rect x=\"18\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-status-good)\"/><text x=\"29\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Sample anchor frames</text><text x=\"29\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Uniformly along the target path</text></g>\n<text x=\"262\" y=\"215\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"283\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-4)\"/><text x=\"294\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Use both endpoint images</text><text x=\"294\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Condition the interval</text></g>\n<text x=\"527\" y=\"215\" font-size=\"16\" fill=\"var(--cds-text-secondary)\">→</text>\n<g data-claude-anchor=\"m10\"><rect x=\"548\" y=\"182\" width=\"241\" height=\"56\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-categorical-5)\"/><text x=\"559\" y=\"203\" font-size=\"13\" font-weight=\"700\" fill=\"var(--cds-text-primary)\">Emit only interior requests</text><text x=\"559\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Preserve ordering and anchor IDs</text></g>\n</svg>",
+   "caption": "Figure 21. Window contents differ even though both paths call the same denoiser (cf. §3.2).",
+   "number": "21",
+   "anchors": {
+    "m10": "s3-10",
+    "m9": "s3-9"
+   }
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "Scene groups (before guidance duplication)",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Assumed, eval:L1168]",
+   "prov": {
+    "label": "assumed",
+    "cite": "eval:L1168"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1,
+   "value": 1
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "Views in one context",
+   "kind": "input",
+   "display": "21",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "min": 8,
+   "max": 32,
+   "step": 1,
+   "value": 21
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "Observed rows in context",
+   "kind": "input",
+   "display": "3",
+   "prov_text": "[Assumed, worked example]",
+   "prov": {
+    "label": "assumed",
+    "cite": "worked example"
+   },
+   "min": 1,
+   "max": 7,
+   "step": 1,
+   "value": 3
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "Target rows in context",
+   "kind": "derived",
+   "display": "18",
+   "prov_text": "[Derived] T−P",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T-P"
+  },
+  {
+   "id": "R",
+   "latex": "R",
+   "name": "Square image side",
+   "kind": "input",
+   "display": "576",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "min": 256,
+   "max": 768,
+   "step": 64,
+   "value": 576
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "Latent side",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] R/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "R/8"
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "Latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, model:L18–32]",
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L18–32"
+   },
+   "value": 4
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "Base U-Net channels",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, model:L18–32]",
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L18–32"
+   },
+   "value": 320
+  },
+  {
+   "id": "G",
+   "latex": "G",
+   "name": "CLIP context width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Assumed, model:L18–32]",
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L18–32"
+   },
+   "value": 1024
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "Joint attention example at output factor four",
+   "kind": "derived",
+   "display": "18",
+   "prov_text": "[Derived] h/4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h/4"
+  },
+  {
+   "id": "J",
+   "latex": "J",
+   "name": "Joint positions at illustrated block",
+   "kind": "derived",
+   "display": "6804",
+   "prov_text": "[Derived] T × s²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T*s^2"
+  },
+  {
+   "id": "Q",
+   "latex": "Q",
+   "name": "Requested outer trajectory example",
+   "kind": "input",
+   "display": "120",
+   "prov_text": "[Assumed, worked example]",
+   "prov": {
+    "label": "assumed",
+    "cite": "worked example"
+   },
+   "min": 21,
+   "max": 240,
+   "step": 1,
+   "value": 120
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released multiview model · 21 slots at 576²",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "m1",
+    "label": "Pick camera and image slots",
+    "type": "io",
+    "stage": "s3-1"
+   },
+   {
+    "id": "m2",
+    "label": "Build dense Plücker conditioning",
+    "type": "embed",
+    "stage": "s3-2"
+   },
+   {
+    "id": "m3",
+    "label": "Encode observations in two spaces",
+    "type": "vae",
+    "stage": "s3-3"
+   },
+   {
+    "id": "m4",
+    "label": "Replace observed latents and append channels",
+    "type": "concat",
+    "stage": "s3-4"
+   },
+   {
+    "id": "m5",
+    "label": "Build a camera-modulated U-Net pyramid",
+    "type": "conv",
+    "stage": "s3-5"
+   },
+   {
+    "id": "m6",
+    "label": "Mix spatial tokens, then mix the view axis",
+    "type": "attention",
+    "stage": "s3-6"
+   },
+   {
+    "id": "m7",
+    "label": "Consume skips and emit the latent prediction",
+    "type": "head",
+    "stage": "s3-7"
+   },
+   {
+    "id": "m8",
+    "label": "Take classifier-free Euler steps",
+    "type": "diffusion",
+    "stage": "s3-8",
+    "phase": "infer"
+   },
+   {
+    "id": "m9",
+    "label": "Generate anchor frames and retrieve memory",
+    "type": "sample",
+    "stage": "s3-9",
+    "phase": "infer"
+   },
+   {
+    "id": "m10",
+    "label": "Fill set or trajectory chunks",
+    "type": "render",
+    "stage": "s3-10",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "m1",
+    "to": "m2",
+    "shape": [
+     "B",
+     "T",
+     "4",
+     "4"
+    ],
+    "kind": "cross"
+   },
+   {
+    "from": "m1",
+    "to": "m3",
+    "shape": [
+     "B",
+     "P",
+     "3",
+     "R",
+     "R"
+    ],
+    "kind": "main"
+   },
+   {
+    "from": "m2",
+    "to": "m4",
+    "shape": [
+     "B",
+     "T",
+     "6",
+     "h",
+     "h"
+    ],
+    "kind": "concat"
+   },
+   {
+    "from": "m3",
+    "to": "m4",
+    "shape": [
+     "B",
+     "P",
+     "C",
+     "h",
+     "h"
+    ],
+    "kind": "concat"
+   },
+   {
+    "from": "m3",
+    "to": "m6",
+    "shape": [
+     "B",
+     "T",
+     "1",
+     "G"
+    ],
+    "kind": "cross"
+   },
+   {
+    "from": "m4",
+    "to": "m5",
+    "shape": [
+     "B",
+     "T",
+     "11",
+     "h",
+     "h"
+    ],
+    "kind": "main"
+   },
+   {
+    "from": "m5",
+    "to": "m6",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ],
+    "kind": "main"
+   },
+   {
+    "from": "m6",
+    "to": "m7",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ],
+    "kind": "main"
+   },
+   {
+    "from": "m7",
+    "to": "m8",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "h"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m8",
+    "to": "m9",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "R",
+     "R"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   },
+   {
+    "from": "m9",
+    "to": "m10",
+    "shape": [
+     "B",
+     "Q",
+     "4",
+     "4"
+    ],
+    "kind": "main",
+    "phase": "infer"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Pick camera and image slots",
+   "purpose": "Build an ordered list of posed slots; one deployed input need not be one training sample [Stated, §3.2].",
+   "input": {
+    "md": "`(B, P, 3, R, R)` in the page's notation.",
+    "shape": [
+     "B",
+     "P",
+     "3",
+     "R",
+     "R"
+    ]
+   },
+   "operations": "For pose-free user photos the release can estimate cameras with DUSt3R; benchmark poses can instead be provided. Resize/crop RGB and transform K together, using the release loaders [Assumed, seva/modules/preprocessor.py:L12–47; eval:L159–323]. For set tasks positions need not be chronological; trajectory interpolation preserves order.",
+   "output": {
+    "md": "`(B, T, 4, 4)`.",
+    "shape": [
+     "B",
+     "T",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "A target slot has a camera even when its image is unknown. It participates in every denoising iteration at the same pose.",
+   "example": "Three observations and five requests occupy eight data-bearing slots. Padding to the 21-slot training window can duplicate the first observation; it is not a 13-frame extension of the output clip [Stated, §3.2, Appendix D].",
+   "pitfalls": [
+    "Do not report the repeated conditioning images as 13 generated viewpoints.",
+    "Do not interpret DUSt3R camera scale as a guaranteed metric measurement."
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "rows = pad_first(observed_ids, target_ids, t=21)\nassert len(rows) == 21",
+   "extra": [
+    {
+     "md": "**Calibration check.** For a center crop with horizontal offset 16, subtract 16 from the principal x-coordinate before rescaling it. Scaling focal length alone sends every ray to the wrong pixel center. With an estimated pose pipeline, evaluate the target path in the same camera frame as recovered observations; a numerically valid 4×4 matrix is not proof the conventions match."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "m1"
+   ],
+   "links": {
+    "from": [],
+    "to": [
+     "s3-2",
+     "s3-3"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Load posed observations",
+     "shape": [
+      "B",
+      "P",
+      "3",
+      "R",
+      "R"
+     ],
+     "op": "Read calibrated RGB",
+     "type": "io"
+    },
+    {
+     "label": "Choose target viewpoints",
+     "shape": [
+      "B",
+      "N",
+      "4",
+      "4"
+     ],
+     "op": "Request views or trajectory",
+     "type": "io"
+    },
+    {
+     "label": "Assemble window",
+     "shape": [
+      "B",
+      "T",
+      "4",
+      "4"
+     ],
+     "op": "Track observed indices and target output IDs",
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Build dense Plücker conditioning",
+   "purpose": "Condition every latent cell on its viewing line [Stated, §3.1, Fig. 4].",
+   "input": {
+    "md": "`(B, T, 4, 4)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "4",
+     "4"
+    ]
+   },
+   "operations": "Use the first camera as reference and compute normalized directions and origin cross direction. The paper describes a cube-based training normalization; release `get_value_dict` recenters and scales translations using the first recentered camera distance, then the ray function expresses extrinsics relative to the source [Stated, §3.1] [Assumed, eval:L1100–1135; seva/geometry.py:L119–165].",
+   "output": {
+    "md": "`(B, T, 6, h, h)`.",
+    "shape": [
+     "B",
+     "T",
+     "6",
+     "h",
+     "h"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Two pixels may have the same direction along differently offset rays. Their line moments encode that offset while keeping a six-channel canvas.",
+   "example": "For o=(1,0,0), d=(0,0,1), the moment is (0,−1,0). Moving the chosen origin along d leaves that moment unchanged, since d×d=0 [Derived].",
+   "pitfalls": [
+    "Do not concatenate raw origin coordinates in place of moments.",
+    "Normalize K once into a documented convention before ray computation; the release attempts to recognize normalized principal points, which is not a generic unit detector."
+   ],
+   "equations": [
+    {
+     "latex": "T_{rel,i}=T_0^{-1}T_i,\\qquad\nd_i=\\operatorname{normalize}(R_{rel,i}K_i^{-1}u),\\qquad \\ell_i=[d_i;\\ o_i\\times d_i]",
+     "where": "For C2W matrices T, the origin and rotation come from the relative transform. The W2C code writes the equivalent relationship with inverse matrices and explicit camera centers. Check `d·(o×d)=0` for every generated cell, an easy diagnostic for swapped axes."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "rays = plucker(c2w, latent_k, h, w)\nassert rays.shape[-3:] == (6,h,w)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Fig. 4"
+   },
+   "nodes": [
+    "m2"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Normalize scene scale",
+     "shape": [
+      "B",
+      "T",
+      "4",
+      "4"
+     ],
+     "op": "Coordinate convention matters",
+     "type": "embed"
+    },
+    {
+     "label": "Unproject each feature cell",
+     "shape": [
+      "B",
+      "T",
+      "3",
+      "h",
+      "h"
+     ],
+     "op": "Direction in first-view coordinates",
+     "type": "embed"
+    },
+    {
+     "label": "Append line moments",
+     "shape": [
+      "B",
+      "T",
+      "6",
+      "h",
+      "h"
+     ],
+     "op": "d and o × d",
+     "type": "embed"
+    }
+   ],
+   "track": {
+    "length": "T*h^2",
+    "width": "6",
+    "length_label": "rays"
+   }
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Encode observations in two spaces",
+   "purpose": "Provide source detail and a global visual summary through separate interfaces [Stated, Fig. 4].",
+   "input": {
+    "md": "`(B, P, 3, R, R)` in the page's notation.",
+    "shape": [
+     "B",
+     "P",
+     "3",
+     "R",
+     "R"
+    ]
+   },
+   "operations": "Encode only observed RGB into clean latents. The CLIP conditioner independently embeds those observed RGB images; pool across observations and repeat the mean as one context token per slot. The classifier-free branch zeros image context [Assumed, eval:L1164–1207; seva/modules/conditioner.py:L7–42].",
+   "output": {
+    "md": "`(B, P, C, h, h)`.",
+    "shape": [
+     "B",
+     "P",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "The VAE describes where an edge was in a specific camera; the mean CLIP vector describes what type of scene appears across the set.",
+   "example": "Three 576² images give three 4×72×72 latent maps and three 1024-dimensional feature vectors in the approximation. Averaging produces one 1024-vector, broadcast to 21 context rows. With one CLIP context key the softmax is trivially 1 for each head; the projected value can still condition the residual path [Derived].",
+   "pitfalls": [
+    "Average only observed slots: zeros standing in for target images would dilute the vector.",
+    "Padding one input repeatedly changes its relative weight in the mean if other observations are present; that is not equivalent to an inert attention pad."
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "ctx = embeds[observed].mean(0).expand(T,1,-1)\nassert ctx.shape == (T,1,1024)",
+   "extra": [
+    {
+     "md": "**Conditioning granularity.** The actual geometry for a window still comes from individual camera ray maps. Swapping two input images without swapping their pose and VAE slices might leave the *averaged CLIP* context unchanged, yet completely corrupt spatial conditioning. The sanity test must therefore inspect all side channels, not only context similarity."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 4"
+   },
+   "nodes": [
+    "m3"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-6"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Encode observations with 2D VAE",
+     "shape": [
+      "B",
+      "P",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "Spatial evidence",
+     "type": "vae"
+    },
+    {
+     "label": "Get image embeddings",
+     "shape": [
+      "B",
+      "P",
+      "G"
+     ],
+     "op": "Semantic evidence",
+     "type": "vae"
+    },
+    {
+     "label": "Average and broadcast",
+     "shape": [
+      "B",
+      "T",
+      "1",
+      "G"
+     ],
+     "op": "One scene token repeated in all slots",
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Replace observed latents and append channels",
+   "purpose": "Make clean observations available on every denoising call [Assumed, sampler:L144–168; eval:L1172–1207].",
+   "input": {
+    "md": "`(B, T, C, h, h)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "The sampler builds a replacement tensor carrying four latent channels and a replacement mask. The denoiser uses that mask to choose observed clean latents instead of the current noisy state. The wrapper then concatenates a separate observed indicator plus six camera channels. Unconditioned guidance drops observations and their indicator but keeps camera geometry [Assumed, model:L219–236; eval:L1192–1208].",
+   "output": {
+    "md": "`(B, T, 11, h, h)`.",
+    "shape": [
+     "B",
+     "T",
+     "11",
+     "h",
+     "h"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Camera information is present in both branches; guidance amplifies the scene evidence, not the difference between two camera trajectories.",
+   "example": "With 21 views at 576², the temporary convolution input is `(21,11,72,72)` for one branch. Pairing guidance makes it `(42,11,72,72)` while the number of views per scene remains 21 [Derived].",
+   "pitfalls": [
+    "Do not include the replacement mask in the model's four output channels.",
+    "Do not mutate the original conditioning dictionary inside a custom scheduler; replacement is a per-call operation."
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "network_x, ctx, base = pack(x, clean, rays, embeddings, observed, sigma)\nassert network_x.shape[2] == 11",
+   "extra": [
+    {
+     "md": "**Test a single observed pixel.** On an observed row, perturb the corresponding position of the current Euler state. The conditional network input at that position should still contain the clean encoding (with the common preconditioning gain), whereas the unconditioned branch should reflect the perturbed state. This isolates routing before any learned behavior."
+    }
+   ],
+   "prov": {
+    "label": "assumed",
+    "cite": "sampler:L144–168; eval:L1172–1207"
+   },
+   "nodes": [
+    "m4"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Prepare target noise",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "One latent state per slot",
+     "type": "concat"
+    },
+    {
+     "label": "Replace observed rows",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "Clean VAE evidence before scaling",
+     "type": "concat"
+    },
+    {
+     "label": "Join mask and Plücker grid",
+     "shape": [
+      "B",
+      "T",
+      "11",
+      "h",
+      "h"
+     ],
+     "op": "Four latent, one role, six ray channels",
+     "type": "concat"
+    }
+   ],
+   "track": {
+    "length": "T*h^2",
+    "width": "11",
+    "length_label": "packed cells"
+   }
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Build a camera-modulated U-Net pyramid",
+   "purpose": "Inject camera information repeatedly rather than relying on a one-time stem concatenation [Stated, Fig. 4].",
+   "input": {
+    "md": "`(B*T, 11, h, h)` in the page's notation.",
+    "shape": [
+     "B*T",
+     "11",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "The residual block computes a dense 1×1 projection of resized ray features into scale and shift. The release applies them to the input feature of the residual branch; time conditioning is added separately later. The paper sketches adaptive LN, but the implementation is a dense affine in a GroupNorm-based residual block [Assumed, seva/modules/layers.py:L87–135].",
+   "output": {
+    "md": "`(B*T, 4*D, s, s)`.",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "A low-resolution response still knows which camera rays it came from even after several convolutions.",
+   "example": "At decoder factor four the local grid is 18×18 and width 1,280. The actual affine at a concatenation residual block uses its **input** channel width, which can exceed 1,280; it is not always a 6→2,560 projection [Derived, model:L134–168; seva/modules/layers.py:L93–110].",
+   "pitfalls": [
+    "Interpolate dense camera maps using the release's settings if comparing outputs.",
+    "Do not read the diagram's adaptive LN label as a directive to replace every GroupNorm with LayerNorm."
+   ],
+   "equations": [
+    {
+     "latex": "h=\\mathrm{SiLU}(\\mathrm{GN}(x)),\\qquad (\\gamma,\\beta)=\\operatorname{split}\\big(W_{\\!r}\\,\\operatorname{resize}(\\ell)+b_r\\big),\\qquad\nh'=(1+\\gamma)\\odot h+\\beta",
+     "where": "The two affine tensors vary across pixels and views. A scalar camera FiLM vector would not reproduce a map whose neighboring pixels correspond to distinct viewing lines."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "scale, shift = camera_projection(rays).chunk(2, dim=1)\nassert features.shape == scale.shape == shift.shape\nfeatures = (1 + scale)*features + shift",
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 4"
+   },
+   "nodes": [
+    "m5"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Lift input channels",
+     "shape": [
+      "B*T",
+      "D",
+      "h",
+      "h"
+     ],
+     "op": "3×3 per-view stem",
+     "type": "conv"
+    },
+    {
+     "label": "Pool spatial resolution",
+     "shape": [
+      "B*T",
+      "2*D",
+      "h/2",
+      "h/2"
+     ],
+     "op": "Store skip maps",
+     "type": "conv"
+    },
+    {
+     "label": "Apply dense camera affine",
+     "shape": [
+      "B*T",
+      "4*D",
+      "s",
+      "s"
+     ],
+     "op": "Resize and project rays at each residual stage",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Mix spatial tokens, then mix the view axis",
+   "purpose": "Couple camera views without making every spatial layer globally joint [Stated, §3.1].",
+   "input": {
+    "md": "`(B*T, 4*D, s, s)` in the page's notation.",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ]
+   },
+   "operations": "At the named middle factor-eight and output factor-four/two blocks, fold view and space before the primary TransformerBlock. At other locations the primary block is spatial per view. Unfold then apply the separate view mixer grouped as `(B·s²,T,D_local)`, with its own FF, self-attention and context; add its output to the primary stream and restore feature maps [Assumed, model:L28–33; transformer:L113–155,L215–247].",
+   "output": {
+    "md": "`(B*T, 4*D, s, s)`.",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "One branch can match a patch that moves across the image; the other can exchange information across existing matching spatial positions cheaply.",
+   "example": "At output factor four, 21×18²=6,804 joint tokens. Twenty heads at width 1,280 give about 3.45 GiB of explicitly materialized FP32 joint scores per scene. The view mixer instead works on 324 separate sequences of 21 tokens. These are conceptual buffers, not measured GPU usage [Derived].",
+   "pitfalls": [
+    "Never flatten the branch batch into the jointly attended sequence.",
+    "The view mixer is not equivalent to the optional temporal **convolution** path; it is part of the released multiview code."
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "joint, per_site = attention_sequences(features, joint=True)\nassert joint.shape[1] == T*s*s and per_site.shape[1] == T",
+   "extra": [
+    {
+     "md": "**Which context is replicated?** The primary joint path subsamples the repeated scene token once per group; the view mixer repeats that same scene token at every spatial site. This assumes the context is the same for every slot in an object group, which is true for the mean CLIP condition. Substituting per-view text embeddings into this path would silently discard all but the first row at some sites."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "m6"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Project spatial tokens",
+     "shape": [
+      "B*T",
+      "s^2",
+      "4*D"
+     ],
+     "op": "Per-view layout",
+     "type": "attention"
+    },
+    {
+     "label": "Joint attention at chosen site",
+     "shape": [
+      "B",
+      "J",
+      "4*D"
+     ],
+     "op": "Mix arbitrary locations across views",
+     "type": "attention"
+    },
+    {
+     "label": "Mix same-site view tokens",
+     "shape": [
+      "B*s^2",
+      "T",
+      "4*D"
+     ],
+     "op": "Independent temporal attention",
+     "type": "attention"
+    },
+    {
+     "label": "Restore features",
+     "shape": [
+      "B*T",
+      "4*D",
+      "s",
+      "s"
+     ],
+     "op": "Add view mixer and outer skip",
+     "type": "attention"
+    }
+   ],
+   "attention": {
+    "heads": "4*D/64",
+    "queries": "J",
+    "keys": "J",
+    "toy_tokens": 8,
+    "masked": false,
+    "note": "Illustrated at the output factor-four block. Only named sites join space and view; the secondary mixer instead joins corresponding spatial locations across views."
+   },
+   "track": {
+    "length": "J",
+    "width": "4*D",
+    "length_label": "joint tokens"
+   }
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Consume skips and emit the latent prediction",
+   "purpose": "Restore spatial detail and retain the four-dimensional diffusion state instead of predicting ray/role channels [Assumed, model:L134–216].",
+   "input": {
+    "md": "`(B*T, 4*D, s, s)` in the page's notation.",
+    "shape": [
+     "B*T",
+     "4*D",
+     "s",
+     "s"
+    ]
+   },
+   "operations": "The four-level U-Net uses two input residual blocks and three decoder residual blocks per scale, plus the middle residual–transformer–residual stack. The output branch pops saved tensors in reverse and applies its output head at the original latent resolution.",
+   "output": {
+    "md": "`(B, T, C, h, h)`.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Low-resolution layers exchange global scene evidence; skip maps let finer spatial details survive the full denoising network.",
+   "example": "At 576², latent sides are 72, 36, 18 and 9. The stem produces width 320 at 72²; before the 1,280-wide deepest up block, a deepest skip is concatenated on channels, giving 2,560 channels at 9² [Derived, model:L55–173].",
+   "pitfalls": [
+    "Assert input and skip spatial sizes match before each concatenate.",
+    "Do not route decoder-side conditioned features back into the held-out observed camera inputs."
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "assert up.shape[-2:] == skip.shape[-2:]\nup = block(torch.cat((up,skip), dim=1), time, context, rays)",
+   "extra": [
+    {
+     "md": "**What the parameter count means.** The released output path is more than half of the denoiser parameters because decoder residual inputs include skip concatenation and because the larger-width transformer sites carry both mixers. This is a different question from FLOPs: high-resolution spatial blocks can dominate computation without dominating parameters."
+    }
+   ],
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L134–216"
+   },
+   "nodes": [
+    "m7"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Pop the matching skip",
+     "shape": [
+      "B*T",
+      "8*D",
+      "s",
+      "s"
+     ],
+     "op": "Concatenate channels",
+     "type": "head"
+    },
+    {
+     "label": "Restore latent resolution",
+     "shape": [
+      "B*T",
+      "D",
+      "h",
+      "h"
+     ],
+     "op": "Nearest resize and convolutions",
+     "type": "head"
+    },
+    {
+     "label": "Emit four channels",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "GroupNorm, SiLU, convolution",
+     "type": "head"
+    }
+   ],
+   "track": {
+    "length": "T*h^2",
+    "width": "C",
+    "length_label": "latent cells"
+   }
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Take classifier-free Euler steps",
+   "purpose": "Convert raw model output into a clean estimate and integrate to lower noise [Assumed, sampler:L123–169,L319–388].",
+   "input": {
+    "md": "`(B, T, C, h, h)` in the page's notation.",
+    "shape": [
+     "B",
+     "T",
+     "C",
+     "h",
+     "h"
+    ]
+   },
+   "operations": "The release uses c_in=1/sqrt(1+σ²), c_skip=1, c_out=−σ in its discrete denoiser. Euler advances along `(x−clean)/σ`, with optional churn; the camera-aware guider can reduce guidance to the minimum near matching cameras. This is not CAT3D’s DDIM loop [Assumed, sampler:L171–198,L367–388].",
+   "output": {
+    "md": "`(B, N, 3, R, R)`.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "R",
+     "R"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Keep the view IDs fixed while repeatedly cleaning the same latent draft. Once the solver is done, decode RGB and discard padded outputs.",
+   "example": "With state 0.8, clean prediction 0.2, σ=2 and following σ=1, derivative=0.3 and the Euler update is 0.5. At a terminal zero noise level this deterministic expression yields 0.2 if the clean estimate stayed unchanged [Derived].",
+   "pitfalls": [
+    "CFG operates on matching slots; do not subtract neighboring cameras.",
+    "The paper schematic is not an exact solver spec; use the release's preconditioning and ordering to compare outputs."
+   ],
+   "equations": [
+    {
+     "latex": "\\widehat{x}_0=c_{\\mathrm{skip}}x+c_{\\mathrm{out}}f_\\theta(c_{\\mathrm{in}}x,\\sigma),\\qquad\nx_{\\mathrm{next}}=x+(\\sigma_{\\mathrm{next}}-\\sigma)(x-\\widehat{x}_0)/\\sigma",
+     "where": "Written without the churn perturbation or numerical epsilon. The release may replace observed clean rows before evaluating the conditional branch, so a custom implementation should track the `input` used by the wrapper separately from the shared Euler state."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "x_next = euler_update(x, clean_estimate, sigma, sigma_next)\nassert x_next.shape == x.shape",
+   "prov": {
+    "label": "assumed",
+    "cite": "sampler:L123–169,L319–388"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m8"
+   ],
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Scale denoiser input",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "Quantized sigma-dependent scaling",
+     "type": "diffusion"
+    },
+    {
+     "label": "Combine clean estimates",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "Conditional and unconditional",
+     "type": "diffusion"
+    },
+    {
+     "label": "Carry the next state",
+     "shape": [
+      "B",
+      "T",
+      "C",
+      "h",
+      "h"
+     ],
+     "op": "Euler in sigma space",
+     "type": "diffusion"
+    },
+    {
+     "label": "Decode target rows",
+     "shape": [
+      "B",
+      "N",
+      "3",
+      "R",
+      "R"
+     ],
+     "op": "Keep output IDs",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Generate anchor frames and retrieve memory",
+   "purpose": "Populate the long-range appearance reference set before filling every requested camera [Stated, §§3.2–3.3, Fig. 5].",
+   "input": {
+    "md": "`(B, N, 3, R, R)` in the page's notation.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "R",
+     "R"
+    ]
+   },
+   "operations": "For long paths, anchor windows retrieve spatially nearest previously generated anchors, not just the immediately preceding temporal segment. For semi-dense input with P>T, the paper experiments with extending only the anchor-generation context zero-shot. Sparse input extrapolation degrades when length exceeds training context [Stated, §§3.2–3.3, Appendix D].",
+   "output": {
+    "md": "`(B, Q, 4, 4)`.",
+    "shape": [
+     "B",
+     "Q",
+     "4",
+     "4"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "When the camera comes back to the front of a chair, a stored image from the first pass around the chair can be more useful than the preceding view of its back.",
+   "example": "On a loop, anchor index 2 can be much closer in position to target index 118 than anchor index 108. Spatial retrieval is meant to reconnect revisits; merely overlapping neighboring time windows does not guarantee this [Derived from Fig. 5].",
+   "pitfalls": [
+    "Tag generated anchors separately from actual observations so optional original frames are not dropped by mistake.",
+    "Retrieve by the documented pose metric and metadata rather than by image filenames or diffusion step."
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "nearest_ids = torch.cdist(query_centers, anchor_centers).topk(k,largest=False).indices\nassert nearest_ids.shape[-1] == k",
+   "extra": [
+    {
+     "md": "**What the memory stores.** It is a bank of rendered RGB anchors and their camera metadata. You do not retain activation tensors proportional to model depth for every anchor. The cost moves into gathering nearby posed images and re-encoding / re-denoising current windows. Errors can still propagate if an early synthetic anchor is wrong, and agreement with a remembered view is not equivalent to full 3D loop-closure optimization."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§§3.2–3.3, Fig. 5"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m9"
+   ],
+   "links": {
+    "from": [
+     "s3-8"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "steps": [
+    {
+     "label": "Choose sparse covering anchors",
+     "shape": [
+      "B",
+      "'anchors'",
+      "4",
+      "4"
+     ],
+     "op": "Use a trajectory or prior",
+     "type": "sample"
+    },
+    {
+     "label": "Generate initial anchor images",
+     "shape": [
+      "B",
+      "'anchors'",
+      "3",
+      "R",
+      "R"
+     ],
+     "op": "Original observations guide the pass",
+     "type": "sample"
+    },
+    {
+     "label": "Retrieve nearby previous anchors",
+     "shape": [
+      "B",
+      "'neighbors'",
+      "4",
+      "4"
+     ],
+     "op": "Spatial memory for further anchor batches",
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Fill set or trajectory chunks",
+   "purpose": "Deliver a globally indexed output sequence while keeping each local generation one bounded-context problem [Stated, §3.2].",
+   "input": {
+    "md": "`(B, Q, 4, 4)` in the page's notation.",
+    "shape": [
+     "B",
+     "Q",
+     "4",
+     "4"
+    ]
+   },
+   "operations": "For unordered sets use nearest-anchor grouping with original input images (gt+nearest) by default. For trajectories use intermediate frames between two generated endpoints (interp); an alternative appends originals (gt+interp). These recipes exploit different definitions of local consistency [Stated, §3.2].",
+   "output": {
+    "md": "`(B, Q, 3, R, R)`.",
+    "shape": [
+     "B",
+     "Q",
+     "3",
+     "R",
+     "R"
+    ]
+   },
+   "connections": "The architecture graph shows consumers and side inputs.",
+   "plain": "Fill the gap between two existing viewpoints rather than making one arbitrary jump after another.",
+   "example": "For a 120-frame illustration with 21 slots, two endpoint images reserve two slots, leaving at most 19 interior targets in a fully packed call. Actual spacing and padding depend on the released chunker and boundary conventions [Derived].",
+   "pitfalls": [
+    "Do not double-write endpoint frames into the stitched trajectory.",
+    "When Q is large, anchor consistency must be managed before target interpolation; nearest endpoints do not repair an already inconsistent anchor bank."
+   ],
+   "figures": [
+    "fig-11",
+    "fig-21"
+   ],
+   "code": "anchors, windows = interval_chunks(q=120, capacity=21)\nassert all(len(indices)+2 <= 21 for _, indices, _ in windows)",
+   "extra": [
+    {
+     "md": "**Debug a visible seam.** Compare both sides of an anchor frame at identical output indices, not only the endpoint pose. If camera centers match but the object jumps in appearance, the two chunks may have been conditioned on different anchor images or one was overwritten after decoding. Log which original and generated images each pass used and compare the returned IDs before measuring a smoothness metric."
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "phase": "infer",
+   "nodes": [
+    "m10"
+   ],
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": []
+   },
+   "steps": [
+    {
+     "label": "Partition targets",
+     "shape": [
+      "B",
+      "'chunks'",
+      "4",
+      "4"
+     ],
+     "op": "Nearest anchor or ordered segment",
+     "type": "render"
+    },
+    {
+     "label": "Attach shared evidence",
+     "shape": [
+      "B",
+      "T",
+      "4",
+      "4"
+     ],
+     "op": "Set: nearest + inputs; trajectory: endpoints",
+     "type": "render"
+    },
+    {
+     "label": "Stitch at stable indices",
+     "shape": [
+      "B",
+      "Q",
+      "3",
+      "R",
+      "R"
+     ],
+     "op": "Preserve requested camera order",
+     "type": "render"
+    }
+   ],
+   "track": {
+    "length": "Q*R^2",
+    "width": "3",
+    "length_label": "pixels"
+   }
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "Curriculum",
+   "value": "8 slots, 1472 batch, 100k steps → 21 slots, 512 batch, 600k steps",
+   "group": "Training",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "Optional video stage",
+   "value": "Batch 512, 200k iterations; only temporal weights",
+   "group": "Training",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "Width schedule",
+   "value": "320/640/1280/1280, head width 64",
+   "group": "Architecture",
+   "prov_text": "[Assumed, model:L18–32]",
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L18–32"
+   }
+  },
+  {
+   "name": "Joint sites",
+   "value": "middle_ds8, output_ds4, output_ds2",
+   "group": "Architecture",
+   "prov_text": "[Assumed, model:L28–33]",
+   "prov": {
+    "label": "assumed",
+    "cite": "model:L28–33"
+   }
+  },
+  {
+   "name": "Solver",
+   "value": "Discrete noise schedule and Euler EDM-style integration",
+   "group": "Inference",
+   "prov_text": "[Assumed, sampler:L69–169,L319–388]",
+   "prov": {
+    "label": "assumed",
+    "cite": "sampler:L69–169,L319–388"
+   }
+  }
+ ],
+ "interactions": {
+  "roles": [
+   {
+    "component": "CLIP context",
+    "text": "gives one scene-level semantic descriptor through cross-attention."
+   },
+   {
+    "component": "VAE replacement",
+    "text": "injects the actual observed image latents on each conditional model call."
+   },
+   {
+    "component": "Plücker conditioning",
+    "text": "supplies a calibration tensor to both the stem and camera-modulated residual blocks."
+   },
+   {
+    "component": "Anchor bank",
+    "text": "creates shared evidence across diffusion calls without a persistent 3D field."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow",
+    "title": "Training flow",
+    "steps": [
+     {
+      "md": "Train first with T=8 for 100k iterations and batch 1472, then T=21 for 600k and batch 512; fixed square training images are 576×576 [Stated, §3.1]."
+     },
+     {
+      "md": "Draw M from 1 through T−1; use observed clean latents and noisy target latents with split-specific labels. Sample a small stride with probability 0.2 to retain temporal granularity. Shift noise for longer windows rather than assuming the 2D training noise schedule suffices [Stated, §3.1]."
+     },
+     {
+      "md": "The paper additionally trains optional temporal convolution weights only for 200k ordered-data iterations with batch 512. Do not conflate that model with the pinned multiview release [Stated, §3.1]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow",
+    "title": "Inference flow",
+    "steps": [
+     {
+      "md": "Pick set or trajectory mode. If the requested views fit, copy the first conditioning image to cover unused slots; do not resize the learned context just because the clip is short [Stated, §3.2, Appendix D]."
+     },
+     {
+      "md": "Otherwise sample anchor views, retaining previous ones in a spatially searchable memory for long paths [Stated, §3.3]."
+     },
+     {
+      "md": "Fill local chunks with appropriate anchor conditions, decode per window, return only requested frames and preserve path order."
+     }
+    ]
+   }
+  ],
+  "extra": [
+   {
+    "heading": "4.5 Protocol pitfalls",
+    "md": "Set comparisions evaluate particular held-out camera images; trajectory comparisons also care about smoothness between them. A crisp individual image at an incorrect pose may be aesthetically convincing while failing posed reconstruction. Long-trajectory tests add another dependency: whether the first and returning views agree after other frames have been generated. The data split, count of inputs and trajectory severity are part of a fair comparison [Stated, §§4.1–4.5].\n\nTable 4 includes a **separate 3DGS-MCMC distillation evaluation**, not output from the main diffusion graph. The experiments generate 720 views, optimize camera parameters and use LPIPS in that additional evaluation. Distinguish that optional fit from claims that SEVA needs no field fitting for normal novel-view synthesis [Stated, §4.2, Tables 2–4]."
+   },
+   {
+    "heading": "4.6 Walk through the same path under three window policies",
+    "md": "**A short request.** Take three posed photographs and ask for eight more cameras along a short arc. There are `3 + 8 = 11` image/pose roles. To retain the 21-slot context, copy the first observed frame into ten padding slots. Keep a bit that distinguishes true observed originals from duplicated fillers in final output bookkeeping. In the forward pass, clean observations (including the copies used as conditions) have a role mask of one; targets have a role mask of zero. A padding strategy that repeats an observation is not equivalent to zeros hidden behind an attention mask: repetition affects the set of query/key positions and can affect pooled semantics [Derived, §3.2; Assumed, eval:L43–82,L1164–1208].\n\n**An unordered set.** Imagine cameras near the front door, the left garden and around an outdoor bench, with no intended time order. The anchor pass chooses broad coverage using a path prior, then accepts a bag of target poses. Group each target with a spatially appropriate generated anchor and keep the real observations when possible. The `gt + nearest` variant passes those originals to the target windows precisely because a generated anchor can misrepresent scene content. If you choose anchors only by array index, two nearby views can be placed in incompatible groups merely because the request list was shuffled [Stated, §3.2].\n\n**A returning trajectory.** Imagine 120 ordered viewpoints on a winding path. In the endpoint strategy, the target interval consumes the interior slots while two endpoint images consume two fixed conditions. At the end of the path, a loop-closing camera can look more like an anchor from the beginning than the previous segment. Inspect the memory lookup by printing anchor IDs, distances and whether each image is captured or generated. This can reveal why a spatially useful anchor was dropped in favor of a temporally recent one. Successful retrieval can reduce appearance changes on revisits but is not the same as bundle-adjusting camera matrices or optimizing a global scene [Stated, §§3.2–3.3, Fig. 5]."
+   },
+   {
+    "heading": "4.7 Compute, scale, and the difference between a view and a slot",
+    "md": "At the 18² output site, for T=21 and one scene the primary joint attention has `6,804²` entries per head. A full per-view spatial layer at 72² has `21·5,184²` entries per head, larger in aggregate even without merging all 21 views. The temporal mixer at that full-resolution site instead has `5,184·21²` entries per head. Its cost rises quadratically with the slot count, not with the square of the whole spatiotemporal grid. The joint output factor-two site at side 36 has `21·36²` tokens, four times the side-18 joint sequence. Fused kernels reduce score memory pressure; the arithmetic and camera grouping still matter [Derived, model:L18–33; transformer:L215–246].\n\nTo compare what-if behavior fairly, change one setting at a time, preserve input and target camera metadata, and run a same-seed control. Training at long contexts and zero-shot extrapolating to longer contexts are two separate conditions [Stated, §§3.1–3.3, Appendix D]."
+   },
+   {
+    "heading": "4.8 Camera workbook: normalize without losing the motion",
+    "md": "**Start with the two coordinate systems the network actually uses.** One is a per-scene system for locating all the requested and observed cameras consistently. The other is the reference camera's frame, in which the ray coordinates for the current call are expressed. Recentring and scaling in the first system addresses arbitrary placement and scale of estimated cameras; expressing the rays in the second makes it possible to describe another camera relative to the input images. The paper describes a bounded scene-scale convention for training. The pinned inference helper recenters cameras by a mean computed from reference positions after applying an outlier mask, rescales translation using the first recentered camera distance (with a near-zero fallback), and passes the resulting transforms into a relative Plücker encoder [Stated, §3.1] [Assumed, eval:L1094–1135; seva/geometry.py:L119–165]. These descriptions are related, not an instruction to clip all camera positions to cube faces at inference.\n\nImagine two aligned cameras initially centered at world x=10 and x=12, and a target at x=13. Subtracting the observed mean 11 places the centers at −1, 1 and 2. The first observation's norm in this one-dimensional example is 1, so setting `camera_scale=2` scales all positions by 2. Relative to the first camera after scaling, the observed second center lies at 4 and the target center at 6 along x. This example deliberately excludes outliers and ignores changes of rotation. The resulting line moments depend on the scaled origin while direction vectors are normalized. Multiplying translations by another factor alters the conditioning; this is why one image alone generally cannot tell you the correct physical extent of a requested dolly move [Derived, eval:L1110–1135] [Stated, §4.5].\n\n**What is encoded at one location?** For a reference-frame camera center `o=(2,0,0)` and pixel direction `d=(0,0,1)`, `o×d=(0,−2,0)` and the concatenated representation is `(0,0,1,0,−2,0)`. Another camera with the same direction but center `(0,0,0)` has zero moment. Moving the original center forward along `d` to `(2,0,5)` leaves this particular line moment unchanged; you did not change the line in space. However, changing the camera center along its optical axis does alter the rays at off-center pixels because their directions aren't parallel to that motion. This is a useful test when diagnosing whether a ray tool accidentally encoded only center rays for the entire grid. It also distinguishes Plücker coordinates from a map that repeats raw origins next to directions, such as the illustrative CAT3D ray implementation [Derived, seva/geometry.py:L143–165].\n\n**Trace changes to focal length and pose separately.** A zoom-in increases image-plane focal length without translating the camera center. A dolly-in translates the camera toward the scene, changing parallax. A dolly zoom combines the two to keep framing of a chosen subject approximately fixed while altering background perspective. If a path UI changes only the C2W array and keeps the same K for every frame, it cannot represent the intended focal-length component. Conversely duplicating a pose but changing K yields valid distinct camera requests. The paper illustrates this class of motion in its trajectories; treat those images as examples of generation, not proof the system recovers a calibrated lens model [Stated, §4.3, Fig. 2].\n\n| Test motion | Translation | Rotation | Intrinsics | Expected diagnostic in the ray tensor |\n|---|---|---|---|---|\n| Exact camera duplicate | Same | Same | Same | All direction and moment channels match |\n| Translational pan of camera body | Changes | Same if body stays aligned | Same | Directions can match at the same grid locations, moments generally do not |\n| Rotate in place | Same | Changes | Same | Directions change; moment may remain zero at the reference center |\n| Change focal length | Same | Same | Changes | Center ray can match while off-center ray angles change |\n| Resize and adjust K consistently | Same | Same | Changed in pixel units | Rays at corresponding normalized positions match |\n\n**Work in one pixel convention.** For a square 576 image, simple division by eight converts a 576-pixel focal length to 72 latent-pixels as a demonstration; the principal point needs the same treatment. The release's ray tool expects normalized intrinsics and scales them to the latent canvas. It has a compatibility branch for values outside the nominal normalized principal-point interval. For a non-square custom input, don't rely on that branch to diagnose which inputs are pixel-normalized; explicitly normalize the x row by width and y row by height, then ensure cropping transforms have already been applied. Use a known corner ray in addition to the center ray to expose an H/W swap which a symmetric square image would hide [Assumed, seva/geometry.py:L119–165]."
+   },
+   {
+    "heading": "4.9 Follow all conditions through a paired CFG call",
+    "md": "Start with one scene, three distinct observed photographs and eighteen requested target cameras in a 21-row context. Before guidance, Gaussian state shape is `(21,4,72,72)`; so is the padded clean replacement canvas before its extra indicator channel. Using separate observed/target roles does not reduce the number of joint latent rows. The clean replacement field is empty for target rows, and its mask decides whether replacement happens; merely checking whether a numeric latent is all zero is not a reliable substitute for the mask. The RGB observations are encoded once for the call, as are their CLIP vectors. The observed latents carry fine detail even though the mean CLIP token is shared by all rows [Assumed, eval:L1164–1208].\n\n**Trace a source row.** Suppose that at one cell the noisy state is 0.9, the clean VAE value is 0.25, and the current σ is 1. At this slot the conditional branch substitutes 0.25. The discrete denoiser then scales the input by `1/√2`, so the network sees about 0.177 in that channel. In the unconditioned branch the replacement flag is absent, and it sees `0.9/√2≈0.636`. The corresponding camera channels in both calls describe the same pose; the observed role flag in the conditional pack is one while the unconditional one is zero. In another row denoting a target, the evolving noisy state appears in both branches, with separate scene conditioning. Directly comparing their raw input contents would confuse a necessary source replacement with drift in the solver state [Derived, sampler:L123–169; eval:L1170–1208].\n\n| Branch input | Conditional observed slot | Conditional target slot | Unconditioned counterpart |\n|---|---|---|---|\n| Four network latent channels before gain | Clean observation latent | Current solver latent | Current solver latent |\n| Observed role indicator in concatenation | One | Zero | Zero |\n| Dense line coordinates | This camera's calibrated ray grid | This camera's calibrated ray grid | Same camera grid |\n| Cross-attention semantic token | Mean of observed CLIP tokens | Same scene mean | Zero condition tensor |\n\n**Keep two different uses of camera rays synchronized.** The six ray channels in the stem are concatenated with the scaled four latent channels and the one role channel; the dense affine path uses those ray maps again after interpolation at the residual scale. Swapping the ray channels only in the stem can produce an inconsistent model that appears to receive valid shapes for both paths. In a wrapped inference class a single geometry object should supply both `concat` and `dense_vector` so they're guaranteed to represent the same pose transforms. The dense path is not computed from the clean replacement mask, so geometry still exists at target pixels whose latent state is almost all noise [Assumed, model:L224–236; eval:L1180–1208].\n\n**Look at the semantic projection when it appears to do “nothing.”** For one context key per independent sequence, every query's softmax over keys is exactly one. The resulting output does not require a query to choose among several semantic tokens, but the projected scene value is still added as conditioning to each query. Removing the entire cross-attention branch because its heatmap has only one column would therefore change the result. By contrast, the image/pose sequence self-attention has many keys and actually uses per-query selection. If conditioning has no apparent effect in a toy model, inspect learned projection weights and residual scaling before declaring a structural bug. The external image embeddings and repeated context mean are fixed during inference; their semantic content does not update on every Euler step [Assumed, transformer:L37–75,L215–242; eval:L1172–1176].\n\n**Camera-aware guidance is a separate rule.** The pinned `MultiviewScaleRule` checks minimum rotation and translation distances from observed cameras and whether intrinsics match an observed entry. Close-view thresholds are rotation below ten in the helper's degree convention and translation below `1e−5`; the rule reduces CFG to `min_scale` for close entries. Importantly those minima are computed separately in the implementation: don't describe it as a guaranteed same-camera nearest test under a combined SE(3) distance. To reproduce behavior, compare a repeated observed camera, an in-place rotation and a new camera with identical intrinsics. Near-view handling can explain why sharing a target camera exactly with a given image does not have the same guidance weight as a camera farther along a trajectory [Assumed, sampler:L171–198; seva/geometry.py:L12–41]."
+   },
+   {
+    "heading": "4.10 Read one full U-Net pass as a dependency graph",
+    "md": "For the 576 example, latent side lengths are 72, 36, 18 and 9. At each scale, the encoder width rises through `320, 640, 1280, 1280`. The middle path stays at 9×9. The decoder combines every current feature map with the saved tensor that has the same resolution; the skipped maps include the stem and standalone downsamplers as well as conditioned residual blocks. This is why saved widths at a new level are not all the output width of that level. E.g., the first downsampler shrinks the map while leaving it width 320; the next residual stage lifts to width 640. The decoder therefore sees a mixture of skip widths at 36², not three interchangeable width-640 maps [Assumed, model:L55–173].\n\n**Trace the first upsampling level.** The bottleneck produces 1,280-channel features and the first deepest skip is 1,280 wide at 9². Their concatenation gives 2,560 channels; the residual path consumes that width while predicting 1,280 output channels. Its ray projection must produce scale and shift for the residual branch input before the first convolution, so it maps six camera channels into 5,120 values per cell at this concatenation site. Those two 2,560-wide tensors are consumed inside the residual block, not added to the persistent U-Net state. The time projection, on the other hand, is broadcast from an embedding vector and added after the first convolution. Treating both mechanisms as a single scale-and-shift vector erases this distinction [Derived, seva/modules/layers.py:L87–135; model:L134–168].\n\n**Count the two attention routes at the same site.** At 18² and T=21, joint self-attention runs over 6,804 tokens with 20 heads. Dense attention would contain about 925.9 million scalar entries there across heads, or 3.45 GiB at FP32. The secondary temporal mixer instead groups 324 sequences of length 21, with 20 heads; its scores would take about 10.9 MiB if materialized in FP32. At the next output factor-two site the joint sequence is four times longer but the width drops to 640 and there are ten heads. Relative to the factor-four site, conceptual score storage increases by a factor of eight, not sixteen, because there are half as many heads. These are counts from the shape rules, not measured allocations. Kernel implementation, mixed precision, guidance branch packing and additional activations affect memory [Derived, model:L18–33; transformer:L215–246].\n\n**Which operation can make which correction?** The full joint layer can pair a patch near the upper-left of one view with a patch near the lower-right of another. The same-coordinate view mixer can't make that pair in one attention operation because those pixels are in different sequences. That limitation is not a defect: the two paths play complementary roles, and spatial convolutions and attention at other sites can route information before the lightweight mixer. The optional temporal convolutions trained on ordered windows add another local ordering prior, unlike the view-mixer sequence grouping already in the release. Do not assume that changing ordered frame stride or enabling video options merely toggles a boolean inside the same constructor; the paper describes a distinct trained pathway [Stated, §3.1] [Assumed, transformer:L113–155,L215–246].\n\n**A debug hook plan.** Log one pre-residual map, the post-affine/pre-convolution map, the reshaped joint tensor in a named joint block, the view-mixer grouping, and the post-projection outer residual. For the first pair, replace rays by zero and check that bias and residual routing behave as the learned projection specifies; don't expect model output to become semantically neutral simply because input rays are zero. For the second pair, perturb another view of the same scene and another scene in a separate group. The first can affect the inspected view via attention; the second must not. Run that check first with a single CFG branch; otherwise accidentally letting conditional and unconditional branches attend to one another can masquerade as a scene-grouping problem. Finally log the U-Net's raw outputs and the clean estimates separately to avoid comparing differently preconditioned quantities."
+   },
+   {
+    "heading": "4.11 Work a long-path implementation with explicit IDs",
+    "md": "Consider 44 desired camera frames indexed 0–43, one physical reference outside the path, and a 21-slot context. A simple endpoint plan could choose anchors at 0, 20, 40, 43. It leaves interior lists 1–19, 21–39 and 41–42. Two anchors plus nineteen interior frames fill 21 slots, whereas the final tiny gap requires padding or a shorter context. This plan matches the *idea* of endpoint-conditioned segmentation, not the exact released chunk computation or the paper's approximate stride formula using its own symbols. A robust implementation logs both the anchor camera ID and the anchor image ID: the same pose can have multiple independently generated images, and using the wrong one can cause a seam although metadata still looks consistent [Derived, §3.2].\n\n**Walk across a loop boundary.** In a window that needs a new anchor at path index 41, the last generated anchor at 40 is an attractive temporal reference. But suppose 41 revisits the same location seen at index 0 after a figure-eight path. The spatial memory should make the earlier image available. Inspect the ordering of reference rows when inserting it; the first selected observation also defines a local camera frame for the ray encoder. Changing which row comes first can affect normalized conditioning, even if the associative bank contains the same images. In the released chunker, a `gt` strategy starts chunks with the observed frames; its nearest path gathers rotation and translation neighbor suggestions, counts them across the upcoming targets, and keeps the previous endpoint. That is more specific than \"take the k closest by camera center\" [Assumed, eval:L492–609].\n\n**Do not silently rebind input and output IDs.** In one chunk a row can be a generated anchor used as conditioning; in another it can be a target newly returned by the decoder. The role bit is local to the sampling window, while the identity and provenance fields are global. Route every generated target back through its requested ID and never overwrite a previously fixed anchor by accident. If repeated input padding is represented by the same global ID, keep a separate local slot number so an array of length 21 can be reconstructed even though the number of distinct scene images is smaller. Padding can change the context distribution — the appendix reports abnormal colors without appropriate padding when shrinking T — but it should not change how many distinct output targets the user sees [Stated, §3.2, Appendix D.3].\n\n**Diagnose drift with provenance, not file names.** Save a manifest containing seed, window mode, camera IDs, which anchor images were used, and both planned and actually filled target IDs. For a trajectory the return to a starting view is a useful visual checkpoint: if the geometry is nearly the same but color saturation keeps increasing, generators may be reusing only synthesized evidence after leaving the reliable scene region. If the exact observed image still participates, inspect actual guidance scale and the visibility implied by the poses. The paper notes saturation on long paths with little or no overlap with the original inputs; it does not report a solved method for arbitrary open-ended navigation [Stated, Appendix D.3]."
+   },
+   {
+    "heading": "4.12 Evaluate three kinds of consistency separately",
+    "md": "**Set accuracy:** render at the specified held-out poses and compare against real images. This is where pixel alignment matters most. A single-image experiment can vary camera normalization scale because monocular input does not identify an absolute baseline. A fair reproduction records the allowed sweep and whether the best scale was chosen using benchmark images. Report the number of physical inputs, not T; a padded 21-slot sample can still be a one-image reconstruction experiment [Stated, §4.1, Tables 2–3].\n\n**Between-frame smoothness:** inspect a fixed vertical slice along an ordered trajectory. Motion of a real contour tends to create a coherent streak; re-generation artifacts can appear as discontinuous stripes or abrupt changes in texture. Compare the same target path with one-pass, nearest and endpoint strategies instead of changing both trajectories and strategy at once. Figure 7 visualizes examples where endpoint interpolation reduces visible artifacts. Table 6 reports multiple measures; for example the one-pass sample PSNR of 15.73 is close to the default interpolation value of 15.76, while the motion-smoothness measure improves from 95.39 to 95.76. The images and metrics answer different questions [Stated, §4.3, Fig. 7, Table 6].\n\n**Long-range agreement:** compare repeat visits to the same camera and track whether the shared scene stays recognizable across the intermediate motion. A smooth clip can drift gradually and fail this test. An even stronger test fits a separate 3D field to the generated evidence and evaluates held-out renders; it changes the task and its result should be clearly separated from direct diffusion samples. The reported 3DGS comparisons and qualitative examples support the presence of consistent image sets but do not imply that each independently generated sequence must admit one physically perfect reconstruction [Stated, §4.2, Table 4, Appendix D.3]."
+   },
+   {
+    "heading": "4.13 Scheduler workbook: identify the quantity being guided",
+    "md": "On paper it is convenient to describe a U-Net as simply “denoising” an input, but the release has a measurable interface between its raw network output and the estimate used by Euler. The discrete denoiser first maps a continuous sampler sigma to the closest sigma on a discretized schedule. It then scales the input by `1/sqrt(1+sigma²)` and supplies the discrete noise index to the model. The wrapper reconstructs a clean estimate as `input − sigma·network_output` with the selected sigma. `input` here means the state after that branch's optional observed-latent replacement. Guidance acts on the two resulting estimates. The Euler derivative itself uses the common solver state and its current step sigma, so you should record both the discretized network-conditioning sigma and the integration sigma if chasing a numerical mismatch [Assumed, sampler:L110–169,L367–388].\n\n**Work one step manually.** At a target slot, set the common state to 1.0 and the two raw network outputs to 0.2 and 0.3 at σ=2 (unconditioned and conditioned respectively). Their clean estimates are 0.6 and 0.4. With a toy guidance scale of three the combined estimate becomes `0.6+3×(0.4−0.6)=0.0`. At next σ=1.5, Euler decreases this state to `1+(1.5−2)×(1−0)/2=0.75`. If you instead pass the guided raw tensor, 0.5, as if it were a clean estimate, the update gives 0.875 and diverges immediately. Churn and the release's numerical sigma offset are omitted from this arithmetic. The target-row example also assumes both branches start the estimate with the same input, which is not true at an observed row [Derived, sampler:L123–169,L367–388].\n\n**Test the terminal step, then add guidance.** Start with a stub denoiser returning a fixed clean value. A deterministic Euler step to zero should recover the clean value when it uses the derivative at the current positive sigma. Then make the conditional and unconditioned estimates equal, change guidance scale, and assert the result doesn't move. Only after both pass should you insert observed replacement, camera-aware scaling and a real model. For that final comparison hold the seed fixed and save the input shape and checkpoint identity with the latent tensor. Sampling with a different `T`, different repeated reference rows or a distinct camera frame convention changes the denoiser input whole-scene distribution. Similar colors are not evidence of matching scheduler behavior; compare tensor norms and selected rows before RGB decoding to localize the first differing operation.\n\n**When do repeated views cost more than they help?** A short problem padded to 21 appears similar to a smaller tensor to a human reading the list of *distinct* pictures. To attention they are different inputs. Increasing T quadruples the score burden of same-coordinate view attention when it doubles the number of slots; repeating images does not reduce that cost. It can also change the denominator of softmax and the relative representation of a strong observed feature. On the other hand, the authors report a distribution shift from shortening the window without padding. Measure padding, genuine observations, target count and forward latency independently rather than reporting a single “views per second” ratio on padded outputs. At long sequence lengths also measure maximum occupied memory and retrieval cost separately; a more economical high-level chunker may beat an otherwise optimized solver if it saves full model calls [Stated, §§3.2–3.3, Appendix D.3] [Derived, attention scaling].\n\n**A controlled release-comparison record.** Use one square example with known cameras, the default context length and the same two sets of observations for two builds. First export transformed intrinsics and ray tensors; verify both agree. Next compare condition packing and one output at a fixed sigma with guidance disabled. Then test both branches and role replacement, followed by the camera-distance guidance rule at exact, close and far poses. Only after these comparisons move to path windows, where regrouping changes the evidence the model sees and pixel identity is no longer expected. For empirical hardware claims, specify the checkpoint, codec chunk size, acceleration precision and whether time includes decoding and pose inference. The local verification script checks published tensor math and constructor parameter counts, not appearance from trained weights. That boundary is important when two systems look identical under a synthetic smoke test but differ at actual task conditions."
+   }
+  ]
+ },
+ "params": [
+  {
+   "name": "Timestep MLP",
+   "value": 2050560,
+   "how": "[Derived] Two biased linear layers",
+   "expr": "(D+1)*4*D+(4*D+1)*4*D"
+  },
+  {
+   "name": "Input stem and down path",
+   "value": 390347840,
+   "how": "[Derived] Meta-device parameters of official input_blocks"
+  },
+  {
+   "name": "Middle block",
+   "value": 149538560,
+   "how": "[Derived] Meta-device parameters of official middle_block"
+  },
+  {
+   "name": "Up path",
+   "value": 722018880,
+   "how": "[Derived] Meta-device parameters of official output_blocks"
+  },
+  {
+   "name": "Noise head",
+   "value": 12164,
+   "how": "[Derived] GroupNorm and biased 3×3 convolution",
+   "expr": "2*D+9*D*C+C"
+  }
+ ],
+ "params_note": "The above sum is 1,263,968,004 [Derived], compatible with the paper's rounded 1.3B. Source is the pinned `Seva(SevaParams())` constructor. The optional 1.5B convolution variant, VAE and CLIP are outside this total. Whole path rows are measured constructor sums, not fitted formulas.",
+ "tables": [
+  {
+   "id": "s-4-5-protocol-pitfalls",
+   "title": "Protocol pitfalls",
+   "columns": [
+    "Selected comparison",
+    "Protocol",
+    "SEVA",
+    "Reference comparison"
+   ],
+   "rows": [
+    [
+     "RealEstate10K, V split, one input",
+     "Small-viewpoint set NVS (Table 2), PSNR",
+     "18.56",
+     "ViewCrafter 22.04"
+    ],
+    [
+     "Mip360, R split, three input views",
+     "Large-viewpoint set NVS (Table 3), PSNR",
+     "15.78",
+     "CAT3D 15.15"
+    ],
+    [
+     "Mip360, three input views",
+     "Post-3DGS render (Table 4), PSNR",
+     "17.82",
+     "CAT3D 16.62"
+    ]
+   ]
+  },
+  {
+   "id": "s-4-7-compute-scale-and-the-difference-between-a-view-and-a-slot",
+   "title": "Compute, scale, and the difference between a view and a slot",
+   "columns": [
+    "Change",
+    "What grows?",
+    "What does not change automatically?"
+   ],
+   "rows": [
+    [
+     "More independent scenes",
+     "Parallel latent batch and score computations",
+     "A query still cannot read another scene"
+    ],
+    [
+     "More slots in one forward",
+     "Key count per joint scene and length of view-axis sequences",
+     "Training distribution and learned camera priors"
+    ],
+    [
+     "More frames in the requested trajectory",
+     "Number of chunks, anchors and codec calls",
+     "Context capacity of any one window"
+    ],
+    [
+     "More duplicated conditioning rows",
+     "Feature count and relative weighting of repeated evidence",
+     "Number of requested physical target cameras"
+    ]
+   ]
+  }
+ ],
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Pick camera and image slots",
+    "input": "`(B, P, 3, R, R)`",
+    "ops": "Load posed observations → Assemble window",
+    "output": "`(B, T, 4, 4)`",
+    "prov": "[Stated, §3]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Build dense Plücker conditioning",
+    "input": "`(B, T, 4, 4)`",
+    "ops": "Normalize scene scale → Append line moments",
+    "output": "`(B, T, 6, h, h)`",
+    "prov": "[Stated, §3.1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Encode observations in two spaces",
+    "input": "`(B, P, 3, R, R)`",
+    "ops": "Encode observations with 2D VAE → Average and broadcast",
+    "output": "`(B, P, C, h, h)`",
+    "prov": "[Assumed, eval:L1172–1207]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Replace observed latents and append channels",
+    "input": "`(B, T, C, h, h)`",
+    "ops": "Prepare target noise → Join mask and Plücker grid",
+    "output": "`(B, T, 11, h, h)`",
+    "prov": "[Assumed, model:L224–236]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Build a camera-modulated U-Net pyramid",
+    "input": "`(B*T, 11, h, h)`",
+    "ops": "Lift input channels → Apply dense camera affine",
+    "output": "`(B*T, 4*D, s, s)`",
+    "prov": "[Stated, Fig. 4]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Mix spatial tokens, then mix the view axis",
+    "input": "`(B*T, 4*D, s, s)`",
+    "ops": "Project spatial tokens → Restore features",
+    "output": "`(B*T, 4*D, s, s)`",
+    "prov": "[Assumed, transformer:L215–247]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Consume skips and emit the latent prediction",
+    "input": "`(B*T, 4*D, s, s)`",
+    "ops": "Pop the matching skip → Emit four channels",
+    "output": "`(B, T, C, h, h)`",
+    "prov": "[Assumed, model:L166–216]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Take classifier-free Euler steps",
+    "input": "`(B, T, C, h, h)`",
+    "ops": "Scale denoiser input → Decode target rows",
+    "output": "`(B, N, 3, R, R)`",
+    "prov": "[Assumed, sampler:L123–169,L367–388]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Generate anchor frames and retrieve memory",
+    "input": "`(B, N, 3, R, R)`",
+    "ops": "Choose sparse covering anchors → Retrieve nearby previous anchors",
+    "output": "`(B, Q, 4, 4)`",
+    "prov": "[Stated, §§3.2–3.3]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Fill set or trajectory chunks",
+    "input": "`(B, Q, 4, 4)`",
+    "ops": "Partition targets → Stitch at stable indices",
+    "output": "`(B, Q, 3, R, R)`",
+    "prov": "[Stated, §3.2]",
+    "stage": "s3-10"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "\"\"\"Seva conditioning, attention routing and sampling boundaries; no checkpoint.\"\"\"\nimport torch\nfrom torch.nn import functional as F\n\n\ndef plucker(c2w, latent_k, h, w):\n    local = torch.linalg.solve(c2w[:, :1], c2w)\n    y, x = torch.meshgrid(torch.arange(h, device=c2w.device,dtype=c2w.dtype)+.5,\n                          torch.arange(w, device=c2w.device,dtype=c2w.dtype)+.5,indexing=\"ij\")\n    pixels = torch.stack((x,y,torch.ones_like(x))).flatten(1)\n    d = F.normalize(local[..., :3,:3] @ torch.linalg.solve(latent_k,pixels),dim=-2)\n    o = local[..., :3,3,None].expand_as(d)\n    return torch.cat((d,torch.cross(o,d,dim=-2)),dim=-2).unflatten(-1,(h,w))\n\n\ndef pack(latents, clean, pluckers, image_embeddings, observed, sigma):\n    b,t,c,h,w = latents.shape\n    assert c == 4 and clean.shape == latents.shape and pluckers.shape == (b,t,6,h,w)\n    assert observed.shape == (b,t) and observed.any(dim=1).all()\n    m = observed[:,:,None,None,None]\n    base = torch.where(m,clean,latents)\n    in_gain = (sigma**2+1)**-.5\n    inp = torch.cat((base*in_gain,m.expand(b,t,1,h,w),pluckers),dim=2)\n    ctx = (image_embeddings * observed[:,:,None]).sum(1) / observed.sum(1,keepdim=True)\n    ctx = ctx[:,None,None,:].expand(-1,t,1,-1)\n    assert inp.shape == (b,t,11,h,w)\n    return inp, ctx, base\n\n\ndef attention_sequences(features, joint):\n    b,t,h,w,c = features.shape\n    primary = features.reshape(b,t*h*w,c) if joint else features.reshape(b*t,h*w,c)\n    viewwise = features.permute(0,2,3,1,4).reshape(b*h*w,t,c)\n    return primary, viewwise\n\n\ndef euler_update(x, clean_estimate, sigma, next_sigma):\n    assert x.shape == clean_estimate.shape and sigma > 0\n    return x + (x-clean_estimate) * ((next_sigma-sigma)/sigma)\n\n\ndef pad_first(inputs, targets, t):\n    assert inputs and len(inputs)+len(targets) <= t\n    return list(inputs) + [inputs[0]]*(t-len(inputs)-len(targets)) + list(targets)\n\n\ndef interval_chunks(q, capacity):\n    \"\"\"An implementation-friendly endpoint plan (not the released chunker).\"\"\"\n    assert q >= 2 and capacity >= 3\n    anchors = list(range(0,q-1,capacity-1)) + [q-1]\n    return anchors, [(a, list(range(a+1,b)), b) for a,b in zip(anchors,anchors[1:])]\n\n\nif __name__ == \"__main__\":\n    p = torch.eye(4).expand(1,3,4,4).clone()\n    p[:,1,0,3] = 2\n    k = torch.eye(3).expand(1,3,3,3)\n    rays = plucker(p,k,2,2)\n    assert rays.shape == (1,3,6,2,2)\n    torch.testing.assert_close((rays[:,:,:3]*rays[:,:,3:]).sum(2),torch.zeros(1,3,2,2))\n    x, clean = torch.randn(1,3,4,2,2), torch.randn(1,3,4,2,2)\n    y, _, replaced = pack(x,clean,rays,torch.randn(1,3,1024),torch.tensor([[True,False,True]]),1)\n    assert y.shape == (1,3,11,2,2)\n    torch.testing.assert_close(replaced[:,1],x[:,1])\n    torch.testing.assert_close(replaced[:,0],clean[:,0])\n    assert [z.shape for z in attention_sequences(torch.randn(1,3,2,2,4),True)] == [(1,12,4),(4,3,4)]\n    torch.testing.assert_close(euler_update(x,clean,1,0),clean)\n    _, windows = interval_chunks(44,21)\n    assert all(len(q)+2<=21 for _,q,_ in windows)\n    assert pad_first([12],[13,14],5) == [12,12,12,13,14]\n    print(\"Seva: rays, observed replacement, context packing, both attention layouts, Euler and chunk boundaries passed\")",
+  "notes": [
+   "New first-layer conditioning channels are zero initialized at fine-tuning start in the paper; this statement is not about tensors loaded from a checkpoint [Stated, §3.1].",
+   "Ray embeddings are geometric spatial conditions, not learned frame-index embeddings or explicit visibility masks.",
+   "The CUDA-independent PyTorch sketch models conditioning, attention packing, Euler and endpoint planning; learned denoiser and codecs must be provided."
+  ],
+  "ambiguities": [
+   {
+    "title": "Camera scaling in `eval.py` is a release heuristic; do not replace it blindly with literal cube clipping from the paper description",
+    "md": "Camera scaling in `eval.py` is a release heuristic; do not replace it blindly with literal cube clipping from the paper description. Test one scene with rescaled translations and compare actual rays."
+   },
+   {
+    "title": "The paper diagrams adaptive LN and optional temporal convolutions; the pinned model uses camera-affine residual features and a transformer view mixer",
+    "md": "The paper diagrams adaptive LN and optional temporal convolutions; the pinned model uses camera-affine residual features and a transformer view mixer. Compare state-dict module names and avoid counting the optional branch in the release total."
+   },
+   {
+    "title": "Zero-shot extension to longer contexts is a reported empirical behavior, not a promised maximum for all scenes",
+    "md": "Zero-shot extension to longer contexts is a reported empirical behavior, not a promised maximum for all scenes. Compare sparse extrapolation separately from densely observed interpolation."
+   }
+  ],
+  "checklist": [
+   "Ensure all rays have unit direction and direction/moment dot product near zero.",
+   "Toggle the same pose between observed and target roles and inspect replacement, mask and context.",
+   "Assert joint and view-axis layouts partition object batches separately.",
+   "Verify Euler update on a known clean estimate and retain output IDs through decode.",
+   "Deep traversal: simulate returning to a location and log whether spatial or temporal recall supplies the anchor.",
+   "Run `python work/stable-virtual-camera/model.py` for CPU tensor checks; it does not run the full checkpoint."
+  ]
+ },
+ "overview_figure": "fig-1",
+ "config_note": "T is one denoiser window, while Q is the outer requested trajectory. Changing either only updates illustrative tensor shapes."
+}

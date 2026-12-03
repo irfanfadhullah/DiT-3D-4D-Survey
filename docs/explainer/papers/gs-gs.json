@@ -1,0 +1,2899 @@
+{
+ "schema_version": 1,
+ "id": "gs-gs",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (CVPR 2025 open-access version) and its supplementary material only. No official code: the tracker has no code link, and neither the paper, the supplement nor a web search found a repository or project page.",
+   "Completion added: symbol kinds/expressions (h = H_d/f, w = W_d/f, d_g = 11 + 3(L_sh+1)², C_f = 4c₀, h_f = h/4, w_f = w/4), main graph, stage shapes/steps/attention/track/links, parameter expressions and anchors for Figures 1, 4, 6, 8, 10 and 11.",
+   "Parameter counts come from the page's own skeleton (work/gs-gs/skeleton.py): vanilla 3DGS tensors (59 values per Gaussian at SH degree 3) and LoRA on q, k, v, out of all 70 SDXL transformer blocks built at full width on the meta device (1,451,520 per unit of rank, checked at r = 1, 4, 8). N_g = 100,000 and Ñ = 8 are illustrative sidebar defaults; the paper reports neither. Frozen SDXL, VAE, text encoders, depth adapter and DPT are not counted (checkpoints not identified by the paper).",
+   "Paper inconsistencies handled on the page (doc §6.3): SD (§3.2) vs SDXL (supp.) — follows SDXL; LoRA data differs between Algorithm 1, Eq. 5 and Eq. 6 — skeleton follows Eq. 6; α_i vs α_j in Eq. 3/7; σ called variance in Eq. 8–9; Algorithm 1 line 10 'views P' should be P̃.",
+   "Graph: fan-out edges from the renderer carry no labels (midpoint collisions); LoRA fine-tuning and the geometry-aware loss feed the U-Net through grad edges (only LoRA weights are trained); the depth regularizer is fed from DPT; its other input, the rendered depth D_GS, and the DPT depth of the hallucinated images are described in card 3.9. The render-to-DPT edge carries no shape label (fan-out collision); its shape is in cards 3.3 and 3.4.",
+   "Tags: all from the existing vocabulary (sparse-view reconstruction and sparse views → 3D from this batch; 4D reconstruction and video → 4D for the SpacetimeGS experiments)."
+  ],
+  "paper_url": "https://openaccess.thecvf.com/content/CVPR2025/papers/Kong_Generative_Sparse-View_Gaussian_Splatting_CVPR_2025_paper.pdf"
+ },
+ "meta": {
+  "title": "#121 GS-GS — Generative Sparse-View Gaussian Splatting",
+  "catalog_no": "121",
+  "short_name": "GS-GS",
+  "byline": "Kong & Yang, CVPR 2025 · Paper: https://openaccess.thecvf.com/content/CVPR2025/papers/Kong_Generative_Sparse-View_Gaussian_Splatting_CVPR_2025_paper.pdf · Code: none released",
+  "links": {
+   "pdf": "https://openaccess.thecvf.com/content/CVPR2025/papers/Kong_Generative_Sparse-View_Gaussian_Splatting_CVPR_2025_paper.pdf"
+  },
+  "summary": "When a scene is photographed from only a handful of viewpoints, Gaussian splatting reconstructions break down: depth is wrong, structures float in the air and colours drift, because most of the scene was never seen from enough angles. Earlier fixes either add hand-made rules such as depth smoothness, which help only a little, or train large networks on many multi-view scenes, which struggle on scenes unlike their training data, while purely generative methods invent new views that disagree with each other. GS-GS lets a pretrained image diffusion model, steered by a depth map, paint extra training images at in-between viewpoints, and it alternates between fine-tuning that diffusion model on the scene and training the Gaussians on the real and painted images; a feature-matching loss keeps the painted images consistent across viewpoints, and a depth-shape loss sharpens the geometry. With three input photos on the LLFF benchmark it reaches 24.82 dB PSNR against 20.31 dB for the best previous method, FSGS, and on dynamic multi-camera video it lifts the base model from 14.98 to 27.13 dB.",
+  "overview": [
+   {
+    "md": "The task is novel-view synthesis from sparse views: given a few photos of a static scene (or a few synchronized videos of a dynamic one) with known camera poses, build a 3D (or 4D) representation that renders realistic images from new viewpoints [Stated, §1, §4.1]. 3D Gaussian Splatting (3DGS) represents the scene with many small coloured, semi-transparent 3D Gaussians that are projected to the image and blended front to back (Eq. 1–3); it is fast and sharp when dozens of photos are available [Stated, §3.1]. With three photos the optimization is badly under-constrained: many wrong geometries reproduce the three photos exactly, and the result shows incorrect depth, floating structures and inconsistent colours in new views, especially in textureless or colour-inconsistent regions where correspondences between views cannot be found [Stated, §1]. On LLFF with three views, vanilla 3DGS reaches only 17.43 dB PSNR [Stated, Table 1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches each leave a gap [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Regularization methods for NeRF and 3DGS (DietNeRF, RegNeRF, FreeNeRF, SparseNeRF, DNGaussian, FSGS) add priors such as depth supervision from a monocular depth network, smoothness or semantic consistency. The most common is a depth loss measured with an L1 or L2 distance to a monocular depth map. They help, but are \"often insufficient\" because no new appearance information is added: the unseen regions still have nothing to fit. The best of them, FSGS, reaches 20.31 dB on LLFF.\n- Feed-forward reconstructors (pixelSplat, MVSplat, LaRa, …) are trained on large multi-view datasets and predict Gaussians in one pass; they degrade when the input images differ from their training data.\n- Lifting 2D diffusion priors to 3D/4D (DreamFusion's score distillation, AnimateDiff- and CameraCtrl-style control signals) gives high-quality content, but these methods are built for generation and lack the precision needed for faithful reconstruction of a real scene; generated views are often not consistent with each other or with the scene geometry."
+   },
+   {
+    "md": "The gap GS-GS sets out to close: a general add-on for any 3DGS or 4DGS model that supplies the missing views with a pretrained generative prior, while forcing the generated images to agree with the scene's geometry and with each other, and without giving up the speed of Gaussian splatting [Stated, §1]."
+   },
+   {
+    "md": "Core idea: the Gaussian model and a depth-conditioned image diffusion model can teach each other. Renderings of the Gaussians at new viewpoints give the diffusion model a depth map and scene-specific training images; the diffusion model in turn paints clean images at those viewpoints, which become extra supervision for the Gaussians. Alternating the two lets the diffusion prior seep into the scene step by step [Stated, §1, §4.1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Joint, alternating optimization of the Gaussian model and LoRA adapters inserted into a frozen text-to-image diffusion model (SDXL with a depth T2I-Adapter). The training sets of both are updated in turn: hallucinated images at pseudo views improve the Gaussians, and renderings from the Gaussians make the diffusion model more scene-specific (Eq. 5, Algorithm 1) [Stated, §1, §4.1]. This addresses the missing information that pure regularization cannot supply, and avoids the large multi-view training sets of feed-forward methods."
+   },
+   {
+    "md": "2. Geometry-aware diffusion fine-tuning. A rendering at a pseudo view is warped into a training view with the known relative pose; the diffusion features of the warped image and of the real training photo are pulled together with an L1 loss (weight 0.1). Diffusion features carry semantic correspondence (DIFT), so this teaches the adapted model to produce the same content for the same place seen from different cameras (Eq. 6) [Stated, §1, §4.3]. This addresses the view inconsistency of purely generative methods."
+   },
+   {
+    "md": "3. A depth regularizer for the Gaussians that compares the shape, not the absolute values, of the rendered depth and a monocular DPT depth: both are standardized and compared with multi-scale structural similarity instead of the L1/L2 distance used by earlier methods (Eq. 7–10) [Stated, §1, §4.4]. This addresses the blur that remains because hallucinated images are never perfectly aligned with the scene."
+   },
+   {
+    "md": "4. A general pipeline for static and dynamic scenes, applied to vanilla 3DGS and to SpacetimeGS, with state-of-the-art results on Blender, LLFF, Mip-NeRF360 and Neural 3D Video [Stated, §1, §5]."
+   },
+   {
+    "md": "GS-GS wraps an ordinary Gaussian splatting model. The input is a small set of photos, written I₁ … I_N, with their camera poses P₁ … P_N (rotation and position of each camera); N is three for LLFF. Structure-from-motion run on these few photos gives a sparse point cloud that initializes the Gaussians, and a first round of ordinary 3DGS training on the real photos gives a coarse scene [Stated, §4.1, §5.2, Algorithm 1]. The method then chooses extra \"pseudo\" cameras P̃₁ … P̃_Ñ by interpolating between the real ones; Ñ, the number of pseudo views, is not given in the paper. No photo exists at a pseudo camera, so its image Ĩ must be generated.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Each round of the alternating loop has three steps. First, the current Gaussians render an image and a depth map at every real and pseudo camera. Rendering follows the 3DGS rule: Gaussians covering a pixel are sorted from near to far, and their colours are blended with weights given by their opacity and by how much light earlier Gaussians let through (Eq. 3); replacing each colour with the Gaussian's distance gives a depth map (Eq. 7)."
+   },
+   {
+    "md": "Second, the diffusion model is adapted to the scene. The diffusion model is SDXL, a large text-to-image model, kept frozen; a small pretrained \"depth T2I-Adapter\" turns a depth map into feature maps that are added inside SDXL so that the generated image follows that depth layout [Stated, §3.2, supp. §1]. The depth maps come from DPT, a pretrained monocular depth network. Only low-rank adapters (LoRA), small trainable corrections to SDXL's attention weights, are trained. They are trained with the usual diffusion loss (Eq. 4): add noise to an image, ask the network to predict the noise. The training images are the real photos and the current renderings, so the adapted model learns what this particular scene looks like, as in DreamBooth personalization [Stated, §3.2, §4.2, Algorithm 1]. On top of that, the geometry-aware loss (Eq. 6) takes a rendering at a pseudo view, warps it into a real camera, and asks that the diffusion model's internal features of the warped image match those of the real photo at that camera. Because those features encode \"what is where\" (the DIFT observation), matching them makes the model treat the two images as the same content, which is what consistency across viewpoints requires [Stated, §4.3]."
+   },
+   {
+    "md": "Third, the adapted model paints a new image at every pseudo camera, conditioned on the DPT depth of the current rendering there, and these hallucinated images replace the previous set of pseudo-view targets [Stated, §4.1, Algorithm 1]. The Gaussians are then trained on the real photos and the hallucinated images with the standard 3DGS photometric loss, an L1 term plus a structural-dissimilarity (D-SSIM) term (Eq. 11). A depth term is added for every real and pseudo camera: the rendered depth and the DPT depth of the image are each shifted to zero mean and scaled to unit spread, removing the unknown scale of monocular depth, and their multi-scale structural similarity (MS-SSIM) is maximized (Eq. 8–10). Comparing structure rather than raw values means edges and relative ordering must agree, which is what sharpens object boundaries [Stated, §4.4–4.5]."
+   },
+   {
+    "md": "Formally the paper writes this as a bi-level problem (Eq. 5): the Gaussians minimize the reconstruction loss on real and generated images; the generated images are samples of the diffusion model whose adapter weights minimize the diffusion loss on the scene. The loop of render, adapt, generate and optimize solves it approximately. An analogy is an artist and a sculptor working from three photos: the sculptor's model gives the artist the layout for a drawing from a new angle; the drawing gives the sculptor something to match from that angle; each round both get closer to the real object. Early in training the painted views disagree with each other; later they become consistent (Fig. 3). For dynamic scenes the same loop wraps SpacetimeGS instead of 3DGS [Stated, §3.1]. The whole pipeline runs 10,000 training iterations per scene [Stated, §5.2]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| LLFF, 3 training views | PSNR / SSIM / LPIPS | 3DGS 17.43 / 0.522 / 0.321; FSGS 20.31 / 0.652 / 0.288; DNGaussian 19.12 / 0.591 / 0.132 | 24.82 / 0.737 / 0.105 | [Stated, Table 1] |\n| Blender, 8 training views | PSNR / SSIM / LPIPS | 3DGS 21.56 / 0.847 / 0.130; FSGS 24.64 / 0.895 / 0.095; DNGaussian 24.31 / 0.886 / 0.088 | 28.57 / 0.923 / 0.055 | [Stated, Table 1] |\n| Mip-NeRF360, 24 training views | PSNR / SSIM / LPIPS | 3DGS 20.89 / 0.588 / 0.401; FSGS 23.70 / 0.693 / 0.293 | 25.87 / 0.745 / 0.182 | [Stated, Table 1] |\n| Neural 3D Video, 3 views (4D, SpacetimeGS base) | PSNR / SSIM / LPIPS | SpacetimeGS 14.98 / 0.774 / 0.327 | 27.13 / 0.907 / 0.135 | [Stated, Table 2] |\n| Neural 3D Video, 6 / 9 views | PSNR | SpacetimeGS 25.15 / 26.72 | 29.20 / 30.21 | [Stated, Table 2] |\n| LLFF, 6 / 9 training views | PSNR | FSGS 23.64 / 25.89; 3DGS 22.87 / 24.65 | 26.87 / 28.12 | [Stated, supp. Table 1] |\n| Ablation: diffusion hallucination on/off (LLFF / Mip-NeRF360) | PSNR | without hallucination (plain 3DGS) 17.43 / 20.89 | hallucination without geometry-aware fine-tuning 22.71 / 23.23 | [Stated, Table 3] |\n| Ablation: geometry-aware fine-tuning (LLFF / Mip-NeRF360) | PSNR | without 22.71 / 23.23 | with, still without depth reg. 24.09 / 25.28 | [Stated, Table 3] |\n| Ablation: MS-SSIM depth regularization (LLFF / Mip-NeRF360) | PSNR | without 24.09 / 25.28 | full model 24.82 / 25.87 | [Stated, Table 3] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On every static benchmark GS-GS beats the best regularization method by a wide margin: about 4.5 dB PSNR over FSGS on LLFF, almost 4 dB on Blender and about 2.2 dB on Mip-NeRF360, with the best SSIM and LPIPS too [Stated, Table 1, §5.3]. The gain is largest when information is scarcest: on Neural 3D Video with three cameras PSNR rises by over 12 dB, and GS-GS with three cameras beats SpacetimeGS with nine (27.13 vs 26.72) [Stated, Table 2, §5.4]; on LLFF the margin over FSGS shrinks from about 4.5 dB at three views to about 2.2 dB at nine [Stated, supp. Table 1]. The ablation attributes the largest step to adding diffusion hallucination at all (17.43 → 22.71 dB on LLFF), then about 1.4 dB to geometry-aware fine-tuning and about 0.7 dB to the depth regularizer [Stated, Table 3]. Costs and limitations: the paper claims the method keeps the efficiency of Gaussian splatting, which holds for rendering, but it reports no training time, number of rounds, number of pseudo views, sampling steps or memory, while every round fine-tunes LoRA inside a 2.6-billion-parameter SDXL U-Net and samples one image per pseudo view, so per-scene training is far more expensive than plain 3DGS. No code is released, the text prompt and many hyperparameters are not given, and the paper discusses no failure cases. The ablation is reported only as PSNR on two datasets."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation and the main configuration (LLFF, three views). Section 3 walks through ten stages in the order of Algorithm 1: inputs and pseudo poses (3.1), the Gaussian model and warm-up (3.2), rendering of colour and depth (3.3), DPT depth (3.4), the frozen depth-conditioned SDXL (3.5), LoRA scene adaptation (3.6), the geometry-aware feature loss (3.7), pseudo-view hallucination (3.8), the depth regularizer (3.9) and the alternating optimization with the full loss (3.10). Section 4 gives the flows and where the trainable parameters sit; section 6 has a runnable skeleton and the many details the paper leaves open."
+   }
+  ],
+  "authors": [
+   "Kong & Yang"
+  ],
+  "venue": "CVPR 2025",
+  "year": 2025,
+  "focus": "Generative reconstruction with diffusion priors",
+  "tags": {
+   "task": [
+    "novel view synthesis",
+    "sparse-view reconstruction",
+    "4D reconstruction"
+   ],
+   "family": [
+    "latent diffusion",
+    "diffusion",
+    "U-Net"
+   ],
+   "modality": [
+    "sparse views → 3D",
+    "video → 4D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "VAE latent",
+    "depth"
+   ]
+  },
+  "takeaways": [
+   "**Diffusion paints the missing views**: a frozen SDXL with a depth T2I-Adapter and scene-specific LoRA generates images at interpolated pseudo cameras, conditioned on the DPT depth of the current render; adding this to 3DGS lifts LLFF (3 views) from 17.43 to 22.71 dB [Stated, Table 3].",
+   "**Geometry-aware fine-tuning**: a pseudo render warped into a training view must give the same diffusion features as the real photo (L1, λ_geo = 0.1); 22.71 → 24.09 dB on LLFF, 23.23 → 25.28 dB on Mip-NeRF360 [Stated, Eq. 6, Table 3].",
+   "**Scale-free depth regularizer**: standardized rendered and DPT depth compared with MS-SSIM instead of L1/L2; 24.09 → 24.82 dB on LLFF [Stated, Eq. 8–10, Table 3].",
+   "**Alternating loop, plain 3DGS at test time**: renders train LoRA, samples train the Gaussians (Eq. 5, Algorithm 1); only 5.9 M Gaussian values (100k Gaussians) are kept, the 5.8 M LoRA weights (r = 4, assumed) are discarded [Derived, §4.4].",
+   "**4D too**: wrapping SpacetimeGS with three cameras on Neural 3D Video gives 27.13 dB vs 14.98 dB, better than SpacetimeGS with nine cameras (26.72 dB) [Stated, Table 2]."
+  ],
+  "bibtex": "@inproceedings{kong2025generative,\n  title={Generative Sparse-View Gaussian Splatting},\n  author={Kong, Hanyang and Yang, Xingyi and Wang, Xinchao},\n  booktitle={Proceedings of the Computer Vision and Pattern Recognition Conference},\n  pages={26745--26755},\n  year={2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 620\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"28\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">GS-GS: alternate between a 3D/4D Gaussian model and a depth-conditioned, LoRA-adapted SDXL</text>\n  <text x=\"20\" y=\"48\" font-size=\"12\" fill=\"var(--cds-text-secondary)\">one round of Algorithm 1 · LLFF example: N = 3 training views, Ñ pseudo views, images H × W, diffusion at H_d × W_d</text>\n  <g data-claude-anchor=\"inputs\">\n    <rect x=\"20\" y=\"80\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"95\" y=\"103\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Sparse views [3.1]</text>\n    <text x=\"95\" y=\"121\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">I, P (N = 3), SfM</text>\n    <text x=\"95\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ pseudo poses P̃</text>\n  </g>\n  <g data-claude-anchor=\"gaussians\">\n    <rect x=\"210\" y=\"80\" width=\"160\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"290\" y=\"103\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">3D/4D Gaussians [3.2]</text>\n    <text x=\"290\" y=\"121\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">3DGS or SpacetimeGS</text>\n    <text x=\"290\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">warm-up on real views</text>\n  </g>\n  <g data-claude-anchor=\"render\">\n    <rect x=\"410\" y=\"80\" width=\"170\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"495\" y=\"103\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Render RGB + depth [3.3]</text>\n    <text x=\"495\" y=\"121\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">at P and P̃ (Eq. 3, 7)</text>\n    <text x=\"495\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(N + Ñ, 3, H, W)</text>\n  </g>\n  <g data-claude-anchor=\"dpt\">\n    <rect x=\"620\" y=\"80\" width=\"150\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"695\" y=\"103\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">DPT depth [3.4]</text>\n    <text x=\"695\" y=\"121\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frozen monocular</text>\n    <text x=\"695\" y=\"138\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(·, 1, H, W)</text>\n  </g>\n  <rect x=\"805\" y=\"66\" width=\"375\" height=\"214\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"992\" y=\"80\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">frozen SDXL + frozen depth T2I-Adapter + trainable LoRA</text>\n  <g data-claude-anchor=\"adapter\">\n    <rect x=\"815\" y=\"90\" width=\"160\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"895\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Depth adapter [3.5]</text>\n    <text x=\"895\" y=\"130\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">features at h, h/2, h/4</text>\n    <text x=\"895\" y=\"146\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">added in the U-Net encoder</text>\n  </g>\n  <g data-claude-anchor=\"lora\">\n    <rect x=\"995\" y=\"90\" width=\"175\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"/>\n    <text x=\"1082\" y=\"112\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">LoRA fine-tuning [3.6]</text>\n    <text x=\"1082\" y=\"130\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">L_LDM on I and renders</text>\n    <text x=\"1082\" y=\"146\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(Eq. 4, 6)</text>\n  </g>\n  <g data-claude-anchor=\"geo\">\n    <rect x=\"815\" y=\"190\" width=\"355\" height=\"76\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"992\" y=\"212\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Geometry-aware feature loss [3.7]</text>\n    <text x=\"992\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">warp pseudo render to a training view with {R, T}</text>\n    <text x=\"992\" y=\"247\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">λ_geo · ‖f_train − f′_train‖₁, λ_geo = 0.1</text>\n  </g>\n  <g data-claude-anchor=\"hallucinate\">\n    <rect x=\"900\" y=\"330\" width=\"230\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"1015\" y=\"353\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Pseudo-view hallucination [3.8]</text>\n    <text x=\"1015\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">sample with depth of render at P̃</text>\n    <text x=\"1015\" y=\"388\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Ĩ (Ñ, 3, H, W) replaces old set</text>\n  </g>\n  <g data-claude-anchor=\"depthreg\">\n    <rect x=\"560\" y=\"330\" width=\"250\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"685\" y=\"353\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Depth regularization [3.9]</text>\n    <text x=\"685\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">standardize D_GS, D_DPT</text>\n    <text x=\"685\" y=\"388\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">L_reg = −MS-SSIM (Eq. 8–10)</text>\n  </g>\n  <g data-claude-anchor=\"optimize\">\n    <rect x=\"210\" y=\"330\" width=\"300\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"360\" y=\"353\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Optimize Gaussians [3.10]</text>\n    <text x=\"360\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">L1 + λ D-SSIM on I and Ĩ + λ_reg L_reg</text>\n    <text x=\"360\" y=\"388\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(Eq. 11); then next round</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa1)\">\n    <path d=\"M170,120 L208,120\"/>\n    <path d=\"M370,120 L408,120\"/>\n    <path d=\"M580,120 L618,120\"/>\n    <path d=\"M770,120 L813,120\"/>\n    <path d=\"M975,125 L993,125\"/>\n    <path d=\"M1082,190 L1082,162\"/>\n    <path d=\"M1082,160 L1082,175 L1150,175 L1150,328\"/>\n    <path d=\"M900,370 L812,370\"/>\n    <path d=\"M560,370 L512,370\"/>\n    <path d=\"M290,330 L290,162\"/>\n  </g>\n  <path d=\"M495,160 L495,300 L860,300 L860,268\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\" fill=\"none\" marker-end=\"url(#gsa1)\"/>\n  <path d=\"M695,160 L695,328\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"5 4\" fill=\"none\" marker-end=\"url(#gsa1)\"/>\n  <text x=\"590\" y=\"112\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">renders</text>\n  <text x=\"790\" y=\"112\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">depth</text>\n  <text x=\"660\" y=\"295\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">pseudo render + rendered depth</text>\n  <text x=\"702\" y=\"250\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">D_DPT</text>\n  <text x=\"1158\" y=\"250\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Θ*</text>\n  <text x=\"830\" y=\"364\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ</text>\n  <text x=\"300\" y=\"250\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">updated θ, next round (Alg. 1)</text>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"460\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"40\" y=\"469\" fill=\"var(--cds-text-secondary)\">Gaussian model (trained)</text>\n    <rect x=\"200\" y=\"460\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"220\" y=\"469\" fill=\"var(--cds-text-secondary)\">frozen conv networks (DPT, adapter)</text>\n    <rect x=\"440\" y=\"460\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460\" y=\"469\" fill=\"var(--cds-text-secondary)\">attention with LoRA (trained)</text>\n    <rect x=\"650\" y=\"460\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"670\" y=\"469\" fill=\"var(--cds-text-secondary)\">diffusion sampling</text>\n    <rect x=\"800\" y=\"460\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"820\" y=\"469\" fill=\"var(--cds-text-secondary)\">loss / regularizer</text>\n    <path d=\"M950,465 L990,465\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"998\" y=\"469\" fill=\"var(--cds-text-secondary)\">side input</text>\n  </g>\n  <text x=\"20\" y=\"520\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Rounds repeat for the 10,000 training iterations; early hallucinations are inconsistent across views, later ones agree (paper Fig. 3).</text>\n  <text x=\"20\" y=\"540\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Only the Gaussians θ and the LoRA weights Θ are trained; SDXL, the VAE, the text encoders, the depth adapter and DPT stay frozen (supp. §1).</text>\n</svg>",
+   "caption": "Figure 1. End-to-end GS-GS round (cf. paper Fig. 2 and Algorithm 1). The sparse views initialize a 3D or 4D Gaussian model, which renders images and depth at the training and the interpolated pseudo cameras. DPT depth of the renders conditions a frozen SDXL through a frozen depth T2I-Adapter; LoRA weights inside SDXL are fine-tuned on the real photos and the renders with the diffusion loss plus a geometry-aware feature loss computed on a pseudo render warped into a training view. The adapted model hallucinates new pseudo-view images, and the Gaussians are optimized on real and hallucinated images with a photometric loss and an MS-SSIM depth regularizer. Bracketed numbers are §3 subsections.",
+   "number": "1",
+   "anchors": {
+    "inputs": "s3-1",
+    "gaussians": "s3-2",
+    "render": "s3-3",
+    "dpt": "s3-4",
+    "adapter": "s3-5",
+    "lora": "s3-6",
+    "geo": "s3-7",
+    "hallucinate": "s3-8",
+    "depthreg": "s3-9",
+    "optimize": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 2, Algorithm 1"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  I[\"training photos (3,3,378,504)\"] --> S[\"SfM on 3 views\"]\n  P[\"poses (3,4,4)\"] --> S\n  S -->|\"points (N_pts,3)\"| G[\"Gaussian init 3.2\"]\n  P --> X[\"interpolate poses\"]\n  X -->|\"pseudo poses (8,4,4)\"| R[\"render 3.3\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "training photos (3,3,378,504)",
+      "type": "other"
+     },
+     {
+      "id": "S",
+      "label": "SfM on 3 views",
+      "type": "other"
+     },
+     {
+      "id": "P",
+      "label": "poses (3,4,4)",
+      "type": "other"
+     },
+     {
+      "id": "G",
+      "label": "Gaussian init 3.2",
+      "type": "other"
+     },
+     {
+      "id": "X",
+      "label": "interpolate poses",
+      "type": "other"
+     },
+     {
+      "id": "R",
+      "label": "render 3.3",
+      "type": "render"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "G",
+      "kind": "main",
+      "label": "points (N_pts,3)"
+     },
+     {
+      "from": "P",
+      "to": "X",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "R",
+      "kind": "main",
+      "label": "pseudo poses (8,4,4)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Inputs and pseudo poses (cf. paper §4.1 \"Problem Definition\"; interpolation rule assumed).",
+   "number": "2",
+   "paper_ref": "cf. paper §4.1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  P[\"SfM points (N_pts,3)\"] --> G[\"Gaussians: μ, s, q, opacity, SH\"]\n  G -->|\"(N_g,59)\"| W[\"warm-up on 3 real photos\"]\n  W -->|\"θ0\"| R[\"render 3.3\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "P",
+      "label": "SfM points (N_pts,3)",
+      "type": "other"
+     },
+     {
+      "id": "G",
+      "label": "Gaussians: μ, s, q, opacity, SH",
+      "type": "other"
+     },
+     {
+      "id": "W",
+      "label": "warm-up on 3 real photos",
+      "type": "other"
+     },
+     {
+      "id": "R",
+      "label": "render 3.3",
+      "type": "render"
+     }
+    ],
+    "edges": [
+     {
+      "from": "P",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "W",
+      "kind": "main",
+      "label": "(N_g,59)"
+     },
+     {
+      "from": "W",
+      "to": "R",
+      "kind": "main",
+      "label": "θ0"
+     }
+    ]
+   },
+   "caption": "Figure 3. Gaussian model and warm-up (cf. paper §3.1, Algorithm 1 lines 2–4).",
+   "number": "3",
+   "paper_ref": "cf. paper §3.1"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Rendering colour and depth with the same blending weights [3.3]</text>\n  <g data-claude-anchor=\"sorted\">\n    <rect x=\"20\" y=\"50\" width=\"220\" height=\"150\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"130\" y=\"72\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Gaussians on a pixel ray</text>\n    <ellipse cx=\"70\" cy=\"130\" rx=\"22\" ry=\"34\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.35\"/>\n    <ellipse cx=\"130\" cy=\"125\" rx=\"26\" ry=\"28\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.35\"/>\n    <ellipse cx=\"190\" cy=\"135\" rx=\"20\" ry=\"40\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.35\"/>\n    <text x=\"70\" y=\"185\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">i = 1 (near)</text>\n    <text x=\"190\" y=\"185\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">i = 3 (far)</text>\n  </g>\n  <g data-claude-anchor=\"weights\">\n    <rect x=\"300\" y=\"80\" width=\"230\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"415\" y=\"104\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Blending weights [3.3]</text>\n    <text x=\"415\" y=\"124\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">w_i = α_i · Π_{j&lt;i} (1 − α_j)</text>\n    <text x=\"415\" y=\"144\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">front-to-back transmittance</text>\n  </g>\n  <g data-claude-anchor=\"rgb\">\n    <rect x=\"600\" y=\"50\" width=\"270\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"735\" y=\"74\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Colour C = Σ w_i c_i (Eq. 3)</text>\n    <text x=\"735\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(N + Ñ, 3, H, W)</text>\n  </g>\n  <g data-claude-anchor=\"depth\">\n    <rect x=\"600\" y=\"140\" width=\"270\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"735\" y=\"164\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Depth D_GS = Σ w_i d_i (Eq. 7)</text>\n    <text x=\"735\" y=\"184\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(N + Ñ, 1, H, W)</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa3)\">\n    <path d=\"M240,125 L298,125\"/>\n    <path d=\"M530,115 L598,88\"/>\n    <path d=\"M530,140 L598,172\"/>\n  </g>\n  <text x=\"560\" y=\"92\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">× c_i</text>\n  <text x=\"560\" y=\"172\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">× d_i</text>\n  <g font-size=\"11\">\n    <rect x=\"20\" y=\"245\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"40\" y=\"254\" fill=\"var(--cds-text-secondary)\">Gaussian model / rasterizer</text>\n    <rect x=\"230\" y=\"245\" width=\"14\" height=\"10\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"250\" y=\"254\" fill=\"var(--cds-text-secondary)\">rendered outputs at training and pseudo poses</text>\n  </g>\n</svg>",
+   "caption": "Figure 4. Colour and depth rendering share the same front-to-back weights (cf. paper Eq. 3 and Eq. 7).",
+   "number": "4",
+   "anchors": {
+    "sorted": "s3-3",
+    "weights": "s3-3",
+    "rgb": "s3-3",
+    "depth": "s3-3"
+   },
+   "paper_ref": "cf. paper Eq. 3, 7"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"pseudo renders (8,3,378,504)\"] --> D[\"DPT (frozen)\"]\n  T[\"real photos (3,3,378,504)\"] --> D\n  D -->|\"(11,1,378,504)\"| N[\"min-max, resize\"]\n  N -->|\"(11,1,768,1024)\"| A[\"depth adapter 3.5\"]\n  D -->|\"raw depth\"| G[\"depth reg. 3.9\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "pseudo renders (8,3,378,504)",
+      "type": "render"
+     },
+     {
+      "id": "D",
+      "label": "DPT (frozen)",
+      "type": "other"
+     },
+     {
+      "id": "T",
+      "label": "real photos (3,3,378,504)",
+      "type": "other"
+     },
+     {
+      "id": "N",
+      "label": "min-max, resize",
+      "type": "other"
+     },
+     {
+      "id": "A",
+      "label": "depth adapter 3.5",
+      "type": "other"
+     },
+     {
+      "id": "G",
+      "label": "depth reg. 3.9",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "D",
+      "kind": "main"
+     },
+     {
+      "from": "T",
+      "to": "D",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "N",
+      "kind": "main",
+      "label": "(11,1,378,504)"
+     },
+     {
+      "from": "N",
+      "to": "A",
+      "kind": "main",
+      "label": "(11,1,768,1024)"
+     },
+     {
+      "from": "D",
+      "to": "G",
+      "kind": "main",
+      "label": "raw depth"
+     }
+    ]
+   },
+   "caption": "Figure 5. DPT depth feeds both the diffusion condition and the depth regularizer (cf. paper Fig. 2, \"Depth estimation model\").",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 320\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Depth T2I-Adapter features added to the SDXL U-Net encoder [3.5]</text>\n  <g data-claude-anchor=\"depthin\">\n    <rect x=\"20\" y=\"60\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"95\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Depth D̂ [3.4]</text>\n    <text x=\"95\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(1, 768, 1024)</text>\n  </g>\n  <g data-claude-anchor=\"adapter-net\">\n    <rect x=\"210\" y=\"50\" width=\"190\" height=\"200\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"305\" y=\"74\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">T2I-Adapter (frozen) [3.5]</text>\n    <text x=\"305\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">pixel-unshuffle, conv</text>\n    <text x=\"305\" y=\"134\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">F¹ (320, 96, 128)</text>\n    <text x=\"305\" y=\"164\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">F² (640, 48, 64)</text>\n    <text x=\"305\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">F³ (1280, 24, 32)</text>\n  </g>\n  <g data-claude-anchor=\"unet-enc\">\n    <rect x=\"470\" y=\"50\" width=\"200\" height=\"200\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"570\" y=\"74\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SDXL U-Net encoder [3.5]</text>\n    <text x=\"570\" y=\"134\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">level 1: ResNets, 320</text>\n    <text x=\"570\" y=\"164\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">level 2: + attn, 640</text>\n    <text x=\"570\" y=\"194\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">level 3: + attn, 1280</text>\n  </g>\n  <g data-claude-anchor=\"unet-dec\">\n    <rect x=\"720\" y=\"100\" width=\"160\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"800\" y=\"124\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Mid + decoder</text>\n    <text x=\"800\" y=\"144\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">LoRA in attention [3.6]</text>\n    <text x=\"800\" y=\"164\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ε̂ (4, 96, 128)</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa5)\">\n    <path d=\"M170,95 L208,95\"/>\n    <path d=\"M400,130 L468,130\"/>\n    <path d=\"M400,160 L468,160\"/>\n    <path d=\"M400,190 L468,190\"/>\n    <path d=\"M670,145 L718,145\"/>\n  </g>\n  <text x=\"434\" y=\"123\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">+</text>\n  <text x=\"434\" y=\"153\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">+</text>\n  <text x=\"434\" y=\"183\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">+</text>\n  <text x=\"570\" y=\"280\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">z_t (4, 96, 128), t and τ(y) (77, 2048) also enter the U-Net</text>\n  <g font-size=\"11\">\n    <rect x=\"20\" y=\"295\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"304\" fill=\"var(--cds-text-secondary)\">conv adapter</text>\n    <rect x=\"150\" y=\"295\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"170\" y=\"304\" fill=\"var(--cds-text-secondary)\">U-Net with attention</text>\n  </g>\n</svg>",
+   "caption": "Figure 6. Depth conditioning of SDXL through the frozen T2I-Adapter (cf. paper Fig. 2, \"Adapter\"; layer layout assumed from T2I-Adapter-SDXL).",
+   "number": "6",
+   "anchors": {
+    "depthin": "s3-4",
+    "adapter-net": "s3-5",
+    "unet-enc": "s3-5",
+    "unet-dec": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  I[\"photo or render (1,3,768,1024)\"] --> E[\"VAE encoder\"]\n  E -->|\"z (1,4,96,128)\"| N[\"add noise at t\"]\n  N -->|\"z_t\"| U[\"SDXL U-Net + LoRA\"]\n  D[\"adapter feats 3.5\"] --> U\n  U -->|\"ε̂ (1,4,96,128)\"| L[\"‖ε − ε̂‖² (Eq. 4)\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "photo or render (1,3,768,1024)",
+      "type": "render"
+     },
+     {
+      "id": "E",
+      "label": "VAE encoder",
+      "type": "vae"
+     },
+     {
+      "id": "N",
+      "label": "add noise at t",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "SDXL U-Net + LoRA",
+      "type": "add"
+     },
+     {
+      "id": "D",
+      "label": "adapter feats 3.5",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "‖ε − ε̂‖² (Eq. 4)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "N",
+      "kind": "main",
+      "label": "z (1,4,96,128)"
+     },
+     {
+      "from": "N",
+      "to": "U",
+      "kind": "main",
+      "label": "z_t"
+     },
+     {
+      "from": "D",
+      "to": "U",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "L",
+      "kind": "main",
+      "label": "ε̂ (1,4,96,128)"
+     }
+    ]
+   },
+   "caption": "Figure 7. LoRA scene adaptation with the latent-diffusion loss (cf. paper Eq. 4, Fig. 2 \"LoRA\").",
+   "number": "7",
+   "paper_ref": "cf. paper Eq. 4, Fig. 2"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 960 360\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa7\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Geometry-aware fine-tuning: same camera, same features [3.7]</text>\n  <g data-claude-anchor=\"pseudo-render\">\n    <rect x=\"20\" y=\"60\" width=\"160\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"100\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Render Ĩ at P̃ [3.3]</text>\n    <text x=\"100\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(3, 378, 504)</text>\n  </g>\n  <g data-claude-anchor=\"warp\">\n    <rect x=\"220\" y=\"60\" width=\"180\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"310\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Warp to P with {R, T}</text>\n    <text x=\"310\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">depth of view P (Assumed)</text>\n  </g>\n  <g data-claude-anchor=\"gt\">\n    <rect x=\"220\" y=\"200\" width=\"180\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"310\" y=\"224\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">GT photo I at P [3.1]</text>\n    <text x=\"310\" y=\"244\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(3, 378, 504)</text>\n  </g>\n  <g data-claude-anchor=\"dpt2\">\n    <rect x=\"440\" y=\"130\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"505\" y=\"154\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DPT + adapter</text>\n    <text x=\"505\" y=\"174\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">[3.4] [3.5]</text>\n  </g>\n  <g data-claude-anchor=\"sdxl-feat\">\n    <rect x=\"610\" y=\"60\" width=\"160\" height=\"210\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"690\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SDXL + LoRA [3.6]</text>\n    <text x=\"690\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">noise at t_f, same ε</text>\n    <text x=\"690\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">f′_train (Ĩ_R,T)</text>\n    <text x=\"690\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">f_train (I)</text>\n  </g>\n  <g data-claude-anchor=\"featloss\">\n    <rect x=\"810\" y=\"130\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"875\" y=\"154\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">0.1 · L1 [3.7]</text>\n    <text x=\"875\" y=\"174\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ 2 × L_LDM</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa7)\">\n    <path d=\"M180,95 L218,95\"/>\n    <path d=\"M400,95 L608,95\"/>\n    <path d=\"M400,235 L608,235\"/>\n    <path d=\"M400,110 L438,150\"/>\n    <path d=\"M400,220 L438,182\"/>\n    <path d=\"M570,165 L608,165\"/>\n    <path d=\"M770,150 L808,160\"/>\n    <path d=\"M770,230 L808,180\"/>\n  </g>\n  <text x=\"505\" y=\"88\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ_R,T</text>\n  <text x=\"505\" y=\"228\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">I</text>\n  <g font-size=\"11\">\n    <rect x=\"20\" y=\"320\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"329\" fill=\"var(--cds-text-secondary)\">diffusion U-Net (LoRA trained)</text>\n    <rect x=\"250\" y=\"320\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"270\" y=\"329\" fill=\"var(--cds-text-secondary)\">geometry / loss</text>\n    <text x=\"400\" y=\"329\" fill=\"var(--cds-text-secondary)\">feature shape (1280, 24, 32), Assumed layer</text>\n  </g>\n</svg>",
+   "caption": "Figure 8. Geometry-aware feature loss (cf. paper Fig. 2, lower half, and Eq. 6).",
+   "number": "8",
+   "anchors": {
+    "pseudo-render": "s3-3",
+    "warp": "s3-7",
+    "gt": "s3-1",
+    "dpt2": "s3-4",
+    "sdxl-feat": "s3-6",
+    "featloss": "s3-7"
+   },
+   "paper_ref": "cf. paper Fig. 2, Eq. 6"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"pseudo renders (8,3,378,504)\"] --> D[\"DPT 3.4\"]\n  D -->|\"(8,1,768,1024)\"| A[\"adapter 3.5\"]\n  Z[\"noise (8,4,96,128)\"] --> S[\"sampler, SDXL + LoRA Θ*\"]\n  A --> S\n  S -->|\"(8,4,96,128)\"| V[\"VAE decode + resize\"]\n  V -->|\"Ĩ (8,3,378,504)\"| G[\"GS optimization 3.10\"]",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "pseudo renders (8,3,378,504)",
+      "type": "render"
+     },
+     {
+      "id": "D",
+      "label": "DPT 3.4",
+      "type": "other"
+     },
+     {
+      "id": "A",
+      "label": "adapter 3.5",
+      "type": "other"
+     },
+     {
+      "id": "Z",
+      "label": "noise (8,4,96,128)",
+      "type": "other"
+     },
+     {
+      "id": "S",
+      "label": "sampler, SDXL + LoRA Θ*",
+      "type": "sample"
+     },
+     {
+      "id": "V",
+      "label": "VAE decode + resize",
+      "type": "vae"
+     },
+     {
+      "id": "G",
+      "label": "GS optimization 3.10",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "D",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "A",
+      "kind": "main",
+      "label": "(8,1,768,1024)"
+     },
+     {
+      "from": "Z",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "V",
+      "kind": "main",
+      "label": "(8,4,96,128)"
+     },
+     {
+      "from": "V",
+      "to": "G",
+      "kind": "main",
+      "label": "Ĩ (8,3,378,504)"
+     }
+    ]
+   },
+   "caption": "Figure 9. Pseudo-view hallucination (cf. paper Fig. 2 step 3, Algorithm 1 line 10).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 2, Algorithm 1"
+  },
+  {
+   "id": "fig-10",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa9\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Scale-free depth regularizer [3.9]</text>\n  <g data-claude-anchor=\"dgs\">\n    <rect x=\"20\" y=\"60\" width=\"180\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"110\" y=\"84\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">D_GS rendered [3.3]</text>\n    <text x=\"110\" y=\"104\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(1, 378, 504), grad to θ</text>\n  </g>\n  <g data-claude-anchor=\"ddpt\">\n    <rect x=\"20\" y=\"170\" width=\"180\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"110\" y=\"194\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">D_DPT of target [3.4]</text>\n    <text x=\"110\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(1, 378, 504), fixed</text>\n  </g>\n  <g data-claude-anchor=\"normalize\">\n    <rect x=\"260\" y=\"110\" width=\"200\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"360\" y=\"134\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Standardize (Eq. 8–9)</text>\n    <text x=\"360\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(D − μ) / σ per map</text>\n  </g>\n  <g data-claude-anchor=\"msssim\">\n    <rect x=\"520\" y=\"110\" width=\"200\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"620\" y=\"134\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">MS-SSIM, 5 scales</text>\n    <text x=\"620\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">local mean / contrast / structure</text>\n  </g>\n  <g data-claude-anchor=\"lreg\">\n    <rect x=\"770\" y=\"115\" width=\"110\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"825\" y=\"145\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">L_reg = −·</text>\n    <text x=\"825\" y=\"165\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(Eq. 10)</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa9)\">\n    <path d=\"M200,95 L258,135\"/>\n    <path d=\"M200,205 L258,165\"/>\n    <path d=\"M460,150 L518,150\"/>\n    <path d=\"M720,150 L768,150\"/>\n  </g>\n  <g font-size=\"11\">\n    <rect x=\"20\" y=\"270\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"40\" y=\"279\" fill=\"var(--cds-text-secondary)\">loss computation; applied at all N training and Ñ pseudo views</text>\n  </g>\n</svg>",
+   "caption": "Figure 10. Depth regularization with standardized maps and MS-SSIM (cf. paper Eq. 8–10, Fig. 6).",
+   "number": "10",
+   "anchors": {
+    "dgs": "s3-3",
+    "ddpt": "s3-4",
+    "normalize": "s3-9",
+    "msssim": "s3-9",
+    "lreg": "s3-9"
+   },
+   "paper_ref": "cf. paper Eq. 8–10"
+  },
+  {
+   "id": "fig-11",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 340\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"gsa10\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Algorithm 1 as a loop: three steps per round [3.10]</text>\n  <g data-claude-anchor=\"warmup\">\n    <rect x=\"20\" y=\"130\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"90\" y=\"154\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Warm-up [3.2]</text>\n    <text x=\"90\" y=\"174\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">GS on real views</text>\n  </g>\n  <g data-claude-anchor=\"adapt\">\n    <rect x=\"240\" y=\"50\" width=\"200\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"340\" y=\"74\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Model adaptation</text>\n    <text x=\"340\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">render, LoRA (Eq. 4, 6) [3.6] [3.7]</text>\n  </g>\n  <g data-claude-anchor=\"generate\">\n    <rect x=\"560\" y=\"130\" width=\"200\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"660\" y=\"154\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">View generation [3.8]</text>\n    <text x=\"660\" y=\"174\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Ĩ at P̃ from depth</text>\n  </g>\n  <g data-claude-anchor=\"recon\">\n    <rect x=\"240\" y=\"220\" width=\"200\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"340\" y=\"244\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Scene reconstruction</text>\n    <text x=\"340\" y=\"264\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 11 on I and Ĩ [3.9] [3.10]</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#gsa10)\">\n    <path d=\"M160,165 L238,95\"/>\n    <path d=\"M440,85 L600,128\"/>\n    <path d=\"M600,200 L442,250\"/>\n    <path d=\"M300,220 L300,122\"/>\n  </g>\n  <text x=\"530\" y=\"95\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Θ*</text>\n  <text x=\"525\" y=\"240\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Ĩ (Ñ views)</text>\n  <text x=\"200\" y=\"175\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">θ₀</text>\n  <text x=\"306\" y=\"180\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">θ, next round</text>\n  <text x=\"20\" y=\"320\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">10,000 iterations in total (§5.2); rounds, LoRA steps and GS steps per round are not reported.</text>\n</svg>",
+   "caption": "Figure 11. The alternating loop of Algorithm 1 (cf. paper Eq. 5, Algorithm 1, Fig. 3).",
+   "number": "11",
+   "anchors": {
+    "warmup": "s3-2",
+    "adapt": "s3-6",
+    "generate": "s3-8",
+    "recon": "s3-10"
+   },
+   "paper_ref": "cf. paper Eq. 5, Algorithm 1"
+  },
+  {
+   "id": "fig-12",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"sparse views + SfM 3.1\"] --> GS[\"Gaussians θ 3.2\"]\n  GS -->|\"renders, depth\"| RD[\"render 3.3\"]\n  RD --> DP[\"DPT 3.4\"]\n  DP -->|\"depth cond.\"| SD[\"SDXL + adapter 3.5\"]\n  RD -->|\"LoRA data, warp\"| LO[\"LoRA + geo loss 3.6-3.7\"]\n  LO -->|\"Θ*\"| SD\n  SD -->|\"Ĩ\"| OP[\"optimize θ 3.9-3.10\"]\n  DP -->|\"D_DPT\"| OP\n  OP -->|\"θ\"| GS\n  GS -->|\"test time\"| TE[\"render test views\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class SD,LO attn\n  class GS,RD,OP,DP conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "sparse views + SfM 3.1",
+      "type": "add"
+     },
+     {
+      "id": "GS",
+      "label": "Gaussians θ 3.2",
+      "type": "conv"
+     },
+     {
+      "id": "RD",
+      "label": "render 3.3",
+      "type": "conv"
+     },
+     {
+      "id": "DP",
+      "label": "DPT 3.4",
+      "type": "conv"
+     },
+     {
+      "id": "SD",
+      "label": "SDXL + adapter 3.5",
+      "type": "attention"
+     },
+     {
+      "id": "LO",
+      "label": "LoRA + geo loss 3.6-3.7",
+      "type": "attention"
+     },
+     {
+      "id": "OP",
+      "label": "optimize θ 3.9-3.10",
+      "type": "conv"
+     },
+     {
+      "id": "TE",
+      "label": "render test views",
+      "type": "render"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "GS",
+      "kind": "main"
+     },
+     {
+      "from": "GS",
+      "to": "RD",
+      "kind": "main",
+      "label": "renders, depth"
+     },
+     {
+      "from": "RD",
+      "to": "DP",
+      "kind": "main"
+     },
+     {
+      "from": "DP",
+      "to": "SD",
+      "kind": "main",
+      "label": "depth cond."
+     },
+     {
+      "from": "RD",
+      "to": "LO",
+      "kind": "main",
+      "label": "LoRA data, warp"
+     },
+     {
+      "from": "LO",
+      "to": "SD",
+      "kind": "main",
+      "label": "Θ*"
+     },
+     {
+      "from": "SD",
+      "to": "OP",
+      "kind": "main",
+      "label": "Ĩ"
+     },
+     {
+      "from": "DP",
+      "to": "OP",
+      "kind": "main",
+      "label": "D_DPT"
+     },
+     {
+      "from": "OP",
+      "to": "GS",
+      "kind": "main",
+      "label": "θ"
+     },
+     {
+      "from": "GS",
+      "to": "TE",
+      "kind": "main",
+      "label": "test time"
+     }
+    ]
+   },
+   "caption": "Figure 12. Information flow between the Gaussian model, DPT and the adapted diffusion model (cf. paper Fig. 2).",
+   "number": "12",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "training views",
+   "kind": "input",
+   "display": "3",
+   "prov_text": "[Stated, §5.1] LLFF and Neural 3D Video; Blender 8, Mip-NeRF360 24",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   },
+   "min": 2,
+   "max": 24,
+   "step": 1
+  },
+  {
+   "id": "N_p",
+   "latex": "N_{\\text{p}}",
+   "name": "pseudo views (Ñ in the paper)",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Assumed, illustrative; the paper gives no count]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "illustrative; the paper gives no count"
+   },
+   "min": 1,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "rendered image height",
+   "kind": "input",
+   "display": "378",
+   "prov_text": "[Assumed, LLFF at 8× downsampling as in the FSGS/DNGaussian protocol the paper follows; alternatives: other downsampling]",
+   "value": 378,
+   "prov": {
+    "label": "assumed",
+    "cite": "LLFF at 8× downsampling as in the FSGS/DNGaussian protocol the paper follows; alternatives: other downsampling"
+   },
+   "min": 64,
+   "max": 1080,
+   "step": 2
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "rendered image width",
+   "kind": "input",
+   "display": "504",
+   "prov_text": "[Assumed, as H]",
+   "value": 504,
+   "prov": {
+    "label": "assumed",
+    "cite": "as H"
+   },
+   "min": 64,
+   "max": 1920,
+   "step": 2
+  },
+  {
+   "id": "H_d",
+   "latex": "H_{\\text{d}}",
+   "name": "image height inside the diffusion model",
+   "kind": "input",
+   "display": "768",
+   "prov_text": "[Assumed, LLFF aspect resized to an SDXL resolution that is a multiple of 64; alternatives: 1024 × 1024 crop]",
+   "value": 768,
+   "prov": {
+    "label": "assumed",
+    "cite": "LLFF aspect resized to an SDXL resolution that is a multiple of 64; alternatives: 1024 × 1024 crop"
+   },
+   "min": 256,
+   "max": 1024,
+   "step": 64
+  },
+  {
+   "id": "W_d",
+   "latex": "W_{\\text{d}}",
+   "name": "image width inside the diffusion model",
+   "kind": "input",
+   "display": "1024",
+   "prov_text": "[Assumed, as H_d]",
+   "value": 1024,
+   "prov": {
+    "label": "assumed",
+    "cite": "as H_d"
+   },
+   "min": 256,
+   "max": 1536,
+   "step": 64
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "VAE down-sampling factor",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, SDXL VAE]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "SDXL VAE"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, SDXL VAE]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "SDXL VAE"
+   }
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height H_d / f",
+   "kind": "derived",
+   "display": "96",
+   "prov_text": "[Derived] 768 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_d/f"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width W_d / f",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 1024 / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W_d/f"
+  },
+  {
+   "id": "c_0",
+   "latex": "c_{\\text{0}}",
+   "name": "SDXL U-Net base width (levels c₀, 2c₀, 4c₀)",
+   "kind": "const",
+   "display": "320",
+   "prov_text": "[Assumed, SDXL U-Net (320, 640, 1280)]",
+   "value": 320,
+   "prov": {
+    "label": "assumed",
+    "cite": "SDXL U-Net (320, 640, 1280)"
+   }
+  },
+  {
+   "id": "d_ctx",
+   "latex": "d_{\\text{ctx}}",
+   "name": "text-context width of SDXL cross-attention",
+   "kind": "const",
+   "display": "2048",
+   "prov_text": "[Assumed, SDXL: CLIP ViT-L 768 + OpenCLIP bigG 1280]",
+   "value": 2048,
+   "prov": {
+    "label": "assumed",
+    "cite": "SDXL: CLIP ViT-L 768 + OpenCLIP bigG 1280"
+   }
+  },
+  {
+   "id": "n_ctx",
+   "latex": "n_{\\text{ctx}}",
+   "name": "text tokens",
+   "kind": "const",
+   "display": "77",
+   "prov_text": "[Assumed, CLIP tokenizer]",
+   "value": 77,
+   "prov": {
+    "label": "assumed",
+    "cite": "CLIP tokenizer"
+   }
+  },
+  {
+   "id": "r",
+   "latex": "r",
+   "name": "LoRA rank",
+   "kind": "input",
+   "display": "4",
+   "prov_text": "[Assumed, diffusers DreamBooth-LoRA default; Not specified in the paper]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "diffusers DreamBooth-LoRA default; Not specified in the paper"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "N_g",
+   "latex": "N_{\\text{g}}",
+   "name": "number of Gaussians",
+   "kind": "input",
+   "display": "100000",
+   "prov_text": "[Assumed, illustrative; scene-dependent, grows by densification]",
+   "value": 100000,
+   "prov": {
+    "label": "assumed",
+    "cite": "illustrative; scene-dependent, grows by densification"
+   },
+   "min": 1000,
+   "max": 3000000,
+   "step": 1000
+  },
+  {
+   "id": "L_sh",
+   "latex": "L_{\\text{sh}}",
+   "name": "spherical-harmonics degree of Gaussian colour",
+   "kind": "input",
+   "display": "3",
+   "prov_text": "[Assumed, vanilla 3DGS default]",
+   "value": 3,
+   "prov": {
+    "label": "assumed",
+    "cite": "vanilla 3DGS default"
+   },
+   "min": 0,
+   "max": 3,
+   "step": 1
+  },
+  {
+   "id": "d_g",
+   "latex": "d_{\\text{g}}",
+   "name": "trainable values per Gaussian",
+   "kind": "derived",
+   "display": "59",
+   "prov_text": "[Derived] 3 + 3 + 4 + 1 + 3·(L_sh + 1)² = 59",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "11 + 3*(L_sh+1)^2"
+  },
+  {
+   "id": "C_f",
+   "latex": "C_{\\text{f}}",
+   "name": "channels of the diffusion feature used in Eq. 6",
+   "kind": "derived",
+   "display": "1280",
+   "prov_text": "[Assumed, DIFT-style decoder feature of the first up level, 4c₀; Not specified]",
+   "prov": {
+    "label": "assumed",
+    "cite": "DIFT-style decoder feature of the first up level, 4c₀; Not specified"
+   },
+   "expr": "4*c_0"
+  },
+  {
+   "id": "h_f",
+   "latex": "h_{\\text{f}}",
+   "name": "height of that feature map",
+   "kind": "derived",
+   "display": "24",
+   "prov_text": "[Derived] h / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "h/4"
+  },
+  {
+   "id": "w_f",
+   "latex": "w_{\\text{f}}",
+   "name": "width of that feature map",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] w / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "w/4"
+  },
+  {
+   "id": "T_diff",
+   "latex": "T_{\\text{diff}}",
+   "name": "diffusion training timesteps",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Assumed, SDXL schedule]",
+   "value": 1000,
+   "prov": {
+    "label": "assumed",
+    "cite": "SDXL schedule"
+   }
+  },
+  {
+   "id": "t_f",
+   "latex": "t_{\\text{f}}",
+   "name": "timestep at which features are read",
+   "kind": "const",
+   "display": "261",
+   "prov_text": "[Assumed, DIFT's choice for SD; Not specified]",
+   "value": 261,
+   "prov": {
+    "label": "assumed",
+    "cite": "DIFT's choice for SD; Not specified"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "LLFF, 3 training views at 378 × 504; SDXL at 768 × 1024; LoRA rank 4 (assumed); illustrative Ñ = 8, N_g = 100k",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "views",
+    "label": "Sparse views + poses",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "N photos, SfM points"
+   },
+   {
+    "id": "pseudo",
+    "label": "Pseudo poses P̃",
+    "type": "preprocess",
+    "stage": "s3-1",
+    "sublabel": "interpolated between cameras"
+   },
+   {
+    "id": "gauss",
+    "label": "3D/4D Gaussians θ",
+    "type": "repr",
+    "stage": "s3-2",
+    "sublabel": "3DGS or SpacetimeGS"
+   },
+   {
+    "id": "render",
+    "label": "Render RGB + depth",
+    "type": "render",
+    "stage": "s3-3",
+    "sublabel": "at P and P̃ (Eq. 3, 7)"
+   },
+   {
+    "id": "dpt",
+    "label": "DPT depth (frozen)",
+    "type": "conv",
+    "stage": "s3-4",
+    "sublabel": "monocular depth"
+   },
+   {
+    "id": "adapter",
+    "label": "Depth T2I-Adapter (frozen)",
+    "type": "conv",
+    "stage": "s3-5",
+    "sublabel": "features at h, h/2, h/4"
+   },
+   {
+    "id": "unet",
+    "label": "SDXL U-Net + LoRA",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "frozen weights, LoRA rank r"
+   },
+   {
+    "id": "lora",
+    "label": "LoRA fine-tuning",
+    "type": "loss",
+    "stage": "s3-6",
+    "sublabel": "L_LDM on photos + renders",
+    "phase": "train"
+   },
+   {
+    "id": "geo",
+    "label": "Geometry-aware loss",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "warp + 0.1·L1 on features",
+    "phase": "train"
+   },
+   {
+    "id": "sample",
+    "label": "Hallucinate pseudo views",
+    "type": "diffusion",
+    "stage": "s3-8",
+    "sublabel": "depth-conditioned sampling"
+   },
+   {
+    "id": "dreg",
+    "label": "Depth reg. −MS-SSIM",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "standardized D_GS vs D_DPT",
+    "phase": "train"
+   },
+   {
+    "id": "gsopt",
+    "label": "Optimize Gaussians",
+    "type": "loss",
+    "stage": "s3-10",
+    "sublabel": "L1 + λ D-SSIM + λ_reg L_reg",
+    "phase": "train"
+   },
+   {
+    "id": "test",
+    "label": "Test-time render",
+    "type": "render",
+    "stage": "s3-10",
+    "sublabel": "plain 3DGS speed",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "views",
+    "to": "gauss",
+    "label": "SfM points"
+   },
+   {
+    "from": "views",
+    "to": "pseudo"
+   },
+   {
+    "from": "gauss",
+    "to": "render"
+   },
+   {
+    "from": "pseudo",
+    "to": "render",
+    "shape": [
+     "N_p",
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "render",
+    "to": "dpt"
+   },
+   {
+    "from": "render",
+    "to": "lora"
+   },
+   {
+    "from": "render",
+    "to": "geo"
+   },
+   {
+    "from": "dpt",
+    "to": "adapter",
+    "shape": [
+     "N_p",
+     "1",
+     "H_d",
+     "W_d"
+    ]
+   },
+   {
+    "from": "adapter",
+    "to": "unet",
+    "shape": [
+     "N_p",
+     "c_0",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "lora",
+    "to": "unet",
+    "kind": "grad"
+   },
+   {
+    "from": "geo",
+    "to": "unet",
+    "kind": "grad"
+   },
+   {
+    "from": "unet",
+    "to": "sample",
+    "shape": [
+     "N_p",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "sample",
+    "to": "gsopt",
+    "shape": [
+     "N_p",
+     "3",
+     "H",
+     "W"
+    ],
+    "label": "Ĩ"
+   },
+   {
+    "from": "dpt",
+    "to": "dreg",
+    "label": "D_DPT"
+   },
+   {
+    "from": "dreg",
+    "to": "gsopt"
+   },
+   {
+    "from": "gsopt",
+    "to": "gauss",
+    "kind": "skip",
+    "label": "next round"
+   },
+   {
+    "from": "gsopt",
+    "to": "test",
+    "phase": "infer",
+    "label": "θ*"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Inputs: sparse views, SfM points and interpolated pseudo poses",
+   "purpose": "Collects the few training photos with their poses, builds the initial point cloud, and defines the pseudo-novel cameras at which images will be generated [Stated, §4.1, §5.2].",
+   "input": {
+    "md": "Training images `I = {I_1 … I_N}`, `(N, 3, H, W) = (3, 3, 378, 504)`, and camera poses `P = {P_1 … P_N}`, each a 4 × 4 camera-to-world matrix plus intrinsics [Stated, §4.1].",
+    "shape": [
+     "N",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "poses P",
+      "shape": [
+       "N",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "Structure-from-motion on the N training views gives a sparse point cloud [Stated, §5.2]. Pseudo-novel poses `P̃ = {P̃_1 … P̃_Ñ}` are \"interpolated from the original camera poses P\" [Stated, §4.1]; the interpolation rule and Ñ are Not specified. The skeleton interpolates rotations spherically and camera centres linearly between neighbouring training cameras [Assumed; alternatives: random perturbations around training poses, a spline through all poses].",
+   "output": {
+    "md": "Images and poses `(3, 3, 378, 504)`, `(3, 4, 4)`; SfM points `(N_pts, 3)`; pseudo poses `(Ñ, 4, 4) = (8, 4, 4)`.",
+    "shape": [
+     "N_p",
+     "4",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "SfM points",
+      "shape": [
+       "'N_pts'",
+       "3"
+      ]
+     }
+    ]
+   },
+   "connections": "Points go to the Gaussian initialization (3.2); poses go to the renderer (3.3), the warp of the geometry-aware loss (3.7) and the optimization (3.10).",
+   "plain": "With three photos most of the scene is seen from only one or two directions. The method cannot invent photos at arbitrary positions and hope they are consistent, so it places extra \"pseudo\" cameras between the real ones, where the current reconstruction is still roughly right and a generated image can be checked against nearby real photos. These pseudo cameras are where all later generated images live: the Gaussians are rendered there, the diffusion model paints there, and the Gaussians are supervised there. The point cloud from structure-from-motion gives the Gaussians a starting geometry; with three views it is very sparse, which is part of why plain 3DGS fails. The equation only says that a pseudo camera's rotation lies between two real rotations and its centre on the line between two real centres.",
+   "why": "Earlier sparse-view methods regularize only at the training cameras or at random unseen cameras without any image there (RegNeRF, FreeNeRF, FSGS) [Stated, §2]; GS-GS needs images at new cameras, and interpolated cameras keep the generated content close to what the real photos constrain, so that depth and appearance can be inferred. Interpolation rather than extrapolation also keeps the warp of 3.7 short, so most of a pseudo render lands inside a training image. The paper gives no ablation on the number or placement of pseudo views. The cost of more pseudo views is linear: each one adds a rendering, a DPT pass and a full diffusion sample per round, and one more target image in the Gaussian optimization. The SfM initialization from sparse views follows FSGS and DNGaussian rather than using points from all views, which would leak test information [Stated, §5.2].",
+   "example": "LLFF: 3 training views at 378 × 504 = 190,512 pixels each, 571,536 pixels in total [Derived]. With 4 pseudo views per gap and 2 gaps, Ñ = 8 pseudo poses [Assumed, illustrative]. The test split uses every 8th image of each LLFF scene and the 3 training views are sampled evenly from the rest [Stated, §5.1].",
+   "pitfalls": [
+    "Take care of quaternion sign: slerp between q and −q goes the long way; flip one quaternion when their dot product is negative.",
+    "LLFF poses are forward-facing; interpolated cameras stay forward-facing. For 360° scenes (Mip-NeRF360, 24 views) neighbouring cameras must be found by position, not by file order.",
+    "Do not run SfM on all images of the scene: the paper reconstructs points from the sparse training views only [Stated, §5.2]."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde P_j=\\big(\\mathrm{slerp}(q_i,q_{i+1},s),\\;(1-s)\\,c_i+s\\,c_{i+1}\\big),\\qquad s\\in(0,1),\\;j=1,\\dots,\\tilde N",
+     "where": "`q_i` is the rotation of training camera i as a unit quaternion and `c_i` its centre; `s` is the fraction of the way to the next camera; `slerp` interpolates rotations along the shortest arc. Each pseudo pose `P̃_j` keeps the intrinsics of the training cameras. This equation is the page's reading of \"interpolated\", not an equation of the paper."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef interpolate_pseudo_poses(P, per_gap):\n    \"\"\"P: (N, 4, 4) camera-to-world -> (N_p, 4, 4), N_p = (N-1)*per_gap (slerp + lerp, Assumed).\"\"\"\n    N = P.shape[0]\n    out = []\n    for i in range(N - 1):\n        q0, q1 = quat_from_R(P[i, :3, :3]), quat_from_R(P[i + 1, :3, :3])\n        if (q0 * q1).sum() < 0:\n            q1 = -q1\n        for k in range(1, per_gap + 1):\n            s = k / (per_gap + 1)\n            T = torch.eye(4)\n            T[:3, :3] = R_from_quat(slerp(q0, q1, s))\n            T[:3, 3] = (1 - s) * P[i, :3, 3] + s * P[i + 1, :3, 3]\n            out.append(T)\n    out = torch.stack(out)\n    assert out.shape == ((N - 1) * per_gap, 4, 4)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §5.2"
+   },
+   "nodes": [
+    "views",
+    "pseudo"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N*H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "training photos",
+     "shape": [
+      "N",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "SfM on sparse views",
+     "shape": [
+      "'N_pts'",
+      "3"
+     ],
+     "op": "initial point cloud",
+     "type": "preprocess"
+    },
+    {
+     "label": "interpolate poses",
+     "shape": [
+      "N_p",
+      "4",
+      "4"
+     ],
+     "op": "slerp + lerp (Assumed)",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Gaussian scene model and sparse-view warm-up",
+   "purpose": "The scene representation that GS-GS improves: a set of 3D Gaussians (vanilla 3DGS) for static scenes or SpacetimeGS for dynamic scenes, first trained on the real photos only to get a coarse scene [Stated, §3.1, Algorithm 1 lines 2–4].",
+   "input": {
+    "md": "SfM points `(N_pts, 3)`; training images and poses from 3.1.",
+    "shape": [
+     "'N_pts'",
+     "3"
+    ]
+   },
+   "operations": "Each Gaussian has a centre μ, a scale s and a rotation quaternion q that build its covariance Σ = R S Sᵀ Rᵀ, an opacity and a colour (spherical-harmonics coefficients in vanilla 3DGS) [Stated, §3.1, Eq. 1–2; SH degree Assumed, 3DGS]. The warm-up optimizes these on the N real photos with the 3DGS photometric loss, including 3DGS's densification and pruning [Stated, Algorithm 1 line 3; densification Assumed, official 3DGS code]. For dynamic scenes SpacetimeGS adds time-dependent attributes [Stated, §3.1].",
+   "output": {
+    "md": "Warm-up Gaussian model θ₀ with N_g Gaussians, `d_g = 59` values each in vanilla 3DGS: `(N_g, 59) = (100000, 59)` [Derived; N_g illustrative].",
+    "shape": [
+     "N_g",
+     "d_g"
+    ]
+   },
+   "connections": "θ is rendered in 3.3 and updated in 3.10 every round; it is the final output of the pipeline.",
+   "plain": "A Gaussian splatting scene is a cloud of small, soft, coloured ellipsoids. Each ellipsoid has a position, a size along three axes, an orientation, a transparency and a colour that can change with viewing direction. Fitting them to photos means moving, stretching and recolouring them until rendered images match the photos, while splitting ellipsoids where detail is missing and removing useless ones. With three photos this fit is easy to satisfy and therefore unreliable: the ellipsoids can sit at the wrong depth and still match all three photos. The warm-up therefore only provides a rough starting point; everything GS-GS adds is aimed at correcting it from new viewpoints. The two equations define the shape of one ellipsoid and how its orientation and size combine into a covariance.",
+   "why": "GS-GS is meant as a general add-on, not a new representation: it keeps the unmodified 3DGS and SpacetimeGS models and their official code, so it inherits their real-time rendering and can be applied to other Gaussian models [Stated, §1, §3.1, §5.2]. A warm-up on the real photos is needed because the first hallucination round conditions on the depth of renderings; a random scene would give useless depth. The evidence for what the base model alone achieves is the \"w/o diffusion hallucination\" column of Table 3, which equals vanilla 3DGS: 17.43 dB on LLFF and 20.89 dB on Mip-NeRF360 [Stated, Table 1, Table 3]; SpacetimeGS with three cameras reaches 14.98 dB on Neural 3D Video [Stated, Table 2]. The paper gives no ablation on the warm-up length. The trade-off: keeping the vanilla model means none of its sparse-view weaknesses are fixed inside the representation; all improvement must come from extra supervision.",
+   "example": "Per Gaussian: centre 3 + scale 3 + quaternion 4 + opacity 1 + SH colour 3 × (3 + 1)² = 48, total 59 values [Derived]. For an illustrative 100,000 Gaussians that is 5,900,000 trainable values, 23.6 MB in fp32 [Derived; skeleton run]. SH colour is 81% of the parameters (48 of 59) [Derived].",
+   "pitfalls": [
+    "Store log-scales and an unnormalized quaternion; normalize q and exponentiate s when building Σ, otherwise Σ can stop being positive definite.",
+    "Densification statistics (accumulated view-space gradients) assume a fixed set of training views; adding pseudo views in 3.10 changes how often each Gaussian receives gradients, so densification thresholds may need retuning [Assumed].",
+    "For dynamic scenes use SpacetimeGS's own parameterization; the per-Gaussian count 59 applies to vanilla 3DGS only."
+   ],
+   "equations": [
+    {
+     "latex": "G(\\mathbf x)=e^{-\\frac12(\\mathbf x-\\boldsymbol\\mu)^{\\top}\\boldsymbol\\Sigma^{-1}(\\mathbf x-\\boldsymbol\\mu)},\\qquad \\boldsymbol\\Sigma=\\mathbf R\\,\\mathbf S\\,\\mathbf S^{\\top}\\mathbf R^{\\top}",
+     "where": "`G(x)` is the density of one Gaussian at 3D point `x`; `μ` its centre; `Σ` its 3 × 3 covariance, built from the rotation matrix `R` (from quaternion q) and the diagonal scale matrix `S` (from s) so that it stays positive semi-definite during optimization. The full parameter set of the scene is written θ."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass GaussianModel(nn.Module):\n    \"\"\"Vanilla 3DGS parameters: 59 values per Gaussian for L_sh = 3.\"\"\"\n    def __init__(self, xyz, L_sh=3):\n        super().__init__()\n        N_g = xyz.shape[0]\n        self.xyz = nn.Parameter(xyz.clone())                                   # (N_g, 3)\n        self.log_scale = nn.Parameter(torch.full((N_g, 3), math.log(0.15)))     # (N_g, 3)\n        self.rot = nn.Parameter(torch.tensor([1.0, 0, 0, 0]).repeat(N_g, 1))    # (N_g, 4)\n        self.opacity = nn.Parameter(torch.zeros(N_g, 1))                        # (N_g, 1)\n        self.sh_dc = nn.Parameter(torch.rand(N_g, 1, 3))\n        self.sh_rest = nn.Parameter(torch.zeros(N_g, (L_sh + 1) ** 2 - 1, 3))\n        assert sum(p[0].numel() for p in self.parameters()) == 3 + 3 + 4 + 1 + 3 * (L_sh + 1) ** 2",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Algorithm 1 lines 2–4"
+   },
+   "nodes": [
+    "gauss"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "N_g",
+    "width": "d_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "init from SfM points",
+     "shape": [
+      "N_g",
+      "3"
+     ],
+     "op": "centres μ",
+     "type": "repr"
+    },
+    {
+     "label": "scale, rotation, opacity",
+     "shape": [
+      "N_g",
+      "8"
+     ],
+     "op": "Σ = R S Sᵀ Rᵀ",
+     "type": "repr"
+    },
+    {
+     "label": "SH colour",
+     "shape": [
+      "N_g",
+      "3*(L_sh+1)^2"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "warm-up on real views",
+     "shape": [
+      "N_g",
+      "d_g"
+     ],
+     "op": "Alg. 1 lines 2–4",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Rendering colour and depth at training and pseudo views",
+   "purpose": "Renders an RGB image and a depth map of the current Gaussians at every training pose P and pseudo pose P̃ [Stated, §4.1, §4.4, Algorithm 1 line 6].",
+   "input": {
+    "md": "Gaussians θ, poses `(N + Ñ, 4, 4) = (11, 4, 4)`, intrinsics.",
+    "shape": [
+     "N_g",
+     "d_g"
+    ],
+    "extra": [
+     {
+      "name": "poses P ∪ P̃",
+      "shape": [
+       "N+N_p",
+       "4",
+       "4"
+      ]
+     }
+    ]
+   },
+   "operations": "The 3DGS rasterizer projects each Gaussian to a 2D ellipse, sorts the Gaussians covering a pixel by depth, and alpha-blends their colours front to back (Eq. 3); the same weights applied to each Gaussian's depth give the rendered depth map (Eq. 7) [Stated, §3.1, §4.4].",
+   "output": {
+    "md": "Renders `R(P; θ)`: `(N, 3, H, W) = (3, 3, 378, 504)` at training views and `(Ñ, 3, H, W) = (8, 3, 378, 504)` at pseudo views; depth maps `(N + Ñ, 1, H, W)`.",
+    "shape": [
+     "N+N_p",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "depth D_GS",
+      "shape": [
+       "N+N_p",
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "Pseudo-view renders go to DPT (3.4) for the hallucination condition and, warped, to the geometry-aware loss (3.7); training- and pseudo-view renders are the LoRA training data (3.6, Algorithm 1 line 8); rendered depth is used for warping (3.7) and in the depth regularizer (3.9); the same renderer produces the training images of the loss in 3.10.",
+   "plain": "Rendering is the bridge between the 3D scene and every 2D model GS-GS uses. For each pixel the renderer walks through the ellipsoids from front to back; each one contributes its colour in proportion to how opaque it is at that pixel and how much light is still left after the ones in front. The depth map is made the same way, mixing distances instead of colours, so it tells how far the visible surface is. At pseudo cameras these renders show what the current reconstruction believes is there: correct in roughly observed regions, blurry or broken elsewhere. They are not used as targets themselves; they provide the layout (through their depth) that the diffusion model should respect and scene-specific images to adapt it to. The two equations are the same blending rule applied to colour and to depth.",
+   "why": "Using the differentiable 3DGS rasterizer unchanged keeps the method a drop-in for any Gaussian model [Stated, §3.1]. Rendering depth with the same weights as colour is the usual way to get a depth that is differentiable with respect to the Gaussians, which the depth regularizer (3.9) needs [Stated, §4.4]. Earlier diffusion-guided methods such as score distillation render at random viewpoints every step and push gradients through the diffusion model; GS-GS instead renders all pseudo views once per round and turns them into fixed targets, which is much cheaper per Gaussian step. The renders feeding the diffusion model are what makes the evolution in Fig. 3 possible: early renders are poor and so are the generated images, later renders are better and the generated images become consistent [Stated, §4.3, Fig. 3]. The paper gives no ablation of rendering choices. The cost per round is N + Ñ renders, negligible next to the diffusion steps.",
+   "example": "One round at LLFF size renders 11 views × 190,512 pixels = 2,095,632 RGB pixels plus the same number of depth values [Derived]. For the geometry-aware loss each rendered pseudo image is also resized to 768 × 1024 = 786,432 pixels before entering the VAE [Assumed, H_d × W_d].",
+   "pitfalls": [
+    "Rendered depth in 3DGS is a weighted sum without division by the accumulated opacity; in regions with low coverage it is biased toward zero. The standardization of 3.9 removes scale and offset but not this bias; mask pixels with low accumulated opacity if needed [Assumed].",
+    "Keep renders at pseudo views detached from θ when they are used as LoRA training data or diffusion conditions; gradients to θ only come from the losses of 3.9–3.10.",
+    "The paper's Eq. 3 and Eq. 7 index the product with α_i; implement α_j."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf C=\\sum_{i\\in\\mathcal N}c_i\\,\\alpha_i\\prod_{j=1}^{i-1}(1-\\alpha_j),\\qquad D_{\\mathrm{GS}}=\\sum_{i\\in\\mathcal N}d_i\\,\\alpha_i\\prod_{j=1}^{i-1}(1-\\alpha_j)",
+     "where": "`𝒩` is the depth-sorted list of Gaussians that overlap the pixel; `c_i` is the colour of Gaussian i in the viewing direction; `α_i` is its opacity multiplied by its projected 2D Gaussian evaluated at the pixel; the product is the transmittance, the fraction of light not yet absorbed by the Gaussians in front; `d_i` is the Gaussian's depth (z-buffer value). The paper prints `(1 − α_i)` inside the product; the standard form uses `α_j` (§6.3)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "def render_all(gs, poses, K, H, W):\n    \"\"\"poses: (V, 4, 4) -> rgb (V, 3, H, W), depth (V, 1, H, W).\"\"\"\n    rgb, dep = zip(*[gs.render(p, K, H, W) for p in poses])\n    rgb, dep = torch.stack(rgb), torch.stack(dep)\n    assert rgb.shape == (poses.shape[0], 3, H, W) and dep.shape == (poses.shape[0], 1, H, W)\n    return rgb, dep",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.4, Algorithm 1 line 6"
+   },
+   "nodes": [
+    "render"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-6",
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "(N+N_p)*H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "project + sort Gaussians",
+     "shape": [
+      "N_g",
+      "2"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "alpha-blend colour (Eq. 3)",
+     "shape": [
+      "N+N_p",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "alpha-blend depth (Eq. 7)",
+     "shape": [
+      "N+N_p",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Monocular depth estimation with DPT",
+   "purpose": "Estimates a monocular depth map for every image that the pipeline uses: the real photos, the renders at pseudo views and the hallucinated images. These maps are the condition of the depth adapter (3.5, 3.7, 3.8) and the target of the depth regularizer (3.9) [Stated, §4.3, §4.4, §5.2, Fig. 2].",
+   "input": {
+    "md": "Images `(V, 3, H, W)`, e.g. the Ñ = 8 pseudo-view renders `(8, 3, 378, 504)`.",
+    "shape": [
+     "N+N_p",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "A pre-trained Dense Prediction Transformer (DPT) predicts relative depth (or inverse depth) per pixel; the variant and checkpoint are Not specified. For the adapter condition the map is resized to H_d × W_d and scaled to [0, 1] [Assumed, T2I-Adapter input convention]; for the regularizer it is standardized (3.9).",
+   "output": {
+    "md": "`D_DPT`: `(V, 1, H, W)`; adapter condition `(V, 1, H_d, W_d) = (V, 1, 768, 1024)`.",
+    "shape": [
+     "N+N_p",
+     "1",
+     "H_d",
+     "W_d"
+    ],
+    "extra": [
+     {
+      "name": "raw D_DPT",
+      "shape": [
+       "N+N_p",
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "From the renders (3.3), the real photos (3.1) and the hallucinated images (3.8). Goes to the depth adapter (3.5) inside LoRA training (3.6), the feature loss (3.7) and sampling (3.8), and to the depth regularizer (3.9).",
+   "plain": "A monocular depth network looks at a single image and guesses which parts are near and which are far, using what it learned from many images. Its guess has no absolute scale, but its shape (edges, ordering, slopes) is usually reliable. GS-GS uses that shape twice. To generate an image at a pseudo camera, it takes the current blurry render there, asks DPT for its depth, and asks the diffusion model to paint a sharp image with that layout. To train the Gaussians, it asks that the depth they render has the same shape as DPT's depth of the image they are trained on. The first equation is the network call; the second rescales the result to the 0–1 range of an image so it can be fed to the adapter.",
+   "why": "Depth priors from monocular networks are the most widely used regularizer in sparse-view NeRF and 3DGS (DS-NeRF, DNGaussian, FSGS) [Stated, §2], so DPT is a natural, frozen source of geometry. Conditioning the generator on DPT depth of the render, rather than on the rendered depth itself, gives a cleaner map: rendered depth from three views contains floaters and holes, whereas DPT smooths them out using image priors; the paper does not explain this choice or ablate it, and Fig. 2 shows DPT applied to the rendered pseudo-view image. Using the same network on hallucinated images gives the regularizer of 3.9 a target at pseudo views as well. The paper gives no ablation of the depth source; the depth regularizer as a whole adds 0.73 dB on LLFF (Table 3). The cost is one DPT pass per image per round.",
+   "example": "For 3 real photos and 8 pseudo renders, 11 DPT passes per round for the conditions; the 8 hallucinated images need 8 more for the regularizer targets [Derived]. DPT's own input resolution is 384 on the short side [Assumed, DPT default], so a 378 × 504 image is processed at about its own size.",
+   "pitfalls": [
+    "DPT outputs inverse depth (disparity) for most checkpoints; the adapter was trained on the same kind of map (MiDaS/DPT disparity), so feed disparity to the adapter, but convert consistently before comparing with the rendered z-depth in 3.9, or the regularizer pushes toward an inverted shape [Assumed].",
+    "The adapter expects a 3-channel image; repeat the single depth channel.",
+    "Recompute DPT for pseudo-view renders every round: the renders change, and stale depth conditions would freeze early mistakes."
+   ],
+   "equations": [
+    {
+     "latex": "D_{\\mathrm{DPT}}=\\mathrm{DPT}(I),\\qquad \\hat D=\\frac{D_{\\mathrm{DPT}}-\\min D_{\\mathrm{DPT}}}{\\max D_{\\mathrm{DPT}}-\\min D_{\\mathrm{DPT}}}",
+     "where": "`D_DPT` is the raw monocular prediction, known only up to an unknown scale and shift; `D̂` is the same map scaled to [0, 1] for use as an image-like condition. The min–max scaling is the page's assumption; the paper only says the estimated depth serves as the condition."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "class DepthEstimator(nn.Module):\n    \"\"\"Frozen DPT stand-in: (B, 3, H, W) -> (B, 1, H, W).\"\"\"\n    def __init__(self):\n        super().__init__()\n        self.net = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.ReLU(), nn.Conv2d(8, 1, 3, padding=1), nn.Softplus())\n        self.requires_grad_(False)\n\n    def forward(self, x):\n        B, _, H, W = x.shape\n        d = self.net(x)\n        assert d.shape == (B, 1, H, W)\n        return d",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, §4.4, §5.2, Fig. 2"
+   },
+   "nodes": [
+    "dpt"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-8"
+    ],
+    "to": [
+     "s3-5",
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "(N+N_p)*H*W",
+    "width": "1",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "DPT (frozen)",
+     "shape": [
+      "N+N_p",
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "min–max to [0, 1], resize",
+     "shape": [
+      "N+N_p",
+      "1",
+      "H_d",
+      "W_d"
+     ],
+     "op": "adapter condition",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Frozen SDXL with a depth T2I-Adapter",
+   "purpose": "The generative prior: a text-to-image latent diffusion model (Stable Diffusion XL) whose denoising U-Net receives extra features from a pre-trained depth T2I-Adapter, so that generated images follow a given depth layout. Both are frozen [Stated, §3.2, supp. §1].",
+   "input": {
+    "md": "Noisy latent `z_t` `(B, C_z, h, w) = (B, 4, 96, 128)`, timestep t, text embedding τ(y) `(B, 77, 2048)`, depth condition `(B, 1, 768, 1024)`.",
+    "shape": [
+     "N_p",
+     "C_z",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "depth condition",
+      "shape": [
+       "N_p",
+       "1",
+       "H_d",
+       "W_d"
+      ]
+     },
+     {
+      "name": "text τ(y)",
+      "shape": [
+       "N_p",
+       "n_ctx",
+       "d_ctx"
+      ]
+     }
+    ]
+   },
+   "operations": "The VAE encoder maps an image to a latent `z = E(I)` and the decoder maps back `I′ = D(z)` [Stated, §3.2]. The adapter is a small convolutional network: pixel-unshuffle of the depth image, then residual blocks producing feature maps at the U-Net encoder's resolutions; each is added to the encoder feature of the same size [Stated, §3.2 \"align internal knowledge in SD with external control signals\"; layout Assumed, T2I-Adapter-SDXL]. The U-Net ε_Θ predicts the noise in z_t, with text cross-attention at its two lower levels [Assumed, SDXL].",
+   "output": {
+    "md": "Predicted noise `ε̂`: `(B, 4, 96, 128)`; optionally intermediate decoder features (3.7).",
+    "shape": [
+     "N_p",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "connections": "Conditions come from DPT (3.4); the network is trained through its LoRA weights in 3.6 and 3.7 and sampled in 3.8.",
+   "plain": "SDXL has seen billions of images and can paint realistic scenes, but on its own it knows nothing about this scene's layout. The depth adapter is a small add-on network, trained by its authors, that reads a depth image and nudges SDXL's internal features so that near and far regions of the painting land where the depth map says. GS-GS keeps both frozen, so their general knowledge is not damaged by training on three photos. The equation says: the adapter turns the depth map into three feature maps, one per resolution of the U-Net's encoder; the U-Net adds them to its own features while it predicts the noise in a latent image, given the timestep and the text.",
+   "why": "Generic diffusion priors used for 3D (score distillation, camera-controlled video models) are built for generation and do not tie the output to the geometry of a real scene [Stated, §2]. A depth adapter gives a direct, pixel-aligned geometric control at almost no training cost, because it is pre-trained and frozen [Stated, §3.2]; DreamBooth-style LoRA (3.6) then adds scene appearance. The paper does not compare other conditions (e.g. edges or a reference image) and gives no ablation of SDXL vs SD; the evidence for the prior as a whole is the hallucination ablation, 17.43 → 22.71 dB on LLFF and 20.89 → 23.23 dB on Mip-NeRF360 [Stated, Table 3]. The cost: SDXL's U-Net has about 2.6 billion parameters [Assumed, SDXL paper], so every LoRA step and every sampling step is a large forward (and backward) pass at 96 × 128 latent size.",
+   "example": "Latent for 768 × 1024: `(4, 96, 128)` = 49,152 values, 48 × smaller than the 3 × 768 × 1024 image [Derived]. Adapter features: `(320, 96, 128)`, `(640, 48, 64)`, `(1280, 24, 32)` [Assumed layout; Derived sizes]. SDXL attention runs at 48 × 64 = 3,072 tokens (width 640, 10 transformer blocks) and 24 × 32 = 768 tokens (width 1280, 60 transformer blocks) [Assumed, SDXL; Derived].",
+   "pitfalls": [
+    "Use the adapter checkpoint that matches the base model (an SDXL depth adapter for SDXL; SD-1.5 adapters have different widths).",
+    "The adapter features are added at the down path only, with a conditioning scale (default 1.0 in diffusers) [Assumed]; a scale that is too low lets the LoRA-personalized model ignore the depth layout.",
+    "SDXL also takes \"added\" conditions (pooled text embedding, original size, crop, target size); keep them consistent between fine-tuning (3.6) and sampling (3.8) [Assumed, SDXL]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf F_{\\mathrm{ad}}=\\{F^{(1)},F^{(2)},F^{(3)}\\}=\\mathcal A(\\hat D),\\qquad \\hat\\epsilon=\\epsilon_{\\Theta}\\big(z_t,\\,t,\\,\\tau(y);\\,\\mathbf F_{\\mathrm{ad}}\\big),\\quad \\mathrm{enc}^{(k)}\\leftarrow \\mathrm{enc}^{(k)}+F^{(k)}",
+     "where": "`𝒜` is the frozen depth adapter and `D̂` the normalized depth image from 3.4; `F^(k)` is the adapter feature at encoder level k with width `c₀, 2c₀, 4c₀` and resolution `h, h/2, h/4`; `enc^(k)` is the U-Net encoder feature at level k, to which the adapter feature is added; `ε_Θ` is the SDXL U-Net with parameters Θ (frozen weights plus the LoRA of 3.6), `z_t` the noisy latent, `t` the timestep and `τ(y)` the text embedding of prompt y from SDXL's text encoders."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "class DepthAdapter(nn.Module):\n    \"\"\"Frozen depth T2I-Adapter: (B, 1, H_d, W_d) -> features (c0, h, w), (2c0, h/2, w/2), (4c0, h/4, w/4).\"\"\"\n    def __init__(self, c_0, f=8):\n        super().__init__()\n        self.f = f\n        self.inp = nn.Conv2d(3 * f * f, c_0, 3, padding=1)\n        self.b1 = nn.Sequential(nn.Conv2d(c_0, c_0, 3, padding=1), nn.ReLU(), nn.Conv2d(c_0, c_0, 1))\n        self.b2 = nn.Sequential(nn.Conv2d(c_0, 2 * c_0, 3, stride=2, padding=1), nn.ReLU(), nn.Conv2d(2 * c_0, 2 * c_0, 1))\n        self.b3 = nn.Sequential(nn.Conv2d(2 * c_0, 4 * c_0, 3, stride=2, padding=1), nn.ReLU(), nn.Conv2d(4 * c_0, 4 * c_0, 1))\n        self.requires_grad_(False)\n\n    def forward(self, depth):\n        B, _, H, W = depth.shape\n        x = self.inp(F.pixel_unshuffle(depth.repeat(1, 3, 1, 1), self.f))\n        f1 = self.b1(x); f2 = self.b2(f1); f3 = self.b3(f2)\n        h, w = H // self.f, W // self.f\n        assert f1.shape[-2:] == (h, w) and f2.shape[-2:] == (h // 2, w // 2) and f3.shape[-2:] == (h // 4, w // 4)\n        return [f1, f2, f3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, supp. §1"
+   },
+   "nodes": [
+    "adapter",
+    "unet"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "h*w",
+    "width": "c_0",
+    "length_label": "latent positions"
+   },
+   "attention": {
+    "heads": "C_f/64",
+    "queries": "h_f*w_f",
+    "keys": "n_ctx",
+    "toy_tokens": 8,
+    "note": "Text cross-attention at the 1280-wide SDXL level: each of the (h/4)·(w/4) latent positions queries the 77 text tokens with 20 heads of 64. The depth enters by addition of adapter features, not by attention. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "adapter: pixel-unshuffle + conv",
+     "shape": [
+      "N_p",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "adapter feature F²",
+     "shape": [
+      "N_p",
+      "2*c_0",
+      "h/2",
+      "w/2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "adapter feature F³",
+     "shape": [
+      "N_p",
+      "4*c_0",
+      "h/4",
+      "w/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "U-Net level 1 + F¹",
+     "shape": [
+      "N_p",
+      "c_0",
+      "h",
+      "w"
+     ],
+     "op": "ResNets only",
+     "type": "add"
+    },
+    {
+     "label": "level 2 + F², 10 transformer blocks",
+     "shape": [
+      "N_p",
+      "2*c_0",
+      "h/2",
+      "w/2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "level 3 + F³, 60 transformer blocks",
+     "shape": [
+      "N_p",
+      "4*c_0",
+      "h/4",
+      "w/4"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "decoder → ε̂",
+     "shape": [
+      "N_p",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Scene adaptation: LoRA fine-tuning with the diffusion loss",
+   "purpose": "Personalizes the frozen SDXL to the current scene by training low-rank adapters (LoRA) with the standard latent-diffusion loss on the real training photos and on the current renders, so that generated pseudo views look like this scene (\"Model Adaptation\" in Eq. 5) [Stated, §3.2, §4.1–4.2, Algorithm 1 lines 7–9].",
+   "input": {
+    "md": "Real photos `I` `(N, 3, H, W)` and renders (at training and pseudo views, Algorithm 1 line 8; the warped pseudo render in Eq. 6), each with its DPT depth condition; text embedding τ(y).",
+    "shape": [
+     "1",
+     "3",
+     "H_d",
+     "W_d"
+    ],
+    "extra": [
+     {
+      "name": "depth condition",
+      "shape": [
+       "1",
+       "1",
+       "H_d",
+       "W_d"
+      ]
+     }
+    ]
+   },
+   "operations": "Encode the image to a latent, add Gaussian noise at a random timestep, let the depth-conditioned U-Net predict the noise, and minimize the squared error (Eq. 4). Only LoRA weights are updated: each adapted linear layer W gets W + (α/r) B A with A of shape (r × d_in) and B of shape (d_out × r) [Stated, §3.2 \"insert low rank adaptation\"; target layers and rank Not specified; Assumed q, k, v, out of every SDXL attention, r = 4].",
+   "output": {
+    "md": "Updated LoRA weights Θ: `1,451,520 · r` values = 5,806,080 for r = 4 under the assumed target layers [Derived, skeleton].",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Data from 3.3 (renders) and 3.1 (photos), conditions from 3.4–3.5; combined with the geometry-aware loss of 3.7 into one objective (Eq. 6); the adapted model Θ* samples in 3.8.",
+   "plain": "A generic SDXL, asked to paint \"a scene with this depth\", would paint some plausible scene, not this one: wrong colours, wrong textures, wrong objects. LoRA fine-tuning shows SDXL the real photos of this scene (and the current renders) together with their depth, and teaches it, through the usual denoising exercise, to reproduce them. LoRA changes each attention weight only by a small low-rank correction, which is enough to memorize the look of one scene without forgetting how to paint. The equation is the standard diffusion training loss: blur an image's latent with a random amount of noise and train the network to tell exactly which noise was added.",
+   "why": "DreamBooth showed that a pretrained text-to-image model can be personalized to a subject from a few images, either by fine-tuning the whole U-Net or by inserting LoRA [Stated, §3.2]. LoRA is the lighter choice: few trainable weights, no damage to the frozen prior, and cheap to retrain each round. Including renders in the training set is what makes the adaptation iterative: as the Gaussians improve, so does the scene-specific data, and the diffusion model is \"enhanced to generate more scene-specific outputs\" [Stated, §1, §4.1]. Evidence: without any geometry-aware term, adding the adapted, depth-conditioned diffusion hallucination raises LLFF PSNR from 17.43 to 22.71 and Mip-NeRF360 from 20.89 to 23.23 [Stated, Table 3]; the paper gives no separate ablation of LoRA vs no LoRA or of training on renders vs photos only. The trade-off: renders contain artifacts, and training on them can teach the model those artifacts; the paper relies on the geometry-aware loss and on the growing quality of renders to counter this.",
+   "example": "LoRA counts per transformer block of width c with rank r: self-attention q, k, v, out each r(c + c), total 8rc; cross-attention q and out 2rc each, k and v r(2048 + c) each, total 6rc + 4096r [Derived]. SDXL has 10 blocks at c = 640 and 60 at c = 1280 [Assumed, SDXL]: r · (10 · (14 · 640 + 4096) + 60 · (14 · 1280 + 4096)) = r · 1,451,520 [Derived; skeleton]. Each LoRA step at 768 × 1024 runs one U-Net forward and backward pass on a 96 × 128 latent.",
+   "pitfalls": [
+    "Initialize B to zero so the adapted model starts equal to SDXL; otherwise the first hallucinations are random.",
+    "The prompt y is Not specified; a DreamBooth-style identifier prompt (\"a photo of sks scene\") or an empty prompt are both plausible, but keep the same prompt for fine-tuning and sampling.",
+    "Algorithm 1 line 8 trains on the renders I and Ĩ, Eq. 6 on the real photo I and the warped render Ĩ_{R,T}; the skeleton uses Eq. 6 (real photos plus warped renders), see §6.3."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{\\mathrm{LDM}}(I,y;\\Theta)=\\mathbb E_{\\epsilon\\sim\\mathcal N(0,1),t}\\big\\|\\epsilon-\\epsilon_{\\Theta}(z_t,t,\\tau(y))\\big\\|_2^2,\\qquad z_t=\\sqrt{\\bar\\alpha_t}\\,\\mathcal E(I)+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon",
+     "where": "`I` is a training image (real photo or render) and `y` its text prompt; `ε` is standard Gaussian noise and `t` a uniformly drawn timestep; `ᾱ_t` is the cumulative signal fraction of the noise schedule, so `z_t` is the latent `E(I)` mixed with noise; `ε_Θ` predicts the noise, with the depth adapter features of 3.5 added (not written in the paper's Eq. 4); `Θ` here denotes the trainable LoRA weights. The loss is the mean squared error between true and predicted noise."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "class LoRALinear(nn.Module):\n    \"\"\"y = W x + (alpha / r) B A x; W frozen, A Gaussian, B zero.\"\"\"\n    def __init__(self, d_in, d_out, r, bias=False):\n        super().__init__()\n        self.base = nn.Linear(d_in, d_out, bias=bias); self.base.requires_grad_(False)\n        self.A = nn.Parameter(torch.randn(r, d_in) / r)\n        self.B = nn.Parameter(torch.zeros(d_out, r))\n\n    def forward(self, x):\n        return self.base(x) + (x @ self.A.T) @ self.B.T\n\ndef ldm_loss(unet, vae, img, depth, adapter, ctx, AC):\n    z0 = vae.encode(img * 2 - 1)                                  # (B, 4, h, w)\n    B = z0.shape[0]\n    t = torch.randint(0, 1000, (B,))\n    eps = torch.randn_like(z0)\n    a = AC[t].view(B, 1, 1, 1)\n    zt = a.sqrt() * z0 + (1 - a).sqrt() * eps\n    pred = unet(zt, t, ctx, adapter(depth))\n    assert pred.shape == z0.shape\n    return F.mse_loss(pred, eps)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.1–4.2, Algorithm 1 lines 7–9"
+   },
+   "nodes": [
+    "lora"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "VAE encode",
+     "shape": [
+      "1",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "add noise at t",
+     "shape": [
+      "1",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "z_t",
+     "type": "diffusion"
+    },
+    {
+     "label": "U-Net + LoRA + adapter",
+     "shape": [
+      "1",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "ε̂",
+     "type": "attention"
+    },
+    {
+     "label": "‖ε − ε̂‖² (Eq. 4)",
+     "shape": [
+      "1"
+     ],
+     "op": "update LoRA only",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Geometry-aware diffusion fine-tuning (warped feature consistency)",
+   "purpose": "Adds a regularizer to the LoRA fine-tuning that forces the diffusion model to produce the same internal features for a real training photo and for a pseudo-view render warped into that training camera, so that images it generates at different cameras describe the same scene content [Stated, §4.3, Fig. 2].",
+   "input": {
+    "md": "A render Ĩ at pseudo pose P̃, the rendered depth needed for warping, a training pose P with its photo I `(3, H, W)`, and the relative pose {R, T} between P̃ and P.",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "GT photo I",
+      "shape": [
+       "3",
+       "H",
+       "W"
+      ]
+     },
+     {
+      "name": "rendered depth at P",
+      "shape": [
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Warp Ĩ into the training camera with {R, T}, giving Ĩ_{R,T}. Estimate DPT depth of I and of Ĩ_{R,T} as their conditions. Pass both through the depth-conditioned, LoRA-adapted diffusion model and read an intermediate feature map, f_train for I and f′_train for Ĩ_{R,T}. Add the L1 distance between them, weighted by λ_geo = 0.1, to the two diffusion losses [Stated, §4.3, Eq. 6]. Which depth drives the warp, the noise level and the feature layer are Not specified; the page uses the rendered depth at the training view, t = 261 and the first decoder level, following DIFT [Assumed].",
+   "output": {
+    "md": "Scalar loss `L_Θ` for the LoRA update; features `(2, C_f, h_f, w_f) = (2, 1280, 24, 32)` [Assumed layer; Derived].",
+    "shape": [
+     "1"
+    ],
+    "extra": [
+     {
+      "name": "features f, f′",
+      "shape": [
+       "2",
+       "C_f",
+       "h_f",
+       "w_f"
+      ]
+     }
+    ]
+   },
+   "connections": "Uses renders and depth from 3.3, DPT from 3.4, the adapted model of 3.5–3.6; its gradient updates only the LoRA weights. The resulting Θ* is used for sampling in 3.8.",
+   "plain": "The danger of painting each pseudo view separately is that the paintings disagree: a chair has a different shape in two neighbouring views, and the Gaussians, asked to match both, become blurry. To prevent this, the method takes a render from a pseudo camera and reprojects it into a real camera, using the known relative position of the two cameras; after reprojection, the render and the real photo show the same thing from the same viewpoint. Diffusion models are known to encode in their internal features \"which object part is at this pixel\" (the DIFT finding), even for low-quality images (supp. Fig. 1). The loss asks that these features agree for the warped render and the real photo. A model trained this way learns to map the same scene content to the same features from any camera, so its paintings at different pseudo cameras become consistent. The equation adds the two usual diffusion losses and 0.1 times the average absolute difference of the two feature maps.",
+   "why": "LoRA personalization alone fixes the appearance but not cross-view consistency, which is \"difficult, especially with depth maps from two camera views\" [Stated, §4.3]. Purely generative 3D methods fail exactly here [Stated, Abstract, §1]. Comparing pixels of the warped render with the photo would only copy the render's blur; comparing semantic diffusion features asks for agreement in content, which tolerates the render's artifacts; the supplement shows that diffusion features of a low-quality render still find the right correspondences in two real photos [Stated, supp. §2.2, supp. Fig. 1]. Evidence: geometry-aware fine-tuning raises PSNR from 22.71 to 24.09 on LLFF and from 23.23 to 25.28 on Mip-NeRF360 [Stated, Table 3]; without it renders \"still appear blurry\" because the hallucinations lack geometric consistency (Fig. 6), and with it hallucinations become consistent across iterations (Fig. 3). The cost: each LoRA step processes two images and extracts features, roughly doubling the fine-tuning compute, and the warp needs depth, so early in training, when rendered depth is poor, the warp itself is inaccurate.",
+   "example": "Warping a 378 × 504 render: 190,512 pixels are back-projected with the training view's rendered depth, transformed with {R, T}, and projected into the pseudo camera; pixels that leave the image or are occluded have no valid value [Derived; Assumed method]. Features of the first SDXL decoder level for a 768 × 1024 input: `(1280, 24, 32)` = 983,040 values per image [Derived]. Loss weight: 0.1 times the mean absolute difference [Stated, §4.3].",
+   "pitfalls": [
+    "Warping needs a per-pixel depth: the page uses the rendered depth D_GS at the training view and backward warping; forward-splatting the pseudo render with its own depth is the alternative (§6.3). Mask invalid pixels before computing features, or fill them consistently in both images.",
+    "Use the same noise sample and timestep for both images when extracting features; different noise makes the features differ even for identical images (DIFT averages over several noise samples).",
+    "The feature loss must back-propagate into LoRA weights only; keep the render and the warp detached from the Gaussians."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{\\Theta}=\\mathcal L_{\\mathrm{LDM}}(I,y;\\Theta)+\\mathcal L_{\\mathrm{LDM}}(\\tilde I_{R,T},y;\\Theta)+\\lambda_{geo}\\,\\big\\|f_{train}-f'_{train}\\big\\|_1,\\qquad \\lambda_{geo}=0.1",
+     "where": "`I` is the ground-truth photo at training view P; `Ĩ_{R,T}` is the pseudo-view render warped into view P using rotation R and translation T between the two cameras; `f_train` and `f′_train` are the diffusion features of I and Ĩ_{R,T}, each extracted with its own DPT depth as condition; `λ_geo` weights the feature term. The paper writes the last term as ‖f_train, f′_train‖ and calls it an L1 loss."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "def warp_to_view(img_src, depth_dst, K, c2w_dst, c2w_src):\n    \"\"\"Backward warp of the pseudo render (src) into training view dst with dst depth. (3,H,W) -> (3,H,W).\"\"\"\n    _, H, W = img_src.shape\n    ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    pix = torch.stack([xs, ys, torch.ones_like(xs)], 0).reshape(3, -1)\n    cam = torch.linalg.inv(K) @ pix * depth_dst.reshape(1, -1)\n    world = c2w_dst[:3, :3] @ cam + c2w_dst[:3, 3:]\n    w2s = torch.linalg.inv(c2w_src)\n    ps = w2s[:3, :3] @ world + w2s[:3, 3:]\n    uv = (K @ (ps / ps[2:].clamp(min=1e-3)))[:2]\n    grid = torch.stack([uv[0] / W * 2 - 1, uv[1] / H * 2 - 1], -1).reshape(1, H, W, 2)\n    out = F.grid_sample(img_src[None], grid, align_corners=False)[0]\n    assert out.shape == img_src.shape\n    return out\n\ndef geometry_feature_loss(unet, vae, adapter, dpt, I_train, I_warp, ctx, AC, t_feat=261):\n    x = torch.stack([I_train, I_warp])                            # (2, 3, H_d, W_d)\n    d = dpt(x)\n    d = (d - d.amin((2, 3), True)) / (d.amax((2, 3), True) - d.amin((2, 3), True) + 1e-6)\n    z0 = vae.encode(x * 2 - 1)\n    eps = torch.randn_like(z0[:1]).expand_as(z0)                  # same noise for both\n    zt = AC[t_feat].sqrt() * z0 + (1 - AC[t_feat]).sqrt() * eps\n    _, f = unet(zt, torch.full((2,), t_feat), ctx.expand(2, -1, -1), adapter(d), return_feature=True)\n    assert f.shape[0] == 2\n    return (f[0] - f[1]).abs().mean()",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, Fig. 2"
+   },
+   "nodes": [
+    "geo"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-1",
+     "s3-4",
+     "s3-6"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "h_f*w_f",
+    "width": "C_f",
+    "length_label": "feature positions"
+   },
+   "steps": [
+    {
+     "label": "warp pseudo render to P",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "{R, T}, depth",
+     "type": "render"
+    },
+    {
+     "label": "stack with GT photo, resize",
+     "shape": [
+      "2",
+      "3",
+      "H_d",
+      "W_d"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "DPT + adapter condition",
+     "shape": [
+      "2",
+      "1",
+      "H_d",
+      "W_d"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "noisy latents (same ε, t_f)",
+     "shape": [
+      "2",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "SDXL decoder feature",
+     "shape": [
+      "2",
+      "C_f",
+      "h_f",
+      "w_f"
+     ],
+     "op": "layer Assumed",
+     "type": "attention"
+    },
+    {
+     "label": "0.1 · L1 + 2 × L_LDM (Eq. 6)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Pseudo-view hallucination with the adapted diffusion model",
+   "purpose": "Generates a new image Ĩ_j at every pseudo pose P̃_j with the fine-tuned, depth-conditioned diffusion model; these images replace the previous pseudo-view targets (\"View Generation\" in Eq. 5) [Stated, §4.1, Algorithm 1 line 10].",
+   "input": {
+    "md": "DPT depth of the current render at each pseudo pose, `(Ñ, 1, H_d, W_d) = (8, 1, 768, 1024)`; prompt embedding τ(ỹ_j); adapted weights Θ*.",
+    "shape": [
+     "N_p",
+     "1",
+     "H_d",
+     "W_d"
+    ]
+   },
+   "operations": "Sample a latent with the diffusion sampler, conditioned on the depth through the adapter and on the prompt, using the LoRA-adapted U-Net; decode with the VAE and resize to H × W [Stated, Eq. 5 \"sample[ε_Θ*(ỹ_j)]\", Fig. 2 step 3]. Sampler, number of steps, guidance scale and whether sampling starts from pure noise or from the noised render (SDEdit) are Not specified; the skeleton runs DDIM from pure noise [Assumed].",
+   "output": {
+    "md": "Hallucinated images `Ĩ`: `(Ñ, 3, H, W) = (8, 3, 378, 504)` after resizing from `(8, 3, 768, 1024)`.",
+    "shape": [
+     "N_p",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Conditions from 3.3–3.4, model from 3.5–3.7; images go to the Gaussian optimization (3.10) as targets at pseudo poses and through DPT to the depth regularizer (3.9). In the next round, new renders replace them as LoRA data and new samples replace them as targets.",
+   "plain": "This is the step that supplies the missing information. For each pseudo camera, the method takes the depth layout of what the Gaussians currently show there and asks the scene-tuned diffusion model to paint a clean, sharp image with exactly that layout and with the scene's look. Where the render was blurry or full of floaters, the painting has crisp textures and plausible content; where the render was right, the painting agrees with it because its depth agrees. These paintings are then treated like extra photos. Because they are regenerated every round from better renders by a better-tuned model, they get steadily more consistent (Fig. 3). The equation says: each pseudo image is a sample from the adapted model, conditioned on that view's prompt and depth.",
+   "why": "Score-distillation methods pull gradients from the diffusion model at every optimization step, which is slow and tends to over-saturate; feed-forward methods have no per-scene prior [Stated, §2]. Generating complete images and using them as ordinary training targets is cheaper per Gaussian step and lets the standard 3DGS loss do the fitting, the iterative dataset update idea. Regenerating them each round instead of once lets the prior \"gradually percolate\" into the scene [Stated, §4.1]. Evidence: removing the hallucination pipeline drops LLFF PSNR from 24.82 to 17.43 (the plain-3DGS value), the largest effect in Table 3, and the full gain over SpacetimeGS with three cameras is 12.15 dB (Table 2). The trade-off: every round costs Ñ full diffusion samples with SDXL at 768 × 1024, the dominant runtime of the method, and hallucinated content is never exactly aligned with the true scene, which is why 3.9 adds a geometric regularizer.",
+   "example": "With the illustrative Ñ = 8 and a 4-step DDIM in the skeleton, a round runs 32 U-Net evaluations on `(8, 4, 96, 128)` latents; a typical 30-step sampler with classifier-free guidance would need 8 × 30 × 2 = 480 evaluations per round [Derived, sampler Assumed]. Decoded images `(8, 3, 768, 1024)` are resized to `(8, 3, 378, 504)`.",
+   "pitfalls": [
+    "Algorithm 1 line 10 says \"views P\"; it must be the pseudo views P̃ (§6.3).",
+    "Fix the random seed per pseudo view across rounds if possible; changing noise each round adds round-to-round flicker in the targets [Assumed].",
+    "Keep the hallucinated images at the training resolution and colour range of the real photos, otherwise the photometric loss of 3.10 sees a systematic shift."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde I_j=\\mathrm{sample}\\big[\\epsilon_{\\Theta^{*}}(\\tilde y_j)\\big],\\qquad \\tilde y_j=\\big(y,\\;\\hat D_{\\mathrm{DPT}}(R(\\tilde P_j;\\theta))\\big),\\qquad j=1,\\dots,\\tilde N",
+     "where": "`Θ*` are the adapted LoRA weights after the fine-tuning of 3.6–3.7; `ỹ_j` is the conditioning of pseudo view j, which the page reads as the text prompt plus the normalized DPT depth of the current render `R(P̃_j; θ)` there (the paper calls ỹ_j \"the conditioning input\"); `sample[·]` runs the reverse diffusion process and decodes the result. `Ĩ_j` is the hallucinated image that supervises the Gaussians at `P̃_j`."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "@torch.no_grad()\ndef hallucinate(unet, vae, adapter, depth, ctx, AC, steps=4):\n    \"\"\"DDIM from noise with depth condition (sampler Assumed). depth (B,1,H_d,W_d) -> (B,3,H_d,W_d) in [0,1].\"\"\"\n    B, _, H, W = depth.shape\n    z = torch.randn(B, vae.C_z, H // vae.f, W // vae.f)\n    feats = adapter(depth)\n    ts = torch.linspace(999, 0, steps).long()\n    for i, t in enumerate(ts):\n        a = AC[t]; a_prev = AC[ts[i + 1]] if i + 1 < steps else torch.tensor(1.0)\n        e = unet(z, t.repeat(B), ctx.expand(B, -1, -1), feats)\n        x0 = (z - (1 - a).sqrt() * e) / a.sqrt()\n        z = a_prev.sqrt() * x0 + (1 - a_prev).sqrt() * e\n    img = (vae.decode(z) + 1) / 2\n    assert img.shape == (B, 3, H, W)\n    return img",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Algorithm 1 line 10"
+   },
+   "nodes": [
+    "sample"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-9",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_p*h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "start latent (noise)",
+     "shape": [
+      "N_p",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "sampler Assumed",
+     "type": "io"
+    },
+    {
+     "label": "denoise with SDXL + LoRA Θ*",
+     "shape": [
+      "N_p",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "op": "depth via adapter",
+     "type": "diffusion"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "N_p",
+      "3",
+      "H_d",
+      "W_d"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "resize to H × W",
+     "shape": [
+      "N_p",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "Ĩ",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Depth regularization with normalized depth and MS-SSIM",
+   "purpose": "Adds a geometric regularizer to the Gaussian optimization: at every training and pseudo view, the rendered depth must have the same structure as the DPT depth of the image the view is trained on [Stated, §4.4].",
+   "input": {
+    "md": "Rendered depth `D_GS` `(1, H, W)` from 3.3 and the monocular depth `D_DPT` `(1, H, W)` of the corresponding image (real photo or hallucinated image) from 3.4.",
+    "shape": [
+     "1",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "D_DPT of target",
+      "shape": [
+       "1",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Standardize both maps to zero mean and unit standard deviation (Eq. 8–9), then compute the negative multi-scale structural similarity between them (Eq. 10) [Stated, §4.4]. MS-SSIM settings (window, scales, weights) are Not specified; the page assumes the standard 5-scale weights with a Gaussian or box window [Assumed].",
+   "output": {
+    "md": "Scalar `L_reg` per view, summed or averaged over the N + Ñ views and weighted by λ_reg in Eq. 11.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "From 3.3 (D_GS, differentiable in θ) and 3.4 (D_DPT, fixed); into the total loss of 3.10.",
+   "plain": "Even with good hallucinated images, the Gaussians can reproduce colours with slightly wrong geometry, which shows up as blur and soft edges. The monocular depth network offers a second opinion about the shape of the scene. Its numbers have an unknown scale and offset, so they cannot be compared directly with the rendered depth. Standardizing both maps (subtracting the average, dividing by the spread) removes scale and offset. Then, instead of asking every pixel to match, which would also copy DPT's errors in absolute value, the method asks that local patterns match: where DPT sees an edge or a slope, the rendered depth should too, at several zoom levels. The equations are the two standardizations and the loss, minus the multi-scale structural similarity.",
+   "why": "Earlier sparse-view methods (DNGaussian, FSGS) compare rendered and monocular depth with an L1/L2 distance or a correlation [Stated, §4.4]. A pixel-wise distance forces rendered depth onto DPT's exact values, including its systematic errors; a structure measure focuses on edges and relative layout, which is where DPT is reliable and where the blur of hallucinated images hurts most. Using it at pseudo views too means the hallucinated images also contribute geometry, not only colour. Evidence: adding the regularizer raises PSNR from 24.09 to 24.82 on LLFF and from 25.28 to 25.87 on Mip-NeRF360, and sharpens edges (the flowers in Fig. 6) [Stated, Table 3, Fig. 6]. The paper gives no ablation of MS-SSIM against an L1/L2 depth loss. The trade-off is small: one extra render channel and an MS-SSIM per view; the weight λ_reg is not reported.",
+   "example": "At 378 × 504 with five MS-SSIM scales, the coarsest scale is 378/16 × 504/16 ≈ 23 × 31 pixels, still larger than an 11-pixel window [Derived]. Standardized maps have mean 0 and standard deviation 1, so the SSIM constants must be set for that range rather than for [0, 1] images [Assumed]. If DPT returns disparity, negate (or invert) it before standardization so that both maps increase with distance [Assumed].",
+   "pitfalls": [
+    "The paper writes σ as \"variance\"; dividing by the variance instead of the standard deviation changes the scale of the normalized maps and the behaviour of the SSIM constants.",
+    "MS-SSIM on signed maps can be negative or unstable at coarse scales; implementations usually clamp the contrast terms to be positive.",
+    "Exclude background or sky pixels (very large DPT disparity range) if they dominate the mean and spread, especially on Mip-NeRF360 [Assumed]."
+   ],
+   "equations": [
+    {
+     "latex": "D^{norm}_{\\mathrm{GS}}=\\frac{D_{\\mathrm{GS}}-\\mu_{D_{\\mathrm{GS}}}}{\\sigma_{D_{\\mathrm{GS}}}},\\qquad D^{norm}_{\\mathrm{DPT}}=\\frac{D_{\\mathrm{DPT}}-\\mu_{D_{\\mathrm{DPT}}}}{\\sigma_{D_{\\mathrm{DPT}}}},\\qquad \\mathcal L_{reg}=-\\,\\mathrm{MS\\text{-}SSIM}\\big(D^{norm}_{\\mathrm{DPT}},D^{norm}_{\\mathrm{GS}}\\big)",
+     "where": "`D_GS` is the depth rendered by the Gaussians at a view (Eq. 7); `D_DPT` the monocular depth of the image used as that view's target; `μ` and `σ` are the mean and standard deviation of each map over its pixels (the paper says \"variance\"); `MS-SSIM` compares local means, contrasts and correlations of the two maps at several scales and is 1 for identical structure. Minimizing `L_reg` maximizes that similarity."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "def normalize_depth(D):\n    return (D - D.mean()) / (D.std() + 1e-6)                      # Eq. 8-9\n\ndef depth_reg_loss(D_gs, D_dpt):\n    \"\"\"Eq. 10: -MS-SSIM(norm(D_DPT), norm(D_GS)); D_* (1, H, W).\"\"\"\n    assert D_gs.shape == D_dpt.shape and D_gs.dim() == 3\n    return -ms_ssim(normalize_depth(D_dpt)[None], normalize_depth(D_gs)[None])",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.4"
+   },
+   "nodes": [
+    "dreg"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "1",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "standardize D_GS (Eq. 8)",
+     "shape": [
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "standardize D_DPT (Eq. 9)",
+     "shape": [
+      "1",
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "MS-SSIM over 5 scales",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "L_reg = −MS-SSIM (Eq. 10)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Alternating optimization of the Gaussians (full loss and Algorithm 1)",
+   "purpose": "Optimizes the Gaussians on the real photos and the hallucinated pseudo-view images with the photometric loss plus the depth regularizer, and ties all stages together into the alternating loop (\"Scene Reconstruction\" in Eq. 5) [Stated, §4.1, §4.5, Eq. 5, Eq. 11, Algorithm 1].",
+   "input": {
+    "md": "Gaussians θ; real views `(I, P)` `(3, 3, 378, 504)`; hallucinated views `(Ĩ, P̃)` `(8, 3, 378, 504)`; DPT depth of all targets.",
+    "shape": [
+     "N+N_p",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "For each iteration, render a view, compare with its target using L1 and D-SSIM, add λ_reg L_reg, back-propagate into θ and apply the usual 3DGS densification (Eq. 11). After the GS steps of a round, the next round renders again (3.3), fine-tunes LoRA (3.6–3.7), regenerates Ĩ (3.8) and continues [Stated, Algorithm 1 lines 5–14]. The full pipeline runs 10,000 iterations [Stated, §5.2]; how they split into warm-up, rounds, LoRA and GS steps is Not specified.",
+   "output": {
+    "md": "Optimized Gaussian model θ*: `(N_g, 59)` for 3DGS; rendered test views `(3, H, W)` at real-time speed.",
+    "shape": [
+     "N_g",
+     "d_g"
+    ]
+   },
+   "connections": "Consumes everything above; feeds the next round's renders (3.3) and finally the evaluation renders. LoRA weights Θ are discarded after training; inference is plain 3DGS/SpacetimeGS rendering.",
+   "plain": "Training the Gaussians now looks like ordinary 3DGS training with more photos: three real ones and several hallucinated ones, each with a depth hint. Real and hallucinated images get the same loss terms, a pixel error and a structural error, so the hallucinations fill the unseen regions while the real photos keep everything anchored. After some steps the improved Gaussians are rendered again, the diffusion model is tuned on the new renders and paints better pseudo images, and training continues on those. The first equation describes this as a two-level problem: the Gaussians are best for the images, and the images come from the best-tuned diffusion model. The second equation is the concrete loss: pixel and structure errors on real and pseudo views plus the depth term.",
+   "why": "A one-shot pipeline, which generates pseudo views once from the warm-up model, would condition on poor early renders and freeze their errors; alternation lets both models improve together, which Fig. 3 shows as hallucinations that become consistent over iterations [Stated, §4.1, §4.3, Fig. 3]. Keeping the standard 3DGS loss and weighting real and pseudo views equally keeps the method a drop-in for any Gaussian model [Stated, §4.5]. Evidence: the full model reaches 24.82 / 28.57 / 25.87 dB on LLFF / Blender / Mip-NeRF360, against 17.43 / 21.56 / 20.89 dB for vanilla 3DGS [Stated, Table 1], and 27.13 dB vs 14.98 dB for SpacetimeGS with three cameras [Stated, Table 2]; the paper gives no ablation of the number of rounds or of one-shot vs alternating generation. The trade-off is training cost: each round includes LoRA fine-tuning and Ñ SDXL samples, and the paper reports no training time.",
+   "example": "Per iteration, one view's L1 and D-SSIM at 378 × 504 and one depth MS-SSIM; with 3 real and 8 pseudo views, a uniform sampler visits each view about 10,000 / 11 ≈ 909 times over the whole run, if every iteration trains on one view [Derived; sampling Assumed]. The skeleton runs two full rounds on a 32 × 32 toy scene with 64 Gaussians and passes all shape asserts.",
+   "pitfalls": [
+    "Eq. 11 weights real and pseudo terms equally; if hallucinations are poor early on, a lower weight for pseudo views or a warm-up before they are used may be needed [Assumed]; the paper does not discuss this.",
+    "Algorithm 1 line 6 renders \"I and Ĩ\"; these renders are LoRA training data, not the hallucinated targets. Keep two buffers: renders (for 3.6–3.7) and hallucinations (for 3.10).",
+    "For SpacetimeGS, pseudo views must also be chosen per time step; the paper does not say how time is sampled for pseudo views (§6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\\theta^{*}&=\\arg\\min_{\\theta}\\sum_{i=1}^{N}\\mathcal L_{\\mathrm{GS}}\\big(R(P_i;\\theta),I_i\\big)+\\sum_{j=1}^{\\tilde N}\\mathcal L_{\\mathrm{GS}}\\big(R(\\tilde P_j;\\theta),\\tilde I_j\\big)\\\\ \\text{s.t.}\\;\\;&\\Theta^{*}=\\arg\\min_{\\Theta}\\sum_{i=1}^{N}\\mathcal L_{\\mathrm{LDM}}(I_i,y_i;\\Theta),\\qquad \\tilde I_j=\\mathrm{sample}\\big[\\epsilon_{\\Theta^{*}}(\\tilde y_j)\\big]\\\\ \\mathcal L_{\\mathrm{GS}}&=\\mathcal L_1\\big(R(\\mathcal P;\\theta),\\mathcal I\\big)+\\mathcal L_1\\big(R(\\tilde{\\mathcal P};\\theta),\\tilde{\\mathcal I}\\big)+\\lambda\\,\\mathcal L_{\\mathrm{D\\text{-}SSIM}}\\big(R(\\mathcal P;\\theta),\\mathcal I\\big)+\\lambda\\,\\mathcal L_{\\mathrm{D\\text{-}SSIM}}\\big(R(\\tilde{\\mathcal P};\\theta),\\tilde{\\mathcal I}\\big)+\\lambda_{reg}\\mathcal L_{reg}\\end{aligned}",
+     "where": "`θ` are the Gaussian parameters and `R(·; θ)` the renderer of 3.3; the first line is the reconstruction objective over real views `(P_i, I_i)` and pseudo views `(P̃_j, Ĩ_j)`; the second line states that the pseudo images are samples of the diffusion model whose LoRA weights `Θ*` were fitted to the scene (3.6–3.8); in `L_GS`, `L_1` is the mean absolute pixel error, `L_D-SSIM` is (1 − SSIM)/2, `λ` its weight and `λ_reg L_reg` the depth term of 3.9. The bi-level problem is solved approximately by alternating the three steps."
+    }
+   ],
+   "figures": [
+    "fig-11"
+   ],
+   "code": "def gs_loss(gs, views, K, H, W, dpt_depths, lam=0.2, lam_reg=0.1):\n    \"\"\"Eq. 11 over (pose, target) pairs: real views first, then pseudo views.\"\"\"\n    loss = 0.0\n    for (P, I), Dd in zip(views, dpt_depths):\n        rgb, D = gs.render(P, K, H, W)\n        assert rgb.shape == I.shape == (3, H, W) and D.shape == Dd.shape == (1, H, W)\n        loss = loss + (rgb - I).abs().mean() + lam * d_ssim(rgb, I) + lam_reg * depth_reg_loss(D, Dd)\n    return loss",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.5, Eq. 5, Eq. 11, Algorithm 1"
+   },
+   "nodes": [
+    "gsopt",
+    "test"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-9",
+     "s3-3"
+    ],
+    "to": [
+     "s3-2",
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "(N+N_p)*H*W",
+    "width": "3",
+    "length_label": "target pixels"
+   },
+   "steps": [
+    {
+     "label": "render a real or pseudo view",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "L1 + λ D-SSIM",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "+ λ_reg L_reg",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 11",
+     "type": "loss"
+    },
+    {
+     "label": "update θ, densify",
+     "shape": [
+      "N_g",
+      "d_g"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "next round: 3.3 → 3.8",
+     "shape": [
+      "N_g",
+      "d_g"
+     ],
+     "op": "Alg. 1",
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "static / dynamic",
+   "value": "vanilla 3DGS / SpacetimeGS, official code",
+   "group": "Base 3D model",
+   "prov_text": "[Stated, §3.1, §5.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §5.2"
+   }
+  },
+  {
+   "name": "initialization",
+   "value": "SfM point cloud from the sparse training views",
+   "group": "Base 3D model",
+   "prov_text": "[Stated, §5.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.2"
+   }
+  },
+  {
+   "name": "base model",
+   "value": "Stable Diffusion XL, frozen",
+   "group": "Diffusion",
+   "prov_text": "[Stated, supp. §1]; §3.2 says \"Stable Diffusion\"",
+   "prov": {
+    "label": "stated",
+    "cite": "supp. §1"
+   }
+  },
+  {
+   "name": "condition",
+   "value": "pre-trained depth T2I-Adapter, frozen",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.2, supp. §1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, supp. §1"
+   }
+  },
+  {
+   "name": "trained weights",
+   "value": "LoRA modules inserted into the diffusion model",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §4.2, Fig. 2]; target layers Not specified ([Assumed] q, k, v, out of all attention layers)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, Fig. 2"
+   }
+  },
+  {
+   "name": "text prompt y",
+   "value": "Not specified",
+   "group": "Diffusion",
+   "prov_text": "[Stated, Eq. 4–5] symbol only",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 4–5"
+   }
+  },
+  {
+   "name": "sampler, steps, guidance, start noise",
+   "value": "Not specified",
+   "group": "Diffusion",
+   "prov_text": "—"
+  },
+  {
+   "name": "monocular depth model",
+   "value": "pre-trained DPT, for all training and pseudo views",
+   "group": "Depth",
+   "prov_text": "[Stated, §4.3, §5.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, §5.2"
+   }
+  },
+  {
+   "name": "λ_geo (geometry-aware feature loss)",
+   "value": "0.1",
+   "group": "Loss",
+   "prov_text": "[Stated, §4.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3"
+   }
+  },
+  {
+   "name": "λ (D-SSIM weight)",
+   "value": "0.2",
+   "group": "Loss",
+   "prov_text": "[Assumed, vanilla 3DGS default; Not specified]",
+   "prov": {
+    "label": "assumed",
+    "cite": "vanilla 3DGS default; Not specified"
+   }
+  },
+  {
+   "name": "λ_reg (depth regularizer)",
+   "value": "Not specified",
+   "group": "Loss",
+   "prov_text": "[Stated, Eq. 11] symbol only",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 11"
+   }
+  },
+  {
+   "name": "total training iterations",
+   "value": "10,000 for all datasets",
+   "group": "Schedule",
+   "prov_text": "[Stated, §5.2, supp. §1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.2, supp. §1"
+   }
+  },
+  {
+   "name": "warm-up iterations, rounds, LoRA steps per round, GS steps per round",
+   "value": "Not specified",
+   "group": "Schedule",
+   "prov_text": "[Stated, Algorithm 1] loop structure only",
+   "prov": {
+    "label": "stated",
+    "cite": "Algorithm 1"
+   }
+  },
+  {
+   "name": "test split",
+   "value": "LLFF and Mip-NeRF360: every 8th image; Blender: 25 test views; Neural 3D Video: camera 0",
+   "group": "Data",
+   "prov_text": "[Stated, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.1"
+   }
+  }
+ ],
+ "config_note": "The paper gives no code and few sizes. Values marked [Assumed] come from the base models GS-GS builds on: vanilla 3DGS (Kerbl et al. 2023), SDXL and the SDXL depth T2I-Adapter (supp. §1), DPT, and DIFT for the feature layer; each is named in the provenance. Counts that the paper leaves open and that the page needs as sidebar inputs (pseudo views, Gaussians) carry illustrative defaults and are labelled so. Image tensors are `(B, C, H, W)`; the diffusion model works on latents `(B, C_z, h, w)`.",
+ "stages_intro": "GS-GS has ten stages, in the order of Algorithm 1. Stages 3.1–3.2 prepare the inputs and the warm-up Gaussian model. Stages 3.3–3.10 form one round of the alternating loop: render (3.3), estimate depth (3.4), condition and adapt the diffusion model (3.5–3.7), hallucinate pseudo views (3.8), and optimize the Gaussians with the depth regularizer (3.9–3.10). Worked examples use LLFF with N = 3 training views at 378 × 504, an illustrative Ñ = 8 pseudo views and diffusion at 768 × 1024, unless stated.",
+ "interactions": {
+  "intro": "GS-GS couples two models that never share weights or gradients: the Gaussian scene θ and the LoRA weights Θ of a frozen SDXL. They communicate only through images. Renders of θ become LoRA training data, depth conditions and, warped, the input of the geometry-aware loss; samples of Θ become training targets for θ. DPT depth is the shared geometric language: it conditions generation (3.5, 3.8) and regularizes the Gaussians (3.9). At test time only the Gaussian model is used.",
+  "roles": [
+   {
+    "component": "Inputs and pseudo poses (3.1)",
+    "text": "sparse photos, SfM points, interpolated cameras where images are generated."
+   },
+   {
+    "component": "Gaussian model (3.2)",
+    "text": "the scene representation being improved; vanilla 3DGS or SpacetimeGS."
+   },
+   {
+    "component": "Renderer (3.3)",
+    "text": "colour and depth at real and pseudo cameras."
+   },
+   {
+    "component": "DPT (3.4)",
+    "text": "monocular depth for conditions and regularization."
+   },
+   {
+    "component": "SDXL + depth adapter (3.5)",
+    "text": "frozen generative prior with geometric control."
+   },
+   {
+    "component": "LoRA adaptation (3.6)",
+    "text": "personalizes the prior to the scene."
+   },
+   {
+    "component": "Geometry-aware loss (3.7)",
+    "text": "makes the personalized prior consistent across cameras."
+   },
+   {
+    "component": "Hallucination (3.8)",
+    "text": "supplies new training images at pseudo cameras."
+   },
+   {
+    "component": "Depth regularizer (3.9)",
+    "text": "scale-free geometric supervision for the Gaussians."
+   },
+   {
+    "component": "Alternating optimization (3.10)",
+    "text": "the loss and the loop that ties everything together."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Run SfM on the N training views; initialize Gaussians; interpolate Ñ pseudo poses (3.1–3.2)."
+     },
+     {
+      "md": "Warm-up: optimize θ on the real photos with the 3DGS loss (Algorithm 1 lines 2–4)."
+     },
+     {
+      "md": "Render images and depth at all P and P̃ (3.3); estimate DPT depth (3.4)."
+     },
+     {
+      "md": "Fine-tune LoRA for several steps with L_Θ = L_LDM(I) + L_LDM(Ĩ_{R,T}) + 0.1 · ‖f_train − f′_train‖₁ (3.5–3.7, Eq. 6)."
+     },
+     {
+      "md": "Sample Ĩ_j at every pseudo pose from the depth of its render (3.8)."
+     },
+     {
+      "md": "Optimize θ for several steps with Eq. 11 on real and pseudo views, including λ_reg L_reg (3.9–3.10)."
+     },
+     {
+      "md": "Repeat steps 3–6 until 10,000 iterations are reached [Stated, §5.2]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Load the optimized Gaussians θ* (3DGS or SpacetimeGS)."
+     },
+     {
+      "md": "Render the test camera (and time step) with the standard rasterizer (3.3). No diffusion model, DPT or LoRA is used at test time, so rendering speed equals that of the base model [Stated, §1]."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-12"
+  ]
+ },
+ "params": [
+  {
+   "name": "Gaussian centres μ",
+   "value": 300000,
+   "how": "3·N_g",
+   "expr": "3*N_g",
+   "nodes": [
+    "gauss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·N_g"
+   }
+  },
+  {
+   "name": "Gaussian scales s",
+   "value": 300000,
+   "how": "3·N_g",
+   "expr": "3*N_g",
+   "nodes": [
+    "gauss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·N_g"
+   }
+  },
+  {
+   "name": "Gaussian rotations q",
+   "value": 400000,
+   "how": "4·N_g",
+   "expr": "4*N_g",
+   "nodes": [
+    "gauss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4·N_g"
+   }
+  },
+  {
+   "name": "Gaussian opacities",
+   "value": 100000,
+   "how": "N_g",
+   "expr": "N_g",
+   "nodes": [
+    "gauss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "N_g"
+   }
+  },
+  {
+   "name": "Gaussian SH colour",
+   "value": 4800000,
+   "how": "3·(L_sh + 1)²·N_g",
+   "expr": "3*(L_sh+1)^2*N_g",
+   "nodes": [
+    "gauss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·(L_sh + 1)²·N_g"
+   }
+  },
+  {
+   "name": "LoRA in SDXL self-attention (attn1)",
+   "value": 2662400,
+   "how": "r·2080·c_0: 10 blocks at 2c₀ and 60 at 4c₀, each 8·r·c",
+   "expr": "r*2080*c_0",
+   "nodes": [
+    "unet",
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "r·2080·c_0: 10 blocks at 2c₀ and 60 at 4c₀, each 8·r·c"
+   }
+  },
+  {
+   "name": "LoRA in SDXL cross-attention (attn2)",
+   "value": 3143680,
+   "how": "r·(1560·c_0 + 140·d_ctx): each block 6·r·c + 2·r·d_ctx",
+   "expr": "r*(1560*c_0 + 140*d_ctx)",
+   "nodes": [
+    "unet",
+    "lora"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "r·(1560·c_0 + 140·d_ctx): each block 6·r·c + 2·r·d_ctx"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter counts. Two parts are trained per scene: the Gaussians θ and the LoRA weights Θ. Their counts below are [Derived] from the skeleton of §6.1 (which instantiates the 3DGS parameter tensors and all 70 SDXL transformer blocks with LoRA at full width on the meta device) under the assumptions of §2: vanilla 3DGS with SH degree 3, an illustrative 100,000 Gaussians, and LoRA of rank 4 on q, k, v and out of every self- and cross-attention. The frozen models are not counted in the table because the paper does not identify the exact checkpoints: SDXL's U-Net has about 2.6 billion parameters [Assumed, SDXL paper]; the VAE, the two text encoders, the depth T2I-Adapter and DPT come on top. LoRA is discarded after training; the final scene is only the Gaussians.\n\nShares are of all parameters trained during the per-scene optimization. Total trainable per scene during training: 5,900,000 + 5,806,080 = 11,706,080 [Derived]. Per transformer block at width c: self-attention LoRA 8·r·c, cross-attention LoRA 6·r·c + 2·r·d_ctx [Derived]. The LoRA count scales linearly with r: 1,451,520 per unit of rank [Derived; skeleton]. The Gaussian count scales with N_g, which depends on the scene and on densification.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Inputs and pseudo poses",
+    "input": "`(3, 3, 378, 504)`, `(3, 4, 4)`",
+    "ops": "SfM on sparse views, interpolate poses",
+    "output": "points, `(8, 4, 4)`",
+    "prov": "[Stated, §4.1, §5.2]; rule [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Gaussian model + warm-up",
+    "input": "SfM points",
+    "ops": "3DGS / SpacetimeGS fit on real views",
+    "output": "`(N_g, 59)`",
+    "prov": "[Stated, §3.1, Alg. 1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Render colour + depth",
+    "input": "θ, `(11, 4, 4)`",
+    "ops": "alpha blending (Eq. 3, 7)",
+    "output": "`(11, 3, 378, 504)`, `(11, 1, 378, 504)`",
+    "prov": "[Stated, §3.1, §4.4]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "DPT depth",
+    "input": "`(11, 3, 378, 504)`",
+    "ops": "frozen monocular depth, normalize",
+    "output": "`(11, 1, 768, 1024)`",
+    "prov": "[Stated, §4.3, §5.2]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "SDXL + depth adapter",
+    "input": "`(B, 4, 96, 128)`, depth",
+    "ops": "adapter features added to U-Net encoder",
+    "output": "ε̂ `(B, 4, 96, 128)`",
+    "prov": "[Stated, §3.2, supp. §1]; layout [Assumed]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "LoRA adaptation",
+    "input": "photos + renders",
+    "ops": "L_LDM (Eq. 4), LoRA on attention",
+    "output": "Θ (r · 1,451,520)",
+    "prov": "[Stated, §4.2]; targets [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Geometry-aware loss",
+    "input": "Ĩ at P̃, I at P",
+    "ops": "warp with {R, T}, diffusion features, L1 × 0.1",
+    "output": "scalar",
+    "prov": "[Stated, §4.3, Eq. 6]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Hallucination",
+    "input": "depth `(8, 1, 768, 1024)`",
+    "ops": "depth-conditioned sampling with Θ*",
+    "output": "Ĩ `(8, 3, 378, 504)`",
+    "prov": "[Stated, §4.1, Alg. 1]; sampler [Assumed]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Depth regularizer",
+    "input": "D_GS, D_DPT `(1, 378, 504)`",
+    "ops": "standardize, −MS-SSIM (Eq. 8–10)",
+    "output": "scalar",
+    "prov": "[Stated, §4.4]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Alternating optimization",
+    "input": "θ, I, Ĩ",
+    "ops": "L1 + λ D-SSIM + λ_reg L_reg (Eq. 11), loop",
+    "output": "θ*",
+    "prov": "[Stated, §4.5, Eq. 5, Alg. 1]",
+    "stage": "s3-10"
+   }
+  ],
+  "intro": "Shapes for LLFF with N = 3 training views at 378 × 504, illustrative Ñ = 8 pseudo views, diffusion at 768 × 1024."
+ },
+ "impl": {
+  "intro": "No official code is released; the paper names the building blocks (official 3DGS and SpacetimeGS code, SDXL, the depth T2I-Adapter, DPT, LoRA, DIFT-style features) but few hyperparameters. The skeleton below wires the full loop with small stand-ins for the frozen networks (VAE, DPT, adapter and the convolutional parts of the U-Net) and the real layout for the trained parts. It runs two complete rounds of Algorithm 1 on CPU with 3 views of 32 × 32, 64 Gaussians and 4 pseudo views, passes all shape asserts, and counts parameters at full size: 59 per Gaussian and 1,451,520 LoRA parameters per unit of rank over 70 SDXL transformer blocks.",
+  "full_code": "import math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass GaussianModel(nn.Module):\n    \"\"\"3.2-3.3: vanilla 3DGS parameters (59 per Gaussian) and a toy differentiable splatting renderer.\"\"\"\n    def __init__(self, xyz, L_sh=3):\n        super().__init__()\n        N_g = xyz.shape[0]\n        self.xyz = nn.Parameter(xyz.clone())\n        self.log_scale = nn.Parameter(torch.full((N_g, 3), math.log(0.15)))\n        self.rot = nn.Parameter(torch.tensor([1.0, 0, 0, 0]).repeat(N_g, 1))\n        self.opacity = nn.Parameter(torch.zeros(N_g, 1))\n        self.sh_dc = nn.Parameter(torch.rand(N_g, 1, 3))\n        self.sh_rest = nn.Parameter(torch.zeros(N_g, (L_sh + 1) ** 2 - 1, 3))\n\n    def render(self, c2w, K, H, W):\n        w2c = torch.linalg.inv(c2w)\n        p = (w2c[:3, :3] @ self.xyz.T + w2c[:3, 3:]).T\n        z = p[:, 2].clamp(min=1e-3)\n        uv = (K[:2, :2] @ (p[:, :2] / z[:, None]).T + K[:2, 2:]).T\n        sig = self.log_scale.exp().mean(1) * K[0, 0] / z\n        order = torch.argsort(z)\n        ys, xs = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n        pix = torch.stack([xs, ys], -1).reshape(-1, 2)\n        d2 = ((pix[None] - uv[order][:, None]) ** 2).sum(-1)\n        alpha = (torch.sigmoid(self.opacity[order]) * torch.exp(-0.5 * d2 / sig[order, None] ** 2)).clamp(max=0.99)\n        T = torch.cumprod(torch.cat([torch.ones_like(alpha[:1]), 1 - alpha[:-1]], 0), 0)    # Eq. 3 / 7 with alpha_j\n        wgt = alpha * T\n        rgb = (wgt[:, :, None] * torch.sigmoid(self.sh_dc[order, 0])[:, None]).sum(0).T.reshape(3, H, W)\n        depth = (wgt * z[order, None]).sum(0).reshape(1, H, W)\n        assert rgb.shape == (3, H, W) and depth.shape == (1, H, W)\n        return rgb, depth\n\n\nclass LoRALinear(nn.Module):\n    def __init__(self, d_in, d_out, r, bias=False, device=None):\n        super().__init__()\n        self.base = nn.Linear(d_in, d_out, bias=bias, device=device); self.base.requires_grad_(False)\n        self.A = nn.Parameter(torch.randn(r, d_in, device=device) / r)\n        self.B = nn.Parameter(torch.zeros(d_out, r, device=device))\n\n    def forward(self, x):\n        return self.base(x) + (x @ self.A.T) @ self.B.T\n\n\nclass Attention(nn.Module):\n    def __init__(self, c, d_ctx, r, heads, device=None):\n        super().__init__()\n        self.h = heads\n        self.q, self.k, self.v = LoRALinear(c, c, r, device=device), LoRALinear(d_ctx, c, r, device=device), LoRALinear(d_ctx, c, r, device=device)\n        self.o = LoRALinear(c, c, r, bias=True, device=device)\n\n    def forward(self, x, ctx=None):\n        ctx = x if ctx is None else ctx\n        B, N, C = x.shape\n        q, k, v = (t.reshape(B, -1, self.h, C // self.h).transpose(1, 2) for t in (self.q(x), self.k(ctx), self.v(ctx)))\n        return self.o(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, N, C))\n\n\nclass TransformerBlock(nn.Module):\n    def __init__(self, c, d_ctx, r, device=None):\n        super().__init__()\n        self.n1, self.n2, self.n3 = (nn.LayerNorm(c, device=device) for _ in range(3))\n        self.attn1 = Attention(c, c, r, max(1, c // 64), device)\n        self.attn2 = Attention(c, d_ctx, r, max(1, c // 64), device)\n        self.ff = nn.Sequential(nn.Linear(c, 4 * c, device=device), nn.GELU(), nn.Linear(4 * c, c, device=device))\n        for m in (self.n1, self.n2, self.n3, self.ff): m.requires_grad_(False)\n\n    def forward(self, x, ctx):\n        x = x + self.attn1(self.n1(x))\n        x = x + self.attn2(self.n2(x), ctx)\n        return x + self.ff(self.n3(x))\n\n\nSDXL_BLOCKS = {\"down2\": (2, 4), \"down3\": (4, 20), \"mid\": (4, 10), \"up3\": (4, 30), \"up2\": (2, 6)}   # (width/c0, blocks)\n\n\nclass SDXLUNetStub(nn.Module):\n    \"\"\"3.5-3.6: SDXL-shaped denoiser; 70 transformer blocks with LoRA, minimal conv stand-ins, adapter residuals.\"\"\"\n    def __init__(self, c_0=320, d_ctx=2048, C_z=4, r=4, device=None):\n        super().__init__()\n        self.c_0 = c_0\n        self.blocks = nn.ModuleDict({k: nn.ModuleList(TransformerBlock(m * c_0, d_ctx, r, device) for _ in range(n))\n                                     for k, (m, n) in SDXL_BLOCKS.items()})\n        self.conv_in = nn.Conv2d(C_z, c_0, 3, padding=1, device=device)\n        self.down2 = nn.Conv2d(c_0, 2 * c_0, 3, stride=2, padding=1, device=device)\n        self.down3 = nn.Conv2d(2 * c_0, 4 * c_0, 3, stride=2, padding=1, device=device)\n        self.up2 = nn.ConvTranspose2d(4 * c_0, 2 * c_0, 2, stride=2, device=device)\n        self.up1 = nn.ConvTranspose2d(2 * c_0, c_0, 2, stride=2, device=device)\n        self.conv_out = nn.Conv2d(c_0, C_z, 3, padding=1, device=device)\n        self.t_mlp = nn.Sequential(nn.Linear(c_0, 4 * c_0, device=device), nn.SiLU(), nn.Linear(4 * c_0, c_0, device=device))\n        for m in (self.conv_in, self.down2, self.down3, self.up2, self.up1, self.conv_out, self.t_mlp): m.requires_grad_(False)\n\n    def temb(self, t, B):\n        half = self.c_0 // 2\n        a = t.float()[:, None] * torch.exp(-math.log(10000) * torch.arange(half) / half)[None]\n        return self.t_mlp(torch.cat([torch.cos(a), torch.sin(a)], -1)).view(B, self.c_0, 1, 1)\n\n    def _run(self, key, x, ctx):\n        B, C, h, w = x.shape\n        s = x.flatten(2).transpose(1, 2)\n        for blk in self.blocks[key]:\n            s = blk(s, ctx)\n        return s.transpose(1, 2).reshape(B, C, h, w)\n\n    def forward(self, z, t, ctx, adapter_feats, return_feature=False):\n        B, C_z, h, w = z.shape\n        f1, f2, f3 = adapter_feats\n        x1 = self.conv_in(z) + self.temb(t, B) + f1\n        x2 = self._run(\"down2\", self.down2(x1) + f2, ctx)\n        x3 = self._run(\"mid\", self._run(\"down3\", self.down3(x2) + f3, ctx), ctx)\n        u3 = self._run(\"up3\", x3, ctx)                                  # feature f for Eq. 6 (Assumed layer)\n        u2 = self._run(\"up2\", self.up2(u3) + x2, ctx)\n        eps = self.conv_out(self.up1(u2) + x1)\n        assert eps.shape == z.shape and u3.shape == (B, 4 * self.c_0, h // 4, w // 4)\n        return (eps, u3) if return_feature else eps\n\n\ndef norm01(d):\n    return (d - d.amin((2, 3), True)) / (d.amax((2, 3), True) - d.amin((2, 3), True) + 1e-6)\n\n\nclass GSGS:\n    \"\"\"Algorithm 1 with 3.1-3.10 wired together (see skeleton.py for the helpers: VAEStub, DepthAdapter,\n    DepthEstimator, interpolate_pseudo_poses, warp_to_view, geometry_feature_loss, hallucinate, gs_loss).\"\"\"\n    def __init__(self, I, P, K, N_g=64, per_gap=2, c_0=8, d_ctx=16, r=2):\n        self.I, self.P, self.K = I, P, K\n        N, _, self.H, self.W = I.shape\n        self.gs = GaussianModel(torch.randn(N_g, 3) * 0.6)\n        self.Pp = interpolate_pseudo_poses(P, per_gap)\n        self.unet = SDXLUNetStub(c_0=c_0, d_ctx=d_ctx, r=r)\n        self.vae, self.adapter, self.dpt = VAEStub(), DepthAdapter(c_0), DepthEstimator()\n        self.ctx = torch.randn(1, 77, d_ctx)\n\n    def round(self, it_lora=1, it_gs=2, lam_geo=0.1):\n        N, Np = self.P.shape[0], self.Pp.shape[0]\n        with torch.no_grad():\n            I_ps = torch.stack([self.gs.render(p, self.K, self.H, self.W)[0] for p in self.Pp])\n            D_tr = torch.stack([self.gs.render(p, self.K, self.H, self.W)[1] for p in self.P])\n        assert I_ps.shape == (Np, 3, self.H, self.W)\n        opt = torch.optim.AdamW([p for p in self.unet.parameters() if p.requires_grad], lr=1e-4)\n        for _ in range(it_lora):                                                     # 3.6-3.7, Eq. 6\n            i, j = torch.randint(0, N, ()).item(), torch.randint(0, Np, ()).item()\n            I_warp = warp_to_view(I_ps[j], D_tr[i], self.K, self.P[i], self.Pp[j])\n            L = (ldm_loss(self.unet, self.vae, self.I[i:i + 1], norm01(self.dpt(self.I[i:i + 1])), self.adapter, self.ctx)\n                 + ldm_loss(self.unet, self.vae, I_warp[None], norm01(self.dpt(I_warp[None])), self.adapter, self.ctx)\n                 + lam_geo * geometry_feature_loss(self.unet, self.vae, self.adapter, self.dpt, self.I[i], I_warp, self.ctx))\n            opt.zero_grad(); L.backward(); opt.step()\n        self.Ip = hallucinate(self.unet, self.vae, self.adapter, norm01(self.dpt(I_ps)), self.ctx)  # 3.8\n        assert self.Ip.shape == (Np, 3, self.H, self.W)\n        views = [(self.P[i], self.I[i]) for i in range(N)] + [(self.Pp[j], self.Ip[j]) for j in range(Np)]\n        with torch.no_grad():\n            dd = list(self.dpt(torch.stack([v[1] for v in views])))\n        g_opt = torch.optim.Adam(self.gs.parameters(), lr=1e-2)\n        for _ in range(it_gs):                                                       # 3.9-3.10, Eq. 11\n            loss = gs_loss(self.gs, views, self.K, self.H, self.W, dd)\n            g_opt.zero_grad(); loss.backward(); g_opt.step()\n        return float(loss.detach())",
+  "notes": [
+   "Gaussians: initialized from the SfM points of the sparse views [Stated, §5.2]; scales, rotations, opacities and SH as in the official 3DGS code (scale from nearest-neighbour distance, identity rotation, opacity 0.1, SH DC from point colour) [Assumed, 3DGS].",
+   "LoRA: A Gaussian (or Kaiming), B zero, so the adapted SDXL starts equal to SDXL; scaling α/r [Assumed, LoRA / diffusers].",
+   "Frozen weights: SDXL U-Net, VAE, text encoders and the depth T2I-Adapter are frozen [Stated, supp. §1]; DPT is pre-trained and used without fine-tuning [Stated, §5.2].",
+   "Normalization: depth maps are standardized per map for the regularizer (Eq. 8–9) and min–max scaled for the adapter [Stated / Assumed]; images in [−1, 1] for the VAE [Assumed, SDXL].",
+   "Positional encoding: none beyond the base models (SDXL timestep sinusoid, 3DGS SH view-direction encoding of colour; SpacetimeGS's temporal basis for dynamic scenes)."
+  ],
+  "ambiguities": [
+   {
+    "title": "Diffusion backbone",
+    "md": "Diffusion backbone. §3.2 says Stable Diffusion; the supplement says SDXL with the depth adapter, both frozen [Stated, §3.2, supp. §1]. The page follows the supplement. The model card version of the adapter is not given."
+   },
+   {
+    "title": "LoRA layers and rank",
+    "md": "LoRA layers and rank. Not specified. The page assumes rank 4 on q, k, v, out of all 70 SDXL transformer blocks (5,806,080 parameters). Test: train with LoRA on self-attention only, or rank 16, and compare Table 3."
+   },
+   {
+    "title": "LoRA training data",
+    "md": "LoRA training data. Algorithm 1 line 8 uses renders at training and pseudo views (\"with I and Ĩ\"); Eq. 6 uses the real photo I and the warped render Ĩ_{R,T}; Eq. 5 adapts only on the real photos I_i. The page's skeleton follows Eq. 6. Consequence: training on raw pseudo renders could teach the model their artifacts. Test: compare hallucination consistency (Fig. 3) under the three variants."
+   },
+   {
+    "title": "Warping",
+    "md": "Warping. \"Warp it to the known training view … with known camera e(x)trinsic parameter {R, T}\" needs per-pixel depth, which is not named; the page assumes the rendered depth at the training view with backward warping. Alternatives: forward splatting with the pseudo view's rendered depth, or DPT depth aligned to the rendered depth. Occlusion handling is Not specified."
+   },
+   {
+    "title": "Diffusion features f",
+    "md": "Diffusion features f. Layer, timestep, noise and whether text guidance is used are Not specified; the page assumes the first SDXL decoder level (1280 channels, h/4) at t = 261 as in DIFT. Test: features from other levels."
+   },
+   {
+    "title": "Sampling",
+    "md": "Sampling. Sampler, steps, guidance scale, prompt ỹ and whether sampling starts from pure noise or the noised render (SDEdit-style) are Not specified. The page assumes pure-noise sampling with depth and prompt; SDEdit would keep more of the render's colour and could be more consistent."
+   },
+   {
+    "title": "Schedule",
+    "md": "Schedule. 10,000 iterations in total [Stated, §5.2]; warm-up length, number of rounds, LoRA and GS steps per round, number of pseudo views and how they are sampled are Not specified."
+   },
+   {
+    "title": "Loss weights",
+    "md": "Loss weights. λ_geo = 0.1 [Stated, §4.3]; λ (D-SSIM) and λ_reg are Not specified; the page uses 3DGS's λ = 0.2 [Assumed]."
+   },
+   {
+    "title": "Eq",
+    "md": "Eq. 3 and Eq. 7 print ∏(1 − α_i) inside the product; the standard 3DGS form is ∏_{j<i}(1 − α_j). The page follows the standard form."
+   },
+   {
+    "title": "Eq",
+    "md": "Eq. 8–9 call σ the variance; standardization uses the standard deviation. The page follows the standard deviation."
+   },
+   {
+    "title": "Algorithm 1 line 10 updates pseudo-view images \"at views P\"; it must be the pseudo views P̃.",
+    "md": "Algorithm 1 line 10 updates pseudo-view images \"at views P\"; it must be the pseudo views P̃."
+   },
+   {
+    "title": "4D (SpacetimeGS)",
+    "md": "4D (SpacetimeGS): how pseudo views are chosen in time, whether hallucination is per frame and whether any temporal consistency is enforced are Not specified."
+   },
+   {
+    "title": "Table typos",
+    "md": "Table typos: §5.3 refers to \"Tab. 3\" for the LLFF results that are in Table 1; Table 1 lists SparseNeRF's LLFF SSIM as 0.328, identical to its LPIPS, which is probably a copy error. The ablation (Table 3) and the 3DGS row of Table 1 share the values 17.43 / 20.89, so \"w/o diffusion hallucination\" is vanilla 3DGS."
+   },
+   {
+    "title": "Efficiency",
+    "md": "Efficiency. The paper says the method is achieved \"without sacrificing efficiency\" but reports no training time or memory; rendering at test time is plain 3DGS/SpacetimeGS, training is not."
+   }
+  ],
+  "checklist": [
+   "Run `skeleton.py`: two full rounds of Algorithm 1 (render, LoRA step with Eq. 6, hallucination, GS steps with Eq. 11) on 3 views of 32 × 32 with 64 Gaussians and 4 pseudo views pass all asserts (done on CPU).",
+   "Parameter counts: 59 per Gaussian for SH degree 3; LoRA over 70 SDXL transformer blocks = 1,451,520 · r (665,600 · r self-attention + 785,920 · r cross-attention), checked at r = 1, 4, 8 on the meta device (done).",
+   "Replace the stand-ins with diffusers' `StableDiffusionXLAdapterPipeline`, an SDXL depth T2I-Adapter and DPT; check that LoRA on the real U-Net gives the same count as the skeleton (not done: no weights downloaded).",
+   "Warp check: warping a training image into itself with identity {R, T} must return the image; warping a pseudo render into a training view must align static edges.",
+   "DIFT check (supp. Fig. 1): nearest-neighbour matching of features from a low-quality pseudo render finds the right points in two real photos.",
+   "Ablation on LLFF, 3 views: plain 3DGS 17.43 → + hallucination 22.71 → + geometry-aware fine-tuning 24.09 → + depth reg. 24.82 dB (Table 3).",
+   "Main results: LLFF 24.82 / 0.737 / 0.105, Blender 28.57 / 0.923 / 0.055, Mip-NeRF360 25.87 / 0.745 / 0.182 (Table 1); Neural 3D Video with 3 views 27.13 / 0.907 / 0.135 (Table 2)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

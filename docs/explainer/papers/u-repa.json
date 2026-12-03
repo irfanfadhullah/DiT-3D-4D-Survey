@@ -1,0 +1,3397 @@
+{
+ "schema_version": 1,
+ "id": "u-repa",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv 2503.18414 v3, NeurIPS 2025, including App. A–C; PDF text read in full) and the official code; doc.md is generated from doc_src.md + fig*.svg (gen_depth_fig.py) + skeleton.py by rebuild.sh. Completion added: symbol kinds/expressions (G = I/p, T = G², G_m = G/2, T_m = G_m², d_h = D/n_h, L = 2L_1 + L_2, N_z = T), three configs from Table 2 (B, L, XL default) with reported parameter counts, main graph (16 nodes, three stage groups), stage shapes/steps/attention/track/links, parameter expressions, figure anchors, Mermaid node types.",
+   "Code: YuchuanTian/U-REPA pinned at 376c1df (the tracker's code link). The official SiT↓ classes were instantiated on CPU for B, L and XL with a timm-signature shim (work/u-repa/official_check.py); the §6.1 skeleton loads randomised official weights with no missing/unexpected keys and gives identical outputs (work/u-repa/equiv_check.py). Nothing was installed, trained or downloaded besides the repository. Code facts are tagged Assumed with file:line.",
+   "Parameter check: every §4.4 count comes from the skeleton and equals the official classes module by module (XL 954,369,168 incl. the 8,131,328 projector and the frozen 294,912-value position table); each config's summed formulas reproduce Table 2 (199.7M, 686.6M, 954.4M) within 0.05%, so the projector is kept in the total (the paper counts it). D_ff is a config value (2048, 2816, 3072) because the code rounds 8D/3 up to a multiple of 256.",
+   "Paper vs code (the page follows the code): manifold loss minimised as +mean over the N² token pairs of one image (paper Eq. 3 has a minus sign and a Frobenius norm, prose says 'samples'); bicubic upscale; separate time/label embedders for the middle stage with a second label dropout; README's --projector-embed-dims has no effect (hidden width 2048). See doc §6.3.",
+   "Inputs: B (1) and I (32; 64 corresponds to 512² with T = 1,024 and a 16 × 16 middle grid). l_a = 18 is the XL value; the B and L alignment layers are Not specified and do not affect shapes.",
+   "Main graph: one node per stage block with a group repeated L_1 / L_2 / L_1; conditioning is drawn only into the first stage to avoid fan-out label clutter (it reaches every block, see 3.3); the skip edge carries a short label; the middle → projector edge has no shape label (fan-out collision; the shape is on the projector card); the alignment branch (projector, upscale, loss) is training-only; the frozen DINOv2 encoder is folded into the loss node (as a separate source node it was placed beside the decoder and the skip edge was routed through it).",
+   "Tags: all reuse the catalog vocabulary (same as udt/repa); no new tag."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2503.18414"
+ },
+ "meta": {
+  "title": "U-REPA — Aligning Diffusion U-Nets to ViTs",
+  "short_name": "U-REPA",
+  "byline": "Tian et al., 2025 · Paper: https://arxiv.org/abs/2503.18414 · Code: https://github.com/YuchuanTian/U-REPA",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2503.18414",
+   "pdf": "https://arxiv.org/pdf/2503.18414",
+   "code": "https://github.com/YuchuanTian/U-REPA/tree/376c1df54255c955c9d0499edd9a36c615522a0d"
+  },
+  "year": 2025,
+  "authors": [
+   "Tian et al."
+  ],
+  "summary": "REPA showed that a diffusion transformer trains many times faster if, during training, one of its early layers is pushed to produce the same features as a frozen pretrained image encoder (DINOv2), but it was only tried on plain transformer stacks in which every layer sees the full grid of image patches. U-Net-shaped diffusion models, which shrink the grid in the middle and send shortcut connections from the first half to the second half, already train faster than plain transformers, yet REPA does not carry over to them directly: the best layer to align is no longer an early one, the shrunken middle features have four times fewer positions than the encoder's patch grid, and their features are too different from the encoder's for an exact token-by-token match. U-REPA fixes the three problems in turn: it aligns the middle, lowest-resolution stage of the U-Net, passes those features through the small projection network first and only then enlarges them to the encoder's grid, and adds a \"manifold\" loss that asks the U-Net to reproduce how image patches resemble one another instead of matching every patch exactly. On ImageNet 256 × 256 a U-shaped transformer of the same compute as SiT-XL reaches a quality score (FID, lower is better) of 1.41 after 400 epochs with U-REPA, against 1.42 after 800 epochs for SiT-XL with REPA, and 1.48 after only 200 epochs.",
+  "overview": [
+   {
+    "md": "The task is class-conditional image generation on ImageNet with a latent diffusion (flow-matching) model: a network learns to turn noise into the 32 × 32 × 4 latent of an SD-VAE autoencoder, guided by a class label, and the decoder of the autoencoder turns the latent into a 256 × 256 image [Stated, §4.1]. Training such models is expensive: SiT-XL/2, a plain diffusion transformer, needs about 1,400 epochs (7M iterations at batch 256) to reach FID 2.06 with guidance [Stated, Table 5].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Two lines of work had reduced this cost, each with its own limitation."
+   },
+   {
+    "md": "- Representation alignment for plain transformers. REPA (Yu et al., ICLR 2025) adds a training-only loss that makes the hidden state of an early transformer block, after a small MLP, have high cosine similarity with the patch features of a frozen DINOv2 encoder, token by token [Stated, §3.1, Eq. 1–2]. SiT-XL/2 + REPA reaches FID 1.42 after 800 epochs [Stated, Table 5]. It was designed for isotropic models (DiT, SiT), whose blocks all keep the same 16 × 16 grid of tokens as the ViT encoder, so token n of the diffusion model can be compared directly with token n of the encoder, and their early layers are the semantic ones [Stated, §1, §3.3]. It had not been tested on U-Nets.\n- U-Net-shaped diffusion models. Pixel-space U-Nets (ADM, simple diffusion, Hourglass DiT) and latent U-shaped transformers such as U-DiT (Tian et al., NeurIPS 2024, the same group), Playground v3 and DiC converge faster than isotropic DiTs at similar quality [Stated, §1, §2]. The paper's own toy experiment on DiT-XL/2 (400K iterations, no guidance) shows where that comes from: adding skip connections alone changes FID from 20.05 to 19.86, adding downsampling moves it to 13.78, and adding RoPE and SwiGLU gives 11.02, all at equal or lower compute [Stated, Table 1]. U-Nets, however, could not use REPA as is."
+   },
+   {
+    "md": "Aligning a U-Net with a ViT encoder runs into three concrete obstacles [Stated, §1, §3.3]:"
+   },
+   {
+    "md": "1. Different block roles. Skip connections link early and late layers, so the semantic, low-detail part of the computation moves to the middle of the network. REPA's rule \"align an early layer (layer 8)\" no longer picks the semantic layer: on the U-shaped SiT↓-XL/2, aligning layer 8 gives FID 9.35 after 100K iterations, while layer 18 gives 6.25 [Stated, Fig. 2, Table 4]."
+   },
+   {
+    "md": "2. Different spatial size. The middle stage of the U-Net works on an 8 × 8 grid (64 tokens) while DINOv2 gives a 16 × 16 grid (256 tokens), so REPA's one-to-one token matching is undefined [Stated, §3.3]."
+   },
+   {
+    "md": "3. A larger feature gap. Middle-stage U-Net features are dominated by low frequencies, whereas ViT tokens are detail-rich; when trained with the REPA loss, the average token-wise cosine similarity of SiT↓-L/2 stalls near 0.60 while the isotropic SiT-L/2 keeps rising to about 0.63, which suggests that a strict angle-matching loss is too rigid for a U-Net [Stated, §3.3, Fig. 3]."
+   },
+   {
+    "md": "The gap the paper closes: make representation alignment work for diffusion U-Nets, so that the faster-converging architecture and the faster-converging training trick can be combined."
+   },
+   {
+    "md": "Core insight: in a U-Net the semantic features live in the middle, downsampled stage, so that is what should be aligned; the alignment must respect the smaller grid (enlarge the U-Net features, cheaply, after projection) and the different feature geometry (match the pattern of similarities, not only each token's direction).",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. An analysis of why U-Nets train fast and why REPA does not transfer. Toy experiments on DiT-XL/2 show that downsampling, not skip connections, is the main source of fast convergence (FID 20.05 → 19.86 with skips, → 13.78 with downsampling) [Stated, §3.2, Table 1]. The resulting model, SiT↓ (DiT↓ for the DDPM version), is DiT/SiT with one 2× downsampled middle stage, long skips, RoPE and SwiGLU, sized to match SiT's width and FLOPs [Stated, §3.2, Table 2]. This addresses the slow convergence of isotropic DiTs (1.1, first line of work): without any alignment, SiT↓-XL/2 has FID 9.2 at 400K iterations vs 17.2 for SiT-XL/2 [Stated, Table 13]."
+   },
+   {
+    "md": "2. Middle-stage alignment. The aligned layer is moved from REPA's early layer to the middle of the U-Net, layer 18 of 36 in SiT↓-XL/2, inside the 8 × 8 stage. This addresses obstacle 1: 9.35 → 6.25 FID at 100K iterations [Stated, §3.3, Table 4]."
+   },
+   {
+    "md": "3. \"MLP first, then upscale\". The 8 × 8 middle features go through the projection MLP and are then enlarged to 16 × 16 by bicubic interpolation, rather than shrinking DINOv2's grid (5.99), upscaling before the MLP (5.84) or upscaling inside the MLP (6.36); the chosen order gives 5.72 and runs the MLP on four times fewer tokens. This addresses obstacle 2 [Stated, §3.3, Tables 6–7]; [Assumed, `models_urepa.py:L622–639`]."
+   },
+   {
+    "md": "4. Manifold loss. An extra term compares the table of pairwise cosine similarities among the U-Net's projected tokens with the same table for DINOv2's tokens, weighted w = 3 inside the alignment loss. This addresses obstacle 3: 6.25 → 5.72 FID at 100K iterations [Stated, §3.3, Eq. 3–5, Table 8]."
+   },
+   {
+    "md": "5. Results: SiT↓-XL/2 + U-REPA reaches FID 1.48 at 200 epochs and 1.41 at 400 epochs, better than SiT-XL/2 + REPA's 1.42 at 800 epochs, with about 60% of REPA's training energy (1.96 × 10⁹ J vs 3.25 × 10⁹ J); without guidance it gets FID 5.4 at 400K iterations vs 5.9 for SiT-XL/2 + REPA at 4M [Stated, Tables 3, 5, 10]."
+   },
+   {
+    "md": "The generator. The model is a flow-matching network: a clean image latent x and a noise sample ε are mixed as x_t = (1 − t)·x + t·ε, where t between 0 and 1 is the noise level (t = 1 is pure noise), and the network is trained to predict the velocity ε − x, the direction from data to noise [Assumed, `loss.py:L36–78`]. Its backbone, SiT↓, is a DiT/SiT transformer bent into a U shape. The 32 × 32 × 4 latent is cut into 2 × 2 patches, giving a 16 × 16 grid of 256 tokens, each a vector of D = 1152 numbers for the XL model [Stated, Table 2]. The first stage (10 transformer blocks) works on these 256 tokens. A downsampler then merges each 2 × 2 neighbourhood of tokens into one, leaving an 8 × 8 grid of 64 tokens of the same width, and the middle stage (16 blocks) works on those. An upsampler expands back to 256 tokens and the last stage (10 blocks) runs again at full resolution; each of its blocks first concatenates the output of the mirror-image block of the first stage (a long skip connection) and mixes the two with a linear layer [Stated, §3.2, Table 2]; [Assumed, `models_urepa.py:L575–620`]. Every block is a DiT block whose normalisation is modulated by the time step and class label (adaLN-Zero), with rotary position encoding (RoPE) in attention and a SwiGLU feed-forward layer [Stated, §3.2]. A final layer turns the tokens back into a 32 × 32 × 4 velocity.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Why a U shape. Merging tokens makes the middle blocks about four times cheaper per token pass, which lets SiT↓ use more blocks (36 instead of 28 for XL) at similar compute, and it forces the middle stage to work with a compact, coarse description of the image. The skips give the last stage back the detail that the middle stage threw away [Stated, §3.2]."
+   },
+   {
+    "md": "The alignment target. During training only, the clean image is also fed (at 224 × 224) to a frozen DINOv2-B/14 encoder, whose last layer gives a 16 × 16 grid of 256 patch features y* of width 768 [Stated, §3.1]; [Assumed, `train.py:L48–51`, `L322–332`; `utils.py:L88–100`]. These are the \"semantic\" features the diffusion model should learn to approximate."
+   },
+   {
+    "md": "Step 1: choose the layer. U-REPA takes the output of layer 18, the 8th block of the middle stage, h of shape 8 × 8 × 1152 [Stated, Table 4]. Intuition: because the skips hand fine detail directly from the first to the last stage, the network's centre ends up holding the \"what is in the picture\" information; that is the information DINOv2 encodes."
+   },
+   {
+    "md": "Step 2: project, then enlarge. A small trainable MLP (three linear layers, 1152 → 2048 → 2048 → 768, SiLU between them) maps each of the 64 middle tokens to DINOv2's width, and the 8 × 8 map of 768-dimensional vectors is then enlarged to 16 × 16 by bicubic interpolation [Stated, §3.3]; [Assumed, `models_urepa.py:L54–65`, `L622–639`]. Enlarging the U-Net side keeps all 256 DINOv2 tokens (shrinking DINOv2 would lose detail), and doing it after the MLP keeps the MLP cheap. Call the result h_ϕ, 256 tokens of width 768."
+   },
+   {
+    "md": "Step 3: compare token by token (REPA term). For every position n, compute the cosine similarity between h_ϕ[n] and y*[n] and average over the 256 positions; the REPA loss is the negative of this average [Stated, Eq. 1]."
+   },
+   {
+    "md": "Step 4: compare similarity patterns (manifold term). Inside one image, compute the 256 × 256 table of cosine similarities between every pair of DINOv2 tokens (how much patch i looks like patch j), and the same table for the U-Net tokens h_ϕ. The manifold loss is the mean squared difference between the two tables [Stated, Eq. 3–4]; [Assumed, `loss.py:L92–131`]. Analogy: instead of asking two people to draw the same map with the same orientation, it asks them to agree on which towns are close to which; any rotation of one map is allowed. This is a looser requirement that a U-Net can satisfy better than exact angles."
+   },
+   {
+    "md": "Step 5: combine. The total loss is the flow-matching loss plus λ = 0.5 times (REPA term + w · manifold term) with w = 3 [Stated, Eq. 5, Table 8]; [Assumed, `train.py:L336–339`, README training command]. The projector and the DINOv2 encoder are discarded after training; sampling uses only SiT↓."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| ImageNet 256², with guidance, XL size | FID ↓ (epochs) | SiT-XL/2 + REPA 1.42 (800); MDTv2-XL/2 1.58 (1,080); SiT-XL/2 2.06 (1,400); DiT-XL/2 2.27 (1,400) | SiT↓-XL/2 + U-REPA 1.48 (200), 1.41 (400) | [Stated, Table 5] |\n| ImageNet 256², no guidance, B size | FID ↓ (GFLOPs, iterations) | SiT-B/2 + REPA 24.4 (23.0, 400K) | SiT↓-B/2 + U-REPA 15.3 (24.1, 400K) | [Stated, Table 3] |\n| ImageNet 256², no guidance, L size | FID ↓ | SiT-L/2 + REPA 8.4 (80.8, 700K) | SiT↓-L/2 + U-REPA 5.8 (79.3, 400K) | [Stated, Table 3] |\n| ImageNet 256², no guidance, XL size | FID ↓ | SiT-XL/2 + REPA 5.9 (118.6, 4M) | SiT↓-XL/2 + U-REPA 5.4 (108.8, 400K) | [Stated, Table 3] |\n| Architecture alone vs alignment, XL, 400K iterations, no guidance | FID ↓ | SiT-XL/2 17.2; SiT↓-XL/2 9.2; SiT-XL/2 + REPA 7.9 | SiT↓-XL/2 + U-REPA 5.4 | [Stated, Table 13] |\n| Source of U-Net speed: DiT-XL/2, 400K iterations, cfg = 1 | FID ↓ / IS ↑ | DiT-XL/2* 20.05 / 66.74; + skips 19.86 / 67.29 | + downsampling 13.78 / 88.93; + RoPE, SwiGLU (DiT↓) 11.02 / 100.35 | [Stated, Table 1] |\n| Alignment layer, SiT↓-XL/2, 100K iterations, cfg (ODE, cfg 1.8) | FID ↓ / IS ↑ | REPA default layer 8: 9.35 / 119.5; layer 4: 9.42; layer 32: 13.10 | layer 18 (middle): 6.25 / 156.2 | [Stated, Table 4] |\n| Size matching, same setting | FID ↓ / IS ↑ | shrink DINOv2 to 8 × 8: 5.99 / 158.8 | enlarge U-Net features to 16 × 16: 5.72 / 161.6 | [Stated, Table 6] |\n| Upscale order, same setting | FID ↓ / IS ↑ | upscale before MLP 5.84 / 158.5; inside MLP 6.36 / 153.4 | MLP, then upscale 5.72 / 161.6 | [Stated, Table 7] |\n| Manifold loss weight w, same setting | FID ↓ / IS ↑ | w = 0: 6.25 / 156.2 | w = 3: 5.72 / 161.6 (w = 2: 5.81; w = 4: 5.79) | [Stated, Table 8] |\n| REPA term kept vs removed (λw fixed) | FID ↓ | λ = 0 (manifold only): 10.91; λ = 0.25: 6.42 | λ = 0.5: 5.72 | [Stated, Table 15] |\n| Same backbone, REPA vs U-REPA (SiT↓-XL/2, 100K) | FID ↓ | REPA as published: 9.35 | U-REPA: 5.72 | [Stated, App. B, Table 4] |\n| ImageNet 512², with guidance | FID ↓ / IS ↑ | SiT-XL/2 + REPA 2.44 / 247.3 | SiT↓-XL/2 + U-REPA 2.21 / 274.7 | [Stated, Table 9] |\n| Training energy to FID ≈ 1.41, 8 A100 | J (hours, average W per GPU) | REPA, 4M iterations: 3.25 × 10⁹ (302.7 h, 373.2 W) → FID 1.42 | U-REPA, 2M iterations: 1.96 × 10⁹ (230.7 h, 295.3 W) → FID 1.41 | [Stated, Table 10] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. The U shape alone does most of the work against an isotropic model (17.2 → 9.2 at 400K iterations), and U-REPA adds a further large step on top of it (9.2 → 5.4), so the two speed-ups combine instead of overlapping; the paper notes that the relative gain of alignment is smaller for SiT↓ than for SiT (17.2 → 7.9), which it attributes to the stronger baseline and the harder U-Net-to-ViT alignment [Stated, App. B, Table 13]. Inside U-REPA, the choice of layer is the largest single factor (9.35 → 6.25), followed by the manifold loss (6.25 → 5.72); the upscale order matters less (5.84 vs 5.72) but also saves projector compute. Seed variation is small: 1.602 ± 0.012 FID over three seeds at 600K iterations [Stated, Table 14]. Costs and limitations: SiT↓ has more parameters than a SiT of the same FLOPs (954M vs SiT-XL/2's 675M, because it is deeper), training needs a DINOv2 forward pass per image and an 8.1M-parameter projector, the architecture has a single downsampled stage only, and the method was not tested on downstream U-Net tasks such as low-level vision [Stated, §4.1, App. C]; [Derived] from the parameter count in 4.4. Two small extras (a time-aware projector, FID 5.63, and a time-dependent loss weight, 5.58) help slightly but are left out of the main method [Stated, App. A, Tables 11–12]. All ablations are short runs (100K iterations) on the XL model only."
+   }
+  ],
+  "catalog_no": "315",
+  "focus": "Latent diffusion timeline",
+  "venue": "NeurIPS 2025",
+  "tags": {
+   "task": [
+    "class-conditional image generation"
+   ],
+   "family": [
+    "diffusion",
+    "latent diffusion",
+    "flow matching",
+    "DiT",
+    "transformer",
+    "U-Net",
+    "representation alignment"
+   ],
+   "modality": [
+    "class label → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens",
+    "DINOv2 features"
+   ]
+  },
+  "takeaways": [
+   "**Align the middle of a U-Net, not an early layer**: in the U-shaped SiT↓-XL/2 the best layer to align with DINOv2 is layer 18 of 36, inside the 8 × 8 middle stage (FID 6.25 at 100K iterations) vs 9.35 at REPA's default layer 8 [Stated, Table 4].",
+   "**MLP first, then upscale**: the 64 middle tokens are projected to DINOv2's width and then bicubically enlarged to its 16 × 16 grid (FID 5.72), better and cheaper than shrinking DINOv2 (5.99), upscaling before the MLP (5.84) or inside it (6.36) [Stated, Tables 6–7]; [Assumed, `models_urepa.py:L622–639`].",
+   "**Manifold loss**: matching the token-to-token cosine tables of U-Net and DINOv2 features (weight w = 3 next to the REPA term, λ = 0.5) improves FID from 6.25 to 5.72; it cannot replace the token-wise term (10.91 without it) [Stated, Tables 8, 15].",
+   "**Faster than REPA on SiT**: SiT↓-XL/2 + U-REPA reaches FID 1.48 at 200 epochs and 1.41 at 400 vs 1.42 at 800 for SiT-XL/2 + REPA, using about 60% of the training energy [Stated, Tables 5, 10]."
+  ],
+  "bibtex": "@inproceedings{tian2025urepa,\n  title = {U-REPA: Aligning Diffusion U-Nets to ViTs},\n  author = {Tian, Yuchuan and Chen, Hanting and Zheng, Mengyu and Liang, Yuchen and Xu, Chao and Wang, Yunhe},\n  booktitle = {Advances in Neural Information Processing Systems},\n  year = {2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"ur1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SiT↓-XL/2 trained with U-REPA (one 256 × 256 image, latent 32 × 32 × 4)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Left column goes down (encoder), the bottom is the 8 × 8 middle stage, right column goes up (decoder); the alignment branch on the far right exists only during training.</text>\n\n  <g data-claude-anchor=\"input\">\n    <rect x=\"40\" y=\"66\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"130\" y=\"85\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Noisy latent x_t [3.1]</text>\n    <text x=\"130\" y=\"102\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1 − t)·x + t·ε, target ε − x</text>\n  </g>\n  <g data-claude-anchor=\"patch-embed\">\n    <rect x=\"40\" y=\"150\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"130\" y=\"169\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Patch embed + sin-cos [3.2]</text>\n    <text x=\"130\" y=\"186\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">conv 2 × 2, stride 2 → 16 × 16 tokens</text>\n  </g>\n  <g data-claude-anchor=\"stage1\">\n    <rect x=\"40\" y=\"234\" width=\"180\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"130\" y=\"255\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 1: 10 blocks [3.5]</text>\n    <text x=\"130\" y=\"273\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">layers 1–10, 256 tokens</text>\n    <text x=\"130\" y=\"289\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">adaLN-Zero · RoPE attn · SwiGLU</text>\n    <text x=\"130\" y=\"304\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">conditioned on c0</text>\n  </g>\n  <g data-claude-anchor=\"downsample\">\n    <rect x=\"40\" y=\"352\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"130\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Downsampler [3.6]</text>\n    <text x=\"130\" y=\"388\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">conv 3 × 3 (D → D/4) + unshuffle 2</text>\n  </g>\n  <g data-claude-anchor=\"middle\">\n    <rect x=\"250\" y=\"440\" width=\"320\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.28\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.6\"/>\n    <text x=\"410\" y=\"462\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Middle stage: 16 blocks [3.7]</text>\n    <text x=\"410\" y=\"480\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">layers 11–26, 64 tokens (8 × 8), width D, conditioned on c1</text>\n    <rect x=\"370\" y=\"490\" width=\"80\" height=\"30\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"410\" y=\"509\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">layer 18 tap</text>\n  </g>\n  <g data-claude-anchor=\"upsample\">\n    <rect x=\"600\" y=\"352\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"690\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Upsampler [3.10]</text>\n    <text x=\"690\" y=\"388\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">conv 3 × 3 (D → 4D) + shuffle 2</text>\n  </g>\n  <g data-claude-anchor=\"stage3\">\n    <rect x=\"600\" y=\"234\" width=\"180\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"690\" y=\"255\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stage 3: 10 blocks [3.10]</text>\n    <text x=\"690\" y=\"273\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">layers 27–36, 256 tokens</text>\n    <text x=\"690\" y=\"289\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">concat skip → Linear 2D → D</text>\n    <text x=\"690\" y=\"304\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">then the same block, c0</text>\n  </g>\n  <g data-claude-anchor=\"final\">\n    <rect x=\"600\" y=\"150\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"690\" y=\"169\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Final layer + unpatchify [3.11]</text>\n    <text x=\"690\" y=\"186\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">adaLN, Linear D → 16</text>\n  </g>\n  <g data-claude-anchor=\"velocity\">\n    <rect x=\"600\" y=\"66\" width=\"180\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690\" y=\"85\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Velocity v̂ → L_velocity [3.11]</text>\n    <text x=\"690\" y=\"102\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">or one sampler step [3.12]</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"300\" y=\"66\" width=\"220\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"410\" y=\"85\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Conditioning c0, c1 [3.3]</text>\n    <text x=\"410\" y=\"102\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">two time-MLP + class-table pairs</text>\n  </g>\n\n  <g data-claude-anchor=\"projector\">\n    <rect x=\"810\" y=\"464\" width=\"170\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"895\" y=\"483\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Projector MLP [3.8]</text>\n    <text x=\"895\" y=\"500\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">D → 2048 → 2048 → 768</text>\n  </g>\n  <g data-claude-anchor=\"upscale\">\n    <rect x=\"810\" y=\"352\" width=\"170\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"895\" y=\"371\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Upscale ×2 (bicubic) [3.8]</text>\n    <text x=\"895\" y=\"388\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">8 × 8 → 16 × 16 positions</text>\n  </g>\n  <g data-claude-anchor=\"losses\">\n    <rect x=\"810\" y=\"234\" width=\"170\" height=\"78\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"895\" y=\"255\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Alignment loss [3.9]</text>\n    <text x=\"895\" y=\"273\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">tokenwise cosine (REPA)</text>\n    <text x=\"895\" y=\"289\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">+ w · manifold loss, w = 3</text>\n    <text x=\"895\" y=\"304\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">× λ = 0.5</text>\n  </g>\n  <g data-claude-anchor=\"dinov2\">\n    <rect x=\"810\" y=\"140\" width=\"170\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.1\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"895\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DINOv2-B/14 (frozen) [3.9]</text>\n    <text x=\"895\" y=\"176\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">clean image, 224 × 224</text>\n    <text x=\"895\" y=\"190\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">→ 16 × 16 patch tokens</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"40\" y=\"560\" width=\"250\" height=\"46\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"165\" y=\"579\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Sampler [3.12] (inference)</text>\n    <text x=\"165\" y=\"596\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">Euler–Maruyama, 250 steps, CFG 1.65 for t ≤ 0.7</text>\n  </g>\n\n  <!-- main path -->\n  <line x1=\"130\" y1=\"112\" x2=\"130\" y2=\"148\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"138\" y=\"134\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 4, 32, 32)</text>\n  <line x1=\"130\" y1=\"196\" x2=\"130\" y2=\"232\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"138\" y=\"218\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 256, 1152)</text>\n  <line x1=\"130\" y1=\"312\" x2=\"130\" y2=\"350\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"138\" y=\"335\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 256, 1152)</text>\n  <path d=\"M130,398 L130,486 L248,486\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"138\" y=\"430\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 64, 1152)</text>\n  <path d=\"M570,470 L690,470 L690,400\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"600\" y=\"462\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 64, 1152)</text>\n  <line x1=\"690\" y1=\"352\" x2=\"690\" y2=\"314\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"698\" y=\"337\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 256, 1152)</text>\n  <line x1=\"690\" y1=\"234\" x2=\"690\" y2=\"198\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"698\" y=\"220\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 256, 1152)</text>\n  <line x1=\"690\" y1=\"150\" x2=\"690\" y2=\"114\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"698\" y=\"136\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 4, 32, 32)</text>\n  <!-- skips -->\n  <line x1=\"220\" y1=\"273\" x2=\"598\" y2=\"273\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#ur1)\"/>\n  <text x=\"228\" y=\"266\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">10 skips (B, 256, 1152), last in first out</text>\n  <!-- conditioning -->\n  <path d=\"M300,100 L222,250\" fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"3 3\" marker-end=\"url(#ur1)\"/>\n  <path d=\"M520,100 L598,250\" fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"3 3\" marker-end=\"url(#ur1)\"/>\n  <line x1=\"410\" y1=\"112\" x2=\"410\" y2=\"438\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"3 3\" marker-end=\"url(#ur1)\"/>\n  <text x=\"416\" y=\"180\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">c1 (B, 1152)</text>\n  <text x=\"300\" y=\"140\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">c0</text>\n  <text x=\"505\" y=\"140\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">c0</text>\n  <!-- alignment branch -->\n  <path d=\"M450,505 L590,505 L590,540 L895,540 L895,512\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"600\" y=\"555\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">train only: h at layer 18 (B, 64, 1152)</text>\n  <line x1=\"895\" y1=\"464\" x2=\"895\" y2=\"400\" stroke=\"var(--cds-chart-categorical-2)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"900\" y=\"436\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 64, 768)</text>\n  <line x1=\"895\" y1=\"352\" x2=\"895\" y2=\"314\" stroke=\"var(--cds-chart-categorical-2)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"900\" y=\"337\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, 256, 768)</text>\n  <line x1=\"895\" y1=\"196\" x2=\"895\" y2=\"232\" stroke=\"var(--cds-chart-categorical-2)\" marker-end=\"url(#ur1)\"/>\n  <text x=\"900\" y=\"218\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">y* (B, 256, 768)</text>\n\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"330\" y=\"572\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"350\" y=\"582\" fill=\"var(--cds-text-secondary)\">transformer stage</text>\n    <rect x=\"470\" y=\"572\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"490\" y=\"582\" fill=\"var(--cds-text-secondary)\">conv / MLP / linear</text>\n    <rect x=\"620\" y=\"572\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"640\" y=\"582\" fill=\"var(--cds-text-secondary)\">U-REPA alignment (training)</text>\n    <line x1=\"330\" y1=\"602\" x2=\"360\" y2=\"602\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"366\" y=\"606\" fill=\"var(--cds-text-secondary)\">skip connection</text>\n    <line x1=\"470\" y1=\"602\" x2=\"500\" y2=\"602\" stroke=\"var(--cds-chart-status-good)\" stroke-dasharray=\"3 3\"/>\n    <text x=\"506\" y=\"606\" fill=\"var(--cds-text-secondary)\">conditioning (adaLN)</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. SiT↓-XL/2 with U-REPA (cf. paper Fig. 1): the encoder stage, the downsampler, the 8 × 8 middle stage whose layer-18 output feeds the training-only alignment branch (projector MLP, bicubic upscale, REPA + manifold loss against frozen DINOv2 features), the upsampler and the decoder stage fed by ten long skips, and the final layer that predicts the velocity. Edge labels give shapes for one batch of B images.",
+   "number": "1",
+   "anchors": {
+    "input": "s3-1",
+    "patch-embed": "s3-2",
+    "cond": "s3-3",
+    "stage1": "s3-5",
+    "downsample": "s3-6",
+    "middle": "s3-7",
+    "upsample": "s3-10",
+    "stage3": "s3-10",
+    "final": "s3-11",
+    "velocity": "s3-11",
+    "projector": "s3-8",
+    "upscale": "s3-8",
+    "losses": "s3-9",
+    "dinov2": "s3-9",
+    "sampler": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 1"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  H[\"h (B, N, D)\"] --> N1[\"LN + modulate (shift, scale)\"]\n  C[\"c (B, D)\"] --> M[\"SiLU, Linear D to 6D\"]\n  M -.->|\"6 x (B, D)\"| N1\n  N1 -->|\"(B, N, D)\"| A[\"RoPE attention, 16 heads x 72\"]\n  A -->|\"gate, + h\"| R1[\"residual (B, N, D)\"]\n  R1 --> N2[\"LN + modulate\"]\n  N2 -->|\"(B, N, D)\"| F[\"SwiGLU D to 3072 to D\"]\n  F -->|\"gate, + residual\"| O[\"h' (B, N, D)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class A attn\n  class F,M mlp\n  class N1,N2,R1,H,O,C norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "H",
+      "label": "h (B, N, D)",
+      "type": "io",
+      "stage": "s3-5"
+     },
+     {
+      "id": "N1",
+      "label": "LN + modulate (shift, scale)",
+      "type": "norm",
+      "stage": "s3-5"
+     },
+     {
+      "id": "C",
+      "label": "c (B, D)",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "M",
+      "label": "SiLU, Linear D to 6D",
+      "type": "mlp",
+      "stage": "s3-5"
+     },
+     {
+      "id": "A",
+      "label": "RoPE attention, 16 heads x 72",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "R1",
+      "label": "residual (B, N, D)",
+      "type": "add",
+      "stage": "s3-5"
+     },
+     {
+      "id": "N2",
+      "label": "LN + modulate",
+      "type": "norm",
+      "stage": "s3-5"
+     },
+     {
+      "id": "F",
+      "label": "SwiGLU D to 3072 to D",
+      "type": "mlp",
+      "stage": "s3-5"
+     },
+     {
+      "id": "O",
+      "label": "h' (B, N, D)",
+      "type": "io",
+      "stage": "s3-5"
+     }
+    ],
+    "edges": [
+     {
+      "from": "H",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "N1",
+      "kind": "residual",
+      "label": "6 x (B, D)"
+     },
+     {
+      "from": "N1",
+      "to": "A",
+      "kind": "main",
+      "label": "(B, N, D)"
+     },
+     {
+      "from": "A",
+      "to": "R1",
+      "kind": "main",
+      "label": "gate, + h"
+     },
+     {
+      "from": "R1",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "N2",
+      "to": "F",
+      "kind": "main",
+      "label": "(B, N, D)"
+     },
+     {
+      "from": "F",
+      "to": "O",
+      "kind": "main",
+      "label": "gate, + residual"
+     }
+    ]
+   },
+   "caption": "Figure 2. One SiT↓ block (cf. paper §3.2): adaLN-Zero modulation from the conditioning vector, RoPE self-attention and a SwiGLU feed-forward branch, each gated and added to the residual stream. N = 256 in the outer stages and 64 in the middle stage.",
+   "number": "2",
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T[\"tokens (B, 256, D)\"] -->|\"map (B, D, 16, 16)\"| CV[\"conv 3x3, D to D/4, no bias\"]\n  CV -->|\"(B, D/4, 16, 16)\"| U[\"PixelUnshuffle 2\"]\n  U -->|\"(B, D, 8, 8)\"| O[\"tokens (B, 64, D)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class CV conv\n  class U,T,O norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T",
+      "label": "tokens (B, 256, D)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "CV",
+      "label": "conv 3x3, D to D/4, no bias",
+      "type": "conv",
+      "stage": "s3-6"
+     },
+     {
+      "id": "U",
+      "label": "PixelUnshuffle 2",
+      "type": "pool",
+      "stage": "s3-6"
+     },
+     {
+      "id": "O",
+      "label": "tokens (B, 64, D)",
+      "type": "io",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T",
+      "to": "CV",
+      "kind": "main",
+      "label": "map (B, D, 16, 16)"
+     },
+     {
+      "from": "CV",
+      "to": "U",
+      "kind": "main",
+      "label": "(B, D/4, 16, 16)"
+     },
+     {
+      "from": "U",
+      "to": "O",
+      "kind": "main",
+      "label": "(B, D, 8, 8)"
+     }
+    ]
+   },
+   "caption": "Figure 3. The downsampler (cf. paper §3.2): a 3 × 3 convolution reduces the channels by four, then pixel-unshuffle folds each 2 × 2 neighbourhood into the channels, giving a quarter of the tokens at unchanged width D. The upsampler (3.10) is the mirror image.",
+   "number": "3",
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Where to align: FID after 100K iterations vs the layer whose output is aligned (SiT↓-XL/2)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Lower is better. The middle (8 × 8) stage is shaded; REPA's default depth 8 sits in stage 1. Values from paper Table 4 (cfg, guidance interval).</text>\n  <rect x=\"318.9\" y=\"120\" width=\"382.2\" height=\"250\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\"/>\n  <line x1=\"80\" y1=\"335.6\" x2=\"940\" y2=\"335.6\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.25\"/>\n  <text x=\"72\" y=\"339.6\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">6</text>\n  <line x1=\"80\" y1=\"286.7\" x2=\"940\" y2=\"286.7\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.25\"/>\n  <text x=\"72\" y=\"290.7\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">8</text>\n  <line x1=\"80\" y1=\"237.8\" x2=\"940\" y2=\"237.8\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.25\"/>\n  <text x=\"72\" y=\"241.8\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">10</text>\n  <line x1=\"80\" y1=\"188.9\" x2=\"940\" y2=\"188.9\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.25\"/>\n  <text x=\"72\" y=\"192.9\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">12</text>\n  <line x1=\"80\" y1=\"140.0\" x2=\"940\" y2=\"140.0\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.25\"/>\n  <text x=\"72\" y=\"144.0\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">14</text>\n  <text x=\"30\" y=\"237.8\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\" transform=\"rotate(-90 30 237.8)\" text-anchor=\"middle\">FID ↓</text>\n  <polyline fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\" points=\"163.6,252.0 259.2,253.7 354.7,317.7 450.3,325.0 498.1,329.4 545.8,326.8 641.4,316.7 736.9,276.9 832.5,162.0\"/>\n  <circle cx=\"163.6\" cy=\"252.0\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"163.6\" y=\"242.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">9.42</text>\n  <circle cx=\"259.2\" cy=\"253.7\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"259.2\" y=\"243.7\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">9.35</text>\n  <circle cx=\"354.7\" cy=\"317.7\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"354.7\" y=\"307.7\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">6.73</text>\n  <circle cx=\"450.3\" cy=\"325.0\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"450.3\" y=\"315.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">6.43</text>\n  <circle cx=\"498.1\" cy=\"329.4\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"498.1\" y=\"319.4\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">6.25</text>\n  <circle cx=\"545.8\" cy=\"326.8\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"545.8\" y=\"316.8\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">6.36</text>\n  <circle cx=\"641.4\" cy=\"316.7\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"641.4\" y=\"306.7\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">6.77</text>\n  <circle cx=\"736.9\" cy=\"276.9\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"736.9\" y=\"266.9\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">8.40</text>\n  <circle cx=\"832.5\" cy=\"162.0\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"832.5\" y=\"152.0\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">13.10</text>\n  <g data-claude-anchor=\"repa-default\"><circle cx=\"259.2\" cy=\"253.7\" r=\"9\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"/><text x=\"245.2\" y=\"219.7\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-primary)\">REPA default, depth 8 [3.7]</text></g>\n  <g data-claude-anchor=\"optimum\"><circle cx=\"498.1\" cy=\"329.4\" r=\"9\" fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"/><text x=\"498.1\" y=\"353.4\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-primary)\">best: layer 18, mid-network [3.7]</text></g>\n  <g data-claude-anchor=\"stage1-strip\">\n    <rect x=\"81.0\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"91.9\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">1</text>\n    <rect x=\"104.9\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"128.8\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"152.7\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"163.6\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">4</text>\n    <rect x=\"176.6\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"200.4\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"224.3\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"248.2\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"259.2\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">8</text>\n    <rect x=\"272.1\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"296.0\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"306.9\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">10</text>\n    <text x=\"199.4\" y=\"428\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Stage 1: layers 1–10, 16 × 16 tokens [3.4]</text>\n  </g>\n  <g data-claude-anchor=\"middle-strip\">\n    <rect x=\"319.9\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"343.8\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"354.7\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">12</text>\n    <rect x=\"367.7\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"391.6\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"415.4\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"439.3\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"450.3\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">16</text>\n    <rect x=\"463.2\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"487.1\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"498.1\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">18</text>\n    <rect x=\"511.0\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"534.9\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"545.8\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">20</text>\n    <rect x=\"558.8\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"582.7\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"606.6\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"630.4\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"641.4\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">24</text>\n    <rect x=\"654.3\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"678.2\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"689.2\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">26</text>\n    <text x=\"510.0\" y=\"428\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Middle stage: layers 11–26, 8 × 8 tokens [3.7]</text>\n  </g>\n  <g data-claude-anchor=\"stage3-strip\">\n    <rect x=\"702.1\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"726.0\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"736.9\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">28</text>\n    <rect x=\"749.9\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"773.8\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"797.7\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"821.6\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"832.5\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">32</text>\n    <rect x=\"845.4\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"869.3\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"893.2\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <rect x=\"917.1\" y=\"388\" width=\"21.9\" height=\"22\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.6\"/>\n    <text x=\"928.1\" y=\"403\" text-anchor=\"middle\" font-size=\"9\" fill=\"var(--cds-text-primary)\">36</text>\n    <text x=\"820.6\" y=\"428\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Stage 3: layers 27–36, 16 × 16 [3.10]</text>\n  </g>\n  <g data-claude-anchor=\"legend\">\n    <circle cx=\"90\" cy=\"452\" r=\"4.5\" fill=\"var(--cds-chart-categorical-1)\"/><text x=\"100\" y=\"456\" fill=\"var(--cds-text-secondary)\">FID at that alignment layer</text>\n    <rect x=\"300\" y=\"445\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.45\"/><text x=\"320\" y=\"456\" fill=\"var(--cds-text-secondary)\">middle (downsampled) stage</text>\n    <text x=\"540\" y=\"456\" fill=\"var(--cds-text-secondary)\">x axis: transformer layer index 1–36 (36 = 10 + 16 + 10)</text>\n  </g>\n</svg>",
+   "caption": "Figure 4. Choosing the aligned layer in SiT↓-XL/2 (cf. paper Fig. 2 right and Table 4): FID after 100K iterations for alignment at layers 4–32, drawn above the 36-block layout. Alignment inside the 8 × 8 middle stage (layers 11–26) is far better than REPA's default early layer 8, with the best result at layer 18.",
+   "number": "4",
+   "anchors": {
+    "repa-default": "s3-7",
+    "optimum": "s3-7",
+    "stage1-strip": "s3-4",
+    "middle-strip": "s3-7",
+    "stage3-strip": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 2 (right), Table 4"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 440\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"ur3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Matching 64 U-Net tokens to 256 DINOv2 tokens: four options the paper compares</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">SiT↓-XL/2, 100K iterations, cfg; FID ↓ / IS ↑ from paper Tables 6 and 7. Shapes for one image, D = 1152.</text>\n\n  <g data-claude-anchor=\"option-down-target\">\n    <text x=\"20\" y=\"84\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(a) Shrink the target [3.8]</text>\n    <rect x=\"230\" y=\"66\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"305\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">h: 8 × 8 × 1152</text>\n    <rect x=\"430\" y=\"66\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"490\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">MLP</text>\n    <rect x=\"600\" y=\"66\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"675\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">vs DINOv2 ↓2: 8 × 8 × 768</text>\n    <line x1=\"380\" y1=\"81\" x2=\"428\" y2=\"81\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <line x1=\"550\" y1=\"81\" x2=\"598\" y2=\"81\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <text x=\"790\" y=\"85\" fill=\"var(--cds-text-primary)\">FID 5.99 · IS 158.8</text>\n  </g>\n  <g data-claude-anchor=\"option-before\">\n    <text x=\"20\" y=\"154\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(b) Upscale, then MLP [3.8]</text>\n    <rect x=\"230\" y=\"136\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"305\" y=\"155\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">h: 8 × 8 × 1152</text>\n    <rect x=\"430\" y=\"136\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"490\" y=\"155\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">↑2 → 16 × 16</text>\n    <rect x=\"600\" y=\"136\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"675\" y=\"155\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">MLP on 256 tokens</text>\n    <line x1=\"380\" y1=\"151\" x2=\"428\" y2=\"151\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <line x1=\"550\" y1=\"151\" x2=\"598\" y2=\"151\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <text x=\"790\" y=\"155\" fill=\"var(--cds-text-primary)\">FID 5.84 · IS 158.5</text>\n  </g>\n  <g data-claude-anchor=\"option-within\">\n    <text x=\"20\" y=\"224\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(c) Upscale inside the MLP [3.8]</text>\n    <rect x=\"230\" y=\"206\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"305\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">h: 8 × 8 × 1152</text>\n    <rect x=\"430\" y=\"206\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"490\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">MLP → 4 × 768</text>\n    <rect x=\"600\" y=\"206\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"675\" y=\"225\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">pixel shuffle → 16 × 16</text>\n    <line x1=\"380\" y1=\"221\" x2=\"428\" y2=\"221\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <line x1=\"550\" y1=\"221\" x2=\"598\" y2=\"221\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <text x=\"790\" y=\"225\" fill=\"var(--cds-text-primary)\">FID 6.36 · IS 153.4</text>\n  </g>\n  <g data-claude-anchor=\"option-after\">\n    <rect x=\"12\" y=\"262\" width=\"976\" height=\"54\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"20\" y=\"294\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(d) MLP, then upscale [3.8] ✓</text>\n    <rect x=\"230\" y=\"276\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"305\" y=\"295\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">h: 8 × 8 × 1152</text>\n    <rect x=\"430\" y=\"276\" width=\"120\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"490\" y=\"295\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">MLP on 64 tokens</text>\n    <rect x=\"600\" y=\"276\" width=\"150\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"675\" y=\"295\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">bicubic ↑2 → 16 × 16</text>\n    <line x1=\"380\" y1=\"291\" x2=\"428\" y2=\"291\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <line x1=\"550\" y1=\"291\" x2=\"598\" y2=\"291\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur3)\"/>\n    <text x=\"790\" y=\"295\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">FID 5.72 · IS 161.6</text>\n  </g>\n  <g data-claude-anchor=\"cost-note\">\n    <text x=\"20\" y=\"350\" fill=\"var(--cds-text-secondary)\">Cost of the projector per image: (d) runs the three MLP layers on 64 tokens, (b) on 256 tokens — 4× the projector compute for a worse FID.</text>\n    <text x=\"20\" y=\"370\" fill=\"var(--cds-text-secondary)\">(a) keeps the cheap MLP but throws away three quarters of DINOv2's tokens, so the target loses detail (5.99 vs 5.72).</text>\n    <text x=\"20\" y=\"390\" fill=\"var(--cds-text-secondary)\">In the code the \"upscale\" of (d) is F.interpolate(..., mode=\"bicubic\") from 8 × 8 to 16 × 16; it has no parameters.</text>\n  </g>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"410\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"420\" fill=\"var(--cds-text-secondary)\">U-Net middle-stage feature</text>\n    <rect x=\"220\" y=\"410\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"240\" y=\"420\" fill=\"var(--cds-text-secondary)\">trainable MLP</text>\n    <rect x=\"350\" y=\"410\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"370\" y=\"420\" fill=\"var(--cds-text-secondary)\">resampling (no or few parameters)</text>\n    <rect x=\"590\" y=\"410\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"610\" y=\"420\" fill=\"var(--cds-text-secondary)\">DINOv2 target</text>\n  </g>\n</svg>",
+   "caption": "Figure 5. Four ways to match the 64 middle-stage tokens to DINOv2's 256 tokens (cf. paper Tables 6 and 7): shrink the target, upscale before the MLP, upscale inside the MLP, or run the MLP first and then upscale (the U-REPA choice, best FID and cheapest projector).",
+   "number": "5",
+   "anchors": {
+    "option-down-target": "s3-8",
+    "option-before": "s3-8",
+    "option-within": "s3-8",
+    "option-after": "s3-8"
+   },
+   "paper_ref": "cf. paper Tables 6–7"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 450\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"ur4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Two alignment losses: match each token, or match how tokens relate to each other</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Toy example with N = 4 tokens of one image (the real model uses N = 256 tokens of width 768). h = projected, upscaled U-Net tokens; y* = DINOv2 tokens.</text>\n\n  <g data-claude-anchor=\"tokenwise\">\n    <text x=\"40\" y=\"80\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">REPA tokenwise loss (Eq. 1) [3.9]</text>\n    <text x=\"40\" y=\"98\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">pull token n of h toward token n of y*: − mean cos(y*[n], h[n])</text>\n    <rect x=\"70\" y=\"118\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"105\" y=\"136\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">h[1]</text>\n    <rect x=\"70\" y=\"158\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"105\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">h[2]</text>\n    <rect x=\"70\" y=\"198\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"105\" y=\"216\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">h[3]</text>\n    <rect x=\"70\" y=\"238\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/><text x=\"105\" y=\"256\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">h[4]</text>\n    <rect x=\"300\" y=\"118\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"335\" y=\"136\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">y*[1]</text>\n    <rect x=\"300\" y=\"158\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"335\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">y*[2]</text>\n    <rect x=\"300\" y=\"198\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"335\" y=\"216\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">y*[3]</text>\n    <rect x=\"300\" y=\"238\" width=\"70\" height=\"28\" rx=\"4\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-2)\"/><text x=\"335\" y=\"256\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">y*[4]</text>\n    <line x1=\"140\" y1=\"132\" x2=\"298\" y2=\"132\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur4)\"/>\n    <line x1=\"140\" y1=\"172\" x2=\"298\" y2=\"172\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur4)\"/>\n    <line x1=\"140\" y1=\"212\" x2=\"298\" y2=\"212\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur4)\"/>\n    <line x1=\"140\" y1=\"252\" x2=\"298\" y2=\"252\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur4)\"/>\n    <text x=\"220\" y=\"126\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">cos → 1</text>\n    <text x=\"40\" y=\"294\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">N angle constraints. Paper Fig. 3: SiT↓-L/2 stalls at an average</text>\n    <text x=\"40\" y=\"310\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">cosine of about 0.60, isotropic SiT-L/2 keeps rising to about 0.63.</text>\n  </g>\n\n  <g data-claude-anchor=\"manifold\">\n    <text x=\"470\" y=\"80\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Manifold loss (Eqs. 3–4, code) [3.9]</text>\n    <text x=\"470\" y=\"98\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">compare the N × N cosine tables of each side: mean (S_y − S_h)²</text>\n    <text x=\"545\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">S_y[i, j] = cos(y*[i], y*[j])</text>\n    <text x=\"795\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">S_h[i, j] = cos(h[i], h[j])</text>\n    <g fill=\"var(--cds-chart-categorical-2)\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"0.5\">\n      <rect x=\"485\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"515\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.5\"/><rect x=\"545\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.15\"/><rect x=\"575\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/>\n      <rect x=\"485\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.5\"/><rect x=\"515\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"545\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.25\"/><rect x=\"575\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.1\"/>\n      <rect x=\"485\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.15\"/><rect x=\"515\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.25\"/><rect x=\"545\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"575\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.6\"/>\n      <rect x=\"485\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/><rect x=\"515\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.1\"/><rect x=\"545\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.6\"/><rect x=\"575\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/>\n    </g>\n    <g fill=\"var(--cds-chart-categorical-1)\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"0.5\">\n      <rect x=\"735\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"765\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.45\"/><rect x=\"795\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/><rect x=\"825\" y=\"132\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/>\n      <rect x=\"735\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.45\"/><rect x=\"765\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"795\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.3\"/><rect x=\"825\" y=\"162\" width=\"30\" height=\"30\" fill-opacity=\"0.15\"/>\n      <rect x=\"735\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/><rect x=\"765\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.3\"/><rect x=\"795\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/><rect x=\"825\" y=\"192\" width=\"30\" height=\"30\" fill-opacity=\"0.5\"/>\n      <rect x=\"735\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.2\"/><rect x=\"765\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.15\"/><rect x=\"795\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.5\"/><rect x=\"825\" y=\"222\" width=\"30\" height=\"30\" fill-opacity=\"0.9\"/>\n    </g>\n    <text x=\"670\" y=\"198\" text-anchor=\"middle\" font-size=\"20\" fill=\"var(--cds-text-primary)\">−</text>\n    <line x1=\"670\" y1=\"262\" x2=\"670\" y2=\"288\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ur4)\"/>\n    <rect x=\"540\" y=\"292\" width=\"260\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"670\" y=\"311\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">square, average over i, j and images → L_ML</text>\n    <text x=\"470\" y=\"346\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Only the pattern of similarities must match, not the absolute direction of each token:</text>\n    <text x=\"470\" y=\"362\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">any rotation of all h tokens together leaves S_h unchanged. In the code i, j run over the 256</text>\n    <text x=\"470\" y=\"378\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">token positions of one image (a 256 × 256 table per image), not over images in the batch.</text>\n  </g>\n  <g data-claude-anchor=\"total\">\n    <rect x=\"40\" y=\"396\" width=\"400\" height=\"30\" rx=\"5\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"240\" y=\"415\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">L = L_velocity + 0.5 · (L_REPA + 3 · L_ML)   (Eq. 5) [3.11]</text>\n  </g>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"470\" y=\"405\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.5\"/>\n    <text x=\"490\" y=\"415\" fill=\"var(--cds-text-secondary)\">U-Net side (trainable)</text>\n    <rect x=\"640\" y=\"405\" width=\"14\" height=\"12\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\"/>\n    <text x=\"660\" y=\"415\" fill=\"var(--cds-text-secondary)\">DINOv2 side (frozen target)</text>\n    <text x=\"840\" y=\"415\" fill=\"var(--cds-text-secondary)\">darker = higher cosine</text>\n  </g>\n</svg>",
+   "caption": "Figure 6. The two alignment losses on a toy image with four tokens (cf. paper Eq. 1, Eq. 3–4 and Fig. 3): REPA pulls each projected U-Net token toward the DINOv2 token at the same position; the manifold loss compares the two token-to-token cosine tables and is unchanged by any common rotation of the U-Net tokens. The total loss of 3.11 adds both, weighted λ = 0.5 and w = 3.",
+   "number": "6",
+   "anchors": {
+    "tokenwise": "s3-9",
+    "manifold": "s3-9",
+    "total": "s3-11"
+   },
+   "paper_ref": "cf. paper Eq. 1, 3–4, Fig. 3"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  M[\"middle (B, 64, D)\"] -->|\"map (B, D, 8, 8)\"| UP[\"conv 3x3 D to 4D + PixelShuffle 2\"]\n  UP -->|\"(B, 256, D)\"| CAT[\"concat skip\"]\n  S[\"stage-1 output 10-k (B, 256, D)\"] -.->|\"skip\"| CAT\n  CAT -->|\"(B, 256, 2D)\"| L[\"Linear 2D to D\"]\n  L -->|\"(B, 256, D)\"| BLK[\"SiT-down block, c0\"]\n  BLK -->|\"x 10\"| O[\"(B, 256, D)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class UP,L conv\n  class BLK attn\n  class M,S,CAT,O norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "M",
+      "label": "middle (B, 64, D)",
+      "type": "io",
+      "stage": "s3-7"
+     },
+     {
+      "id": "UP",
+      "label": "conv 3x3 D to 4D + PixelShuffle 2",
+      "type": "upsample",
+      "stage": "s3-10"
+     },
+     {
+      "id": "CAT",
+      "label": "concat skip",
+      "type": "concat",
+      "stage": "s3-10"
+     },
+     {
+      "id": "S",
+      "label": "stage-1 output 10-k (B, 256, D)",
+      "type": "io",
+      "stage": "s3-4"
+     },
+     {
+      "id": "L",
+      "label": "Linear 2D to D",
+      "type": "mlp",
+      "stage": "s3-10"
+     },
+     {
+      "id": "BLK",
+      "label": "SiT-down block, c0",
+      "type": "attention",
+      "stage": "s3-10"
+     },
+     {
+      "id": "O",
+      "label": "(B, 256, D)",
+      "type": "io",
+      "stage": "s3-10"
+     }
+    ],
+    "edges": [
+     {
+      "from": "M",
+      "to": "UP",
+      "kind": "main",
+      "label": "map (B, D, 8, 8)"
+     },
+     {
+      "from": "UP",
+      "to": "CAT",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "S",
+      "to": "CAT",
+      "kind": "residual",
+      "label": "skip"
+     },
+     {
+      "from": "CAT",
+      "to": "L",
+      "kind": "main",
+      "label": "(B, 256, 2D)"
+     },
+     {
+      "from": "L",
+      "to": "BLK",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "BLK",
+      "to": "O",
+      "kind": "main",
+      "label": "x 10"
+     }
+    ]
+   },
+   "caption": "Figure 7. Upsampler and skip fusion in the decoder stage (cf. paper §3.2): pixel-shuffle upsampling to 256 tokens, then in each of the ten decoder blocks a concatenation with the mirror stage-1 output and a linear projection back to width D before the block.",
+   "number": "7",
+   "paper_ref": "cf. paper §3.2"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  N[\"x at t = 1 (B, 4, 32, 32)\"] --> S[\"SiT-down: v-hat\"]\n  S --> D[\"score from v, drift v - t s\"]\n  D -->|\"t <= 0.7: CFG 1.65\"| E[\"Euler-Maruyama step + noise\"]\n  E -->|\"x 249\"| S\n  E --> Z[\"last step to t = 0 (no noise)\"]\n  Z -->|\"/ 0.18215\"| V[\"SD-VAE decode (B, 3, 256, 256)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class S attn\n  class N,D,E,Z,V norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "N",
+      "label": "x at t = 1 (B, 4, 32, 32)",
+      "type": "io",
+      "stage": "s3-12"
+     },
+     {
+      "id": "S",
+      "label": "SiT-down: v-hat",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "D",
+      "label": "score from v, drift v - t s",
+      "type": "sample",
+      "stage": "s3-12"
+     },
+     {
+      "id": "E",
+      "label": "Euler-Maruyama step + noise",
+      "type": "sample",
+      "stage": "s3-12"
+     },
+     {
+      "id": "Z",
+      "label": "last step to t = 0 (no noise)",
+      "type": "sample",
+      "stage": "s3-12"
+     },
+     {
+      "id": "V",
+      "label": "SD-VAE decode (B, 3, 256, 256)",
+      "type": "vae",
+      "stage": "s3-12"
+     }
+    ],
+    "edges": [
+     {
+      "from": "N",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "D",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "E",
+      "kind": "main",
+      "label": "t <= 0.7: CFG 1.65"
+     },
+     {
+      "from": "E",
+      "to": "S",
+      "kind": "main",
+      "label": "x 249"
+     },
+     {
+      "from": "E",
+      "to": "Z",
+      "kind": "main"
+     },
+     {
+      "from": "Z",
+      "to": "V",
+      "kind": "main",
+      "label": "/ 0.18215"
+     }
+    ]
+   },
+   "caption": "Figure 8. Sampling loop (cf. paper §4.1): velocity → score → reverse-SDE drift, classifier-free guidance only for t ≤ 0.7, 250 Euler–Maruyama steps, a final deterministic step and VAE decoding.",
+   "number": "8",
+   "paper_ref": "cf. paper §4.1"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X[\"x_t (B, 4, 32, 32), t, y\"] --> E[\"patch embed + c0, c1 3.2-3.3\"]\n  E -->|\"(B, 256, D)\"| S1[\"stage 1: 10 blocks 3.5\"]\n  S1 -->|\"(B, 256, D)\"| DN[\"downsample 3.6\"]\n  DN -->|\"(B, 64, D)\"| MID[\"middle: 16 blocks 3.7\"]\n  MID -->|\"(B, 64, D)\"| UP[\"upsample + stage 3 3.10\"]\n  S1 -.->|\"10 skips\"| UP\n  MID -.->|\"train: layer 18\"| P[\"MLP, then bicubic up 3.8\"]\n  P -->|\"(B, 256, 768)\"| AL[\"REPA + manifold vs DINOv2 3.9\"]\n  UP -->|\"(B, 256, D)\"| F[\"final layer 3.11\"]\n  F -->|\"v (B, 4, 32, 32)\"| L[\"loss / sampler 3.11-3.12\"]\n  AL --> L\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class S1,MID,UP attn\n  class E,DN,P,F mlp\n  class X,AL,L norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "x_t (B, 4, 32, 32), t, y",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "E",
+      "label": "patch embed + c0, c1 3.2-3.3",
+      "type": "embed",
+      "stage": "s3-2"
+     },
+     {
+      "id": "S1",
+      "label": "stage 1: 10 blocks 3.5",
+      "type": "attention",
+      "stage": "s3-5"
+     },
+     {
+      "id": "DN",
+      "label": "downsample 3.6",
+      "type": "pool",
+      "stage": "s3-6"
+     },
+     {
+      "id": "MID",
+      "label": "middle: 16 blocks 3.7",
+      "type": "attention",
+      "stage": "s3-7"
+     },
+     {
+      "id": "UP",
+      "label": "upsample + stage 3 3.10",
+      "type": "upsample",
+      "stage": "s3-10"
+     },
+     {
+      "id": "P",
+      "label": "MLP, then bicubic up 3.8",
+      "type": "mlp",
+      "stage": "s3-8"
+     },
+     {
+      "id": "AL",
+      "label": "REPA + manifold vs DINOv2 3.9",
+      "type": "loss",
+      "stage": "s3-9"
+     },
+     {
+      "id": "F",
+      "label": "final layer 3.11",
+      "type": "head",
+      "stage": "s3-11"
+     },
+     {
+      "id": "L",
+      "label": "loss / sampler 3.11-3.12",
+      "type": "loss",
+      "stage": "s3-11"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "S1",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "S1",
+      "to": "DN",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "DN",
+      "to": "MID",
+      "kind": "main",
+      "label": "(B, 64, D)"
+     },
+     {
+      "from": "MID",
+      "to": "UP",
+      "kind": "main",
+      "label": "(B, 64, D)"
+     },
+     {
+      "from": "S1",
+      "to": "UP",
+      "kind": "residual",
+      "label": "10 skips"
+     },
+     {
+      "from": "MID",
+      "to": "P",
+      "kind": "residual",
+      "label": "train: layer 18"
+     },
+     {
+      "from": "P",
+      "to": "AL",
+      "kind": "main",
+      "label": "(B, 256, 768)"
+     },
+     {
+      "from": "UP",
+      "to": "F",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "F",
+      "to": "L",
+      "kind": "main",
+      "label": "v (B, 4, 32, 32)"
+     },
+     {
+      "from": "AL",
+      "to": "L",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow through SiT↓ + U-REPA (cf. paper Fig. 1): the main path through the three stages with skips, and the training-only alignment branch that leaves the middle stage at layer 18 and returns only as a loss.",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 1"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "1 (worked examples)",
+   "prov_text": "input",
+   "value": 1,
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "I",
+   "latex": "I",
+   "name": "latent side (256 × 256 image, SD-VAE f = 8)",
+   "kind": "input",
+   "display": "32",
+   "prov_text": "[Stated, §4.1] sd-vae-ft-ema; [Derived] 256/8",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 16,
+   "max": 64,
+   "step": 16
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `train.py:L203–208`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L203–208`"
+   }
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "patch size",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, Table 2]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2"
+   }
+  },
+  {
+   "id": "G",
+   "latex": "G",
+   "name": "token-grid side of the outer stages, I/p",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 32/2",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "I/p"
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "tokens in the outer stages, G²",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "G^2"
+  },
+  {
+   "id": "G_m",
+   "latex": "G_{\\text{m}}",
+   "name": "token-grid side of the middle stage, G/2",
+   "kind": "derived",
+   "display": "8",
+   "prov_text": "[Stated, Table 4] Feat. Dim. 8",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 4"
+   },
+   "expr": "G/2"
+  },
+  {
+   "id": "T_m",
+   "latex": "T_{\\text{m}}",
+   "name": "tokens in the middle stage, G_m²",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 8²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "G_m^2"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "token width (hidden size), same in all stages",
+   "kind": "config",
+   "display": "1152",
+   "prov_text": "[Stated, Table 2, XL]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2, XL"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "config",
+   "display": "16",
+   "prov_text": "[Stated, Table 2, XL]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2, XL"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width D/n_h",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] 1152/16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "L_1",
+   "latex": "L_{\\text{1}}",
+   "name": "blocks in the first stage (= last stage)",
+   "kind": "config",
+   "display": "10",
+   "prov_text": "[Stated, Table 2, XL]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2, XL"
+   }
+  },
+  {
+   "id": "L_2",
+   "latex": "L_{\\text{2}}",
+   "name": "blocks in the middle stage",
+   "kind": "config",
+   "display": "16",
+   "prov_text": "[Stated, Table 2, XL]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2, XL"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "total blocks, 2·L_1 + L_2",
+   "kind": "derived",
+   "display": "36",
+   "prov_text": "[Derived] 10 + 16 + 10",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*L_1 + L_2"
+  },
+  {
+   "id": "D_ff",
+   "latex": "D_{\\text{ff}}",
+   "name": "SwiGLU hidden width, ⌈⌊8D/3⌋⌉ to a multiple of 256",
+   "kind": "config",
+   "display": "3072",
+   "prov_text": "[Assumed, `models_urepa.py:L190–205`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L190–205`"
+   }
+  },
+  {
+   "id": "l_a",
+   "latex": "l_{\\text{a}}",
+   "name": "aligned layer (1-indexed block whose output is projected)",
+   "kind": "const",
+   "display": "18",
+   "prov_text": "[Stated, Table 4, §4.3]",
+   "value": 18,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 4, §4.3"
+   }
+  },
+  {
+   "id": "d_p",
+   "latex": "d_{\\text{p}}",
+   "name": "projector hidden width",
+   "kind": "const",
+   "display": "2048",
+   "prov_text": "[Assumed, `models_urepa.py:L422`, `L54–62`]",
+   "value": 2048,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L422`, `L54–62`"
+   }
+  },
+  {
+   "id": "d_z",
+   "latex": "d_{\\text{z}}",
+   "name": "DINOv2-B feature width",
+   "kind": "const",
+   "display": "768",
+   "prov_text": "[Assumed, `train.py:L186`] DINOv2 ViT-B embed_dim",
+   "value": 768,
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L186`"
+   }
+  },
+  {
+   "id": "N_z",
+   "latex": "N_{\\text{z}}",
+   "name": "DINOv2 patch tokens (224/14)²",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16² = T",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T"
+  },
+  {
+   "id": "d_f",
+   "latex": "d_{\\text{f}}",
+   "name": "sinusoidal frequency width of the time embedding",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `models_urepa.py:L237`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L237`"
+   }
+  },
+  {
+   "id": "n_cls",
+   "latex": "n_{\\text{cls}}",
+   "name": "number of classes (+1 null label for CFG)",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §4.1] ImageNet",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "b",
+   "name": "SiT↓-B/2: blocks [5, 5, 5], width 768, 12 heads",
+   "values": {
+    "D": {
+     "value": 768,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "n_h": {
+     "value": 12,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_1": {
+     "value": 5,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_2": {
+     "value": 5,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "D_ff": {
+     "value": 2048,
+     "prov": {
+      "label": "assumed",
+      "cite": "models_urepa.py:L190–205"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 199700000.0,
+    "display": "199.7M",
+    "tolerance": 0.005,
+    "prov": {
+     "label": "stated",
+     "cite": "Table 2"
+    }
+   }
+  },
+  {
+   "id": "l",
+   "name": "SiT↓-L/2: blocks [9, 14, 9], width 1024, 16 heads",
+   "values": {
+    "D": {
+     "value": 1024,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "n_h": {
+     "value": 16,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_1": {
+     "value": 9,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_2": {
+     "value": 14,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "D_ff": {
+     "value": 2816,
+     "prov": {
+      "label": "assumed",
+      "cite": "models_urepa.py:L190–205"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 686600000.0,
+    "display": "686.6M",
+    "tolerance": 0.005,
+    "prov": {
+     "label": "stated",
+     "cite": "Table 2"
+    }
+   }
+  },
+  {
+   "id": "xl",
+   "name": "SiT↓-XL/2: blocks [10, 16, 10], width 1152, 16 heads",
+   "values": {
+    "D": {
+     "value": 1152,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "n_h": {
+     "value": 16,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_1": {
+     "value": 10,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "L_2": {
+     "value": 16,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 2"
+     }
+    },
+    "D_ff": {
+     "value": 3072,
+     "prov": {
+      "label": "assumed",
+      "cite": "models_urepa.py:L190–205"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 954400000.0,
+    "display": "954.4M",
+    "tolerance": 0.005,
+    "prov": {
+     "label": "stated",
+     "cite": "Table 2"
+    }
+   }
+  }
+ ],
+ "default_config": "xl",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "xt",
+    "label": "Noisy latent x_t",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "(1 − t)x + tε, target ε − x"
+   },
+   {
+    "id": "emb",
+    "label": "Patch embed + pos",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "conv 2×2, sin-cos"
+   },
+   {
+    "id": "cond",
+    "label": "Conditioning c0, c1",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "2 × (time MLP + class table)"
+   },
+   {
+    "id": "s1",
+    "label": "Stage-1 block",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "adaLN, RoPE attn, SwiGLU"
+   },
+   {
+    "id": "down",
+    "label": "Downsampler",
+    "type": "pool",
+    "stage": "s3-6",
+    "sublabel": "conv 3×3 + unshuffle 2"
+   },
+   {
+    "id": "mid",
+    "label": "Middle-stage block",
+    "type": "attention",
+    "stage": "s3-7",
+    "sublabel": "8 × 8 tokens, c1"
+   },
+   {
+    "id": "proj",
+    "label": "Projector MLP (layer 18)",
+    "type": "mlp",
+    "stage": "s3-8",
+    "sublabel": "D → 2048 → 2048 → 768",
+    "phase": "train"
+   },
+   {
+    "id": "upsc",
+    "label": "Bicubic upscale ×2",
+    "type": "upsample",
+    "stage": "s3-8",
+    "sublabel": "8×8 → 16×16",
+    "phase": "train"
+   },
+   {
+    "id": "align",
+    "label": "REPA + manifold vs DINOv2",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "frozen DINOv2-B/14 target, w = 3",
+    "phase": "train"
+   },
+   {
+    "id": "up",
+    "label": "Upsampler",
+    "type": "upsample",
+    "stage": "s3-10",
+    "sublabel": "conv 3×3 + shuffle 2"
+   },
+   {
+    "id": "skip",
+    "label": "Concat skip, Linear 2D→D",
+    "type": "concat",
+    "stage": "s3-10",
+    "sublabel": "mirror stage-1 output"
+   },
+   {
+    "id": "s3",
+    "label": "Stage-3 block",
+    "type": "attention",
+    "stage": "s3-10",
+    "sublabel": "same block, c0"
+   },
+   {
+    "id": "final",
+    "label": "Final layer + unpatchify",
+    "type": "head",
+    "stage": "s3-11",
+    "sublabel": "adaLN, Linear D → p²C"
+   },
+   {
+    "id": "loss",
+    "label": "Total loss (Eq. 5)",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "L_v + λ(L_REPA + w L_ML)",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "Euler–Maruyama + CFG",
+    "type": "sample",
+    "stage": "s3-12",
+    "sublabel": "250 steps, VAE decode",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "xt",
+    "to": "emb",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   {
+    "from": "emb",
+    "to": "s1",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "s1",
+    "kind": "cross"
+   },
+   {
+    "from": "s1",
+    "to": "down",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "down",
+    "to": "mid",
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ]
+   },
+   {
+    "from": "mid",
+    "to": "proj",
+    "phase": "train"
+   },
+   {
+    "from": "proj",
+    "to": "upsc",
+    "shape": [
+     "B",
+     "T_m",
+     "d_z"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "upsc",
+    "to": "align",
+    "shape": [
+     "B",
+     "T",
+     "d_z"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "mid",
+    "to": "up",
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ]
+   },
+   {
+    "from": "up",
+    "to": "skip",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "s1",
+    "to": "skip",
+    "kind": "skip",
+    "label": "skip"
+   },
+   {
+    "from": "skip",
+    "to": "s3",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "s3",
+    "to": "final",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   {
+    "from": "final",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "align",
+    "to": "loss",
+    "phase": "train"
+   },
+   {
+    "from": "final",
+    "to": "samp",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "g1",
+    "label": "Stage 1 (layers 1 … L_1)",
+    "nodes": [
+     "s1"
+    ],
+    "repeat": "L_1"
+   },
+   {
+    "id": "g2",
+    "label": "Middle stage (8 × 8)",
+    "nodes": [
+     "mid"
+    ],
+    "repeat": "L_2"
+   },
+   {
+    "id": "g3",
+    "label": "Stage 3",
+    "nodes": [
+     "skip",
+     "s3"
+    ],
+    "repeat": "L_1"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Flow-matching input: VAE latent, noise and time",
+   "purpose": "Builds the noisy training input x_t and its regression target for one batch. U-REPA keeps the SiT/REPA training objective unchanged [Stated, §3.1, §4.1]; [Assumed, `loss.py:L52–78`].",
+   "input": {
+    "md": "Clean latents `(B, C, I, I) = (B, 4, 32, 32)` (pre-extracted SD-VAE posteriors, sampled and scaled by 0.18215) and class labels `(B,)`.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "Sample one t per image uniformly in (0, 1) and Gaussian noise ε of the latent's shape; mix them along a straight line; the target is the velocity of that line.",
+   "plain": "Every training example is made by taking a real image latent, picking a random amount of noise, and blending the two. The network sees only the blend and is asked which way the blend would have to move to become pure noise; once it knows this direction for every blend, generation runs the movement backwards from noise to an image. Nothing here is specific to U-REPA: the authors deliberately keep REPA's training protocol so that the comparison isolates the architecture and the alignment.",
+   "why": "SiT (Ma et al., 2024) showed that this linear-path velocity objective trains transformers better than the DDPM noise-prediction objective of DiT, and REPA builds on SiT; U-REPA adopts it \"completely\" so that FIDs are comparable with REPA's [Stated, §2, §4.1]. The paper gives no ablation of the objective itself; its DiT-based toy study (Table 1) uses DDPM, and the flow-matching name SiT↓ follows SiT's naming [Stated, §3.2].",
+   "example": "B = 1: a latent `(1, 4, 32, 32)`, t = 0.3 → x_t = 0.7·x + 0.3·ε, target v = ε − x, both `(1, 4, 32, 32)`, 4,096 values each.",
+   "pitfalls": [
+    "The time convention is reversed relative to DDPM (t = 1 is noise); the sampler (3.12) integrates from t = 1 down to t = 0.",
+    "The latents are stored as posterior moments and sampled every step with the 0.18215 scale; skipping the scale gives a different noise-to-signal ratio.",
+    "The label dropout for classifier-free guidance happens inside the model (3.3), not here (the `--legacy` double-drop option is off)."
+   ],
+   "equations": [
+    {
+     "latex": "x_t = (1 - t)\\,x + t\\,\\varepsilon,\\qquad v = \\frac{d x_t}{d t} = \\varepsilon - x,\\qquad\n\\mathcal{L}_{\\text{velocity}} = \\mathbb{E}_{x,\\varepsilon,t}\\big\\|\\hat v_\\theta(x_t, t, y) - v\\big\\|^2",
+     "where": "x is the clean latent, ε standard Gaussian noise, t the noise level (t = 0 data, t = 1 pure noise), v the constant velocity that moves x toward ε, and v̂_θ the network's prediction. The first equation is the training input, the second the target, the third the loss the network minimises (a mean over the 4 × 32 × 32 values and the batch).\n4. Output. x_t `(B, 4, 32, 32)`, target v `(B, 4, 32, 32)`, t `(B,)`.\n5. Connections. x_t goes to the patch embedding (3.2); t and y go to the conditioning (3.3); v goes to the loss (3.11). The clean image (not the latent) goes separately to DINOv2 (3.9)."
+    }
+   ],
+   "code": "import torch\n\ndef flow_input(x):                                    # x: (B, 4, 32, 32) scaled SD-VAE latent\n    B = x.shape[0]\n    t = torch.rand(B, 1, 1, 1)                        # uniform time, t = 1 is noise\n    eps = torch.randn_like(x)\n    x_t = (1 - t) * x + t * eps\n    v = eps - x                                       # velocity target\n    assert x_t.shape == v.shape == x.shape\n    return x_t, v, t.flatten()\n\nx_t, v, t = flow_input(torch.randn(2, 4, 32, 32))\nassert x_t.shape == (2, 4, 32, 32) and t.shape == (2,)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §4.1"
+   },
+   "nodes": [
+    "xt"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "target v",
+      "shape": [
+       "B",
+       "C",
+       "I",
+       "I"
+      ]
+     },
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "SD-VAE latent × 0.18215",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "t ~ U(0, 1)",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "x_t = (1 − t)x + tε",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "target v = ε − x",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Patch embedding and position code",
+   "purpose": "Turns the noisy latent into a 16 × 16 grid of tokens, exactly as DiT/SiT do, so that the first stage starts at the same resolution as the DINOv2 grid [Stated, Table 2] p = 2; [Assumed, `models_urepa.py:L436`, `L447`, `L583`].",
+   "input": {
+    "md": "x_t `(B, C, I, I) = (B, 4, 32, 32)`.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "A 2 × 2 convolution with stride 2 maps each 2 × 2 × 4 patch to a D-dimensional token; the grid is flattened row by row; a fixed 2D sine–cosine table is added.",
+   "plain": "The latent is cut into 256 small squares and each square is described by a list of 1,152 numbers, plus a fixed \"address\" that says where in the picture the square is. From here on the model works with these 256 descriptions.",
+   "why": "Patch size 2 is the DiT/SiT standard for 256 × 256 and produces 256 tokens, the same count as DINOv2-B/14 at 224 × 224 (16 × 16 patches), which is what makes REPA's one-to-one token alignment possible for isotropic models [Stated, §3.1]. U-REPA keeps it and handles the mismatch only in the middle stage (3.8). The code keeps the absolute sine–cosine table even though every block also applies RoPE; the paper gives no ablation of this double encoding.",
+   "example": "`(1, 4, 32, 32)` → conv → `(1, 1152, 16, 16)` → flatten → `(1, 256, 1152)` → + table → `(1, 256, 1152)`. The convolution has 2·2·4·1152 + 1152 = 19,584 parameters [Derived].",
+   "pitfalls": [
+    "The position table is created with requires_grad = False but is still an `nn.Parameter`, so it is counted in the paper's parameter totals (294,912 values for XL).",
+    "Rows and columns of the table: the code's meshgrid puts the w coordinate first; loading official weights into a re-implementation needs the same ordering."
+   ],
+   "equations": [
+    {
+     "latex": "h^{(0)} = \\mathrm{Flatten}\\big(\\mathrm{Conv}_{p\\times p,\\ \\text{stride } p}(x_t)\\big) + P,\\qquad P \\in \\mathbb{R}^{T\\times D}",
+     "where": "h^(0) are the T = (I/p)² = 256 initial tokens, P the frozen sine–cosine position table (half of the D channels encode the row, half the column). The equation cuts the latent into non-overlapping patches and tells each token where it sits.\n4. Output. Tokens `(B, T, D) = (B, 256, 1152)`.\n5. Connections. Feeds the first block of stage 1 (3.5). The attention blocks add RoPE on top of this absolute code (3.5)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nproj = nn.Conv2d(4, 1152, kernel_size=2, stride=2)\nx_t = torch.randn(1, 4, 32, 32)\nh = proj(x_t).flatten(2).transpose(1, 2)            # (1, 256, 1152)\npos = torch.zeros(1, 256, 1152)                       # stands in for the fixed 2D sin-cos table\nh = h + pos\nassert h.shape == (1, 256, 1152)",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2"
+   },
+   "nodes": [
+    "emb"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "conv p×p, stride p",
+     "shape": [
+      "B",
+      "D",
+      "G",
+      "G"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "flatten row-major",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "+ fixed 2D sin-cos",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Conditioning: two time-and-class embedders",
+   "purpose": "Turns the time t and class label y into conditioning vectors for adaLN. The code builds two independent pairs: c0 for the outer stages and the final layer, c1 for the middle stage [Assumed, `models_urepa.py:L437–443`, `L584–590`]. The paper does not mention the second pair.",
+   "input": {
+    "md": "t `(B,)`, y `(B,)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "class y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Each time embedder maps t to 256 sinusoidal features (cosines then sines, maximum period 10,000) followed by Linear(256 → D), SiLU, Linear(D → D); each label embedder is a table of n_cls + 1 = 1,001 rows of width D, the last row being the \"null\" class used for classifier-free guidance. During training a label is replaced by the null class with probability 0.1.",
+   "plain": "The network needs to know how noisy its input is and which class to draw. Both facts are turned into a vector that every block uses to rescale and shift its features. SiT↓ simply keeps a separate copy of these little networks for the middle stage, so the low-resolution blocks can learn their own way of reading the time and class.",
+   "why": "This is DiT's standard conditioning; the second copy is an implementation choice of the code, possibly inherited from U-DiT variants where the middle width can differ (the code supports a `channel_rate` multiplier that is 1 for all released sizes) [Assumed, `models_urepa.py:L419`, `L442–443`]. The paper gives no ablation for it. Cost: about 2.8M extra parameters for XL (1.6M + 1.2M).",
+   "example": "t = 0.3 → sinus `(1, 256)` → MLP → `(1, 1152)`; y = 207 → table row `(1, 1152)`; c0 = sum `(1, 1152)`; c1 is built the same way from the second pair.",
+   "pitfalls": [
+    "In training mode, the middle-stage label embedder drops labels again, independently, so the middle stage sees the null class with probability about 0.19 while the outer stages see it with 0.1 [Assumed, `models_urepa.py:L295–300`, `L589`]; at sampling time no dropout happens and both receive the same label.",
+    "The guidance batch must use class index 1000 (the extra row) for the unconditional half."
+   ],
+   "equations": [
+    {
+     "latex": "c_0 = \\mathrm{MLP}_0\\big(\\mathrm{sinus}(t)\\big) + E_0[\\tilde y],\\qquad c_1 = \\mathrm{MLP}_1\\big(\\mathrm{sinus}(t)\\big) + E_1[\\tilde y']",
+     "where": "sinus(t) is the 256-dimensional sinusoidal code of t, MLP_k the two-layer time network of pair k, E_k the class table, ỹ the label after dropout and ỹ' the label after a second, independent dropout applied by the middle-stage embedder during training. Both vectors have width D and are injected into every block of their stages through adaLN (3.5).\n4. Output. c0 `(B, D)` and c1 `(B, D)`.\n5. Connections. c0 → every block of stages 1 and 3 and the final layer (3.5, 3.10, 3.11); c1 → every middle-stage block (3.7)."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\ndef sinus(t, nf=256):\n    half = nf // 2\n    f = torch.exp(-math.log(10000) * torch.arange(half) / half)\n    a = t[:, None] * f[None]\n    return torch.cat([a.cos(), a.sin()], -1)           # (B, 256)\n\nD = 1152\nmlp0 = nn.Sequential(nn.Linear(256, D), nn.SiLU(), nn.Linear(D, D)); E0 = nn.Embedding(1001, D)\nmlp1 = nn.Sequential(nn.Linear(256, D), nn.SiLU(), nn.Linear(D, D)); E1 = nn.Embedding(1001, D)\nt, y = torch.rand(2), torch.tensor([207, 1000])        # second label = null class\nc0 = mlp0(sinus(t)) + E0(y); c1 = mlp1(sinus(t)) + E1(y)\nassert c0.shape == c1.shape == (2, D)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L437–443`, `L584–590`"
+   },
+   "nodes": [
+    "cond"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c1 (middle stage)",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-5",
+     "s3-7",
+     "s3-10",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "D",
+    "length_label": "vectors"
+   },
+   "steps": [
+    {
+     "label": "sinusoid of t",
+     "shape": [
+      "B",
+      "d_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear, SiLU, Linear (× 2 pairs)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "class table (null w.p. 0.1)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "sum → c0 (outer), c1 (middle)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "U-shaped layout of SiT↓",
+   "purpose": "Fixes how the L = 36 blocks are split into three stages and how the stages are connected: [10, 16, 10] blocks, full resolution → half resolution → full resolution, with long skips from stage 1 to stage 3 [Stated, §3.2, Table 2]; [Assumed, `models_urepa.py:L453–482`, `L592–616`].",
+   "input": {
+    "md": "Tokens `(B, T, D) = (B, 256, 1152)` from 3.2.",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "operations": "Stage 1 runs L_1 blocks at T tokens and stores each block's output on a stack; the downsampler (3.6) halves the grid side; stage 2 runs L_2 blocks at T_m = T/4 tokens; the upsampler (3.10) restores T tokens; stage 3 runs L_1 blocks, each popping one stored output (last stored, first used) and fusing it before its own computation. Width D and head count stay the same in every stage.",
+   "plain": "SiT↓ is a SiT whose middle section works on a coarser picture: four neighbouring squares are merged into one, so the middle blocks see 64 tokens instead of 256. Because those blocks are about four times cheaper per token, there is room for more of them at the same compute, and the last section gets the fine detail back through shortcuts from the first section.",
+   "why": "The authors first ask what makes U-Nets converge faster. On DiT-XL/2 trained for 400K iterations without guidance, adding long skips alone gives FID 19.86 vs 20.05; adding downsampling as well gives 13.78; adding RoPE and SwiGLU gives 11.02, with depth adjusted so that FLOPs stay at or below DiT's 118.6G [Stated, §3.2, Table 1]. Their conclusion: downsampling (multi-scale, compact representations) is the main source of speed, and skips matter because they compensate for the information lost by downsampling. SiT↓ is the simplest model that has both, with one downsampled stage only, deliberately, to show that even a simple U-Net benefits [Stated, App. C]. Compared with U-DiT (the authors' earlier U-shaped DiT), SiT↓ drops U-DiT's downsampled self-attention and extra refinements and keeps plain global attention inside each stage. Trade-off: equal FLOPs means more depth and therefore more parameters (954M vs 675M for SiT-XL/2), and the middle tokens no longer line up with DINOv2's patches, which is the problem 3.8 solves [Stated, §4.1, §3.3].",
+   "example": "XL, B = 1: `(1, 256, 1152)` → 10 blocks → `(1, 256, 1152)` with 10 stored skips → downsample → `(1, 64, 1152)` → 16 blocks (layer 18 tapped) → `(1, 64, 1152)` → upsample → `(1, 256, 1152)` → 10 blocks, each using one skip → `(1, 256, 1152)`. B: [5, 5, 5]; L: [9, 14, 9] [Stated, Table 2].",
+   "pitfalls": [
+    "Skips are used in reverse order: block 27 gets block 10's output, block 36 gets block 1's output.",
+    "The code asserts that the first and last stage have the same number of blocks (depth == depth[::-1]).",
+    "The middle stage's RoPE table is rebuilt for an 8 × 8 grid (64 positions), not reused from the 16 × 16 table."
+   ],
+   "equations": [
+    {
+     "latex": "T = \\Big(\\frac{I}{p}\\Big)^2 = 256,\\qquad T_m = \\Big(\\frac{I}{2p}\\Big)^2 = 64,\\qquad L = 2L_1 + L_2 = 36",
+     "where": "T is the token count of the outer stages, T_m that of the middle stage (one 2× downsampling in each direction), L the total depth. Blocks are numbered 1–10 (stage 1), 11–26 (middle) and 27–36 (stage 3); this numbering is the \"encoder depth\" used to choose the aligned layer.\n4. Output. Tokens `(B, T, D)` at the end of stage 3, plus (during training) the aligned layer's features.\n5. Connections. Organises 3.5–3.10: block → downsampler → middle blocks (alignment tap at layer 18) → upsampler → skip-fused blocks → final layer."
+    }
+   ],
+   "code": "import torch\n\ndef u_layout(h, L1=10, L2=16, block=lambda x: x, down=lambda x: x[:, ::4], up=lambda x: x.repeat_interleave(4, 1)):\n    B, T, D = h.shape\n    skips = []\n    for _ in range(L1):\n        h = block(h); skips.append(h)\n    h = down(h); assert h.shape == (B, T // 4, D)      # 256 -> 64 tokens\n    for _ in range(L2):\n        h = block(h)\n    h = up(h); assert h.shape == (B, T, D)             # 64 -> 256 tokens\n    for _ in range(L1):\n        h = h + skips.pop()                            # stands in for concat + Linear(2D -> D)\n    return h\n\nassert u_layout(torch.randn(1, 256, 1152)).shape == (1, 256, 1152)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Table 2"
+   },
+   "nodes": [
+    "s1",
+    "down",
+    "mid",
+    "up",
+    "s3"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-7",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T_m",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "stage 1: L_1 blocks, store skips",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "downsample ×2",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "op": "÷4",
+     "type": "pool"
+    },
+    {
+     "label": "middle: L_2 blocks (tap layer 18)",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "upsample ×2",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "op": "×4",
+     "type": "upsample"
+    },
+    {
+     "label": "stage 3: L_1 blocks + skips",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "SiT↓ transformer block: adaLN-Zero, RoPE attention, SwiGLU",
+   "purpose": "The unit repeated 36 times. It is a DiT block in which attention adds 2D rotary position encoding to queries and keys and the feed-forward network is SwiGLU instead of a GELU MLP (\"+Tricks\" of Table 1) [Stated, §3.2]; [Assumed, `models_urepa.py:L149–205`, `L307–348`].",
+   "input": {
+    "md": "Tokens `(B, N, D)` with N = T = 256 (stages 1, 3) or N = T_m = 64 (middle stage), and conditioning c `(B, D)` (c0 or c1).",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "A linear layer on SiLU(c) produces six D-vectors: shift, scale and gate for attention and for the feed-forward branch. Each branch is: LayerNorm without learned affine (ε = 1e−6) → modulate with (1 + scale) and shift → sub-layer → multiply by gate → add to the residual. Attention: one linear layer gives q, k, v (with bias) for n_h = 16 heads of d_h = 72; RoPE rotates pairs of channels of q and k by angles proportional to the token's column and row; scaled dot-product attention; output projection. SwiGLU: two bias-free linears D → D_ff = 3,072, SiLU of the first times the second, bias-free linear back to D.",
+   "plain": "Each block lets every token look at all the others (attention) and then refines each token on its own (feed-forward), both as small corrections added to the running features. The time step and class decide how strongly each correction is applied. RoPE tells attention how far apart two tokens are, which matters when the same block design has to work on both a 16 × 16 and an 8 × 8 grid.",
+   "why": "The block is DiT's, which is what REPA aligns, so the comparison with SiT + REPA changes only the layout and the alignment. RoPE and SwiGLU follow VisionLLaMA and U-DiT [Stated, §3.2]; on the DiT↓ toy model they improve FID from 13.78 to 11.02 at equal FLOPs [Stated, Table 1]. No separate ablation of RoPE vs SwiGLU is given. SwiGLU's hidden width 3,072 = 8D/3 keeps the feed-forward parameter count equal to a GELU MLP of width 4D (3·D·8D/3 = 8D²) [Derived].",
+   "example": "XL middle-stage block, B = 1: h `(1, 64, 1152)`; c1 → `(1, 6912)` → six `(1, 1152)` vectors; qkv `(1, 64, 3456)` → q, k, v `(1, 64, 16, 72)`; RoPE on an 8 × 8 grid; attention scores `(1, 16, 64, 64)`; output `(1, 64, 1152)`; SwiGLU `(1, 64, 3072)` → `(1, 64, 1152)`. Parameters per block: adaLN 7,969,536 + attention 5,313,024 + SwiGLU 10,616,832 = 23,899,392 [Derived]; official model.",
+   "pitfalls": [
+    "The code's RoPE frequencies use head_dim/4 frequencies per axis, interleaving x and y rotations; the table depends on N, so it must be recomputed when the block runs on 64 instead of 256 tokens.",
+    "With a recent timm (1.0.2x) the repository's `RAttention` passes qkv_bias as the third positional argument, which timm now reads as attn_head_dim: the model silently builds a 1-dimensional head and fails at the first forward pass. The repository does not pin timm; checks for this page used a shim that restores the older signature.",
+    "The SwiGLU linears have no biases, unlike the attention and adaLN linears."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n(\\beta_1,\\gamma_1,\\alpha_1,\\beta_2,\\gamma_2,\\alpha_2) &= W_c\\,\\mathrm{SiLU}(c) + b_c\\\\\nh &\\leftarrow h + \\alpha_1 \\odot \\mathrm{Attn}_{\\mathrm{RoPE}}\\big(\\mathrm{LN}(h)\\,(1+\\gamma_1) + \\beta_1\\big)\\\\\nh &\\leftarrow h + \\alpha_2 \\odot W_3\\big(\\mathrm{SiLU}(W_1 u) \\odot W_2 u\\big),\\quad u = \\mathrm{LN}(h)\\,(1+\\gamma_2) + \\beta_2\n\\end{aligned}",
+     "where": "β (shift), γ (scale) and α (gate) are the six per-image vectors computed from the conditioning c by the matrix W_c; LN is LayerNorm; Attn_RoPE is multi-head self-attention with rotary position encoding on q and k; W_1, W_2 (D → D_ff) and W_3 (D_ff → D) are the SwiGLU matrices; ⊙ is element-wise multiplication. The first line lets time and class steer the block; the second and third are the two residual updates. Because W_c is initialised to zero, every block starts as the identity (adaLN-Zero).\n4. Output. Tokens `(B, N, D)`, same shape as the input.\n5. Connections. Stacked in stages 1, 2 and 3 (3.4); in stage 3 a skip fusion (3.10) runs before the block; the output of block l_a = 18 is tapped for alignment (3.7)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass SwiGLU(nn.Module):\n    def __init__(self, D, H):\n        super().__init__()\n        self.c_fc1 = nn.Linear(D, H, bias=False); self.c_fc2 = nn.Linear(D, H, bias=False); self.c_proj = nn.Linear(H, D, bias=False)\n    def forward(self, x):\n        return self.c_proj(F.silu(self.c_fc1(x)) * self.c_fc2(x))\n\nD, H, heads = 1152, 3072, 16\nmlp, ada = SwiGLU(D, H), nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\nqkv, proj = nn.Linear(D, 3 * D), nn.Linear(D, D)\nh, c = torch.randn(1, 64, D), torch.randn(1, D)\nsa, ca, ga, sm, cm, gm = ada(c).chunk(6, -1)\nu = F.layer_norm(h, (D,)) * (1 + ca[:, None]) + sa[:, None]\nq, k, v = qkv(u).reshape(1, 64, 3, heads, D // heads).permute(2, 0, 3, 1, 4)   # (1, 16, 64, 72) each; RoPE omitted\nh = h + ga[:, None] * proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(1, 64, D))\nh = h + gm[:, None] * mlp(F.layer_norm(h, (D,)) * (1 + cm[:, None]) + sm[:, None])\nassert h.shape == (1, 64, D)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "s1",
+    "mid",
+    "s3"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "T",
+    "keys": "T",
+    "toy_tokens": 8,
+    "note": "Global self-attention with 2D RoPE over the current grid: T = (I/p)² tokens in stages 1 and 3, T_m = T/4 in the middle stage. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "adaLN: SiLU(c) → 6 × D",
+     "shape": [
+      "B",
+      "6*D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "LN, modulate",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "q, k, v per head + RoPE",
+     "shape": [
+      "B",
+      "n_h",
+      "T",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(QKᵀ/√d_h) V, proj",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "gate, + residual",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "LN, modulate, SwiGLU",
+     "shape": [
+      "B",
+      "T",
+      "D_ff"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "gate, + residual",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Downsampler: convolution plus pixel-unshuffle",
+   "purpose": "Halves the token grid from 16 × 16 to 8 × 8 between stage 1 and the middle stage while keeping the width D [Stated, §3.2] downsampling by 2; [Assumed, `models_urepa.py:L370–383`, `L481`, `L602`].",
+   "input": {
+    "md": "Tokens `(B, T, D) = (B, 256, 1152)`.",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "operations": "Reshape the tokens to a feature map `(B, D, 16, 16)`; a 3 × 3 convolution (padding 1, no bias) reduces the channels to D/4 = 288; PixelUnshuffle(2) stacks every 2 × 2 neighbourhood into the channel dimension, giving `(B, D, 8, 8)`; flatten back to tokens.",
+   "plain": "Four neighbouring tokens are folded into one, after a small convolution has squeezed each token to a quarter of its size so that the four quarters fit back into one token of the usual size. The middle stage therefore sees a coarser 8 × 8 picture of the same image with no information thrown away by the reshaping itself; the convolution decides what to keep.",
+   "why": "A learned convolution followed by pixel-unshuffle is the token-downsampling scheme of the authors' U-DiT line of work; it keeps D fixed, so every stage can use the same block and SiT↓ stays comparable in width with SiT [Stated, §2, Table 2]. Downsampling is the component that gives the large FID gain in Table 1 (19.86 → 13.78 at 400K iterations, DiT-XL/2 scale) [Stated, Table 1]. The paper does not ablate the downsampler's design (e.g. pooling vs convolution). Cost: 9·D·D/4 = 2,985,984 parameters for XL [Derived].",
+   "example": "`(1, 256, 1152)` → map `(1, 1152, 16, 16)` → conv `(1, 288, 16, 16)` → unshuffle `(1, 1152, 8, 8)` → tokens `(1, 64, 1152)`.",
+   "pitfalls": [
+    "PixelUnshuffle orders the output channels as (channel, 2 × 2 offset); a re-implementation with a different reshape order will not load official weights correctly into the next layers.",
+    "The code reshapes with `.view` after a permute; a contiguous copy is needed in some PyTorch versions."
+   ],
+   "equations": [
+    {
+     "latex": "h_{\\downarrow} = \\mathrm{Flatten}\\Big(\\mathrm{PixelUnshuffle}_2\\big(\\mathrm{Conv}_{3\\times 3}^{D\\to D/4}(\\mathrm{Map}(h))\\big)\\Big)\\in\\mathbb{R}^{B\\times T/4\\times D}",
+     "where": "Map(h) rearranges the T tokens into their G × G grid; the convolution mixes each token with its 8 neighbours while cutting the channels by 4; PixelUnshuffle_2 then moves each 2 × 2 block of positions into 4 × D/4 = D channels. The result has a quarter of the tokens and the original width.\n4. Output. Tokens `(B, T_m, D) = (B, 64, 1152)`.\n5. Connections. From the last stage-1 block (3.5) to the first middle-stage block (3.7). The stage-1 outputs it receives are also kept as skips (3.10)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nD = 1152\ndown = nn.Sequential(nn.Conv2d(D, D // 4, 3, 1, 1, bias=False), nn.PixelUnshuffle(2))\nh = torch.randn(1, 256, D)\nm = h.transpose(1, 2).reshape(1, D, 16, 16)\nh_down = down(m).flatten(2).transpose(1, 2)\nassert h_down.shape == (1, 64, D)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "down"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T_m",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "tokens → map",
+     "shape": [
+      "B",
+      "D",
+      "G",
+      "G"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "conv 3×3, D → D/4",
+     "shape": [
+      "B",
+      "D/4",
+      "G",
+      "G"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "PixelUnshuffle 2",
+     "shape": [
+      "B",
+      "D",
+      "G_m",
+      "G_m"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "map → tokens",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Middle stage and the alignment tap (layer 18)",
+   "purpose": "Sixteen blocks that process the 8 × 8 grid, and the choice of which block's output is aligned with DINOv2: block 18, the 8th middle block [Stated, §3.3, Table 4]; [Assumed, `models_urepa.py:L604–608`, README `--encoder-depth=18`].",
+   "input": {
+    "md": "Tokens `(B, T_m, D) = (B, 64, 1152)` from the downsampler, conditioning c1 `(B, D)`.",
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c1",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Run L_2 = 16 SiT↓ blocks (3.5) with c1. A running block counter starts at 1 in stage 1; when the counter equals l_a, the block's output is copied to the projector (3.8). The main path continues unchanged: the alignment adds a loss, not a change to the forward computation.",
+   "plain": "The middle stage is the part of the network that sees the image most coarsely and, because the skips carry fine detail around it, the part that ends up describing the content of the image. U-REPA attaches the \"learn from DINOv2\" signal here, at the very centre of the U, instead of near the input as REPA does for plain transformers.",
+   "why": "In a plain DiT, all blocks play similar roles in sequence and early blocks build the semantic outline, so REPA aligns layer 8 of 28 [Stated, §3.1, §3.3]. Skip connections change that: the paper finds that a SiT with skips aligns best at its middle layer (layer 12 in Fig. 2, left) and that the U-shaped SiT↓ aligns best inside its middle stage, with layer 18 the best [Stated, §3.3, Fig. 2]. Table 4 (SiT↓-XL/2, 100K iterations, guidance): layer 4: 9.42; 8 (REPA default): 9.35; 12: 6.73; 16: 6.43; 18: 6.25; 20: 6.36; 24: 6.77; 28: 8.40; 32: 13.10 [Stated, Table 4]. Aligning outside the middle stage is worse even though there the feature grid already matches DINOv2's 16 × 16 and no upscaling is needed, so semantic content matters more than spatial resolution [Stated, §4.3]. Cost: the alignment branch adds a projector and the DINOv2 forward pass only in training. For B and L sizes the paper does not state the layer used.",
+   "example": "Counter: blocks 1–10 (stage 1), 11–26 (middle). With l_a = 18, the tap is the output of `blocks1[7]` (0-indexed) on `(1, 64, 1152)`.",
+   "pitfalls": [
+    "The counter is 1-indexed and runs across all three stages; `encoder_depth` = 18 refers to the global block count, not to the index inside the middle stage.",
+    "The projector's input width is chosen from the stage that contains l_a (`channel_rate` multiplier); with the released configurations the width is D everywhere.",
+    "The training script's default `--encoder-depth` is 8 (REPA's value); the U-REPA setting must be passed explicitly."
+   ],
+   "equations": [
+    {
+     "latex": "h^{(l)} = \\mathrm{Block}_l\\big(h^{(l-1)}, c_1\\big),\\ \\ l = 11,\\dots,26;\\qquad h_t := h^{(l_a)},\\ l_a = 18",
+     "where": "h^(l) is the output of block l and h_t the hidden state that the paper's Eq. 1 aligns (the paper writes h_t = f_θ(z_t) for the diffusion network's features at noise level t). l_a = 18 is the middle of the 36-block network, inside the downsampled stage.\n4. Output. Tokens `(B, 64, D)` to the upsampler (3.10) and, during training, h_t `(B, 64, D)` to the projector (3.8).\n5. Connections. From 3.6; to 3.10 (main path) and 3.8 (alignment branch)."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\ndef run_middle(h, blocks, c1, start_idx=10, align_depth=18):\n    tap = None\n    for i, blk in enumerate(blocks, start=start_idx + 1):   # global 1-indexed layer numbers 11..26\n        h = blk(h, c1)\n        if i == align_depth:\n            tap = h\n    return h, tap\n\nblocks = [lambda h, c: h + 0.0 * c[:, None] for _ in range(16)]\nh, tap = run_middle(torch.randn(1, 64, 1152), blocks, torch.randn(1, 1152))\nassert h.shape == tap.shape == (1, 64, 1152)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Table 4"
+   },
+   "nodes": [
+    "mid"
+   ],
+   "repeat": "L_2",
+   "output": {
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "h_t at layer 18 (train)",
+      "shape": [
+       "B",
+       "T_m",
+       "D"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-3"
+    ],
+    "to": [
+     "s3-8",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T_m",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "T_m",
+    "keys": "T_m",
+    "toy_tokens": 8,
+    "note": "Middle-stage self-attention over the 8 × 8 = 64 downsampled tokens, RoPE rebuilt for the 8 × 8 grid (illustrative)."
+   },
+   "steps": [
+    {
+     "label": "blocks 11 … 17",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "block 18 → copy to projector",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "blocks 19 … 26",
+     "shape": [
+      "B",
+      "T_m",
+      "D"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Projector MLP, then upscale to the DINOv2 grid",
+   "purpose": "Maps the 64 middle-stage tokens to 256 tokens of DINOv2's width so that each can be compared with a DINOv2 patch: a trainable MLP first (on 64 tokens), then 2× bicubic enlargement of the 8 × 8 map [Stated, §3.3, Tables 6–7]; [Assumed, `models_urepa.py:L54–62`, `L493–497`, `L622–639`].",
+   "input": {
+    "md": "h_t `(B, T_m, D) = (B, 64, 1152)`.",
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ]
+   },
+   "operations": "Three linear layers with SiLU in between: D → d_p = 2,048 → 2,048 → d_z = 768. Reshape the 64 output vectors to an 8 × 8 map with 768 channels, enlarge it to G × G = 16 × 16 with bicubic interpolation, flatten to 256 tokens.",
+   "plain": "The U-Net's middle features describe the image on an 8 × 8 grid in a 1,152-number \"language\"; DINOv2 describes it on a 16 × 16 grid in a 768-number language. The projector translates each coarse token into DINOv2's language, and the translated map is then smoothly enlarged so that every DINOv2 patch has a counterpart to be compared with.",
+   "why": "Two decisions are tested. First, which side to resize: shrinking DINOv2's map to 8 × 8 throws away three quarters of its tokens and gives FID 5.99, enlarging the U-Net side gives 5.72 [Stated, Table 6]. Second, where the enlargement goes: upscaling before the MLP (5.84) runs the MLP on 256 tokens; upscaling inside the MLP (a linear layer that outputs four tokens' worth of channels, then pixel-unshuffling into a larger grid; 6.36) makes the MLP learn the interpolation; MLP first and then upscaling gives the best result (5.72) and the lowest projector cost, since the MLP runs on 64 tokens [Stated, §3.3, Table 7]. These numbers are with w = 3 (all at 100K iterations, SiT↓-XL/2). The paper does not say which interpolation is used; the code uses bicubic [Assumed, `models_urepa.py:L424`]. Cost: the projector has 8,131,328 parameters (XL), counted in the paper's 954.4M total [Derived]; official model.",
+   "example": "h_t `(1, 64, 1152)` → Linear → `(1, 64, 2048)` → SiLU, Linear → `(1, 64, 2048)` → SiLU, Linear → `(1, 64, 768)` → map `(1, 768, 8, 8)` → bicubic → `(1, 768, 16, 16)` → `(1, 256, 768)`. Projector multiply-adds per image: 64 × (1152·2048 + 2048² + 2048·768) ≈ 0.52 G, against ≈ 2.1 G if the MLP ran on 256 tokens [Derived].",
+   "pitfalls": [
+    "Interpolation happens on the projected 768-channel map, not on h_t; swapping the order changes both the result (Table 7) and the cost.",
+    "The README's `--projector-embed-dims=768` is not a training-script option; it ends up in the free-form options dictionary and does not change the projector, whose hidden width stays at the constructor default 2,048 [Assumed, `train.py:L142–145`, `L195`; `models_urepa.py:L422`].",
+    "At 512 × 512 the DINOv2 grid is 32 × 32 but the code's `project_size` default is 16, so the target size must be raised (via the `network_g` options) for the shapes to match; the paper does not describe this."
+   ],
+   "equations": [
+    {
+     "latex": "h_\\phi(h_t) = \\mathrm{Up}^{\\text{bicubic}}_{G_m\\to G}\\Big(W_c\\,\\mathrm{SiLU}\\big(W_b\\,\\mathrm{SiLU}(W_a h_t + b_a) + b_b\\big) + b_c\\Big)\\in\\mathbb{R}^{B\\times T\\times d_z}",
+     "where": "W_a, W_b, W_c and their biases form the projector h_ϕ (ϕ in the paper's notation), applied to each of the 64 tokens independently; Up is parameter-free bicubic interpolation of the 8 × 8 grid to 16 × 16. The result has exactly the shape of DINOv2's patch features.\n4. Output. h_ϕ `(B, T, d_z) = (B, 256, 768)`.\n5. Connections. From the layer-18 tap (3.7); to the alignment losses (3.9). Discarded at inference."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nD, dp, dz = 1152, 2048, 768\nproj = nn.Sequential(nn.Linear(D, dp), nn.SiLU(), nn.Linear(dp, dp), nn.SiLU(), nn.Linear(dp, dz))\nh_t = torch.randn(2, 64, D)\nz = proj(h_t)                                                  # (2, 64, 768): MLP on 64 tokens\nz = F.interpolate(z.transpose(1, 2).reshape(2, dz, 8, 8), size=(16, 16), mode=\"bicubic\")\nh_phi = z.reshape(2, dz, 256).transpose(1, 2)\nassert h_phi.shape == (2, 256, dz)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Tables 6–7"
+   },
+   "nodes": [
+    "proj",
+    "upsc"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "d_z"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "d_z",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "Linear D → 2048, SiLU",
+     "shape": [
+      "B",
+      "T_m",
+      "d_p"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "Linear 2048 → 2048, SiLU",
+     "shape": [
+      "B",
+      "T_m",
+      "d_p"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "Linear 2048 → 768",
+     "shape": [
+      "B",
+      "T_m",
+      "d_z"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "tokens → 8 × 8 map",
+     "shape": [
+      "B",
+      "d_z",
+      "G_m",
+      "G_m"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "bicubic → 16 × 16",
+     "shape": [
+      "B",
+      "d_z",
+      "G",
+      "G"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "map → tokens",
+     "shape": [
+      "B",
+      "T",
+      "d_z"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Alignment target and losses: REPA term and manifold term",
+   "purpose": "Computes the frozen DINOv2 target and the two alignment losses that make h_ϕ resemble it: REPA's token-wise cosine loss and U-REPA's manifold loss [Stated, §3.1, §3.3, Eq. 1, 3, 4]; [Assumed, `loss.py:L80–131`, `train.py:L322–332`].",
+   "input": {
+    "md": "Clean RGB images `(B, 3, 256, 256)` (uint8), projected features h_ϕ `(B, T, d_z) = (B, 256, 768)`.",
+    "shape": [
+     "B",
+     "T",
+     "d_z"
+    ],
+    "extra": [
+     {
+      "name": "clean image",
+      "shape": [
+       "B",
+       "3",
+       "8*I",
+       "8*I"
+      ]
+     }
+    ]
+   },
+   "operations": "Target: scale pixels to [0, 1], normalise with ImageNet mean and standard deviation, resize to 224 × 224 (bicubic), run DINOv2 ViT-B/14 without gradients and keep its normalised patch tokens y* `(B, 256, 768)`. REPA term: L2-normalise both sides, take the dot product per position, average, negate. Manifold term: L2-normalise both sides, form each image's 256 × 256 table of token-to-token cosines for y* and for h_ϕ, average the squared differences over the table and the batch.",
+   "plain": "The DINOv2 encoder looks at the clean picture and describes each of its 256 patches. The REPA term asks the U-Net's translated middle features to describe each patch the same way. Because a U-Net's coarse middle features can only partly do that, the manifold term adds a softer request: whichever patches DINOv2 thinks belong together (for example all patches of a dog's fur) should also look alike to the U-Net, and patches DINOv2 thinks are different should look different.",
+   "why": "A U-Net's middle features are low-frequency and its architecture differs from a ViT, so exact token-wise agreement is hard: under the REPA loss SiT↓-L/2's average token cosine plateaus near 0.60 while SiT-L/2's keeps rising to about 0.63 [Stated, §3.3, Fig. 3]. Inspired by manifold distillation for ViTs (Hao et al., NeurIPS 2022), the manifold loss supervises relations between tokens rather than their positions in feature space [Stated, §3.3]. Evidence (SiT↓-XL/2, 100K iterations): adding the manifold loss improves FID from 6.25 (w = 0) to 5.81 (w = 2), 5.72 (w = 3) and 5.79 (w = 4) [Stated, Table 8]; it cannot replace the REPA term: with λw fixed, λ = 0.25 gives 6.42 and λ = 0 (manifold loss only) 10.91 [Stated, Table 15]. Cost: per image a 256 × 256 similarity table on each side (65,536 entries), small next to the network; DINOv2 runs once per training image.",
+   "example": "y*, h_ϕ `(1, 256, 768)` → normalise → token cosines `(1, 256)` → mean → L_REPA ≈ −0.6 late in training (cf. Fig. 3); tables S_y, S_h `(1, 256, 256)` → (S_y − S_h)² mean → L_ML. With λ = 0.5, w = 3 the alignment adds 0.5·L_REPA + 1.5·L_ML to the loss.",
+   "pitfalls": [
+    "In the code i and j run over the 256 token positions of the same image (an `einsum('bic,bkc->bik')` per image), not over different images in the batch, even though the paper's prose speaks of \"relative similarity between samples\" [Assumed, `loss.py:L113–123`].",
+    "The code averages the squared differences (mean over N²) instead of summing them (squared Frobenius norm); with N = 256 the two differ by a factor 65,536, so w = 3 is only meaningful with the mean [Assumed, `loss.py:L125–131`].",
+    "The DINOv2 pixel preprocessing differs from the VAE's: ImageNet normalisation on [0, 1] pixels, then resize to 224; the 512² setting resizes to 448 and resamples DINOv2's position table to 32 × 32."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}_{\\text{REPA}} = -\\,\\mathbb{E}\\Big[\\frac{1}{N}\\sum_{n=1}^{N}\\cos\\big(y_*^{[n]},\\,h_\\phi^{[n]}\\big)\\Big],\\qquad\n\\mathcal{L}_{\\text{ML}} = \\mathbb{E}\\Big[\\frac{1}{N^2}\\sum_{i=1}^{N}\\sum_{j=1}^{N}\\Big(\\cos\\big(y_*^{[i]},y_*^{[j]}\\big)-\\cos\\big(h_\\phi^{[i]},h_\\phi^{[j]}\\big)\\Big)^2\\Big]",
+     "where": "N = 256 is the number of token positions, y_*^[n] the DINOv2 feature at position n, h_ϕ^[n] the projected, upscaled U-Net feature at the same position, and cos the cosine similarity; the expectations run over images, noise and time. The REPA term rewards each U-Net token for pointing in the same direction as its DINOv2 counterpart. The manifold term compares two N × N \"who resembles whom\" tables: it is small when tokens that DINOv2 considers similar are also similar in the U-Net, whatever their absolute directions. The paper writes the manifold term as the negative expectation of a squared Frobenius norm (Eq. 3–4); the code minimises the positive mean, as written here (see 6.3).\n4. Output. Two scalars, L_REPA and L_ML, combined as λ(L_REPA + w·L_ML) with λ = 0.5 and w = 3 in 3.11.\n5. Connections. From the projector (3.8) and the frozen encoder; to the total loss (3.11). Gradients flow into the projector and, through layer 18, into stage 1 and the first eight middle blocks, not into DINOv2."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef repa_loss(y, h):                                   # (B, N, d) each\n    return -(F.normalize(y, dim=-1) * F.normalize(h, dim=-1)).sum(-1).mean()\n\ndef manifold_loss(y, h):\n    y, h = F.normalize(y, dim=-1), F.normalize(h, dim=-1)\n    Sy, Sh = y @ y.transpose(1, 2), h @ h.transpose(1, 2)          # (B, N, N) per image\n    assert Sy.shape == (y.shape[0], y.shape[1], y.shape[1])\n    return ((Sy - Sh) ** 2).mean()\n\ny_star, h_phi = torch.randn(2, 256, 768), torch.randn(2, 256, 768)\nR = torch.linalg.qr(torch.randn(768, 768))[0]                     # a rotation of the U-Net side\nassert abs(manifold_loss(y_star, h_phi) - manifold_loss(y_star, h_phi @ R)) < 1e-4\nalign = 0.5 * (repa_loss(y_star, h_phi) + 3.0 * manifold_loss(y_star, h_phi))\nassert align.dim() == 0",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.3, Eq. 1, 3, 4"
+   },
+   "nodes": [
+    "align"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ],
+    "extra": [
+     {
+      "name": "L_ML",
+      "shape": [
+       "1"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-8"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_z",
+    "width": "d_z",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "DINOv2-B/14 at 224² → y*",
+     "shape": [
+      "B",
+      "N_z",
+      "d_z"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "L2-normalise both sides",
+     "shape": [
+      "B",
+      "T",
+      "d_z"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "token cosines (REPA)",
+     "shape": [
+      "B",
+      "T"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "− mean → L_REPA",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "cosine tables S_y, S_h",
+     "shape": [
+      "B",
+      "T",
+      "T"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "mean (S_y − S_h)² → L_ML",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Upsampler and decoder stage with long skips",
+   "purpose": "Restores the 16 × 16 token grid after the middle stage and runs the last L_1 = 10 blocks, each of which first fuses the matching stage-1 output (long skip) [Stated, §3.2]; [Assumed, `models_urepa.py:L386–397`, `L327–331`, `L610–616`].",
+   "input": {
+    "md": "Middle-stage tokens `(B, T_m, D) = (B, 64, 1152)`, ten stored skips `(B, T, D)` each, conditioning c0.",
+    "shape": [
+     "B",
+     "T_m",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "skip of mirror block",
+      "shape": [
+       "B",
+       "T",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Upsampler: reshape to `(B, D, 8, 8)`, 3 × 3 convolution (no bias) to 4D channels, PixelShuffle(2) to `(B, D, 16, 16)`, flatten. Each decoder block: concatenate the current tokens with the popped skip along channels `(B, T, 2D)`, Linear 2D → D (with bias), then the SiT↓ block (3.5) with c0.",
+   "plain": "The coarse 8 × 8 description is expanded back to the 16 × 16 grid by a learned convolution, and each of the last ten blocks gets to look again at what the first ten blocks saw at full resolution. This is how the fine detail lost in the middle stage comes back.",
+   "why": "Downsampling alone loses information; the paper keeps skips because they \"compensate for the information loss due to downsampling\", even though skips by themselves bring little (Table 1: 20.05 → 19.86) [Stated, §3.2]. Concatenation followed by a linear layer is the U-ViT/U-DiT style of fusing skips in transformers; the paper gives no ablation of the fusion operator. Cost: the upsampler is the largest single non-block module (36·D² = 47,775,744 parameters for XL), and the ten skip projections add 10·(2D² + D) = 26,553,600 [Derived]; official model.",
+   "example": "`(1, 64, 1152)` → map `(1, 1152, 8, 8)` → conv `(1, 4608, 8, 8)` → shuffle `(1, 1152, 16, 16)` → `(1, 256, 1152)`; block 27: concat with skip 10 → `(1, 256, 2304)` → Linear → `(1, 256, 1152)` → block → `(1, 256, 1152)`; … block 36 uses skip 1.",
+   "pitfalls": [
+    "The skip projection is a plain Linear with Xavier init and bias zero (not zero-initialised), so it mixes both inputs from the start.",
+    "Skips are the outputs of stage-1 blocks, not of the patch embedding; there are exactly L_1 of them and none crosses the middle stage."
+   ],
+   "equations": [
+    {
+     "latex": "h_{\\uparrow} = \\mathrm{Flatten}\\Big(\\mathrm{PixelShuffle}_2\\big(\\mathrm{Conv}_{3\\times3}^{D\\to 4D}(\\mathrm{Map}(h))\\big)\\Big),\\qquad\nh^{(27+k)} = \\mathrm{Block}\\Big(W_s\\big[h^{(26+k)};\\,h^{(10-k)}\\big] + b_s,\\ c_0\\Big),\\ k = 0,\\dots,9",
+     "where": "The first equation is the mirror of the downsampler: the convolution creates four times the channels, PixelShuffle_2 spreads them over a 2× larger grid. In the second, [·;·] is channel concatenation, W_s the skip projection of that block (2D → D), h^(26) the upsampled tokens and h^(10−k) the stored output of stage-1 block 10 − k; block 27 receives block 10's output and block 36 receives block 1's.\n4. Output. Tokens `(B, T, D) = (B, 256, 1152)`.\n5. Connections. From the middle stage (3.7) and the skip stack of stage 1 (3.4); to the final layer (3.11)."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch, torch.nn as nn\n\nD = 1152\nup = nn.Sequential(nn.Conv2d(D, 4 * D, 3, 1, 1, bias=False), nn.PixelShuffle(2))\nskip_linear = nn.Linear(2 * D, D)\nh = torch.randn(1, 64, D)\nh = up(h.transpose(1, 2).reshape(1, D, 8, 8)).flatten(2).transpose(1, 2)\nassert h.shape == (1, 256, D)\nskips = [torch.randn(1, 256, D) for _ in range(10)]\nh = skip_linear(torch.cat([h, skips.pop()], dim=-1))          # block 27 uses stage-1 block 10\nassert h.shape == (1, 256, D)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "up",
+    "skip",
+    "s3"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-4"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "T",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "tokens → 8 × 8 map",
+     "shape": [
+      "B",
+      "D",
+      "G_m",
+      "G_m"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "conv 3×3, D → 4D",
+     "shape": [
+      "B",
+      "4*D",
+      "G_m",
+      "G_m"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "PixelShuffle 2 → tokens",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "concat skip",
+     "shape": [
+      "B",
+      "T",
+      "2*D"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "Linear 2D → D",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "SiT↓ block (× L_1)",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Final layer, unpatchify and the total loss",
+   "purpose": "Turns the 256 tokens into a velocity prediction of the latent's shape and combines all training losses (Eq. 5) [Stated, §3.3, Eq. 2, Eq. 5]; [Assumed, `models_urepa.py:L350–367`, `L560–573`, `L618–620`; `loss.py:L72–110`; `train.py:L336–339`].",
+   "input": {
+    "md": "Tokens `(B, T, D)`, c0 `(B, D)`; target v and the alignment losses during training.",
+    "shape": [
+     "B",
+     "T",
+     "D"
+    ]
+   },
+   "operations": "LayerNorm (no affine), adaLN shift and scale from SiLU(c0), Linear D → p²·C = 16, rearrange the 16 × 16 grid of 2 × 2 × 4 patches into `(B, 4, 32, 32)`. Loss: mean squared error to v plus λ times the alignment losses.",
+   "plain": "The last layer converts each token back into the 2 × 2 × 4 numbers of its latent patch, giving the predicted direction for the whole latent. Training then adds up three penalties: how wrong the direction is, how far the middle features are from DINOv2 token by token, and how different their similarity patterns are; the second and third are worth half as much as the first in total, with the pattern term weighted three times the token term.",
+   "why": "The final layer is DiT's without the learned-variance output (16 outputs per token, not 32), since flow matching predicts only a velocity. The loss keeps REPA's λ = 0.5 and adds the manifold term inside the bracket, so the relative weight of generation and alignment stays REPA's [Stated, Eq. 5]. Evidence for w: Table 8 (6.25 → 5.72); for keeping the REPA term: Table 15 (10.91 without it); a time-dependent λ(t) helps only slightly (best 5.58) and is not used [Stated, Tables 8, 12, 15].",
+   "example": "`(1, 256, 1152)` → LN, modulate → Linear → `(1, 256, 16)` → reshape `(1, 16, 16, 2, 2, 4)` → permute → `(1, 4, 32, 32)`. Final-layer parameters 2D² + 2D + 16D + 16 = 2,674,960 [Derived].",
+   "pitfalls": [
+    "The final linear and the final adaLN are zero-initialised, so the untrained model predicts zero velocity.",
+    "The code's `forward_with_cfg` (DiT legacy) guides only the first three channels; the sampler used for the paper's results does its own guidance on all channels (3.12).",
+    "The alignment loss is averaged over the batch before being scaled by λ; the velocity loss is a mean over all latent values."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L} = \\mathcal{L}_{\\text{velocity}} + \\lambda\\big(\\mathcal{L}_{\\text{REPA}} + w\\,\\mathcal{L}_{\\text{ML}}\\big),\\qquad \\lambda = 0.5,\\ w = 3",
+     "where": "L_velocity is the flow-matching loss of 3.1, L_REPA and L_ML the alignment losses of 3.9, λ the overall alignment weight (REPA's value) and w the weight of the manifold term (\"affine hyperparameter\" in the paper). With w = 0 this is exactly REPA's loss (Eq. 2) applied at a U-Net layer.\n4. Output. v̂ `(B, 4, 32, 32)` and the scalar loss.\n5. Connections. From the decoder stage (3.10) and the alignment branch (3.9); v̂ goes to the sampler at inference (3.12)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nD, p, C = 1152, 2, 4\nada, lin = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D)), nn.Linear(D, p * p * C)\nh, c0 = torch.randn(1, 256, D), torch.randn(1, D)\nshift, scale = ada(c0).chunk(2, -1)\nout = lin(F.layer_norm(h, (D,)) * (1 + scale[:, None]) + shift[:, None])           # (1, 256, 16)\nv_hat = out.reshape(1, 16, 16, p, p, C).permute(0, 5, 1, 3, 2, 4).reshape(1, C, 32, 32)\nassert v_hat.shape == (1, 4, 32, 32)\nl_v, l_repa, l_ml = ((v_hat - torch.randn_like(v_hat)) ** 2).mean(), torch.tensor(-0.6), torch.tensor(0.01)\nloss = l_v + 0.5 * (l_repa + 3.0 * l_ml)\nassert loss.dim() == 0",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 2, Eq. 5"
+   },
+   "nodes": [
+    "final",
+    "loss"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ],
+    "extra": [
+     {
+      "name": "loss",
+      "shape": [
+       "1"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-3",
+     "s3-9"
+    ],
+    "to": [
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "I*I",
+    "width": "C",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "LN, adaLN shift/scale",
+     "shape": [
+      "B",
+      "T",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear D → p²C",
+     "shape": [
+      "B",
+      "T",
+      "p*p*C"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "unpatchify",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "MSE to v + 0.5 (L_REPA + 3 L_ML)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Sampling: Euler–Maruyama SDE with interval guidance",
+   "purpose": "Generates latents from noise with the trained SiT↓ (the projector is unused), with the SDE sampler and guidance interval used by REPA for its best FIDs [Stated, §4.1]; [Assumed, `samplers.py:L105–183`, README sampling command].",
+   "input": {
+    "md": "Noise x_1 `(B, 4, 32, 32)`, class labels `(B,)`.",
+    "shape": [
+     "B",
+     "C",
+     "I",
+     "I"
+    ]
+   },
+   "operations": "250 time points from t = 1 to t = 0.04, then a final step to 0. At each point the velocity is converted to a score, the reverse-SDE drift is formed, guidance is applied when t ≤ 0.7 (doubled batch with the null label), and an Euler–Maruyama step with fresh noise is taken; the last step is deterministic. The result is divided by 0.18215 and decoded by the SD-VAE.",
+   "plain": "Starting from pure noise, the sampler repeatedly asks the network which way the image should move, takes a small step in that direction while adding a little fresh randomness, and repeats 250 times. In the late, low-noise part of the trajectory it exaggerates the difference between \"draw this class\" and \"draw anything\", which sharpens class identity without hurting diversity in the early steps.",
+   "why": "The sampler, the 250 steps and the guidance interval [0, 0.7] follow REPA's evaluation protocol so that FIDs are comparable [Stated, §4.1]. The guidance scale is lowered from REPA's 1.8 to 1.65 \"because we found it is better for our architecture\" [Stated, §4.1]; no sweep is shown. Ablations instead use REPA's default ODE sampler with cfg 1.8 [Stated, §4.1]. Cost: 250 network evaluations per image, two per step inside the guidance interval.",
+   "example": "Steps at t = 1.0, 0.996, …, 0.04 (250 points, Δt ≈ −0.00386), then 0.04 → 0. About 70% of the steps (t ≤ 0.7) run a batch of 2B for guidance [Derived].",
+   "pitfalls": [
+    "Guidance is switched on by the time value (t ≤ guidance-high), not by the step index; the default `--guidance-high` of `generate.py` is 1.0 and must be set to 0.7.",
+    "The default `--mode` is ODE with 50 steps; the main results need `--mode=sde --num-steps=250 --cfg-scale=1.65`.",
+    "The score formula divides by a variance that tends to 0 at t → 0; the sampler stops the stochastic steps at t = 0.04 for this reason."
+   ],
+   "equations": [
+    {
+     "latex": "s = \\frac{\\frac{\\alpha_t}{\\dot\\alpha_t}\\,\\hat v - x_t}{\\sigma_t^2 - \\frac{\\alpha_t}{\\dot\\alpha_t}\\dot\\sigma_t\\sigma_t},\\qquad\nd = \\hat v - \\tfrac{1}{2}\\,(2t)\\,s,\\qquad\nd_{\\text{cfg}} = d_\\varnothing + \\omega\\,(d_y - d_\\varnothing)\\ \\text{if } t\\le 0.7,\\qquad\nx_{t+\\Delta t} = x_t + d\\,\\Delta t + \\sqrt{2t}\\,\\sqrt{|\\Delta t|}\\,\\xi",
+     "where": "α_t = 1 − t and σ_t = t are the path coefficients (dots are time derivatives), v̂ the network's velocity, s the implied score (gradient of the log density), d the drift of the reverse SDE with diffusion coefficient 2t, d_y and d_∅ the conditional and unconditional drifts, ω = 1.65 the guidance scale, Δt < 0 the step and ξ standard Gaussian noise. The first equation recovers the score from the velocity, the second builds the stochastic sampler's drift, the third applies classifier-free guidance only at low noise, the last takes one step.\n4. Output. Latent `(B, 4, 32, 32)` → image `(B, 3, 256, 256)`.\n5. Connections. Calls the full SiT↓ (3.2–3.11 without the alignment branch) at every step."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\ndef em_step(model, x, y, t, t_next, cfg=1.65, g_high=0.7):\n    dt = t_next - t\n    guide = t <= g_high\n    xin, yin = (torch.cat([x, x]), torch.cat([y, torch.full_like(y, 1000)])) if guide else (x, y)\n    v = model(xin, torch.full((xin.shape[0],), t), yin)\n    tt = torch.tensor(t)\n    alpha, sigma, ratio = 1 - tt, tt, (1 - tt) / -1.0              # alpha_t / d alpha_t\n    s = (ratio * v - xin) / (sigma ** 2 - ratio * 1.0 * sigma)\n    d = v - 0.5 * (2 * tt) * s\n    if guide:\n        dc, du = d.chunk(2); d = du + cfg * (dc - du)\n    x_next = x + d * dt + torch.sqrt(2 * tt) * torch.randn_like(x) * abs(dt) ** 0.5\n    assert x_next.shape == x.shape\n    return x_next\n\nx = em_step(lambda x, t, y: torch.zeros_like(x), torch.randn(2, 4, 32, 32), torch.tensor([1, 2]), 0.5, 0.496)\nassert x.shape == (2, 4, 32, 32)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "samp"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "8*I",
+     "8*I"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-11"
+    ],
+    "to": [
+     "s3-1"
+    ]
+   },
+   "track": {
+    "length": "64*I*I",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "x_1 ~ N(0, I)",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "CFG batch [y, null] (t ≤ 0.7)",
+     "shape": [
+      "2*B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "SiT↓ → v, drift v − t·score",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "Euler–Maruyama step × 250",
+     "shape": [
+      "B",
+      "C",
+      "I",
+      "I"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "÷ 0.18215, SD-VAE decode",
+     "shape": [
+      "B",
+      "3",
+      "8*I",
+      "8*I"
+     ],
+     "type": "vae"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "width / heads / blocks per stage, B, L, XL",
+   "value": "768 / 12 / [5, 5, 5]; 1,024 / 16 / [9, 14, 9]; 1,152 / 16 / [10, 16, 10]",
+   "group": "Architecture",
+   "prov_text": "[Stated, Table 2]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2"
+   }
+  },
+  {
+   "name": "parameters / GFLOPs, B, L, XL",
+   "value": "199.7M / 24.1; 686.6M / 79.3; 954.4M / 109.3 (108.8 in Table 3)",
+   "group": "Architecture",
+   "prov_text": "[Stated, Table 2, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 2, Table 3"
+   }
+  },
+  {
+   "name": "block refinements",
+   "value": "RoPE (2D) and SwiGLU, adaLN-Zero conditioning",
+   "group": "Architecture",
+   "prov_text": "[Stated, §3.2]; [Assumed, `models_urepa.py:L149–205`, `L337–348`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "down / up sampling",
+   "value": "conv 3 × 3 (D → D/4, no bias) + PixelUnshuffle(2); conv 3 × 3 (D → 4D, no bias) + PixelShuffle(2)",
+   "group": "Architecture",
+   "prov_text": "[Assumed, `models_urepa.py:L370–397`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L370–397`"
+   }
+  },
+  {
+   "name": "target encoder",
+   "value": "DINOv2 ViT-B/14, last-layer normalised patch tokens, image resized to 224 × 224",
+   "group": "Alignment",
+   "prov_text": "[Stated, Table 6] DINOv2; [Assumed, README, `train.py:L48–51`, `L329–331`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 6"
+   }
+  },
+  {
+   "name": "aligned layer",
+   "value": "18 of 36 (XL); B and L: Not specified",
+   "group": "Alignment",
+   "prov_text": "[Stated, Table 4]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 4"
+   }
+  },
+  {
+   "name": "projector",
+   "value": "MLP D → 2048 → 2048 → 768, SiLU",
+   "group": "Alignment",
+   "prov_text": "[Assumed, `models_urepa.py:L54–62`, `L493–495`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models_urepa.py:L54–62`, `L493–495`"
+   }
+  },
+  {
+   "name": "upscale",
+   "value": "after the MLP, bicubic, 8 × 8 → 16 × 16",
+   "group": "Alignment",
+   "prov_text": "[Stated, Table 7]; [Assumed, `models_urepa.py:L423–424`, `L622–639`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 7"
+   }
+  },
+  {
+   "name": "λ (alignment weight) / w (manifold weight)",
+   "value": "0.5 / 3",
+   "group": "Loss",
+   "prov_text": "[Stated, Table 8, Table 15]; [Assumed, README `--proj-coeff=0.5 --manifold-weight=3`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 8, Table 15"
+   }
+  },
+  {
+   "name": "flow-matching path / prediction / time sampling",
+   "value": "linear (α_t = 1 − t, σ_t = t) / velocity / t ~ U(0, 1)",
+   "group": "Loss",
+   "prov_text": "[Assumed, README `--path-type=linear --prediction=v --weighting=uniform`; `loss.py:L36–78`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "README `--path-type=linear --prediction=v --weighting=uniform`; `loss.py:L36–78`"
+   }
+  },
+  {
+   "name": "optimiser",
+   "value": "AdamW, lr 1e−4 constant, β = (0.9, 0.999), weight decay 0; ε 1e−8, gradient clip 1.0",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]; [Assumed, `train.py:L229–235`, `L456–461`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "batch / seed / hardware",
+   "value": "256 global / 0 / 8 A100",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "EMA / precision / label dropout",
+   "value": "0.9999 / fp16 mixed / 0.1",
+   "group": "Training",
+   "prov_text": "[Assumed, `train.py:L81`, `L449`, `L472`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L81`, `L449`, `L472`"
+   }
+  },
+  {
+   "name": "length of main runs",
+   "value": "1M iterations (200 epochs), 2M iterations (400 epochs); ablations 100K",
+   "group": "Training",
+   "prov_text": "[Stated, §4.1, Table 5, Table 10]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Table 5, Table 10"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "SDE (Euler–Maruyama), 250 steps, CFG 1.65 on the guidance interval t ∈ [0, 0.7]",
+   "group": "Sampling, main results",
+   "prov_text": "[Stated, §4.1]; [Assumed, README sampling command]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "ODE (REPA default), CFG 1.8, guidance interval [0, 0.7]",
+   "group": "Sampling, ablations",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "autoencoder",
+   "value": "sd-vae-ft-ema, latent scale 0.18215",
+   "group": "VAE",
+   "prov_text": "[Stated, §4.1]; [Assumed, `train.py:L203–205`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  }
+ ],
+ "config_note": "Latents are channel-first `(B, C, I, I)`; token sequences are `(B, N, D)`. The time convention is t = 0 for data and t = 1 for noise [Assumed, `loss.py:L36–41`]. The page's default configuration is SiT↓-XL/2 at 256 × 256.",
+ "stages_intro": "The stages follow one training step of SiT↓-XL/2 + U-REPA in execution order, then the sampler. Stages 3.1–3.3 and 3.11–3.12 are shared with SiT/REPA; 3.4–3.6 and 3.10 describe the SiT↓ backbone; 3.7–3.9 are the U-REPA alignment itself.",
+ "interactions": {
+  "intro": "SiT↓ and the alignment branch are trained jointly from scratch; DINOv2 and the SD-VAE stay frozen. The alignment branch touches the backbone only through the gradient that flows back from layer 18, so it shapes stage 1 and the first half of the middle stage directly and the rest of the network indirectly; at inference the branch is removed and SiT↓ runs alone. The U shape and the alignment interact: the downsampled middle stage is where the semantic features end up (which is why it is aligned), and its smaller grid and different feature statistics are why the projector-then-upscale order and the manifold term are needed.",
+  "roles": [
+   {
+    "component": "Flow-matching input (3.1)",
+    "text": "linear path, uniform t, velocity target, as SiT/REPA."
+   },
+   {
+    "component": "Patch embedding (3.2)",
+    "text": "2 × 2 patches → 256 tokens of width D, fixed sine–cosine positions."
+   },
+   {
+    "component": "Conditioning (3.3)",
+    "text": "two time-MLP + class-table pairs → c0 (outer stages, final layer) and c1 (middle stage)."
+   },
+   {
+    "component": "U-shaped layout (3.4)",
+    "text": "[10, 16, 10] blocks, 256 → 64 → 256 tokens, ten long skips."
+   },
+   {
+    "component": "SiT↓ block (3.5)",
+    "text": "adaLN-Zero DiT block with 2D RoPE attention and SwiGLU."
+   },
+   {
+    "component": "Downsampler (3.6)",
+    "text": "conv 3 × 3 to D/4 + pixel-unshuffle, 16 × 16 → 8 × 8 at width D."
+   },
+   {
+    "component": "Middle stage and tap (3.7)",
+    "text": "16 blocks at 64 tokens; the output of global layer 18 is aligned."
+   },
+   {
+    "component": "Projector and upscale (3.8)",
+    "text": "MLP 1152 → 2048 → 2048 → 768 on 64 tokens, then bicubic 8 × 8 → 16 × 16."
+   },
+   {
+    "component": "Alignment losses (3.9)",
+    "text": "frozen DINOv2-B/14 target; token-wise cosine (REPA) + manifold loss on token-similarity tables."
+   },
+   {
+    "component": "Upsampler and decoder (3.10)",
+    "text": "conv 3 × 3 to 4D + pixel-shuffle; concat skip, Linear 2D → D, block."
+   },
+   {
+    "component": "Final layer and loss (3.11)",
+    "text": "adaLN + Linear → patches → velocity; L = L_velocity + 0.5 (L_REPA + 3 L_ML)."
+   },
+   {
+    "component": "Sampler (3.12)",
+    "text": "Euler–Maruyama SDE, 250 steps, CFG 1.65 on t ≤ 0.7, VAE decoding."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load a batch of 256 pre-extracted SD-VAE latent moments and the raw 256 × 256 images; sample latents and scale by 0.18215 (3.1)."
+     },
+     {
+      "md": "Without gradients, preprocess the raw images for DINOv2 (ImageNet normalisation, resize to 224) and take the patch tokens y* `(B, 256, 768)` (3.9)."
+     },
+     {
+      "md": "Sample t ~ U(0, 1) and ε; form x_t = (1 − t)x + tε and v = ε − x (3.1)."
+     },
+     {
+      "md": "Patchify x_t, add positions; build c0, c1 from t and the label (dropout to the null class) (3.2, 3.3)."
+     },
+     {
+      "md": "Stage 1: 10 blocks at 256 tokens, store each output; downsample to 64 tokens (3.5, 3.6)."
+     },
+     {
+      "md": "Middle stage: 16 blocks at 64 tokens with c1; take the output of layer 18 as h_t (3.7)."
+     },
+     {
+      "md": "Alignment branch: h_ϕ = bicubic-upscale(MLP(h_t)) `(B, 256, 768)`; L_REPA and L_ML against y* (3.8, 3.9)."
+     },
+     {
+      "md": "Upsample to 256 tokens; stage 3: 10 blocks, each fusing one stored skip (3.10)."
+     },
+     {
+      "md": "Final layer → v̂; L = ‖v̂ − v‖² + 0.5 (L_REPA + 3 L_ML); AdamW step (lr 1e−4, no weight decay), gradient clipping at 1.0, EMA update with decay 0.9999 (3.11)."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Draw x_1 ~ N(0, I) `(B, 4, 32, 32)` and the class labels."
+     },
+     {
+      "md": "For 250 time points from 1 to 0.04, run the EMA SiT↓ (doubling the batch with the null label when t ≤ 0.7), convert velocity to the SDE drift, apply CFG 1.65, take an Euler–Maruyama step (3.12)."
+     },
+     {
+      "md": "Take a final deterministic step to t = 0, divide by 0.18215, decode with the SD-VAE to `(B, 3, 256, 256)`. The projector and DINOv2 are not used."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "Patch embedding (conv p × p)",
+   "value": 19584,
+   "how": "p²·C·D + D = 4·4·1152 + 1152",
+   "expr": "p^2*C*D + D",
+   "nodes": [
+    "emb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "p²·C·D + D = 4·4·1152 + 1152"
+   }
+  },
+  {
+   "name": "Position table (fixed sin-cos, frozen)",
+   "value": 294912,
+   "how": "T·D = 256·1152",
+   "expr": "T*D",
+   "nodes": [
+    "emb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "T·D = 256·1152"
+   }
+  },
+  {
+   "name": "Timestep embedders (2)",
+   "value": 3248640,
+   "how": "2·(d_f·D + D + D² + D)",
+   "expr": "2*(d_f*D + D + D^2 + D)",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·(d_f·D + D + D² + D)"
+   }
+  },
+  {
+   "name": "Label embedders (2, 1000 classes + null)",
+   "value": 2306304,
+   "how": "2·(n_cls + 1)·D",
+   "expr": "2*(n_cls + 1)*D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·(n_cls + 1)·D"
+   }
+  },
+  {
+   "name": "Stage-1 blocks (10)",
+   "value": 238993920,
+   "how": "L_1·(10D² + 10D + 3·D·D_ff): adaLN 6D² + 6D, qkv + proj 4D² + 4D, SwiGLU 3·D·D_ff",
+   "expr": "L_1*(10*D^2 + 10*D + 3*D*D_ff)",
+   "nodes": [
+    "s1"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_1·(10D² + 10D + 3·D·D_ff): adaLN 6D² + 6D, qkv + proj 4D² + 4D, SwiGLU 3·D·D_ff"
+   }
+  },
+  {
+   "name": "Downsampler (conv 3 × 3, D → D/4)",
+   "value": 2985984,
+   "how": "9·D·D/4",
+   "expr": "9*D*D/4",
+   "nodes": [
+    "down"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9·D·D/4"
+   }
+  },
+  {
+   "name": "Middle-stage blocks (16)",
+   "value": 382390272,
+   "how": "L_2·(10D² + 10D + 3·D·D_ff)",
+   "expr": "L_2*(10*D^2 + 10*D + 3*D*D_ff)",
+   "nodes": [
+    "mid"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_2·(10D² + 10D + 3·D·D_ff)"
+   }
+  },
+  {
+   "name": "Upsampler (conv 3 × 3, D → 4D)",
+   "value": 47775744,
+   "how": "9·D·4D = 36D²",
+   "expr": "36*D^2",
+   "nodes": [
+    "up"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9·D·4D = 36D²"
+   }
+  },
+  {
+   "name": "Stage-3 blocks (10, with skip projections)",
+   "value": 265547520,
+   "how": "L_1·(10D² + 10D + 3·D·D_ff + 2D² + D)",
+   "expr": "L_1*(10*D^2 + 10*D + 3*D*D_ff + 2*D^2 + D)",
+   "nodes": [
+    "skip",
+    "s3"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L_1·(10D² + 10D + 3·D·D_ff + 2D² + D)"
+   }
+  },
+  {
+   "name": "Final layer",
+   "value": 2674960,
+   "how": "2D² + 2D (adaLN) + D·p²·C + p²·C",
+   "expr": "2*D^2 + 2*D + D*p^2*C + p^2*C",
+   "nodes": [
+    "final"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2D² + 2D (adaLN) + D·p²·C + p²·C"
+   }
+  },
+  {
+   "name": "U-REPA projector (training only)",
+   "value": 8131328,
+   "how": "D·d_p + d_p + d_p² + d_p + d_p·d_z + d_z (MLP 1152 → 2048 → 2048 → 768)",
+   "expr": "D*d_p + d_p + d_p^2 + d_p + d_p*d_z + d_z",
+   "nodes": [
+    "proj"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "D·d_p + d_p + d_p² + d_p + d_p·d_z + d_z (MLP 1152 → 2048 → 2048 → 768)"
+   }
+  }
+ ],
+ "params_note": "The paper reports 954.4M parameters for SiT↓-XL/2, 686.6M for L and 199.7M for B [Stated, Table 2]. The counts below are for SiT↓-XL/2 and come from instantiating the §6.1 skeleton; they equal the official `models_urepa.py` classes module by module (work/u-repa/official_check.out). The paper's totals include the training-only projector and the frozen position table.\n\nThe same formulas give 199,692,048 for B (D = 768, D_ff = 2,048, [5, 5, 5]) and 686,627,600 for L (D = 1,024, D_ff = 2,816, [9, 14, 9]), matching Table 2's 199.7M and 686.6M [Derived]; official model. Without the projector the counts are 192.3M, 678.8M and 946.2M, the figures another paper (UDT) quotes for SiT↓ [Derived]. Relative to SiT-XL/2 (675M), most of the extra 271M comes from the eight additional blocks (36 vs 28), the upsampler and the skip projections [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Flow-matching input",
+    "input": "latent `(1, 4, 32, 32)`",
+    "ops": "t ~ U(0, 1); x_t = (1 − t)x + tε; v = ε − x",
+    "output": "x_t, v `(1, 4, 32, 32)`",
+    "prov": "[Stated, §4.1]; [Assumed, code]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Patch embedding",
+    "input": "`(1, 4, 32, 32)`",
+    "ops": "conv 2 × 2 stride 2, + fixed 2D sin-cos",
+    "output": "`(1, 256, 1152)`",
+    "prov": "[Stated, Table 2]; [Assumed, code]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Conditioning (2 pairs)",
+    "input": "t `(1,)`, y `(1,)`",
+    "ops": "sinusoid 256 → MLP; class table (+ null); sum",
+    "output": "c0, c1 `(1, 1152)`",
+    "prov": "[Assumed, code]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "U-shaped layout",
+    "input": "`(1, 256, 1152)`",
+    "ops": "[10, 16, 10] blocks; 256 → 64 → 256 tokens; 10 skips",
+    "output": "`(1, 256, 1152)`",
+    "prov": "[Stated, §3.2, Table 2]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "SiT↓ block × 36",
+    "input": "`(1, N, 1152)`",
+    "ops": "adaLN-Zero; RoPE MHSA 16 × 72; SwiGLU 3072",
+    "output": "`(1, N, 1152)`",
+    "prov": "[Stated, §3.2]; [Assumed, code]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Downsampler",
+    "input": "`(1, 256, 1152)`",
+    "ops": "conv 3 × 3 → 288 ch; PixelUnshuffle 2",
+    "output": "`(1, 64, 1152)`",
+    "prov": "[Assumed, code]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Middle stage + tap",
+    "input": "`(1, 64, 1152)`",
+    "ops": "16 blocks with c1; output of layer 18 → alignment",
+    "output": "`(1, 64, 1152)`",
+    "prov": "[Stated, Table 4]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Projector, then upscale",
+    "input": "`(1, 64, 1152)`",
+    "ops": "MLP 1152 → 2048 → 2048 → 768; bicubic 8 × 8 → 16 × 16",
+    "output": "`(1, 256, 768)`",
+    "prov": "[Stated, Tables 6–7]; [Assumed, code]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Alignment losses",
+    "input": "h_ϕ, y* `(1, 256, 768)`",
+    "ops": "− mean token cosine; mean (S_y − S_h)² over 256 × 256",
+    "output": "2 scalars",
+    "prov": "[Stated, Eq. 1, 3–4]; [Assumed, code]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Upsampler + decoder",
+    "input": "`(1, 64, 1152)` + 10 skips",
+    "ops": "conv 3 × 3 → 4608 ch; PixelShuffle 2; concat skip, Linear 2D → D; 10 blocks",
+    "output": "`(1, 256, 1152)`",
+    "prov": "[Stated, §3.2]; [Assumed, code]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Final layer + loss",
+    "input": "`(1, 256, 1152)`",
+    "ops": "LN, adaLN, Linear → 16, unpatchify; L_v + 0.5 (L_REPA + 3 L_ML)",
+    "output": "`(1, 4, 32, 32)`",
+    "prov": "[Stated, Eq. 5, Table 8]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Sampler",
+    "input": "noise `(1, 4, 32, 32)`",
+    "ops": "Euler–Maruyama, 250 steps, CFG 1.65 on t ≤ 0.7; VAE decode",
+    "output": "image `(1, 3, 256, 256)`",
+    "prov": "[Stated, §4.1]; [Assumed, code]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for one 256 × 256 image (B = 1), SiT↓-XL/2 + U-REPA."
+ },
+ "impl": {
+  "intro": "The official repository (YuchuanTian/U-REPA, commit `376c1df`) is built on the REPA codebase: `models_urepa.py` holds SiT↓ (class `DiT`, configs `UREPA_B_2`, `UREPA_L_2`, `UREPA_XL_2`), `loss.py` the flow-matching, REPA and manifold losses, `train.py` the training loop, `samplers.py` and `generate.py` sampling. The README states that it is a \"self-replicated\" repository that may differ in details from the one used for the experiments. For this page the model classes were instantiated on CPU (no training, no checkpoint download); the §6.1 skeleton loads randomised official weights with no missing or unexpected keys and gives bit-identical outputs (work/u-repa/equiv_check.out).",
+  "full_code": "import math\nimport torch, torch.nn as nn, torch.nn.functional as F\n\n# ---------------- SiT-down (U-shaped SiT) + U-REPA alignment and manifold loss\n# Paper: Tian et al., NeurIPS 2025 (arXiv 2503.18414); code YuchuanTian/U-REPA @ 376c1df (models_urepa.py, loss.py).\n# Module names mirror the official code so its state_dict loads into this skeleton (work/u-repa/equiv_check.py).\n\nCONFIGS = {  # Table 2: width D, heads, blocks per stage [L1, L2, L3]\n    \"B\": dict(D=768, heads=12, depth=(5, 5, 5)),\n    \"L\": dict(D=1024, heads=16, depth=(9, 14, 9)),\n    \"XL\": dict(D=1152, heads=16, depth=(10, 16, 10)),\n}\n\n\ndef sincos_1d(dim, pos):                                    # (M,) -> (M, dim): [sin | cos]\n    omega = 1.0 / 10000 ** (torch.arange(dim // 2, dtype=torch.float64) / (dim / 2.0))\n    out = pos.reshape(-1, 1).double() * omega[None]\n    return torch.cat([out.sin(), out.cos()], dim=1)\n\n\ndef sincos_2d(dim, g):                                      # fixed 2D sin-cos table (g*g, dim), as DiT/SiT\n    gh, gw = torch.meshgrid(torch.arange(g), torch.arange(g), indexing=\"ij\")\n    return torch.cat([sincos_1d(dim // 2, gh), sincos_1d(dim // 2, gw)], dim=1).float()\n\n\ndef rope_2d(head_dim, N, theta=10000.0):                    # complex rotations (N, head_dim/2), x/y interleaved\n    side = int(N ** 0.5); pos = torch.arange(N)\n    freqs = 1.0 / theta ** (torch.arange(0, head_dim, 4)[: head_dim // 4].float() / head_dim)\n    fx, fy = torch.outer(pos % side, freqs), torch.outer(pos // side, freqs)\n    cis = torch.stack([torch.polar(torch.ones_like(fx), fx), torch.polar(torch.ones_like(fy), fy)], -1)\n    return cis.reshape(N, -1)\n\n\ndef apply_rope(q, cis):                                     # q: (B, N, h, d_h); same table for every head\n    qc = torch.view_as_complex(q.float().reshape(*q.shape[:-1], -1, 2))\n    return torch.view_as_real(qc * cis[None, :, None]).flatten(3).type_as(q)\n\n\ndef modulate(x, shift, scale):\n    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)\n\n\nclass PatchEmbed(nn.Module):                                # conv p x p, stride p -> tokens\n    def __init__(self, C, D, p):\n        super().__init__(); self.proj = nn.Conv2d(C, D, p, p)\n\n    def forward(self, x):\n        return self.proj(x).flatten(2).transpose(1, 2)\n\n\nclass TimestepEmbedder(nn.Module):                          # 256 sinusoidal frequencies -> MLP -> D\n    def __init__(self, D, nf=256):\n        super().__init__(); self.nf = nf\n        self.mlp = nn.Sequential(nn.Linear(nf, D), nn.SiLU(), nn.Linear(D, D))\n\n    def forward(self, t):\n        half = self.nf // 2\n        f = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n        a = t[:, None].float() * f[None]\n        return self.mlp(torch.cat([a.cos(), a.sin()], -1))\n\n\nclass LabelEmbedder(nn.Module):                             # 1000 classes + 1 null label (CFG dropout 0.1)\n    def __init__(self, n_cls, D, p_drop=0.1):\n        super().__init__(); self.n_cls, self.p = n_cls, p_drop\n        self.embedding_table = nn.Embedding(n_cls + 1, D)\n\n    def forward(self, y, train):\n        if train and self.p > 0:\n            y = torch.where(torch.rand(y.shape[0], device=y.device) < self.p, self.n_cls, y)\n        return self.embedding_table(y), y\n\n\nclass Attention(nn.Module):                                 # MHSA with 2D RoPE on q, k (qkv bias, no QK-norm)\n    def __init__(self, D, heads):\n        super().__init__(); self.h = heads\n        self.qkv = nn.Linear(D, 3 * D); self.proj = nn.Linear(D, D)\n\n    def forward(self, x):\n        B, N, D = x.shape; dh = D // self.h\n        q, k, v = self.qkv(x).reshape(B, N, 3, self.h, dh).unbind(2)       # each (B, N, h, d_h)\n        cis = rope_2d(dh, N).to(x.device)                                   # N = 256 (outer) or 64 (middle)\n        q, k = apply_rope(q, cis), apply_rope(k, cis)\n        o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))\n        return self.proj(o.transpose(1, 2).reshape(B, N, D))\n\n\ndef swiglu_hidden(D):                                       # int(2 * 4D / 3) rounded up to a multiple of 256\n    n = int(2 * 4 * D / 3)\n    return n if n % 256 == 0 else n + 256 - n % 256\n\n\nclass LLaMAMLP(nn.Module):                                  # SwiGLU, no biases\n    def __init__(self, D):\n        super().__init__(); H = swiglu_hidden(D)\n        self.c_fc1 = nn.Linear(D, H, bias=False); self.c_fc2 = nn.Linear(D, H, bias=False)\n        self.c_proj = nn.Linear(H, D, bias=False)\n\n    def forward(self, x):\n        return self.c_proj(F.silu(self.c_fc1(x)) * self.c_fc2(x))\n\n\nclass Block(nn.Module):                                     # SiT-down block: adaLN-Zero + RoPE attention + SwiGLU\n    def __init__(self, D, heads, skip=False):\n        super().__init__()\n        self.norm1 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.attn = Attention(D, heads)\n        self.norm2 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.mlp = LLaMAMLP(D)\n        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        self.skip_linear = nn.Linear(2 * D, D) if skip else None            # decoder blocks only\n\n    def forward(self, x, c, skip=None):\n        if self.skip_linear is not None:\n            assert skip is not None and skip.shape == x.shape\n            x = self.skip_linear(torch.cat([x, skip], dim=-1))              # (B, N, 2D) -> (B, N, D)\n        sa, ca, ga, sm, cm, gm = self.adaLN_modulation(c).chunk(6, dim=1)\n        x = x + ga.unsqueeze(1) * self.attn(modulate(self.norm1(x), sa, ca))\n        x = x + gm.unsqueeze(1) * self.mlp(modulate(self.norm2(x), sm, cm))\n        return x\n\n\nclass Downsample(nn.Module):                                # conv3x3 D -> D/4, PixelUnshuffle(2): 16x16 -> 8x8, width D\n    def __init__(self, D):\n        super().__init__()\n        self.body = nn.Sequential(nn.Conv2d(D, D // 4, 3, 1, 1, bias=False), nn.PixelUnshuffle(2))\n\n    def forward(self, x, H, W):\n        B, N, D = x.shape\n        y = self.body(x.transpose(1, 2).reshape(B, D, H, W))\n        return y.flatten(2).transpose(1, 2)                                 # (B, N/4, D)\n\n\nclass Upsample(nn.Module):                                  # conv3x3 D -> 4D, PixelShuffle(2): 8x8 -> 16x16, width D\n    def __init__(self, D):\n        super().__init__()\n        self.body = nn.Sequential(nn.Conv2d(D, 4 * D, 3, 1, 1, bias=False), nn.PixelShuffle(2))\n\n    def forward(self, x, H, W):\n        B, N, D = x.shape\n        y = self.body(x.transpose(1, 2).reshape(B, D, H, W))\n        return y.flatten(2).transpose(1, 2)                                 # (B, 4N, D)\n\n\nclass FinalLayer(nn.Module):\n    def __init__(self, D, p, C):\n        super().__init__()\n        self.norm_final = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.linear = nn.Linear(D, p * p * C)\n        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n\n    def forward(self, x, c):\n        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)\n        return self.linear(modulate(self.norm_final(x), shift, scale))\n\n\ndef build_mlp(D, d_p, d_z):                                 # U-REPA projector: D -> 2048 -> 2048 -> d_z\n    return nn.Sequential(nn.Linear(D, d_p), nn.SiLU(), nn.Linear(d_p, d_p), nn.SiLU(), nn.Linear(d_p, d_z))\n\n\nclass SiTDown(nn.Module):\n    def __init__(self, D=1152, heads=16, depth=(10, 16, 10), I=32, p=2, C=4, n_cls=1000,\n                 align_depth=18, d_z=768, d_p=2048):\n        super().__init__()\n        assert depth[0] == depth[2]\n        self.p, self.C, self.G = p, C, I // p                               # G: token-grid side (16)\n        self.x_embedder = PatchEmbed(C, D, p)\n        self.pos_embed = nn.Parameter(sincos_2d(D, self.G)[None], requires_grad=False)\n        self.t_embedder0, self.y_embedder0 = TimestepEmbedder(D), LabelEmbedder(n_cls, D)   # outer stages\n        self.t_embedder1, self.y_embedder1 = TimestepEmbedder(D), LabelEmbedder(n_cls, D)   # middle stage\n        self.blocks0 = nn.ModuleList([Block(D, heads) for _ in range(depth[0])])\n        self.blocks1 = nn.ModuleList([Block(D, heads) for _ in range(depth[1])])\n        self.blocks2 = nn.ModuleList([Block(D, heads, skip=True) for _ in range(depth[2])])\n        self.final_layer = FinalLayer(D, p, C)\n        self.downsampler, self.upsampler = Downsample(D), Upsample(D)\n        self.align_depth = align_depth                                      # 1-indexed block whose output is aligned\n        self.projectors = nn.ModuleList([build_mlp(D, d_p, d_z)])\n\n    def unpatchify(self, x):\n        B, T, _ = x.shape; g, p, c = self.G, self.p, self.C\n        x = x.reshape(B, g, g, p, p, c).permute(0, 5, 1, 3, 2, 4)\n        return x.reshape(B, c, g * p, g * p)\n\n    def forward(self, x, t, y):\n        B, C, I, _ = x.shape; G = self.G; T = G * G\n        h = self.x_embedder(x) + self.pos_embed                             # (B, 256, D)\n        assert h.shape[1] == T\n        c0 = self.t_embedder0(t); y0, y_drop = self.y_embedder0(y, self.training); c0 = c0 + y0\n        c1 = self.t_embedder1(t) + self.y_embedder1(y_drop, self.training)[0]  # code drops again (train)\n        skips, idx, z = [], 0, None\n        for blk in self.blocks0:                                            # stage 1: 256 tokens\n            h = blk(h, c0); skips.append(h); idx += 1\n            if idx == self.align_depth: z = self.projectors[0](h)\n        h = self.downsampler(h, G, G)                                       # (B, 64, D)\n        for blk in self.blocks1:                                            # stage 2 (middle): 64 tokens\n            h = blk(h, c1); idx += 1\n            if idx == self.align_depth: z = self.projectors[0](h)          # XL: block 18 -> (B, 64, d_z)\n        h = self.upsampler(h, G // 2, G // 2)                               # (B, 256, D)\n        for blk in self.blocks2:                                            # stage 3: 256 tokens + skips\n            h = blk(h, c0, skip=skips.pop()); idx += 1\n            if idx == self.align_depth: z = self.projectors[0](h)\n        out = self.unpatchify(self.final_layer(h, c0))                      # (B, 4, 32, 32) velocity\n        assert out.shape == x.shape\n        return out, [self.upscale(z, G)]\n\n    @staticmethod\n    def upscale(z, G):                                                      # \"MLP first, then upscale\": bicubic 8x8 -> 16x16\n        B, N, d = z.shape; s = round(N ** 0.5)\n        if N == G * G:\n            return z\n        z = F.interpolate(z.transpose(1, 2).reshape(B, d, s, s), size=(G, G), mode=\"bicubic\")\n        return z.reshape(B, d, G * G).transpose(1, 2)\n\n\ndef repa_loss(y_star, h_proj):                              # Eq. 1: - mean_n cos(y*[n], h_phi[n]), averaged over batch\n    return -(F.normalize(y_star, dim=-1) * F.normalize(h_proj, dim=-1)).sum(-1).mean()\n\n\ndef manifold_loss(y_star, h_proj):                          # Eq. 3-4 (code): mean over i,j of (cos(y_i,y_j) - cos(h_i,h_j))^2\n    ys, hs = F.normalize(y_star, dim=-1), F.normalize(h_proj, dim=-1)\n    Sy, Sh = ys @ ys.transpose(1, 2), hs @ hs.transpose(1, 2)               # (B, N, N) token-token cosines per image\n    return ((Sy - Sh) ** 2).mean()\n\n\ndef train_loss(model, x, y, y_star, lam=0.5, w=3.0):        # Eq. 5: L_velocity + lambda (L_REPA + w L_ML)\n    B = x.shape[0]\n    t = torch.rand(B, 1, 1, 1); eps = torch.randn_like(x)\n    x_t = (1 - t) * x + t * eps; v = eps - x                                # linear path, t = 1 is noise\n    v_hat, zs = model(x_t, t.flatten(), y)\n    assert zs[0].shape == y_star.shape\n    l_v = ((v_hat - v) ** 2).mean()\n    return l_v + lam * (repa_loss(y_star, zs[0]) + w * manifold_loss(y_star, zs[0]))\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    for name, cfg in CONFIGS.items():\n        with torch.device(\"meta\"):\n            m = SiTDown(**cfg)\n        groups = {}\n        for n, p in m.named_parameters():\n            groups[n.split(\".\")[0]] = groups.get(n.split(\".\")[0], 0) + p.numel()\n        print(f\"{name}/2 total {count(m):,}  without projector {count(m) - count(m.projectors):,}  D_ff {swiglu_hidden(cfg['D'])}\")\n        for k, v in groups.items():\n            print(f\"   {k}: {v:,}\")\n    m = SiTDown(**CONFIGS[\"B\"], align_depth=8)                             # B/2: block 8 is in the middle stage\n    x, y = torch.randn(2, 4, 32, 32), torch.randint(0, 1000, (2,))\n    out, zs = m.eval()(x, torch.rand(2), y)\n    assert out.shape == (2, 4, 32, 32) and zs[0].shape == (2, 256, 768)\n    print(\"B/2 forward\", tuple(out.shape), \"aligned features\", tuple(zs[0].shape))\n    y_star = torch.randn(2, 256, 768)                                       # stands in for DINOv2-B/14 patch tokens\n    print(\"loss\", float(train_loss(m.train(), x, y, y_star).detach()))",
+  "notes": [
+   "Linear layers: Xavier-uniform weights, zero biases; the patch-embedding convolution is Xavier-initialised as a matrix [Assumed, `models_urepa.py:L505–521`]. The down/up-sampling convolutions and the projector are created after `initialize_weights` runs and keep PyTorch's default initialisation [Assumed, `models_urepa.py:L479–497`].",
+   "Embeddings: both label tables N(0, 0.02); both time-MLP weights N(0, 0.02) [Assumed, `models_urepa.py:L523–536`].",
+   "adaLN-Zero: the last linear of every block's modulation and of the final layer is zero, and the final output linear is zero [Assumed, `models_urepa.py:L541–558`].",
+   "Skip projections: Xavier-uniform like every other linear layer, not zero-initialised [Assumed, `models_urepa.py:L327`, `L507–512`].",
+   "Normalisation: LayerNorm without learned affine parameters (ε 1e−6) before attention, feed-forward and output; QK-norm is available but off [Assumed, `models_urepa.py:L313–319`, `train.py:L440`].",
+   "Positional encoding: fixed 2D sine–cosine table added once after patchification, plus 2D RoPE on q and k in every block, rebuilt for the 8 × 8 grid in the middle stage (θ = 10,000, x and y frequencies interleaved) [Stated, §3.2]; [Assumed, `models_urepa.py:L105–147`, `L163–171`].",
+   "Alignment target: DINOv2-B/14 normalised patch tokens (`x_norm_patchtokens`), no register tokens [Assumed, `train.py:L331`; `utils.py:L88–93`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Sign and scale of the manifold loss",
+    "md": "Sign and scale of the manifold loss. Paper Eq. 3 defines L_ML = −E[d] with d a squared Frobenius norm, which minimised would push the similarity tables apart; the code minimises +mean((S_y − S_h)²), i.e. the squared Frobenius norm divided by N² = 65,536 [Stated, Eq. 3–4]; [Assumed, `loss.py:L92–131`]. The page follows the code; w = 3 refers to the mean form. Test: train 100K iterations with the paper's literal sign; FID should degrade rather than reach 5.72."
+   },
+   {
+    "title": "\"Samples\" in the manifold loss",
+    "md": "\"Samples\" in the manifold loss. The paper speaks of \"relative similarity between samples\" and indexes Eq. 4 with [i], [j], the same notation as the token index [n] in Eq. 1; the code compares token pairs within one image, never across images of the batch [Stated, §3.3]; [Assumed, `loss.py:L113–123`]. The page follows the code. Test: a batch-level variant (B × B table of mean-pooled features) could be compared at 100K iterations."
+   },
+   {
+    "title": "Upscaling method",
+    "md": "Upscaling method. The paper says only \"upsampled\"; the code uses bicubic `F.interpolate` with a fixed output size of 16 × 16 (`project_size`) [Stated, §3.3]; [Assumed, `models_urepa.py:L423–424`, `L622–639`]. Bilinear or nearest would be equally parameter-free; no comparison is given."
+   },
+   {
+    "title": "Aligned layer for B and L",
+    "md": "Aligned layer for B and L. Only XL is ablated (layer 18); the README gives only the XL command. The page uses l_a = 18 for XL and leaves B and L unspecified; the middle of the network (layers 8 and 16 respectively) is the natural reading of the paper's rule [Stated, Table 4]."
+   },
+   {
+    "title": "Second conditioning pair and double label dropout",
+    "md": "Second conditioning pair and double label dropout. The middle stage uses its own time and label embedders, and in training its label embedder applies dropout a second time to already-dropped labels (null probability ≈ 0.19 instead of 0.1) [Assumed, `models_urepa.py:L437–443`, `L584–590`]. The paper does not mention either; the page follows the code. Test: share one embedder and compare FID at 100K iterations."
+   },
+   {
+    "title": "timm compatibility",
+    "md": "timm compatibility. `RAttention` calls timm's `Attention.__init__(dim, num_heads, qkv_bias, ...)` positionally; with timm 1.0.27 (installed here) the third argument is `attn_head_dim`, which yields a 1-dimensional head and a shape error at the first forward pass. The repository's requirements do not pin timm. The checks for this page used a shim restoring the older signature; with it the official counts match the paper exactly."
+   },
+   {
+    "title": "Projector hidden width",
+    "md": "Projector hidden width. The README training command passes `--projector-embed-dims=768`, which `train.py` does not define; it is stored in a free-form options dictionary and has no effect, so the projector hidden width stays 2,048 (constructor default) [Assumed, `train.py:L142–145`, `L195`; `models_urepa.py:L422`]. The paper's parameter totals (954.4M) are reproduced only with 2,048, which supports this reading."
+   },
+   {
+    "title": "512 × 512 setting",
+    "md": "512 × 512 setting. Table 9 reports 512² results, but the code's `project_size` default (16) does not match DINOv2's 32 × 32 grid at 448 × 448 input, so an option override must have been used; the aligned layer and guidance scale for 512² are not stated [Stated, Table 9]; [Assumed, `models_urepa.py:L423`; `utils.py:L95–98`]."
+   },
+   {
+    "title": "Inconsistent numbers in the paper",
+    "md": "Inconsistent numbers in the paper. XL FLOPs are 109.3G in Table 2 and 108.8G in Table 3; §4.1 says \"1024 vs. 1152 in base\" for channel widths, while Table 2 gives 768 for B; the text says Fig. 2 (R) shows DiT with skips and Fig. 2 (L) the U-Net, while the caption says the opposite [Stated]. A rough multiply-add count of the official layout gives 24.7, 81.3 and 111.9 G for B, L and XL (Table 2: 24.1, 79.3, 109.3), about 2–3% above the paper; the page quotes the paper's values (work/u-repa/flops_est.out)."
+   },
+   {
+    "title": "Epochs vs iterations",
+    "md": "Epochs vs iterations. Table 5 reports 400 epochs for FID 1.41 and Table 10 and the README report 2M iterations; at batch 256 one ImageNet epoch is about 5,005 iterations, so 2M iterations ≈ 400 epochs [Derived]. REPA's 800 epochs correspond to its 4M iterations."
+   }
+  ],
+  "checklist": [
+   "Dummy forward of the §6.1 skeleton: `(2, 4, 32, 32)` → velocity `(2, 4, 32, 32)` and aligned features `(2, 256, 768)` for B/2 (work/u-repa/skeleton_run.out).",
+   "Parameter counts equal the official classes: B/2 199,692,048, L/2 686,627,600, XL/2 954,369,168 (paper: 199.7M, 686.6M, 954.4M).",
+   "Skeleton and official model give identical outputs and aligned features with the same random weights, for aligned layers in each stage (max difference 0.0; work/u-repa/equiv_check.out).",
+   "The manifold loss is unchanged by a common rotation of the U-Net tokens and is zero when h_ϕ = y*.",
+   "Middle-stage features are `(B, 64, D)`; after the projector and bicubic upscale they are `(B, 256, 768)`, the DINOv2 token shape.",
+   "Total loss = MSE + 0.5·(REPA + 3·manifold); with w = 0 it reduces to REPA's loss at layer 18.",
+   "GFLOPs estimate within a few percent of Table 2 (work/u-repa/flops_est.out)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

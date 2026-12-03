@@ -1,0 +1,2747 @@
+{
+ "schema_version": 1,
+ "id": "raydiffusion",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Completion added: symbol kinds/expressions (g = H_img/P_d, m_r = p², C_in = C_f + 8, d_h = D/n_h, d_ff = 4D, S = N·p²), main graph with a repeated DiT group, stage shapes/steps/attention/track/links, parameter expressions (match the §6.1 skeleton and the official dit.py class: DiT 387,222,918; DINOv2 22,056,576), anchors for Figures 1, 3, 5, 6, 7.",
+   "Built from the paper (arXiv 2402.14817 v3, ICLR 2024) and the official code jasonyzhang/RayDiffusion @ f53303a (cloned depth 1). Written directly from paper + code, no Claude Doc. Checkpoints not downloaded; only the official DiT class was instantiated on the meta device (ipdb import stubbed); PyTorch3D/OpenCV are not installed, so the geometry is re-implemented in the page's skeleton.",
+   "Paper vs code: t = −Rᵀc (paper, PyTorch3D row-vector convention) vs t = −R c (column vectors, used on the page); evaluation solver is Procrustes with fixed focal length (code) vs DLT + RQ (paper, used on the page); regression input has a noise-filled ray slot and t = 99/100 in code; noise schedule, widths and training lengths only in code; T = 30 vs loop index 29. See §6.3.",
+   "Shapes: B = 8 scenes × N = 8 images per batch (training draws N in 2–8); N is capped at 8 in the sidebar because the image-index table has 8 rows (more images need mini-batching, Table 5); p can be varied 2–16 as in Table 3.",
+   "Graph: the DDPM node closes the inference loop back into the token assembly (label only, no shape, to avoid fan-in label collisions); the GT-ray → loss edge is omitted from the main graph (the layout routed it through the DDPM node) and is shown in Figures 1 and 8 instead.",
+   "Tags: 'camera pose estimation' (task), 'sparse views → camera poses' (modality) and 'Plücker rays' (representation) are new catalog values."
+  ],
+  "paper_url": "https://arxiv.org/abs/2402.14817"
+ },
+ "meta": {
+  "title": "#133 Cameras as Rays — Pose Estimation via Ray Diffusion",
+  "catalog_no": "133",
+  "short_name": "Cameras as Rays",
+  "byline": "Zhang et al., ICLR 2024 · Paper: https://arxiv.org/abs/2402.14817 · Code: https://github.com/jasonyzhang/RayDiffusion · Project: https://jasonyzhang.com/RayDiffusion",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2402.14817",
+   "pdf": "https://arxiv.org/pdf/2402.14817",
+   "code": "https://github.com/jasonyzhang/RayDiffusion/tree/f53303a2983f04b1ce6e60c967cecd1e1695b74f",
+   "project": "https://jasonyzhang.com/RayDiffusion"
+  },
+  "authors": [
+   "Zhang et al."
+  ],
+  "summary": "This paper estimates the camera poses of a handful of photos of an object, a setting where classical structure-from-motion fails because the photos overlap too little to match features. Earlier learned methods predict one global rotation and translation per photo, either directly, by scoring rotations pair by pair, or by denoising the pose numbers with a diffusion model; such a compact global answer is hard for a network to regress and does not use the evidence that individual image patches carry. The key idea is to describe each camera instead as a bundle of rays, one ray per image patch, so that a transformer over patch features can predict one ray per patch, after which the camera is recovered by a small least-squares fit; a diffusion version denoises these rays to handle ambiguous, symmetric objects. On the CO3D benchmark with eight images of training categories, the diffusion version places 93.3 percent of relative rotations within 15 degrees, against 85.5 percent for the previous best method, RelPose++, and 78.8 percent for PoseDiffusion.",
+  "overview": [
+   {
+    "md": "The task is sparse-view camera pose estimation: given N images of one object (here 2 to 8, taken from widely separated viewpoints), recover each camera's rotation, position and intrinsics relative to the others [Stated, §1, §3]. These poses are the missing input for the sparse-view 3D reconstruction methods that have advanced quickly (NeRS, differentiable stereopsis, SparseFusion, SparseNeuS, SPARF) and that all assume known cameras [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits [Stated, §1, §2, §4.3]:"
+   },
+   {
+    "md": "- Correspondence-based structure-from-motion and SLAM (COLMAP, ORB-SLAM, with SuperPoint features and SuperGlue matching). They are pixel-accurate when the images overlap, but wide baselines leave too few matches. In Table 1 COLMAP (SP+SG) gets only 30.6 percent of rotations within 15 degrees on 8 seen-category images, and in Fig. 11 it converges in roughly 40 percent of test cases.\n- Direct regression of global poses. Regressing a rotation and translation per image (the \"R+T Regression\" baseline from RelPose++) is fast but inaccurate: 56.5 percent rotation accuracy on 8 seen-category images (Table 1). The paper argues that a compact global parametrization is hard for a network to learn, because it cannot exploit the patch-to-patch associations that classical bottom-up methods rely on.\n- Energy-based models over relative rotations (RelPose, RelPose++). They score pairwise relative rotations and search for a consistent set, which models ambiguity well but needs an optimization loop at test time (29.5 s and 4.49 s for 8 images in Table 6) and still predicts one global pose per camera; RelPose++ is the previous best at 85.5 percent.\n- Diffusion over camera parameters (PoseDiffusion). It denoises each camera's extrinsics and focal length directly and adds a geometry-guided sampling step with epipolar constraints; it reaches 78.8 percent (76.5 percent without the guidance) [Stated, Table 1].\n- Concurrent pointmap methods (PF-LRM, DUSt3R) predict pixel-aligned point clouds and recover cameras with PnP; they predict geometry rather than rays [Stated, §2.2]."
+   },
+   {
+    "md": "The gap: all of these methods side-step the question of which representation of a camera a network should predict, and all use the classical compact one [Stated, §1]. The paper proposes an over-parameterized, distributed alternative that is tied to image patches, and asks whether it alone improves precision."
+   },
+   {
+    "md": "Core insight: a camera is fully determined by the rays it shoots through its pixels, so a network can predict one ray per image patch, a local quantity that the patch's own features inform directly, and the classical camera can then be recovered from the ray bundle by least squares; this replaces one hard global regression with many easier local ones [Stated, §1, §3.1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A ray-based camera representation. Each camera becomes a set of 6-number Plücker rays (direction and moment), one through the centre of every patch of a uniform grid; converting a camera to rays is an unprojection, and converting rays back to a camera is a least-squares problem for the centre plus a direct linear transform for rotation and intrinsics [Stated, §3.1, Fig. 2]. This addresses the limitation of compact global parametrizations (1.1, second bullet); the representation can even describe non-perspective cameras."
+   },
+   {
+    "md": "2. Ray regression with a patch transformer. Frozen DINOv2 patch features, one token per patch of every image, are processed jointly by a 16-block transformer that outputs the ray of each patch, trained with a plain L2 loss [Stated, §3.2, §3.4]. Even this deterministic model beats all prior methods: 89.2 percent rotation accuracy on 8 seen-category images against 85.5 for RelPose++, and 56.5 for regressing R and T directly with comparable compute (Table 1)."
+   },
+   {
+    "md": "3. Ray diffusion. The same network, additionally fed noisy rays and a timestep, becomes a denoising diffusion model over ray bundles, which can represent several plausible pose configurations for symmetric or partly observed objects [Stated, §3.3, Fig. 7]. This addresses the ambiguity that regression cannot express (1.1, third and fourth bullets) and improves accuracy further: 93.3 percent rotation and 84.1 percent camera-centre accuracy on 8 seen-category images (Tables 1–2)."
+   },
+   {
+    "md": "Step 1, normalise the scene. Training cameras come from COLMAP and live in an arbitrary coordinate frame. The world origin is moved to the point closest to all cameras' optical axes (the object, for inward-facing captures), the world is rotated so that the first camera has the identity rotation, and the scale is set so that the first camera's translation has length 1 [Stated, §3.4]. Every image is cropped to a square tightly around the object's bounding box, and the crop position is remembered [Stated, §3.4].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, turn each camera into rays. Lay a uniform 16 × 16 grid over the crop. For every grid cell, the ray from the camera centre through the cell's centre is written in Plücker coordinates: its unit direction d (where the ray points) and its moment m, the cross product of any point on the ray with d. The moment does not depend on which point is used, and its length is the ray's distance from the world origin, so direction and moment together pin down the line in space with six numbers [Stated, §3.1, Eqs. 1–3]. Each image therefore has 256 rays, arranged like a small 6-channel image."
+   },
+   {
+    "md": "Step 3, describe each patch. A frozen DINOv2 network (ViT-S/14, a self-supervised image transformer) turns each 224-pixel crop into a 16 × 16 grid of 384-dimensional patch features, one per ray [Stated, §3.4]; [Assumed, `co3d_v2.py:L198`]. To each feature the method appends the patch's pixel coordinate, measured in the uncropped image, so the network knows where in the original photo the crop was taken [Stated, §3.2]."
+   },
+   {
+    "md": "Step 4, predict rays jointly. All patch tokens of all N images, each feature concatenated with a (noisy) ray, form one sequence of N · 256 tokens, which a 16-block Diffusion Transformer (DiT) processes with full self-attention, so a patch in one image can attend to every patch in every other image. A linear head outputs a 6-number ray for every token [Stated, §3.2, §3.3, §3.4]. For the regression model the timestep is fixed; for the diffusion model the input rays are the ground-truth rays plus Gaussian noise of a random strength t, and the network learns to output the clean rays (Eqs. 9–12) [Stated, §3.3]."
+   },
+   {
+    "md": "Step 5, train with an L2 loss. The predicted rays are compared with the ground-truth rays by squared error, for both models (Eqs. 8 and 10) [Stated, §3.2, §3.3]."
+   },
+   {
+    "md": "Step 6, sample. The regression model is run once. The diffusion model starts from random rays and runs the reverse diffusion over T = 100 steps with the random noise removed, and stops early: the clean-ray prediction at step 30 is used as the answer, because the late steps only refine a sample around the chosen mode, which the paper found slightly worse for accuracy [Stated, §3.4, Fig. 12]."
+   },
+   {
+    "md": "Step 7, read off the cameras. The camera centre is the point closest to all 256 predicted rays of an image, a 3 × 3 linear least-squares problem. The rotation (and, if unknown, the intrinsics) come from the homography that maps the predicted ray directions onto the directions an identity camera would have at the same pixels: it equals the intrinsics matrix times the rotation and is split by an RQ decomposition; the translation follows from rotation and centre [Stated, §3.1, Eqs. 4–5]."
+   },
+   {
+    "md": "An analogy: instead of asking a surveyor to state a camera's position and heading as six numbers from a glance, the method asks many local observers, one per patch, each to point along the line of sight through their own patch; where the pointing lines meet is the camera, and the pattern of their directions gives its orientation. Errors of individual observers average out in the least-squares fit."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| CO3D, seen categories, 8 images | rotation accuracy @ 15° (%) | COLMAP (SP+SG) 30.6; RelPose 57.2; R+T Regression 56.5; PoseDiffusion w/o GGS 76.5; PoseDiffusion 78.8; RelPose++ 85.5 | Ray Regression 89.2; Ray Diffusion 93.3 | [Stated, Table 1] |\n| CO3D, unseen categories, 8 images | rotation accuracy @ 15° (%) | COLMAP 38.5; R+T Regression 48.9; PoseDiffusion 67.7; RelPose++ 74.9 | Ray Regression 81.9; Ray Diffusion 88.1 | [Stated, Table 1] |\n| CO3D, seen categories, 8 images | camera-centre accuracy @ 0.1 of scene scale (%) | COLMAP 15.0; R+T Regression 30.0; PoseDiffusion 61.9; RelPose++ 68.8 | Ray Regression 76.2; Ray Diffusion 84.1 | [Stated, Table 2] |\n| CO3D, unseen categories, 8 images | camera-centre accuracy @ 0.1 (%) | COLMAP 19.1; R+T Regression 21.3; PoseDiffusion 39.9; RelPose++ 46.6 | Ray Regression 63.9; Ray Diffusion 71.4 | [Stated, Table 2] |\n| CO3D, seen categories, 2 images | rotation accuracy @ 15° (%) | PoseDiffusion 75.7; RelPose++ 81.8 | Ray Regression 88.8; Ray Diffusion 91.8 | [Stated, Table 1] |\n| Ablation: representation, same regression setup | rotation / centre accuracy, seen, 8 images (%) | regress R and T globally 56.5 / 30.0 | regress rays 89.2 / 76.2 | [Stated, Tables 1–2] |\n| Ablation: representation, diffusion | rotation / centre accuracy, seen, 8 images (%) | diffuse R, T, focal (PoseDiffusion w/o GGS) 76.5 / 56.5 | diffuse rays 93.3 / 84.1 | [Stated, Tables 1–2] |\n| Ablation: regression vs diffusion over rays | rotation / centre accuracy, unseen, 8 images (%) | Ray Regression 81.9 / 63.9 | Ray Diffusion 88.1 / 71.4 | [Stated, Tables 1–2] |\n| Ablation: ray resolution (2 categories, 3 images) | Rot@15 / CC@0.1 (%) | 2 × 2 rays 52.5 / 72.5; 4 × 4 70.3 / 82.6; 8 × 8 76.1 / 84.8 | 16 × 16 rays 84.0 / 89.8 | [Stated, Table 3] |\n| Fine threshold, seen, 8 images | rotation accuracy @ 5° (%) | Ray Regression 38.4 | Ray Diffusion 49.3 | [Stated, Table 10] |\n| Zero-shot RealEstate10K, 8 images | rotation @ 15° / centre @ 0.2 (%) | constant identity rotation 83.9 / –; PoseDiffusion 79.0 / 50.2; RelPose++ 86.8 / 45.5 | Ray Regression 89.5 / 47.1; Ray Diffusion 88.3 / 52.1 | [Stated, Table 4] |\n| Inference time, 8 images, one A6000 | seconds | R+T Regression 0.0300; PoseDiffusion 2.83; RelPose++ 4.49; RelPose 29.5 | Ray Regression 0.133; Ray Diffusion 11.1 | [Stated, Table 6] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The numbers isolate the representation. Under the same regression setup, predicting rays instead of a global R and T raises rotation accuracy from 56.5 to 89.2 percent and camera-centre accuracy from 30.0 to 76.2 percent on 8 seen-category images; under diffusion, denoising rays instead of camera parameters raises them from 76.5 to 93.3 and from 56.5 to 84.1 percent, and the ray diffusion model even beats PoseDiffusion with its epipolar geometry guidance by 14.5 points of rotation accuracy [Stated, Tables 1–2; Derived]. Diffusion over rays adds a further 4.1 points of rotation and 7.9 points of centre accuracy over ray regression on seen categories, and 6.2 and 7.5 points on unseen categories; its advantage is largest at fine thresholds (49.3 against 38.4 percent within 5 degrees), and it can return several plausible modes for symmetric objects (Fig. 7) [Stated, Tables 1–2, 10; Derived]. The gains hold for the 10 held-out categories, for up to 43 images by mini-batching at inference (Table 5), and partly transfer zero-shot to RealEstate10K scenes, where however a constant identity rotation already gets 83.9 percent because of the forward-facing bias [Stated, Tables 4–5]. Costs and limits the paper admits: ray diffusion needs 100 network evaluations and takes 11.1 seconds for 8 images, against 0.133 seconds for ray regression; more rays help (Table 3) but beyond 16 × 16 the token count became computationally prohibitive; the predicted rays are not constrained to be geometrically consistent, unlike classical pipelines; when COLMAP does converge it is more precise at very fine thresholds (Fig. 11), and on MegaDepth scenes the method is more robust but less accurate than COLMAP (Fig. 10) [Stated, §4.3, §5, Table 3, Table 6, Figs. 10–11]."
+   }
+  ],
+  "focus": "Pose, localization and mapping",
+  "venue": "ICLR 2024",
+  "year": 2024,
+  "tags": {
+   "task": [
+    "camera pose estimation"
+   ],
+   "family": [
+    "DiT",
+    "diffusion",
+    "transformer"
+   ],
+   "modality": [
+    "images → camera poses"
+   ],
+   "representation": [
+    "Plücker rays",
+    "DINOv2 features",
+    "patch tokens"
+   ]
+  },
+  "takeaways": [
+   "**Cameras as ray bundles**: each camera is predicted as one Plücker ray ⟨d, m⟩ per image patch (16 × 16 per image) and recovered by least squares (centre) and DLT + RQ (rotation, intrinsics) [Stated, §3.1, Eqs. 3–5].",
+   "**Representation ablation**: regressing rays instead of R and T raises rotation accuracy on 8 seen-category CO3D images from 56.5 to 89.2 percent; diffusing rays instead of camera parameters from 76.5 to 93.3 percent [Stated, Table 1].",
+   "**Main result**: Ray Diffusion 93.3 / 88.1 percent rotation accuracy @ 15° (seen / unseen, 8 images) vs RelPose++ 85.5 / 74.9 and PoseDiffusion 78.8 / 67.7 [Stated, Table 1].",
+   "**Cost**: deterministic DDPM with 100 steps, stopped at t = 30, takes 11.1 s for 8 images vs 0.133 s for the one-pass ray regression [Stated, Table 6, Fig. 12]."
+  ],
+  "bibtex": "@InProceedings{zhang2024raydiffusion,\n    title={Cameras as Rays: Pose Estimation via Ray Diffusion},\n    author={Zhang, Jason Y and Lin, Amy and Kumar, Moneish and Yang, Tzu-Hsuan and Ramanan, Deva and Tulsiani, Shubham},\n    booktitle={International Conference on Learning Representations (ICLR)},\n    year={2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 580\" role=\"img\" aria-label=\"Pipeline: square crops of N images go through frozen DINOv2 to 16 by 16 patch features; each patch token is concatenated with a noisy Plücker ray and its pixel coordinate and processed jointly by a 16-block DiT that predicts the clean rays; in training the rays come from ground-truth cameras and are noised, in inference DDPM steps start from noise and stop at t = 30; cameras are recovered from the rays by least squares\" font-size=\"12\">\n<defs><marker id=\"f1-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Cameras as rays: patch features + (noisy) rays → transformer → ray bundle per image → least-squares cameras</text>\n<g data-claude-anchor=\"img\">\n<rect x=\"20\" y=\"50\" width=\"180\" height=\"84\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"110\" y=\"70\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Images + crops [3.1]</text>\n<text x=\"110\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">N = 2 … 8 views</text>\n<text x=\"110\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">square crop on object box</text>\n<text x=\"110\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">224 × 224, crop params</text>\n</g>\n<g data-claude-anchor=\"dino\">\n<rect x=\"230\" y=\"50\" width=\"180\" height=\"84\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 2\"></rect>\n<text x=\"320\" y=\"70\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DINOv2 ViT-S/14 [3.3]</text>\n<text x=\"320\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">frozen, patch 14</text>\n<text x=\"320\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">16 × 16 × 384 features</text>\n<text x=\"320\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">resized to p × p</text>\n</g>\n<g data-claude-anchor=\"tok\">\n<rect x=\"440\" y=\"50\" width=\"160\" height=\"84\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"520\" y=\"70\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Token assembly [3.4]</text>\n<text x=\"520\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[feature ; ray ; uv]</text>\n<text x=\"520\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">392 → 1152 (1 × 1)</text>\n<text x=\"520\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">+ image & patch index</text>\n</g>\n<g data-claude-anchor=\"dit\">\n<rect x=\"640\" y=\"50\" width=\"160\" height=\"84\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"720\" y=\"70\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">DiT × 16 [3.6]</text>\n<text x=\"720\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">all N · p² tokens jointly</text>\n<text x=\"720\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">adaLN-Zero on t</text>\n<text x=\"720\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">1152 wide, 16 heads</text>\n</g>\n<g data-claude-anchor=\"head\">\n<rect x=\"840\" y=\"50\" width=\"140\" height=\"84\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"910\" y=\"70\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Ray head [3.7]</text>\n<text x=\"910\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Linear 1152 → 6</text>\n<text x=\"910\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">x̂0 = (d̂, m̂)</text>\n<text x=\"910\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">per patch</text>\n</g>\n<polyline points=\"200,92 228,92\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"215\" y=\"150\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(BN, 3, 224, 224)</text>\n<polyline points=\"410,92 438,92\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"425\" y=\"164\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, N, 384, p, p)</text>\n<polyline points=\"600,92 638,92\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"620\" y=\"44\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, N·p², 1152)</text>\n<polyline points=\"800,92 838,92\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"820\" y=\"164\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(B, N·p², 1152)</text>\n<g data-claude-anchor=\"norm\">\n<rect x=\"20\" y=\"210\" width=\"180\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"110\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">GT cameras, normalised [3.1]</text>\n<text x=\"110\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">origin at optical-axis meeting</text>\n<text x=\"110\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">camera 1: R = I, ‖t‖ = 1</text>\n</g>\n<g data-claude-anchor=\"c2r\">\n<rect x=\"230\" y=\"210\" width=\"180\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"320\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cameras → rays [3.2]</text>\n<text x=\"320\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">d = Rᵀ K⁻¹ u, m = c × d</text>\n<text x=\"320\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Plücker (B, N, 6, p, p)</text>\n</g>\n<g data-claude-anchor=\"noise\">\n<rect x=\"440\" y=\"210\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"520\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Forward noise [3.5]</text>\n<text x=\"520\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">r_t = √ᾱ_t r + √(1−ᾱ_t) ε</text>\n<text x=\"520\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t ~ U{0 … 99}; reg.: t fixed</text>\n</g>\n<g data-claude-anchor=\"loss\">\n<rect x=\"840\" y=\"210\" width=\"110\" height=\"80\" rx=\"6\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"></rect>\n<text x=\"895\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">L2 loss [3.7]</text>\n<text x=\"895\" y=\"248\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">‖x̂0 − r‖²</text>\n<text x=\"895\" y=\"264\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Eq. 8 / 10</text>\n</g>\n<polyline points=\"200,250 228,250\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<polyline points=\"410,250 438,250\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"424\" y=\"244\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">r</text>\n<polyline points=\"520,210 520,136\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"528\" y=\"180\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">r_t (train)</text>\n<polyline points=\"880,134 880,208\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"888\" y=\"180\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x̂0</text>\n<polyline points=\"320,290 320,320 895,320 895,292\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"610\" y=\"314\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">target r (clean rays)</text>\n<g data-claude-anchor=\"ddpm\">\n<rect x=\"840\" y=\"370\" width=\"140\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"910\" y=\"390\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">DDPM, x̂0-param. [3.8]</text>\n<text x=\"910\" y=\"408\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 99 → 30, no noise</text>\n<text x=\"910\" y=\"424\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">keep x̂0 at t = 30</text>\n<text x=\"910\" y=\"440\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">regression: 1 pass</text>\n</g>\n<g data-claude-anchor=\"r2c\">\n<rect x=\"640\" y=\"370\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"720\" y=\"390\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Rays → cameras [3.9]</text>\n<text x=\"720\" y=\"408\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">centre: least squares</text>\n<text x=\"720\" y=\"424\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">R, K: DLT + RQ</text>\n<text x=\"720\" y=\"440\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = −R c</text>\n</g>\n<g data-claude-anchor=\"out\">\n<rect x=\"440\" y=\"370\" width=\"160\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"520\" y=\"390\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Cameras per image</text>\n<text x=\"520\" y=\"408\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">K, R, t</text>\n<text x=\"520\" y=\"424\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B, N, 3, 3), (B, N, 3)</text>\n</g>\n<polyline points=\"970,134 970,368\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"962\" y=\"348\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">x̂0 (infer)</text>\n<polyline points=\"840,410 802,410\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"820\" y=\"466\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">rays (N, p², 6)</text>\n<polyline points=\"640,410 602,410\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#f1-arrow)\"></polyline>\n<polyline points=\"910,450 910,490 620,490 620,118 602,118\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#f1-arrow)\"></polyline>\n<text x=\"760\" y=\"484\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">r_t for the next step (inference loop)</text>\n<text x=\"20\" y=\"400\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Inference starts from</text>\n<text x=\"20\" y=\"416\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Gaussian rays r_T ~ N(0, I);</text>\n<text x=\"20\" y=\"432\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">the same network is called</text>\n<text x=\"20\" y=\"448\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">once per DDPM step.</text>\n<g font-size=\"11\"><rect x=\"20\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect><text x=\"40\" y=\"549\" fill=\"var(--cds-text-secondary)\">geometry, data, solver</text><rect x=\"160\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 2\"></rect><text x=\"180\" y=\"549\" fill=\"var(--cds-text-secondary)\">frozen pre-trained</text><rect x=\"300\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect><text x=\"320\" y=\"549\" fill=\"var(--cds-text-secondary)\">linear / MLP / embed</text><rect x=\"440\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect><text x=\"460\" y=\"549\" fill=\"var(--cds-text-secondary)\">transformer / attention</text><rect x=\"580\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect><text x=\"600\" y=\"549\" fill=\"var(--cds-text-secondary)\">diffusion / sampling</text><rect x=\"720\" y=\"540\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"></rect><text x=\"740\" y=\"549\" fill=\"var(--cds-text-secondary)\">predicted cameras</text><rect x=\"860\" y=\"540\" width=\"14\" height=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"></rect><text x=\"880\" y=\"549\" fill=\"var(--cds-text-secondary)\">training only</text></g>\n</svg>",
+   "caption": "Figure 1. Cameras as rays end to end (cf. paper Figs. 2 and 3). Images are cropped and normalised [3.1]; ground-truth cameras become Plücker ray bundles [3.2]; frozen DINOv2 gives one feature per patch [3.3]; features, noisy rays and pixel coordinates form one token per patch [3.4] (noise added in training [3.5]); a 16-block DiT processes all tokens of all images jointly [3.6] and a linear head predicts the clean rays, trained with an L2 loss [3.7]; at test time DDPM steps from random rays stop at t = 30 [3.8], and least squares turns each image's rays into K, R, t [3.9].",
+   "number": "1",
+   "anchors": {
+    "img": "s3-1",
+    "norm": "s3-1",
+    "c2r": "s3-2",
+    "dino": "s3-3",
+    "tok": "s3-4",
+    "noise": "s3-5",
+    "dit": "s3-6",
+    "head": "s3-7",
+    "loss": "s3-7",
+    "ddpm": "s3-8",
+    "r2c": "s3-9",
+    "out": "s3-9"
+   },
+   "paper_ref": "cf. paper Figs. 2 and 3"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  IMG[\"N images + boxes\"] -->|\"square, jitter\"| CROP[\"crops (B,N,3,224,224)\"]\n  IMG -->|\"box in NDC\"| CP[\"crop params (B,N,4)\"]\n  CAM[\"COLMAP cameras R, t, K\"] -->|\"closest point to optical axes\"| O[\"origin o\"]\n  O --> NRM[\"R' = R R1^T, unit first translation\"]\n  CAM --> NRM\n  NRM -->|\"(B,N,3,3), (B,N,3)\"| OUT[\"normalised cameras\"]\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class IMG,CROP,CP,CAM,O,NRM,OUT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "IMG",
+      "label": "N images + boxes",
+      "type": "io"
+     },
+     {
+      "id": "CROP",
+      "label": "crops (B,N,3,224,224)",
+      "type": "preprocess"
+     },
+     {
+      "id": "CP",
+      "label": "crop params (B,N,4)",
+      "type": "preprocess"
+     },
+     {
+      "id": "CAM",
+      "label": "COLMAP cameras R, t, K",
+      "type": "io"
+     },
+     {
+      "id": "O",
+      "label": "origin o",
+      "type": "repr"
+     },
+     {
+      "id": "NRM",
+      "label": "R' = R R1^T, unit first translation",
+      "type": "preprocess"
+     },
+     {
+      "id": "OUT",
+      "label": "normalised cameras",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IMG",
+      "to": "CROP",
+      "kind": "main",
+      "label": "square, jitter"
+     },
+     {
+      "from": "IMG",
+      "to": "CP",
+      "kind": "main",
+      "label": "box in NDC"
+     },
+     {
+      "from": "CAM",
+      "to": "O",
+      "kind": "main",
+      "label": "closest point to optical axes"
+     },
+     {
+      "from": "O",
+      "to": "NRM",
+      "kind": "main"
+     },
+     {
+      "from": "CAM",
+      "to": "NRM",
+      "kind": "main"
+     },
+     {
+      "from": "NRM",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B,N,3,3), (B,N,3)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Inputs and scene normalisation (cf. paper §3.4). The crop parameters travel with the image so that rays and pixel coordinates refer to the uncropped photo.",
+   "number": "2",
+   "paper_ref": "cf. paper §3.4"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 400\" role=\"img\" aria-label=\"Left: rays are unprojected from the camera centre through a uniform p by p grid of patch centres; each ray stores its direction d and moment m = c × d, whose length is the distance of the ray from the world origin. Right: from predicted rays the centre is the least-squares meeting point of all rays, and the rotation and intrinsics follow from the homography that maps predicted directions to identity-camera directions\" font-size=\"12\">\n<defs><marker id=\"fr-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">A camera as a bundle of Plücker rays, and back</text>\n<g data-claude-anchor=\"c2r\">\n<rect x=\"20\" y=\"40\" width=\"470\" height=\"320\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"36\" y=\"62\" text-anchor=\"start\" font-size=\"12\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Camera → ray bundle (Eqs. 1–3) [3.2]</text>\n<circle cx=\"80\" cy=\"200\" r=\"6\" fill=\"var(--cds-text-primary)\"></circle>\n<text x=\"80\" y=\"222\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">c = −Rᵀt</text>\n<rect x=\"250\" y=\"100\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"250\" y=\"130\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"250\" y=\"160\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"250\" y=\"190\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"280\" y=\"100\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"280\" y=\"130\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"280\" y=\"160\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"280\" y=\"190\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"310\" y=\"100\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"310\" y=\"130\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"310\" y=\"160\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"310\" y=\"190\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"340\" y=\"100\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"340\" y=\"130\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"340\" y=\"160\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<rect x=\"340\" y=\"190\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.6\"></rect>\n<line x1=\"80\" y1=\"200\" x2=\"406\" y2=\"50\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"265\" cy=\"115\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"84\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"265\" cy=\"145\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"147\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"265\" cy=\"175\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"265\" cy=\"205\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"459\" y2=\"50\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"295\" cy=\"115\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"295\" cy=\"145\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"155\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"295\" cy=\"175\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"209\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"295\" cy=\"205\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"65\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"325\" cy=\"115\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"112\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"325\" cy=\"145\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"160\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"325\" cy=\"175\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"208\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"325\" cy=\"205\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"79\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"355\" cy=\"115\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"122\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"355\" cy=\"145\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"165\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"355\" cy=\"175\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<line x1=\"80\" y1=\"200\" x2=\"470\" y2=\"207\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.7\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"355\" cy=\"205\" r=\"2.5\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<text x=\"310\" y=\"238\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">p × p patch centres u_i</text>\n<text x=\"310\" y=\"252\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(NDC of the uncropped image)</text>\n<text x=\"440\" y=\"84\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">d_i</text>\n<circle cx=\"60\" cy=\"110\" r=\"4\" fill=\"var(--cds-chart-status-good)\"></circle>\n<text x=\"70\" y=\"104\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">world origin O</text>\n<text x=\"36\" y=\"290\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">ray i:  r_i = ⟨d_i, m_i⟩ ∈ ℝ⁶</text>\n<text x=\"36\" y=\"306\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">d = Rᵀ K⁻¹ u (unit), m = c × d</text>\n<text x=\"36\" y=\"322\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">‖m‖ = distance of the ray to O</text>\n<text x=\"36\" y=\"338\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">m does not depend on the point on the ray</text>\n<text x=\"390\" y=\"290\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">m = p² rays per image</text>\n<text x=\"390\" y=\"306\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">16 × 16 = 256 (main)</text>\n<text x=\"390\" y=\"322\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">→ tensor (N, 6, p, p)</text>\n</g>\n<g data-claude-anchor=\"r2c\">\n<rect x=\"510\" y=\"40\" width=\"470\" height=\"320\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"526\" y=\"62\" text-anchor=\"start\" font-size=\"12\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Ray bundle → camera (Eqs. 4–5) [3.9]</text>\n<line x1=\"583\" y1=\"172\" x2=\"761\" y2=\"60\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"582\" y1=\"168\" x2=\"774\" y2=\"82\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"583\" y1=\"156\" x2=\"785\" y2=\"98\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"575\" y1=\"160\" x2=\"783\" y2=\"130\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"577\" y1=\"147\" x2=\"787\" y2=\"147\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"586\" y1=\"144\" x2=\"794\" y2=\"173\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"586\" y1=\"139\" x2=\"787\" y2=\"197\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"585\" y1=\"130\" x2=\"777\" y2=\"215\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<line x1=\"588\" y1=\"133\" x2=\"766\" y2=\"245\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1\" stroke-opacity=\"0.8\"></line>\n<circle cx=\"620\" cy=\"150\" r=\"7\" fill=\"none\" stroke=\"var(--cds-text-primary)\" stroke-width=\"2\"></circle>\n<text x=\"608\" y=\"136\" text-anchor=\"end\" font-size=\"13\" fill=\"var(--cds-text-primary)\">ĉ</text>\n<text x=\"526\" y=\"270\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">1. centre: ĉ = argmin_p Σ ‖p × d − m‖²</text>\n<text x=\"526\" y=\"286\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">   (3 × 3 linear least squares; rays need not meet)</text>\n<text x=\"526\" y=\"306\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">2. P = argmin_{‖H‖=1} Σ ‖H d_i × u_i‖ by DLT; P ≈ K R</text>\n<text x=\"526\" y=\"322\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">   RQ decomposition → K upper-triangular, R rotation</text>\n<text x=\"526\" y=\"342\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">3. translation t = −R ĉ  (paper writes −Rᵀc, §6.3)</text>\n<text x=\"880\" y=\"140\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">noisy predicted rays</text>\n<text x=\"880\" y=\"154\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">meet only approximately</text>\n</g>\n<text x=\"20\" y=\"385\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Grid sizes 2 × 2, 4 × 4, 8 × 8 and 16 × 16 were compared in Table 3; more rays = more tokens = more compute, with the transformer size kept fixed.</text>\n</svg>",
+   "caption": "Figure 3. Camera ↔ ray bundle (cf. paper Fig. 2). Left [3.2]: rays from the camera centre through the p × p patch centres, stored as direction d and moment m = c × d. Right [3.9]: from predicted rays the centre is the least-squares meeting point and the rotation and intrinsics come from a DLT homography.",
+   "number": "3",
+   "anchors": {
+    "c2r": "s3-2",
+    "r2c": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  C[\"crops (64,3,224,224)\"] -->|\"14x14 patches\"| P[\"patch embed (64,256,384)\"]\n  P -->|\"+ pos. emb. (518-px table, interpolated)\"| V[\"12 ViT-S blocks (frozen)\"]\n  V -->|\"LayerNorm, drop CLS\"| F[\"(64,384,16,16)\"]\n  F -->|\"bilinear to p x p\"| O[\"features (8,8,384,p,p)\"]\n  classDef frozen fill:#f1f5f9,stroke:#64748b,color:#111,stroke-dasharray: 3 3\n  classDef attn fill:#dbeafe,stroke:#2563eb,color:#111\n  class C,P,F,O frozen\n  class V attn",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "C",
+      "label": "crops (64,3,224,224)",
+      "type": "io"
+     },
+     {
+      "id": "P",
+      "label": "patch embed (64,256,384)",
+      "type": "embed"
+     },
+     {
+      "id": "V",
+      "label": "12 ViT-S blocks (frozen)",
+      "type": "attention"
+     },
+     {
+      "id": "F",
+      "label": "(64,384,16,16)",
+      "type": "embed"
+     },
+     {
+      "id": "O",
+      "label": "features (8,8,384,p,p)",
+      "type": "upsample"
+     }
+    ],
+    "edges": [
+     {
+      "from": "C",
+      "to": "P",
+      "kind": "main",
+      "label": "14x14 patches"
+     },
+     {
+      "from": "P",
+      "to": "V",
+      "kind": "main",
+      "label": "+ pos. emb. (518-px table, interpolated)"
+     },
+     {
+      "from": "V",
+      "to": "F",
+      "kind": "main",
+      "label": "LayerNorm, drop CLS"
+     },
+     {
+      "from": "F",
+      "to": "O",
+      "kind": "main",
+      "label": "bilinear to p x p"
+     }
+    ]
+   },
+   "caption": "Figure 4. Frozen DINOv2 ViT-S/14 patch features (cf. paper Fig. 3, \"Features\").",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 360\" role=\"img\" aria-label=\"For every one of the p by p patches of each image the 384-dimensional DINOv2 feature, the 6-dimensional noisy Plücker ray and the 2-dimensional NDC coordinate are concatenated into 392 channels, projected by a 1 by 1 linear layer to 1152, and given sinusoidal encodings of the image index and the patch index; all N times p squared tokens form one sequence\" font-size=\"12\">\n<defs><marker id=\"ft-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">One token per image patch: DINOv2 feature + noisy ray + pixel coordinate</text>\n<g data-claude-anchor=\"feat\">\n<rect x=\"20\" y=\"50\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 2\"></rect>\n<text x=\"120\" y=\"70\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DINOv2 feature [3.3]</text>\n<text x=\"120\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">384 ch per patch</text>\n<text x=\"120\" y=\"104\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">frozen, x_norm_patchtokens</text>\n</g>\n<g data-claude-anchor=\"ray\">\n<rect x=\"20\" y=\"140\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<text x=\"120\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Noisy ray r_t [3.4]</text>\n<text x=\"120\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">6 ch = (d, m)</text>\n<text x=\"120\" y=\"194\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">pure noise for regression</text>\n</g>\n<g data-claude-anchor=\"ndc\">\n<rect x=\"20\" y=\"230\" width=\"200\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"120\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Pixel coordinate u [3.4]</text>\n<text x=\"120\" y=\"268\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">2 ch NDC of the uncropped</text>\n<text x=\"120\" y=\"284\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">image (carries the crop)</text>\n</g>\n<g data-claude-anchor=\"concat\">\n<rect x=\"300\" y=\"70\" width=\"44\" height=\"150\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 2\"></rect>\n<rect x=\"300\" y=\"220\" width=\"44\" height=\"12\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"></rect>\n<rect x=\"300\" y=\"232\" width=\"44\" height=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"322\" y=\"262\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">392</text>\n<text x=\"322\" y=\"278\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">concat [3.4]</text>\n</g>\n<polyline points=\"220,85 298,120\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<polyline points=\"220,175 298,226\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<polyline points=\"220,265 298,236\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<g data-claude-anchor=\"embed\">\n<rect x=\"400\" y=\"110\" width=\"190\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"495\" y=\"130\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">1 × 1 linear [3.4]</text>\n<text x=\"495\" y=\"148\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">392 → 1152 per patch</text>\n<text x=\"495\" y=\"164\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(PatchEmbed, P = 1)</text>\n<text x=\"495\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">452,736 parameters</text>\n</g>\n<polyline points=\"344,155 398,155\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<g data-claude-anchor=\"imgpe\">\n<rect x=\"640\" y=\"60\" width=\"160\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"720\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Image index PE</text>\n<text x=\"720\" y=\"98\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">sin-cos, base 10⁴</text>\n<text x=\"720\" y=\"114\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">one row per image</text>\n</g>\n<g data-claude-anchor=\"tokpe\">\n<rect x=\"640\" y=\"180\" width=\"160\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"720\" y=\"200\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Patch index PE</text>\n<text x=\"720\" y=\"218\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">sin-cos, base 70007</text>\n<text x=\"720\" y=\"234\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">p² rows, shared</text>\n</g>\n<g data-claude-anchor=\"sum\"><circle cx=\"720\" cy=\"155\" r=\"13\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"></circle><text x=\"720\" y=\"160\" text-anchor=\"middle\" font-size=\"14\" fill=\"var(--cds-text-primary)\">+</text></g>\n<polyline points=\"590,155 705,155\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<polyline points=\"720,130 720,140\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<polyline points=\"720,180 720,170\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<g data-claude-anchor=\"seq\">\n<rect x=\"830\" y=\"110\" width=\"150\" height=\"90\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"905\" y=\"130\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Joint sequence [3.6]</text>\n<text x=\"905\" y=\"148\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">B × (N · p²) × 1152</text>\n<text x=\"905\" y=\"164\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">= 8 × 2048 × 1152</text>\n<text x=\"905\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">no per-image split</text>\n</g>\n<polyline points=\"733,155 828,155\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ft-arrow)\"></polyline>\n<text x=\"20\" y=\"330\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">The paper concatenates u to the features in the regression model and adds the noisy ray in the diffusion model (Eqs. 7, 11); the code uses the same 392-channel input for both, so the regression</text>\n<text x=\"20\" y=\"346\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">model also receives a 6-channel ray slot, filled with Gaussian noise (§6.3).</text>\n</svg>",
+   "caption": "Figure 5. Token assembly (cf. paper Fig. 3, \"Feats. + Noisy Rays\"). 384 feature + 6 ray + 2 coordinate channels per patch, a shared linear embedding to 1152, image- and patch-index encodings, and one joint sequence per scene.",
+   "number": "5",
+   "anchors": {
+    "feat": "s3-3",
+    "ray": "s3-4",
+    "ndc": "s3-4",
+    "concat": "s3-4",
+    "embed": "s3-4",
+    "imgpe": "s3-4",
+    "tokpe": "s3-4",
+    "sum": "s3-4",
+    "seq": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 360\" role=\"img\" aria-label=\"Plot of the signal weight square root of alpha-bar and the noise weight square root of one minus alpha-bar against the timestep for the code's linear schedule; the signal weight falls to about 0.07 at t = 70 and is near zero at t = 99; the sampler keeps the x0 prediction at t = 30\" font-size=\"12\">\n<defs><marker id=\"fs-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Linear noise schedule over T = 100 steps (β from 10⁻⁴ to 0.2) and where sampling stops</text>\n<g data-claude-anchor=\"sched\">\n<line x1=\"80\" y1=\"300\" x2=\"680\" y2=\"300\" stroke=\"var(--cds-chart-axis)\"></line><line x1=\"80\" y1=\"300\" x2=\"80\" y2=\"60\" stroke=\"var(--cds-chart-axis)\"></line>\n<text x=\"72\" y=\"304\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0</text><line x1=\"80\" y1=\"300\" x2=\"680\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.2\"></line>\n<text x=\"72\" y=\"184\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0.5</text><line x1=\"80\" y1=\"180\" x2=\"680\" y2=\"180\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.2\"></line>\n<text x=\"72\" y=\"64\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">1</text><line x1=\"80\" y1=\"60\" x2=\"680\" y2=\"60\" stroke=\"var(--cds-chart-axis)\" stroke-opacity=\"0.2\"></line>\n<text x=\"80\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">0</text>\n<text x=\"201\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">20</text>\n<text x=\"322\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">40</text>\n<text x=\"444\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">60</text>\n<text x=\"565\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">80</text>\n<text x=\"680\" y=\"316\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">99</text>\n<text x=\"380.0\" y=\"332\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">timestep t</text>\n<polyline points=\"80.0,60.0 86.1,60.3 92.1,60.8 98.2,61.5 104.2,62.5 110.3,63.7 116.4,65.1 122.4,66.8 128.5,68.7 134.5,70.8 140.6,73.2 146.7,75.7 152.7,78.5 158.8,81.4 164.8,84.5 170.9,87.8 177.0,91.3 183.0,94.9 189.1,98.7 195.2,102.6 201.2,106.6 207.3,110.8 213.3,115.1 219.4,119.4 225.5,123.8 231.5,128.4 237.6,132.9 243.6,137.6 249.7,142.2 255.8,146.9 261.8,151.6 267.9,156.4 273.9,161.1 280.0,165.8 286.1,170.5 292.1,175.2 298.2,179.8 304.2,184.4 310.3,188.9 316.4,193.4 322.4,197.8 328.5,202.1 334.5,206.4 340.6,210.5 346.7,214.6 352.7,218.6 358.8,222.4 364.8,226.2 370.9,229.9 377.0,233.5 383.0,236.9 389.1,240.2 395.2,243.5 401.2,246.6 407.3,249.6 413.3,252.5 419.4,255.2 425.5,257.9 431.5,260.4 437.6,262.9 443.6,265.2 449.7,267.4 455.8,269.5 461.8,271.5 467.9,273.4 473.9,275.2 480.0,277.0 486.1,278.6 492.1,280.1 498.2,281.5 504.2,282.9 510.3,284.2 516.4,285.4 522.4,286.5 528.5,287.5 534.5,288.5 540.6,289.4 546.7,290.3 552.7,291.1 558.8,291.8 564.8,292.5 570.9,293.2 577.0,293.8 583.0,294.3 589.1,294.8 595.2,295.3 601.2,295.7 607.3,296.1 613.3,296.5 619.4,296.8 625.5,297.1 631.5,297.4 637.6,297.6 643.6,297.9 649.7,298.1 655.8,298.3 661.8,298.5 667.9,298.6 673.9,298.8 680.0,298.9\" fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2\"></polyline>\n<polyline points=\"80.0,297.6 86.1,288.7 92.1,280.9 98.2,273.2 104.2,265.6 110.3,258.1 116.4,250.6 122.4,243.2 128.5,235.9 134.5,228.7 140.6,221.6 146.7,214.6 152.7,207.7 158.8,200.9 164.8,194.3 170.9,187.8 177.0,181.5 183.0,175.3 189.1,169.3 195.2,163.5 201.2,157.8 207.3,152.4 213.3,147.0 219.4,141.9 225.5,137.0 231.5,132.3 237.6,127.7 243.6,123.3 249.7,119.1 255.8,115.2 261.8,111.3 267.9,107.7 273.9,104.3 280.0,101.0 286.1,97.9 292.1,95.0 298.2,92.3 304.2,89.7 310.3,87.3 316.4,85.0 322.4,82.9 328.5,80.9 334.5,79.0 340.6,77.3 346.7,75.7 352.7,74.2 358.8,72.9 364.8,71.6 370.9,70.5 377.0,69.4 383.0,68.4 389.1,67.6 395.2,66.8 401.2,66.0 407.3,65.4 413.3,64.8 419.4,64.2 425.5,63.7 431.5,63.3 437.6,62.9 443.6,62.5 449.7,62.2 455.8,61.9 461.8,61.7 467.9,61.5 473.9,61.3 480.0,61.1 486.1,61.0 492.1,60.8 498.2,60.7 504.2,60.6 510.3,60.5 516.4,60.4 522.4,60.4 528.5,60.3 534.5,60.3 540.6,60.2 546.7,60.2 552.7,60.2 558.8,60.1 564.8,60.1 570.9,60.1 577.0,60.1 583.0,60.1 589.1,60.1 595.2,60.0 601.2,60.0 607.3,60.0 613.3,60.0 619.4,60.0 625.5,60.0 631.5,60.0 637.6,60.0 643.6,60.0 649.7,60.0 655.8,60.0 661.8,60.0 667.9,60.0 673.9,60.0 680.0,60.0\" fill=\"none\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"2\" stroke-dasharray=\"6 3\"></polyline>\n<line x1=\"256\" y1=\"300\" x2=\"256\" y2=\"60\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2\"></line>\n<text x=\"262\" y=\"280\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">stop: keep x̂0 at t = 30 (code index 29) [3.8]</text>\n</g>\n<text x=\"710\" y=\"80\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">signal weight √ᾱ_t (solid)</text>\n<text x=\"710\" y=\"98\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-primary)\">noise weight √(1 − ᾱ_t) (dashed)</text>\n<text x=\"710\" y=\"130\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">√ᾱ at t = 29: 0.638</text>\n<text x=\"710\" y=\"148\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">√ᾱ at t = 70: 0.071</text>\n<text x=\"710\" y=\"166\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">√ᾱ at t = 99: 0.0046</text>\n<text x=\"710\" y=\"196\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Training draws t uniformly in {0 … 99} [3.5];</text>\n<text x=\"710\" y=\"212\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">the regression model always sees t = 99</text>\n<text x=\"710\" y=\"228\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(code) — an input that is noise only.</text>\n<text x=\"710\" y=\"258\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Schedule values: code (conf/config.yaml);</text>\n<text x=\"710\" y=\"274\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">the paper states only T = 100.</text>\n</svg>",
+   "caption": "Figure 6. Noise schedule of the released model (β linear from 10⁻⁴ to 0.2, T = 100) and the early-stopping point of 3.8 (cf. paper Fig. 4 and Fig. 12).",
+   "number": "6",
+   "anchors": {
+    "sched": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 4, Fig. 12"
+  },
+  {
+   "id": "fig-7",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 360\" role=\"img\" aria-label=\"A DiT block: LayerNorm without affine parameters, shift and scale from the timestep embedding, multi-head self-attention over all tokens of all images, gated residual; then the same for a GELU MLP with hidden width 4608; six modulation vectors come from a zero-initialised linear layer on the timestep embedding\" font-size=\"12\">\n<defs><marker id=\"fb-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">DiT block with adaLN-Zero, applied to all N · p² ray tokens at once (× 16)</text>\n<rect x=\"20\" y=\"140\" width=\"120\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"80\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">x</text>\n<text x=\"80\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B, N·p², 1152)</text>\n<g data-claude-anchor=\"adaln\">\n<rect x=\"170\" y=\"60\" width=\"160\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"250\" y=\"80\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">adaLN-Zero [3.6]</text>\n<text x=\"250\" y=\"98\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">SiLU, Linear 1152 → 6·1152</text>\n<text x=\"250\" y=\"114\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">zero-initialised</text>\n</g>\n<text x=\"250\" y=\"50\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">timestep embedding c (B, 1152)</text>\n<rect x=\"170\" y=\"140\" width=\"120\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"230\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">LN + modulate</text>\n<text x=\"230\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(1 + scale) · LN(x)</text>\n<text x=\"230\" y=\"194\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">+ shift</text>\n<g data-claude-anchor=\"attn\">\n<rect x=\"320\" y=\"140\" width=\"180\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"410\" y=\"160\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Self-attention [3.6]</text>\n<text x=\"410\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">16 heads × 72</text>\n<text x=\"410\" y=\"194\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">over all N · p² tokens</text>\n</g>\n<rect x=\"530\" y=\"140\" width=\"90\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"575\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">× gate₁</text>\n<text x=\"575\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">residual</text>\n<rect x=\"650\" y=\"140\" width=\"120\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect>\n<text x=\"710\" y=\"160\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">LN + modulate</text>\n<text x=\"710\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">shift₂, scale₂</text>\n<g data-claude-anchor=\"mlp\">\n<rect x=\"790\" y=\"140\" width=\"170\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"875\" y=\"160\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">MLP [3.6]</text>\n<text x=\"875\" y=\"178\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">1152 → 4608 → 1152</text>\n<text x=\"875\" y=\"194\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">GELU (tanh), × gate₂</text>\n</g>\n<polyline points=\"140,175 168,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"290,175 318,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"500,175 528,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"620,175 648,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"770,175 788,175\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"250,120 250,138\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<polyline points=\"330,90 575,90 575,138\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<text x=\"582\" y=\"130\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">gate₁</text>\n<polyline points=\"330,100 710,100 710,138\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<text x=\"640\" y=\"112\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">shift₂, scale₂</text>\n<polyline points=\"330,80 875,80 875,138\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#fb-arrow)\"></polyline>\n<text x=\"800\" y=\"74\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">gate₂</text>\n<polyline points=\"80,210 80,250 575,250 575,212\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#fb-arrow)\"></polyline>\n<text x=\"330\" y=\"264\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">residual</text>\n<polyline points=\"600,210 600,290 875,290 875,212\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\" marker-end=\"url(#fb-arrow)\"></polyline>\n<text x=\"740\" y=\"304\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">residual</text>\n<text x=\"20\" y=\"330\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Parameters per block: attention 5,313,024 + MLP 10,622,592 + adaLN 7,969,536 = 23,905,152; at initialisation every gate is 0, so each block is the identity.</text>\n<g font-size=\"11\"><rect x=\"600\" y=\"345\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"></rect><text x=\"620\" y=\"354\" fill=\"var(--cds-text-secondary)\">geometry, data, solver</text><rect x=\"730\" y=\"345\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"></rect><text x=\"750\" y=\"354\" fill=\"var(--cds-text-secondary)\">linear / MLP / embed</text><rect x=\"860\" y=\"345\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect><text x=\"880\" y=\"354\" fill=\"var(--cds-text-secondary)\">transformer / attention</text></g>\n</svg>",
+   "caption": "Figure 7. One DiT block with adaLN-Zero over the joint sequence of all ray tokens (cf. paper Fig. 3, \"Transformer\"; DiT block design).",
+   "number": "7",
+   "anchors": {
+    "adaln": "s3-6",
+    "attn": "s3-6",
+    "mlp": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"block 16 output (8,2048,1152)\"] -->|\"adaLN(c), Linear 1152 to 6\"| Y[\"x0_hat (8,8,6,16,16)\"]\n  R[\"target rays r (8,8,6,16,16)\"] --> L[\"MSE over all rays\"]\n  Y --> L\n  L -->|\"Adam 1e-4, batch 64\"| U[\"update 3.4-3.7 (DINOv2 frozen)\"]\n  classDef mlp fill:#dcfce7,stroke:#16a34a,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class X,Y mlp\n  class R,L,U norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "block 16 output (8,2048,1152)",
+      "type": "attention"
+     },
+     {
+      "id": "Y",
+      "label": "x0_hat (8,8,6,16,16)",
+      "type": "head"
+     },
+     {
+      "id": "R",
+      "label": "target rays r (8,8,6,16,16)",
+      "type": "repr"
+     },
+     {
+      "id": "L",
+      "label": "MSE over all rays",
+      "type": "loss"
+     },
+     {
+      "id": "U",
+      "label": "update 3.4-3.7 (DINOv2 frozen)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "Y",
+      "kind": "main",
+      "label": "adaLN(c), Linear 1152 to 6"
+     },
+     {
+      "from": "R",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "Y",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "U",
+      "kind": "main",
+      "label": "Adam 1e-4, batch 64"
+     }
+    ]
+   },
+   "caption": "Figure 8. Ray head and one training step (cf. paper Eqs. 8 and 10).",
+   "number": "8",
+   "paper_ref": "cf. paper Eqs. 8, 10"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  XT[\"x_T ~ N(0,I) (1,8,6,16,16)\"] --> NET[\"f_theta(x_t, t) = 3.4-3.7\"]\n  F[\"DINOv2 features (once)\"] --> NET\n  NET -->|\"x0_hat; unit d, m orthogonal to d\"| POST[\"posterior mean, sigma = 0\"]\n  POST -->|\"x_(t-1)\"| NET\n  NET -->|\"x0_hat at t = 29\"| OUT[\"rays (8,256,6) to 3.9\"]\n  classDef flow fill:#ede9fe,stroke:#7c3aed,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class XT,POST,NET flow\n  class F,OUT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "XT",
+      "label": "x_T ~ N(0,I) (1,8,6,16,16)",
+      "type": "sample"
+     },
+     {
+      "id": "NET",
+      "label": "f_theta(x_t, t) = 3.4-3.7",
+      "type": "attention"
+     },
+     {
+      "id": "F",
+      "label": "DINOv2 features (once)",
+      "type": "embed"
+     },
+     {
+      "id": "POST",
+      "label": "posterior mean, sigma = 0",
+      "type": "sample"
+     },
+     {
+      "id": "OUT",
+      "label": "rays (8,256,6) to 3.9",
+      "type": "repr"
+     }
+    ],
+    "edges": [
+     {
+      "from": "XT",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "F",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "POST",
+      "kind": "main",
+      "label": "x0_hat; unit d, m orthogonal to d"
+     },
+     {
+      "from": "POST",
+      "to": "NET",
+      "kind": "main",
+      "label": "x_(t-1)"
+     },
+     {
+      "from": "NET",
+      "to": "OUT",
+      "kind": "main",
+      "label": "x0_hat at t = 29"
+     }
+    ]
+   },
+   "caption": "Figure 9. Deterministic DDPM sampling over rays with early stopping (cf. paper Fig. 4 and Fig. 12).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 4, Fig. 12"
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  R[\"rays (256,6) per image\"] -->|\"p_i = d x m\"| C[\"centre: 3x3 least squares (Eq. 4)\"]\n  R -->|\"unit d_i\"| H[\"DLT: 512 x 9 system, SVD (Eq. 5)\"]\n  U[\"grid pixels u_i (256,2)\"] --> H\n  H -->|\"P ~ K R\"| RQ[\"RQ: K upper-triangular, R rotation\"]\n  C --> T[\"t = -R c\"]\n  RQ --> T\n  T --> OUT[\"K, R, t per image\"]\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class R,C,H,U,RQ,T,OUT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "R",
+      "label": "rays (256,6) per image",
+      "type": "repr"
+     },
+     {
+      "id": "C",
+      "label": "centre: 3x3 least squares (Eq. 4)",
+      "type": "other"
+     },
+     {
+      "id": "H",
+      "label": "DLT: 512 x 9 system, SVD (Eq. 5)",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "grid pixels u_i (256,2)",
+      "type": "io"
+     },
+     {
+      "id": "RQ",
+      "label": "RQ: K upper-triangular, R rotation",
+      "type": "other"
+     },
+     {
+      "id": "T",
+      "label": "t = -R c",
+      "type": "other"
+     },
+     {
+      "id": "OUT",
+      "label": "K, R, t per image",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "R",
+      "to": "C",
+      "kind": "main",
+      "label": "p_i = d x m"
+     },
+     {
+      "from": "R",
+      "to": "H",
+      "kind": "main",
+      "label": "unit d_i"
+     },
+     {
+      "from": "U",
+      "to": "H",
+      "kind": "main"
+     },
+     {
+      "from": "H",
+      "to": "RQ",
+      "kind": "main",
+      "label": "P ~ K R"
+     },
+     {
+      "from": "C",
+      "to": "T",
+      "kind": "main"
+     },
+     {
+      "from": "RQ",
+      "to": "T",
+      "kind": "main"
+     },
+     {
+      "from": "T",
+      "to": "OUT",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 10. From rays to K, R, t (cf. paper Fig. 2 \"Rays to Cameras\").",
+   "number": "10",
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  IMG[\"N cropped images\"] --> DINO[\"DINOv2 3.3 (frozen)\"]\n  DINO -->|\"(1,N,384,16,16)\"| TOK[\"tokens 3.4\"]\n  XT[\"random rays x_T\"] --> TOK\n  TOK -->|\"(1,N*256,1152)\"| DIT[\"DiT x 16 3.6\"]\n  DIT --> HEAD[\"ray head 3.7\"]\n  HEAD -->|\"x0_hat\"| DDPM[\"DDPM step 3.8\"]\n  DDPM -->|\"x_(t-1)\"| TOK\n  DDPM -->|\"rays at t = 29\"| SOLVE[\"least squares 3.9\"]\n  SOLVE --> CAM[\"K, R, t\"]\n  classDef attn fill:#dbeafe,stroke:#2563eb,color:#111\n  classDef flow fill:#ede9fe,stroke:#7c3aed,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class DIT attn\n  class DDPM,XT flow\n  class IMG,DINO,TOK,HEAD,SOLVE,CAM norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "IMG",
+      "label": "N cropped images",
+      "type": "io"
+     },
+     {
+      "id": "DINO",
+      "label": "DINOv2 3.3 (frozen)",
+      "type": "embed"
+     },
+     {
+      "id": "TOK",
+      "label": "tokens 3.4",
+      "type": "concat"
+     },
+     {
+      "id": "XT",
+      "label": "random rays x_T",
+      "type": "sample"
+     },
+     {
+      "id": "DIT",
+      "label": "DiT x 16 3.6",
+      "type": "attention"
+     },
+     {
+      "id": "HEAD",
+      "label": "ray head 3.7",
+      "type": "head"
+     },
+     {
+      "id": "DDPM",
+      "label": "DDPM step 3.8",
+      "type": "sample"
+     },
+     {
+      "id": "SOLVE",
+      "label": "least squares 3.9",
+      "type": "other"
+     },
+     {
+      "id": "CAM",
+      "label": "K, R, t",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IMG",
+      "to": "DINO",
+      "kind": "main"
+     },
+     {
+      "from": "DINO",
+      "to": "TOK",
+      "kind": "main",
+      "label": "(1,N,384,16,16)"
+     },
+     {
+      "from": "XT",
+      "to": "TOK",
+      "kind": "main"
+     },
+     {
+      "from": "TOK",
+      "to": "DIT",
+      "kind": "main",
+      "label": "(1,N*256,1152)"
+     },
+     {
+      "from": "DIT",
+      "to": "HEAD",
+      "kind": "main"
+     },
+     {
+      "from": "HEAD",
+      "to": "DDPM",
+      "kind": "main",
+      "label": "x0_hat"
+     },
+     {
+      "from": "DDPM",
+      "to": "TOK",
+      "kind": "main",
+      "label": "x_(t-1)"
+     },
+     {
+      "from": "DDPM",
+      "to": "SOLVE",
+      "kind": "main",
+      "label": "rays at t = 29"
+     },
+     {
+      "from": "SOLVE",
+      "to": "CAM",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 11. Inference information flow (cf. paper Fig. 3 and Fig. 4). The image features are computed once; the DiT and head run once per DDPM step.",
+   "number": "11",
+   "paper_ref": "cf. paper Figs. 3–4"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "scenes per batch (per GPU)",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Assumed, `config.yaml:L13`]; 64 in total [Assumed, `docs/train.md:L34`]",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "`config.yaml:L13`"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "images per scene",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Stated, §4.2] (evaluated with 2–8); [Assumed, `config.yaml:L31–32`, random 2–8 in training]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "min": 2,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "id": "H_img",
+   "latex": "H_{\\text{img}}",
+   "name": "crop height and width (square)",
+   "kind": "const",
+   "display": "224",
+   "prov_text": "[Assumed, `co3d_v2.py:L198`]",
+   "value": 224,
+   "prov": {
+    "label": "assumed",
+    "cite": "`co3d_v2.py:L198`"
+   }
+  },
+  {
+   "id": "P_d",
+   "latex": "P_{\\text{d}}",
+   "name": "DINOv2 patch size",
+   "kind": "const",
+   "display": "14",
+   "prov_text": "[Stated, §3.4] (ViT-S/14)",
+   "value": 14,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "id": "g",
+   "latex": "g",
+   "name": "DINOv2 grid side",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 224 / 14",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_img/P_d"
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "ray grid side (patches per side)",
+   "kind": "input",
+   "display": "16",
+   "prov_text": "[Stated, §3.2, Table 3]",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Table 3"
+   },
+   "min": 2,
+   "max": 16,
+   "step": 2
+  },
+  {
+   "id": "m_r",
+   "latex": "m_{\\text{r}}",
+   "name": "rays per image",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] p² = 16² (the paper's m)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "p^2"
+  },
+  {
+   "id": "C_f",
+   "latex": "C_{\\text{f}}",
+   "name": "DINOv2 feature width",
+   "kind": "const",
+   "display": "384",
+   "prov_text": "[Assumed, `fe.py:L20–22`] (ViT-S embedding width)",
+   "value": 384,
+   "prov": {
+    "label": "assumed",
+    "cite": "`fe.py:L20–22`"
+   }
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "channels per token before embedding",
+   "kind": "derived",
+   "display": "392",
+   "prov_text": "[Derived] 384 + 6 + 2 [Assumed, `diffuser.py:L54–56`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_f + 6 + 2"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "transformer width",
+   "kind": "const",
+   "display": "1152",
+   "prov_text": "[Assumed, `diffuser.py:L17`]",
+   "value": 1152,
+   "prov": {
+    "label": "assumed",
+    "cite": "`diffuser.py:L17`"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `dit.py:L153`]",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`dit.py:L153`"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] 1152 / 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "DiT blocks",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Stated, §3.4]; [Assumed, `config.yaml:L30`]",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "id": "d_ff",
+   "latex": "d_{\\text{ff}}",
+   "name": "MLP hidden width",
+   "kind": "derived",
+   "display": "4608",
+   "prov_text": "[Assumed, `dit.py:L154`, ratio 4]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`dit.py:L154`, ratio 4"
+   },
+   "expr": "4*D"
+  },
+  {
+   "id": "d_t",
+   "latex": "d_{\\text{t}}",
+   "name": "timestep sinusoid width",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `dit.py:L21`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`dit.py:L21`"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "tokens per scene",
+   "kind": "derived",
+   "display": "2048",
+   "prov_text": "[Derived] N · p² = 8 · 256",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "N*p^2"
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "diffusion steps",
+   "kind": "const",
+   "display": "100",
+   "prov_text": "[Stated, §3.4]",
+   "value": 100,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "id": "t_stop",
+   "latex": "t_{\\text{stop}}",
+   "name": "step at which x̂0 is kept",
+   "kind": "const",
+   "display": "30",
+   "prov_text": "[Stated, Fig. 12]; loop index 29 [Assumed, `eval_jobs.py:L53`]",
+   "value": 30,
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 12"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released configuration: B = 8 scenes × N = 8 images, 224-px crops, 16 × 16 rays, DiT 16 × 1152",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Images + crops",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "square 224 crops, crop params"
+   },
+   {
+    "id": "norm",
+    "label": "GT cameras, normalised",
+    "type": "preprocess",
+    "stage": "s3-1",
+    "sublabel": "R₁ = I, ‖t₁‖ = 1",
+    "phase": "train"
+   },
+   {
+    "id": "c2r",
+    "label": "Cameras → Plücker rays",
+    "type": "repr",
+    "stage": "s3-2",
+    "sublabel": "d = RᵀK⁻¹u, m = c × d",
+    "phase": "train"
+   },
+   {
+    "id": "dino",
+    "label": "DINOv2 ViT-S/14",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "frozen, 384 per patch"
+   },
+   {
+    "id": "noise",
+    "label": "Forward noise",
+    "type": "diffusion",
+    "stage": "s3-5",
+    "sublabel": "r_t = √ᾱ r + √(1−ᾱ) ε",
+    "phase": "train"
+   },
+   {
+    "id": "tok",
+    "label": "Token assembly",
+    "type": "concat",
+    "stage": "s3-4",
+    "sublabel": "392 → 1152, + index PEs"
+   },
+   {
+    "id": "temb",
+    "label": "Timestep embedding",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "256 sinusoid → MLP"
+   },
+   {
+    "id": "attn",
+    "label": "Self-attention",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "all N·p² tokens, adaLN-Zero"
+   },
+   {
+    "id": "mlp",
+    "label": "MLP",
+    "type": "mlp",
+    "stage": "s3-6",
+    "sublabel": "1152 → 4608 → 1152"
+   },
+   {
+    "id": "head",
+    "label": "Ray head",
+    "type": "head",
+    "stage": "s3-7",
+    "sublabel": "adaLN, Linear → 6 (x̂0)"
+   },
+   {
+    "id": "loss",
+    "label": "L2 loss on rays",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "‖x̂0 − r‖²",
+    "phase": "train"
+   },
+   {
+    "id": "ddpm",
+    "label": "DDPM step",
+    "type": "sample",
+    "stage": "s3-8",
+    "sublabel": "σ = 0, stop at t = 30",
+    "phase": "infer"
+   },
+   {
+    "id": "solve",
+    "label": "Rays → cameras",
+    "type": "other",
+    "stage": "s3-9",
+    "sublabel": "least squares, DLT + RQ",
+    "phase": "infer"
+   },
+   {
+    "id": "cams",
+    "label": "K, R, t per image",
+    "type": "io",
+    "stage": "s3-9",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "dino",
+    "shape": [
+     "B*N",
+     "3",
+     "H_img",
+     "H_img"
+    ]
+   },
+   {
+    "from": "norm",
+    "to": "c2r",
+    "phase": "train",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "3"
+    ]
+   },
+   {
+    "from": "c2r",
+    "to": "noise",
+    "phase": "train",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ]
+   },
+   {
+    "from": "noise",
+    "to": "tok",
+    "phase": "train",
+    "label": "r_t"
+   },
+   {
+    "from": "dino",
+    "to": "tok",
+    "shape": [
+     "B",
+     "N",
+     "C_f",
+     "p",
+     "p"
+    ]
+   },
+   {
+    "from": "ddpm",
+    "to": "tok",
+    "phase": "infer",
+    "label": "x_t"
+   },
+   {
+    "from": "tok",
+    "to": "attn",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   {
+    "from": "temb",
+    "to": "attn",
+    "kind": "cross"
+   },
+   {
+    "from": "attn",
+    "to": "mlp",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   {
+    "from": "mlp",
+    "to": "head",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   {
+    "from": "head",
+    "to": "loss",
+    "phase": "train",
+    "label": "x̂0"
+   },
+   {
+    "from": "head",
+    "to": "ddpm",
+    "phase": "infer",
+    "label": "x̂0"
+   },
+   {
+    "from": "ddpm",
+    "to": "solve",
+    "phase": "infer",
+    "shape": [
+     "N",
+     "m_r",
+     "6"
+    ]
+   },
+   {
+    "from": "solve",
+    "to": "cams",
+    "phase": "infer",
+    "shape": [
+     "N",
+     "3",
+     "4"
+    ]
+   }
+  ],
+  "groups": [
+   {
+    "id": "dit",
+    "label": "DiT block",
+    "nodes": [
+     "attn",
+     "mlp"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Inputs: object-centred crops and scene normalisation",
+   "purpose": "Prepares images and ground-truth cameras so that the prediction target is well defined: square crops around the object, and a canonical world frame for the cameras of a scene [Stated, §3.4].",
+   "input": {
+    "md": "N images of arbitrary size with object bounding boxes, and their COLMAP cameras (R_i, t_i, K_i) from CO3Dv2 [Stated, §4.1].",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "'H'",
+     "'W'"
+    ]
+   },
+   "operations": "Each bounding box is made square, jittered during training (scale 1.1–1.2, shift ±0.07 of its size), cropped, resized to 224 × 224 and normalised to [−1, 1]; the crop centre and width are stored as crop parameters in normalised device coordinates (NDC) of the uncropped image [Stated, §3.4]; [Assumed, `co3d_v2.py:L226–227, L305–310, L425–449`]. Cameras are normalised: the origin is moved to the point closest to all optical axes, the world is rotated by the first camera's rotation, and the scene is scaled so that ‖t₁‖ = 1 [Stated, §3.4]; [Assumed, `norm.py:L62–153`].",
+   "output": {
+    "md": "Images `(B, N, 3, 224, 224) = (8, 8, 3, 224, 224)`, crop parameters `(B, N, 4)`, normalised cameras R `(B, N, 3, 3)`, t `(B, N, 3)`, intrinsics (focal length and principal point) `(B, N, 2)` each.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "H_img",
+     "H_img"
+    ],
+    "extra": [
+     {
+      "name": "R, t",
+      "shape": [
+       "B",
+       "N",
+       "3",
+       "4"
+      ]
+     },
+     {
+      "name": "crop params",
+      "shape": [
+       "B",
+       "N",
+       "4"
+      ]
+     }
+    ]
+   },
+   "connections": "Images go to DINOv2 (3.3); crop parameters define the ray grid (3.2) and the pixel-coordinate channels (3.4); normalised cameras become target rays (3.2).",
+   "plain": "A pose is only meaningful relative to some world frame, and COLMAP's frame differs from scene to scene. If the network had to predict poses in such arbitrary frames, the same images could have infinitely many correct answers. Fixing the first camera's orientation, putting the origin at the object the cameras look at, and fixing the scale with the first camera's distance removes this freedom, so the target is unique up to the remaining ambiguities of the images themselves. Cropping around the object keeps the object large in every crop, and remembering where the crop was taken keeps the geometry exact, because a crop shifts which rays pass through the crop's pixels.",
+   "why": "The paper follows RelPose++ in putting the origin at the point closest to the training cameras' optical axes, \"a useful inductive bias for center-facing camera setups\", and adds the first-camera rotation and unit translation to remove the remaining coordinate ambiguity [Stated, §3.4]; crops follow RelPose [Stated, §3.4]. The paper gives no ablation for these choices. The cost of the object-centred origin shows on scene-level data: for MegaDepth the paper switches to a first-camera-centred frame with zero translation and rescales so that the spread of ground-truth moments is constant (Fig. 10), and the zero-shot RealEstate10K results (Table 4), where cameras face forward instead of inward, are much closer to the baselines than on CO3D.",
+   "example": "8 scenes × 8 images × 3 × 224² = 9,633,792 input values per batch [Derived]. For a crop whose box is a quarter of the image width, the stored crop width in NDC is 2 · 0.25 = 0.5 [Derived, from `co3d_v2.py:L447–448`]. The optical-axis point is a 3 × 3 linear solve per scene.",
+   "pitfalls": [
+    "Normalise before choosing the number of images: the code normalises all 8 loaded cameras and only then truncates to the random N, so the frame always comes from the first camera [Assumed, `train.py:L240–269`].",
+    "Two optical axes that are parallel make the 3 × 3 system singular; the code returns identity cameras in that case [Assumed, `norm.py:L116–122`].",
+    "The paper writes t = −Rᵀc; with column vectors the correct relation is t = −R c (§6.3)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&o = \\arg\\min_{x}\\sum_{i=1}^{N}\\big\\lVert (I - a_i a_i^{\\top})(x - c_i)\\big\\rVert^2 \\\\\n&R_i' = R_i R_1^{\\top},\\quad c_i' = \\frac{R_1 (c_i - o)}{s},\\quad t_i' = -R_i' c_i',\\quad s : \\lVert t_1' \\rVert = 1\n\\end{aligned}",
+     "where": "c_i is the centre of camera i and a_i its optical axis (the third row of R_i, the direction the camera looks); I − a_i a_iᵀ removes the component along the axis, so the first equation finds the point o with the smallest total squared distance to all optical axes. The new rotations R_i′ make the first camera look down the canonical z axis, the centres are moved so o becomes the origin, and the scale s makes the first camera's distance to the origin equal to 1."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef closest_point_to_lines(p, d):                       # p, d: (M, 3)\n    d = F.normalize(d, dim=-1)\n    A = torch.eye(3) - d[:, :, None] * d[:, None, :]    # (M, 3, 3) projectors orthogonal to each line\n    return torch.linalg.solve(A.sum(0), (A @ p[:, :, None]).sum(0))[:, 0]\n\ndef normalize_scene(R, t):                               # R (N,3,3), t (N,3), x_cam = R x + t\n    N = R.shape[0]\n    c = -(R.transpose(1, 2) @ t[:, :, None])[..., 0]    # camera centres\n    o = closest_point_to_lines(c, R[:, 2, :])           # optical axes = third rows\n    R1 = R[0]\n    Rn, cn = R @ R1.T, (c - o) @ R1.T\n    tn = -(Rn @ cn[:, :, None])[..., 0]\n    tn = tn / tn[0].norm()\n    assert Rn.shape == (N, 3, 3) and tn.shape == (N, 3)\n    return Rn, tn\n\nQ, _ = torch.linalg.qr(torch.randn(8, 3, 3))\nR = Q * torch.sign(torch.linalg.det(Q))[:, None, None]  # proper rotations\nt = torch.randn(8, 3)\nRn, tn = normalize_scene(R, t)\nassert torch.allclose(Rn[0], torch.eye(3), atol=1e-5) and abs(tn[0].norm() - 1) < 1e-5",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   },
+   "nodes": [
+    "img",
+    "norm"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "H_img*H_img",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "square box + jitter (train)",
+     "shape": [
+      "B",
+      "N",
+      "4"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "crop, resize, normalise",
+     "shape": [
+      "B",
+      "N",
+      "3",
+      "H_img",
+      "H_img"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "closest point to optical axes",
+     "shape": [
+      "B",
+      "3"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "rotate by R₁, scale ‖t₁‖ = 1",
+     "shape": [
+      "B",
+      "N",
+      "3",
+      "4"
+     ],
+     "op": "training only",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Cameras as Plücker ray bundles",
+   "purpose": "Converts each ground-truth camera into the prediction target: a bundle of p² rays, one through the centre of each patch, each written as a 6-number Plücker vector ⟨d, m⟩ [Stated, §3.1, Eqs. 1–3].",
+   "input": {
+    "md": "Normalised cameras R `(B, N, 3, 3)`, t `(B, N, 3)`, intrinsics K, and crop parameters `(B, N, 4)` from 3.1.",
+    "shape": [
+     "B",
+     "N",
+     "3",
+     "4"
+    ]
+   },
+   "operations": "The patch centres of a p × p grid over the crop are expressed as pixel coordinates u in the NDC of the uncropped image (half-pixel offset, so 16 points at ±(1 − 1/16), …) [Assumed, `rays.py:L494–545`]. Each u is unprojected to a world direction, normalised to unit length, and paired with the moment computed from the camera centre [Stated, Eq. 3]; [Assumed, `rays.py:L243–293, L151–167`]. The rays are arranged spatially as a 6-channel p × p map per image [Assumed, `rays.py:L76–93`].",
+   "output": {
+    "md": "Target rays `(B, N, 6, p, p) = (8, 8, 6, 16, 16)`, and the grid coordinates `(B, N, 2, p, p)` for 3.4.",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ],
+    "extra": [
+     {
+      "name": "pixel coordinates u",
+      "shape": [
+       "B",
+       "N",
+       "2",
+       "p",
+       "p"
+      ]
+     }
+    ]
+   },
+   "connections": "Rays are noised in 3.5 and are the regression target in 3.7; the same grid is reused by the solver (3.9).",
+   "plain": "A camera is a device that assigns a line of sight to every pixel. Instead of summarising the camera by where it is and where it looks, the method lists 256 of these lines of sight, one per patch, so the camera becomes a small 6-channel \"image\" aligned with the photo's own patches. Each line needs six numbers: three for where it points and three for its moment, which says how far the line passes from the origin and in which plane. Plücker coordinates are used because they describe the line itself, not a point on it, so every camera has exactly one ray bundle and nothing has to be chosen arbitrarily.",
+   "why": "The paper's hypothesis is that the compact (R, t, K) parametrization is hard for a network to regress, while an over-parameterized, distributed one tied to patches lets each output be informed by its own patch, as in classical correspondence-based pipelines [Stated, §1, §3.1]. The ablation is the comparison of otherwise similar models: regressing rays instead of R and T raises rotation accuracy from 56.5 to 89.2 percent (Table 1); denoising rays instead of camera parameters raises it from 76.5 to 93.3 percent [Stated, Tables 1–2]. Table 3 shows that the number of rays matters: 2 × 2 rays give 52.5 percent rotation accuracy and 16 × 16 rays 84.0 percent on two categories with 3 images. Costs: 6 numbers per patch instead of 6–7 per camera, and more tokens as p grows; the representation also allows generic, non-central cameras, which is not exploited here [Stated, §1, Table 3].",
+   "example": "One image: 16 × 16 = 256 rays × 6 = 1,536 numbers instead of 3 + 3 + 1 for rotation, translation and focal length [Derived]. One batch: 8 · 8 · 256 = 16,384 rays [Derived]. For the first normalised camera at distance 1 from the origin with R = I, the central rays have d ≈ (0, 0, 1) and the centre c = −t, with ‖c‖ = 1; a ray through the origin has m = 0.",
+   "pitfalls": [
+    "Use the uncropped image's NDC for u: the crop changes which world rays the crop's pixels see; using crop-local coordinates silently changes the intrinsics.",
+    "Normalise d before computing m; otherwise ‖m‖ is not a distance and the scale of moments varies with the focal length.",
+    "Keep the same half-pixel grid in 3.2, 3.4 and 3.9; an off-by-half grid biases the recovered principal point."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\mathcal R = \\{r_1,\\dots,r_m\\} \\\\\n&r = \\langle d, m\\rangle \\in \\mathbb R^6 \\\\\n&m = p \\times d \\\\\n&d = R^{\\top} K^{-1} u,\\quad m = (-R^{\\top} t) \\times d\n\\end{aligned}",
+     "where": "𝓡 is the ray bundle of one camera with m = p² rays (Eq. 1). Each ray r is a line in space given by its direction d and moment m (Eq. 2); p here is any point on the line, and because moving p along the line adds a multiple of d, whose cross product with d is zero, the moment is the same for every point. With unit d, ‖m‖ is the distance of the line from the world origin. Eq. 3 builds the ray of pixel u: K⁻¹u is the pixel's viewing direction in camera coordinates, Rᵀ rotates it into the world, and the camera centre −Rᵀt is the point used for the moment because every ray of a pinhole camera passes through it."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef ndc_grid(p, crop=(0.0, 0.0, 2.0)):                  # crop = (cx, cy, width) in NDC of the full image\n    cx, cy, w = crop\n    lin = torch.linspace(1 - 1 / p, -(1 - 1 / p), p)\n    y, x = torch.meshgrid(lin, lin, indexing=\"ij\")\n    return torch.stack([x * w / 2 - cx, y * w / 2 - cy], -1).reshape(p * p, 2)\n\ndef cameras_to_rays(R, t, K, uv):                        # (N,3,3), (N,3), (N,3,3), (m,2) -> (N, m, 6)\n    N, m = R.shape[0], uv.shape[0]\n    u = torch.cat([uv, torch.ones(m, 1)], -1).T          # (3, m)\n    d = F.normalize((R.transpose(1, 2) @ torch.linalg.inv(K) @ u).transpose(1, 2), dim=-1)\n    c = -(R.transpose(1, 2) @ t[:, :, None])[..., 0]     # (N, 3)\n    mom = torch.cross(c[:, None].expand_as(d), d, dim=-1)\n    return torch.cat([d, mom], -1)\n\nN, p = 8, 16\nR, t = torch.eye(3).expand(N, 3, 3), torch.tensor([0.0, 0.0, 1.0]).expand(N, 3)\nK = torch.diag(torch.tensor([2.0, 2.0, 1.0])).expand(N, 3, 3)\nrays = cameras_to_rays(R, t, K, ndc_grid(p, (0.1, 0.0, 1.2)))\nspatial = rays.transpose(1, 2).reshape(N, 6, p, p)       # 6-channel map per image\nassert rays.shape == (N, p * p, 6) and spatial.shape == (N, 6, p, p)\nassert torch.allclose((rays[..., :3] * rays[..., 3:]).sum(-1), torch.zeros(N, p * p), atol=1e-6)  # d ⟂ m",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eqs. 1–3"
+   },
+   "nodes": [
+    "c2r"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4",
+     "s3-5",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N*m_r",
+    "width": "6",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "p × p patch centres in NDC",
+     "shape": [
+      "B",
+      "N",
+      "m_r",
+      "2"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "d = Rᵀ K⁻¹ u, unit",
+     "shape": [
+      "B",
+      "N",
+      "m_r",
+      "3"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "m = c × d",
+     "shape": [
+      "B",
+      "N",
+      "m_r",
+      "3"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "spatial 6-channel map",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Frozen DINOv2 patch features",
+   "purpose": "Gives every ray a local image descriptor: the spatial feature map of a frozen DINOv2 ViT-S/14, one 384-dimensional feature per patch, with the grid matched to the ray grid [Stated, §3.2, Eq. 6, §3.4].",
+   "input": {
+    "md": "Crops `(B·N, 3, 224, 224) = (64, 3, 224, 224)`.",
+    "shape": [
+     "B*N",
+     "3",
+     "H_img",
+     "H_img"
+    ]
+   },
+   "operations": "DINOv2 cuts each crop into 14 × 14-pixel patches (a 16 × 16 grid), adds its position embedding (interpolated from its 518-pixel table), runs 12 transformer blocks and a final LayerNorm, and the normalised patch tokens (without the class token) are reshaped into a feature map; this map is bilinearly resized to p × p (a no-op for p = 16) [Stated, §3.4]; [Assumed, `fe.py:L33–62`; `ddpm.py:L60`]. Its weights are frozen [Stated, §3.4]; [Assumed, `config.yaml:L16`].",
+   "output": {
+    "md": "Features `(B, N, C_f, p, p) = (8, 8, 384, 16, 16)`.",
+    "shape": [
+     "B",
+     "N",
+     "C_f",
+     "p",
+     "p"
+    ]
+   },
+   "connections": "From the crops of 3.1; concatenated with rays and pixel coordinates in 3.4. At inference the features are computed once and reused for all DDPM steps (3.8).",
+   "plain": "Each patch needs a description that says what part of the object it shows, for example the handle of a mug or the edge of a bench, in a way that is comparable across very different viewpoints. DINOv2 is a large self-supervised image transformer whose patch features are known to match semantically similar parts across images, so the transformer of 3.6 can relate a patch in one photo to the corresponding part in another, which is the learned analogue of feature matching. Because the network reads features on exactly the grid where rays are predicted, every ray has its own piece of evidence.",
+   "why": "A spatial feature extractor is needed \"to ensure a correspondence between rays and image patches\" [Stated, §3.2]; a global image embedding, as used to predict a single pose, would discard that alignment. DINOv2 S/14 is the smallest DINOv2 model, and 224-pixel crops with a 14-pixel patch give exactly the 16 × 16 grid used for the rays [Derived]. The encoder is kept frozen, which saves memory and training compute and preserves its general features for unseen categories; the paper gives no ablation of the encoder choice or of freezing it. Table 7 shows the cost at inference: memory grows sub-quadratically with the number of images, \"likely because the DINO feature computation is heavier than the ray transformer\" [Stated, Table 7].",
+   "example": "224 / 14 = 16 patches per side, 256 patch tokens plus 1 class token per crop [Derived]. One batch runs DINOv2 on 64 crops; the feature tensor has 8 · 8 · 384 · 256 = 6,291,456 values [Derived]. DINOv2 ViT-S/14 has 22,056,576 parameters (all frozen) [Derived, §4.4].",
+   "pitfalls": [
+    "The released data pipeline normalises images with mean and std 0.5, while DINOv2 was trained with ImageNet statistics (the extractor's docstring even asks for them) [Assumed, `co3d_v2.py:L309`; `fe.py:L39`]; keep whatever the checkpoint was trained with.",
+    "For p ≠ 16 the features are resized, not recomputed at a different resolution, so Table 3's smaller grids average neighbouring features.",
+    "Loading DINOv2 through `torch.hub` downloads code and weights at construction time [Assumed, `fe.py:L25`]."
+   ],
+   "equations": [
+    {
+     "latex": "f_{feat}(I) = f \\in \\mathbb R^{p\\times p\\times d}",
+     "where": "f_feat is the feature extractor, I one image crop, and f the grid of p × p feature vectors with d = 384 channels (Eq. 6); the paper writes d for the feature width, which this page calls C_f to avoid a clash with the ray direction d. Each feature vector belongs to exactly one patch and therefore to exactly one ray."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass TinyPatchEncoder(nn.Module):                      # stand-in with DINOv2's input/output layout\n    def __init__(self, C=384, patch=14, depth=1):\n        super().__init__()\n        self.embed = nn.Conv2d(3, C, patch, patch)\n        self.blocks = nn.TransformerEncoder(nn.TransformerEncoderLayer(C, 6, 4 * C, batch_first=True, norm_first=True), depth)\n        self.norm = nn.LayerNorm(C)\n\n    def forward(self, x):                                # (b, 3, 224, 224)\n        f = self.embed(x)                                # (b, C, 16, 16)\n        b, C, g, _ = f.shape\n        tok = self.norm(self.blocks(f.flatten(2).transpose(1, 2)))\n        return tok.transpose(1, 2).reshape(b, C, g, g)\n\nB, N, p = 2, 3, 16\nenc = TinyPatchEncoder().requires_grad_(False)          # frozen\nimgs = torch.randn(B, N, 3, 224, 224)\nf = enc(imgs.flatten(0, 1))\nf = F.interpolate(f, size=(p, p), mode=\"bilinear\", align_corners=False).reshape(B, N, 384, p, p)\nassert f.shape == (B, N, 384, p, p)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 6, §3.4"
+   },
+   "nodes": [
+    "dino"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N*g^2",
+    "width": "C_f",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "14 × 14 patch embed",
+     "shape": [
+      "B*N",
+      "g^2",
+      "C_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "+ CLS, interpolated pos.",
+     "shape": [
+      "B*N",
+      "g^2+1",
+      "C_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "12 ViT-S blocks (frozen)",
+     "shape": [
+      "B*N",
+      "g^2+1",
+      "C_f"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "LayerNorm, drop CLS, grid",
+     "shape": [
+      "B*N",
+      "C_f",
+      "g",
+      "g"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "bilinear to p × p",
+     "shape": [
+      "B",
+      "N",
+      "C_f",
+      "p",
+      "p"
+     ],
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Token assembly: feature, ray and pixel coordinate per patch",
+   "purpose": "Builds one token per patch of every image, carrying the patch's feature, its current (noisy) ray and its pixel coordinate, and embeds all tokens of a scene into one sequence with image-index and patch-index encodings and a timestep embedding [Stated, §3.2, §3.3, Eqs. 7 and 11].",
+   "input": {
+    "md": "Features `(B, N, 384, p, p)` (3.3), noisy rays r_t `(B, N, 6, p, p)` (3.5 in training, 3.8 at inference), pixel coordinates `(B, N, 2, p, p)` (3.2), timestep t `(B,)`.",
+    "shape": [
+     "B",
+     "N",
+     "C_f",
+     "p",
+     "p"
+    ],
+    "extra": [
+     {
+      "name": "noisy rays r_t",
+      "shape": [
+       "B",
+       "N",
+       "6",
+       "p",
+       "p"
+      ]
+     },
+     {
+      "name": "pixel coordinates",
+      "shape": [
+       "B",
+       "N",
+       "2",
+       "p",
+       "p"
+      ]
+     }
+    ]
+   },
+   "operations": "Concatenate along channels to C_in = 392; a 1 × 1 convolution (the DiT patch embedding with patch size 1, i.e. a shared linear layer) maps each token to D = 1152; flatten each image's p × p grid; add a fixed sinusoidal encoding of the image index (base 10⁴, one row per image) and one of the patch index (base 70007, p² rows); reshape to a single sequence of N · p² tokens per scene [Assumed, `diffuser.py:L133–137`; `dit.py:L167–177, L253–262, L287–347`]. The timestep t is embedded with a 256-wide sinusoid and a two-layer SiLU MLP into c `(B, 1152)` [Stated, §3.3] (positionally encoded time); [Assumed, `dit.py:L16–58`].",
+   "output": {
+    "md": "Tokens `(B, S, D) = (8, 2048, 1152)` and the conditioning vector c `(8, 1152)`.",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "time embedding c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "connections": "Into the DiT blocks (3.6); c also modulates every block and the final layer (3.6, 3.7).",
+   "plain": "Each patch becomes one \"word\" in a sentence that contains every patch of every photo of the object. The word says what the patch shows (the DINOv2 feature), where it sits in the original photo (the pixel coordinate, which encodes the crop), and what the current guess of its ray is (the noisy ray). The image-index encoding tells the transformer which photo a word came from, and the patch-index encoding where in the 16 × 16 grid it sits; the time embedding tells the network how noisy the current guess is. With everything in one sequence, nothing in the architecture treats images separately.",
+   "why": "Concatenating noisy rays with patch features is the simplest way to turn the ray regressor into a denoiser: the paper \"simply\" adds the noisy rays and a time embedding to the regression network (Eq. 11) [Stated, §3.3], so both models share the same architecture. The pixel coordinate is concatenated \"to make use of the crop parameters\" [Stated, §3.2]: without it, two crops at different positions of the same photo would look identical to the network although their rays differ. Treating each patch as a token makes the representation \"naturally suited for set-level transformers\" [Stated, Abstract, §1]. There is no ablation of the pixel coordinate or the encodings in the paper; the evidence for the token-per-ray design is the ray-resolution ablation of Table 3 (52.5 to 84.0 percent rotation accuracy from 2 × 2 to 16 × 16 tokens per image).",
+   "example": "Per token 384 + 6 + 2 = 392 channels → 1152 [Derived]; the embedding has 392 · 1152 + 1152 = 452,736 parameters [Derived, §4.4]. Per scene 8 · 256 = 2048 tokens; per batch 8 · 2048 · 1152 = 18,874,368 activations at the transformer input [Derived]. The image-index table has 8 rows, so the released model accepts at most 8 images per forward pass; more images need mini-batching (3.8) [Assumed, `dit.py:L312–317`].",
+   "pitfalls": [
+    "The released regression model uses the same 392-channel input as the diffusion model: its 6 ray channels are filled with Gaussian noise (training: forward noise at t = 99, √ᾱ ≈ 0.005; inference: pure noise), not omitted as Eq. 7 suggests [Assumed, `train.py:L271–281`; `predict.py:L121–123`] (§6.3).",
+    "The image-index encoding gives the first image a special role only through index 0; combined with the first-camera frame of 3.1, image order matters.",
+    "Pass the timestep embedding per scene `(B, D)`, not per token; adaLN broadcasts it over the sequence."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\{\\hat{\\mathcal R}\\}_{i=1}^{N} = f_{Regress}\\big(\\{f_i, u_i\\}_{i=1}^{N\\cdot p^2}\\big) \\\\\n&\\{\\hat{\\mathcal R}\\}_{i=1}^{N} = f_{Diffuse}\\big(\\{(f_i, u_i, r_{i,t})\\}_{i=1}^{N\\cdot p^2},\\; t\\big)\n\\end{aligned}",
+     "where": "Eq. 7 (left): the regression network f_Regress maps the set of all N · p² patch tokens, each a feature f_i with its pixel coordinate u_i, to the predicted ray bundles of all N images. Eq. 11 (right): the diffusion network f_Diffuse additionally receives, for every patch, the noisy ray r_{i,t} at noise level t, and the timestep t itself. The index i here runs over patches, not images."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\ndef sincos_table(n, D, base):\n    pos, j = torch.arange(n, dtype=torch.float64)[:, None], torch.arange(D)[None]\n    ang = pos / base ** (2 * (j // 2) / D)\n    return torch.where(j % 2 == 0, torch.sin(ang), torch.cos(ang)).float()\n\nclass Tokens(nn.Module):\n    def __init__(self, C_in=392, D=1152, p=16, max_images=8, f=256):\n        super().__init__()\n        self.embed = nn.Conv2d(C_in, D, 1)\n        self.register_buffer(\"img_pe\", sincos_table(max_images, D, 10000))\n        self.register_buffer(\"tok_pe\", sincos_table(p * p, D, 70007))\n        self.t_mlp = nn.Sequential(nn.Linear(f, D), nn.SiLU(), nn.Linear(D, D))\n        self.f, self.D = f, D\n\n    def forward(self, feats, rays_t, ndc, t):\n        B, N, _, p, _ = feats.shape\n        x = torch.cat([feats, rays_t, ndc], 2)                        # (B, N, 392, p, p)\n        x = self.embed(x.flatten(0, 1)).flatten(2).transpose(1, 2)    # (B*N, p*p, D)\n        x = x.reshape(B, N, p * p, self.D) + self.img_pe[:N, None] + self.tok_pe\n        half = self.f // 2\n        a = t[:, None].float() * torch.exp(-math.log(10000) * torch.arange(half) / half)\n        c = self.t_mlp(torch.cat([torch.cos(a), torch.sin(a)], -1))\n        return x.reshape(B, N * p * p, self.D), c\n\nB, N, p, D = 2, 8, 16, 96\ntok = Tokens(D=D, p=p)\nx, c = tok(torch.randn(B, N, 384, p, p), torch.randn(B, N, 6, p, p), torch.randn(B, N, 2, p, p), torch.tensor([99, 30]))\nassert x.shape == (B, N * p * p, D) and c.shape == (B, D)\nassert sum(q.numel() for q in Tokens().embed.parameters()) == 392 * 1152 + 1152",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §3.3, Eqs. 7 and 11"
+   },
+   "nodes": [
+    "tok",
+    "temb"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-2",
+     "s3-5",
+     "s3-8"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "concat feature, ray, uv",
+     "shape": [
+      "B",
+      "N",
+      "C_in",
+      "p",
+      "p"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "1 × 1 linear → D",
+     "shape": [
+      "B*N",
+      "m_r",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "+ image-index + patch-index PE",
+     "shape": [
+      "B",
+      "N",
+      "m_r",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "flatten to one sequence",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "t → 256 sinusoid → MLP",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Forward diffusion on rays (and the regression variant)",
+   "purpose": "Corrupts the ground-truth rays with Gaussian noise of a random strength during training, so that the network learns to denoise ray bundles; for the regression model the noise level is fixed [Stated, §3.3, Eqs. 9 and 12, §3.4].",
+   "input": {
+    "md": "Target rays r `(B, N, 6, p, p)` from 3.2; one timestep per scene.",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ]
+   },
+   "operations": "Draw t uniformly from {0, …, T − 1} per scene (regression: t = T − 1 always), draw ε ~ N(0, I) of the same shape, mix with the cumulative signal level ᾱ_t of a linear β schedule from 10⁻⁴ to 0.2 over T = 100 steps; noise is added to directions and moments alike [Stated, §3.4]; [Assumed, `train.py:L271–281`; `diffuser.py:L71–86`; `config.yaml:L36–40`; `sched.py:L35–46`].",
+   "output": {
+    "md": "Noisy rays r_t `(B, N, 6, p, p) = (8, 8, 6, 16, 16)` and t `(8,)`.",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ],
+    "extra": [
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "r_t enters the tokens (3.4), t the time embedding (3.4); the clean r is the loss target (3.7).",
+   "plain": "A diffusion model learns to undo noise. During training, the correct ray bundle of each scene is blurred by a random amount: sometimes a little, so the network only has to polish it, sometimes so much that almost nothing is left, so the network has to guess the rays from the images alone. Learning to denoise at all levels lets the sampler of 3.8 start from pure noise and gradually commit to one consistent set of cameras. For the regression model the noise level is pinned at the maximum, so it always predicts the rays from the images only.",
+   "why": "Regression must commit to one answer, but sparse views of symmetric or partly seen objects are genuinely ambiguous; a diffusion model can represent several plausible answers and sample one of them [Stated, §3.3, Fig. 7]. Applying the noise to the ray bundle rather than to (R, t, f) as PoseDiffusion does is what the paper tests: rays denoised by the same kind of model reach 93.3 percent rotation accuracy against PoseDiffusion's 76.5 percent without its geometry guidance (Table 1). The paper gives no ablation of the noise schedule or of T; T = 100 is small for a DDPM, which keeps sampling affordable (Table 6: 11.1 s for 8 images). Because the schedule ends at a signal weight of about 0.005, the input at the last step carries almost no information about the true rays, which is what makes \"regression = diffusion at fixed t\" well defined [Derived].",
+   "example": "One batch noises 8 · 8 · 6 · 256 = 98,304 numbers [Derived]. At t = 29, a unit ray direction keeps 0.64 of its value and receives noise of standard deviation 0.77 per component [Derived, schedule in Figure 6]; at t = 70 the signal weight is 0.071, so the noisy ray is essentially random.",
+   "pitfalls": [
+    "The code's default scheduler arguments (T = 1000, β up to 0.02) are not the trained ones; the config overrides them to T = 100 and β up to 0.2 [Assumed, `sched.py:L10–20`; `config.yaml:L36–40`].",
+    "One t per scene, shared by all images and patches; per-image t would change the sampler.",
+    "Directions and moments have different scales (unit vs scene-dependent); the code noises both with the same ε scale, which works because the scene is normalised in 3.1."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&x_t = \\sqrt{\\bar\\alpha_t}\\,x_0 + \\sqrt{1-\\bar\\alpha_t}\\,\\epsilon \\\\\n&r_{i,t} = \\sqrt{\\bar\\alpha_t}\\,r_i + \\sqrt{1-\\bar\\alpha_t}\\,\\epsilon \\\\\n&\\bar\\alpha_t = \\prod_{s\\le t}(1-\\beta_s)\n\\end{aligned}",
+     "where": "x_0 is a clean sample (Eq. 9); here it is the ray r_i of patch i, and r_{i,t} its noisy version at step t (Eq. 12). ε is standard Gaussian noise; β_s is the noise added at step s, and ᾱ_t, the product of the remaining signal fractions, says how much of the clean ray survives: √ᾱ_t multiplies the signal and √(1 − ᾱ_t) the noise, so the two weights keep unit total variance. With the code's schedule √ᾱ_t falls from 1.000 at t = 0 to about 0.64 at t = 29, 0.07 at t = 70 and 0.005 at t = 99 [Derived]."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\nT = 100\nbetas = torch.linspace(1e-4, 0.2, T)\nabar = torch.cumprod(1 - betas, 0)\n\ndef forward_noise(rays, t):                              # rays (B, N, 6, p, p), t (B,)\n    ab = abar[t].view(-1, 1, 1, 1, 1)\n    eps = torch.randn_like(rays)\n    return ab.sqrt() * rays + (1 - ab).sqrt() * eps, eps\n\nB, N, p = 8, 8, 16\nrays = torch.randn(B, N, 6, p, p)\nt_diff = torch.randint(0, T, (B,))                       # diffusion model\nt_reg = torch.full((B,), T - 1)                          # regression model (code: index 99)\nr_t, eps = forward_noise(rays, t_diff)\nassert r_t.shape == (B, N, 6, p, p)\nassert abar[99].sqrt() < 0.01 and 0.6 < abar[29].sqrt() < 0.7",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eqs. 9 and 12, §3.4"
+   },
+   "nodes": [
+    "noise"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N*m_r",
+    "width": "6",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "t ~ U{0…T−1} (reg.: T−1)",
+     "shape": [
+      "B"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "r_t = √ᾱ_t r + √(1−ᾱ_t) ε",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Transformer over all patches of all images (DiT, 16 blocks)",
+   "purpose": "Lets every patch token of every image exchange information with every other one, so that each patch's ray is predicted in the context of the whole image set; the backbone is a Diffusion Transformer (DiT) with 16 blocks and adaLN-Zero time conditioning [Stated, §3.2, §3.4].",
+   "input": {
+    "md": "Tokens `(B, S, D) = (8, 2048, 1152)` and conditioning c `(8, 1152)` from 3.4.",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   "operations": "Each block: LayerNorm without learned affine parameters, modulated by a shift and scale computed from c; multi-head self-attention (16 heads of 72) over all S tokens with biases on the query, key and value projections; residual scaled by a gate from c; the same pattern for an MLP 1152 → 4608 → 1152 with tanh-approximated GELU. The six modulation vectors come from SiLU and a linear layer on c, initialised to zero (adaLN-Zero), so each block starts as the identity [Stated, §3.4] (DiT); [Assumed, `dit.py:L61–116, L202–224`]. With xformers installed the attention uses memory-efficient kernels [Assumed, `dit.py:L180–186`].",
+   "output": {
+    "md": "Tokens `(B, S, D) = (8, 2048, 1152)`.",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   "connections": "From 3.4; to the ray head (3.7). The same weights are used at every DDPM step (3.8).",
+   "plain": "This is where the cameras are actually worked out. A patch on the left side of a mug in one photo can look at all patches of all other photos, find the ones that show the same part or that are consistent with it, and adjust its predicted ray so that the rays of all photos form a consistent arrangement. The time embedding acts like a dial on every block: at high noise the blocks rely on the images, at low noise they mostly polish the rays they are given. Nothing in the architecture is specific to a pair of images, so the same network handles 2 or 8 photos.",
+   "why": "The paper uses a DiT, \"a transformer-based architecture\" in the style of ViT and DiT, for both models [Stated, §3.2, §3.4], because the ray representation turns pose estimation into set-to-set prediction over patch tokens [Stated, §1]. Full attention over all images is the learned replacement for pairwise matching: RelPose and RelPose++ score relative rotations of pairs and need test-time search, while this model predicts all rays jointly in one pass and is far faster for regression (0.133 s against 4.49 s for RelPose++ in Table 6) [Stated, Table 6]. Width 1152 is DiT-XL's width; the paper does not state it and gives no ablation of depth or width. Table 3's ablation keeps the transformer's parameter count fixed and varies only the number of tokens, so its gains come from the ray resolution, at quadratic attention cost [Stated, Table 3].",
+   "example": "Per block 5,313,024 attention + 10,622,592 MLP + 7,969,536 adaLN = 23,905,152 parameters; 16 blocks hold 382,482,432 [Derived, §4.4]. Attention per head and scene is a 2048 × 2048 matrix (4,194,304 entries), 67,108,864 entries for 16 heads, about 128 MiB in half precision if materialised [Derived]. Rough compute per block and scene: 24 · S · D² ≈ 65.2 GFLOP for the linear layers plus 4 · S² · D ≈ 19.3 GFLOP for attention scores and mixing [Derived].",
+   "pitfalls": [
+    "The attention runs over the flattened N · p² sequence; reshaping to per-image sequences silently removes all cross-image reasoning.",
+    "Zero-initialise only the last linear layer of each adaLN branch; the timestep MLP uses a normal initialisation with std 0.02 [Assumed, `dit.py:L217–224`].",
+    "With mixed precision the official training occasionally produces NaNs; the docs suggest disabling AMP [Assumed, `docs/train.md:L36`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&(\\gamma_1,\\beta_1,\\alpha_1,\\gamma_2,\\beta_2,\\alpha_2) = W\\,\\mathrm{SiLU}(c) + b \\\\\n&x \\leftarrow x + \\alpha_1 \\odot \\mathrm{Attn}\\big((1+\\gamma_1)\\odot \\mathrm{LN}(x) + \\beta_1\\big) \\\\\n&x \\leftarrow x + \\alpha_2 \\odot \\mathrm{MLP}\\big((1+\\gamma_2)\\odot \\mathrm{LN}(x) + \\beta_2\\big)\n\\end{aligned}",
+     "where": "c is the time embedding of 3.4. The linear layer (W, b) produces two scale vectors γ, two shift vectors β and two gates α, each of width D; LN is LayerNorm without its own parameters, ⊙ an elementwise product broadcast over all tokens of the scene. Attn is standard multi-head self-attention, softmax(QKᵀ / √72) V, over all N · p² tokens; MLP the two-layer feed-forward network. Because W and b start at zero, every α is zero at initialisation and each block passes x through unchanged."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass DiTBlock(nn.Module):\n    def __init__(self, D, heads, ratio=4):\n        super().__init__()\n        self.n1 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.n2 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(D, 3 * D), nn.Linear(D, D)\n        self.fc1, self.fc2 = nn.Linear(D, ratio * D), nn.Linear(ratio * D, D)\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        nn.init.zeros_(self.ada[-1].weight); nn.init.zeros_(self.ada[-1].bias)\n        self.h = heads\n\n    def forward(self, x, c):                             # x (B, S, D), c (B, D)\n        B, S, D = x.shape\n        sh1, sc1, g1, sh2, sc2, g2 = self.ada(c)[:, None].chunk(6, -1)\n        y = self.n1(x) * (1 + sc1) + sh1\n        q, k, v = self.qkv(y).view(B, S, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)\n        x = x + g1 * self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, S, D))\n        y = self.n2(x) * (1 + sc2) + sh2\n        return x + g2 * self.fc2(F.gelu(self.fc1(y), approximate=\"tanh\"))\n\nblk = DiTBlock(1152, 16)\nassert sum(q.numel() for q in blk.parameters()) == 23_905_152\nsmall = DiTBlock(96, 4)\nx, c = torch.randn(2, 8 * 16, 96), torch.randn(2, 96)\ny = small(x, c)\nassert y.shape == x.shape and torch.equal(y, x)          # adaLN-Zero: identity at initialisation",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §3.4"
+   },
+   "nodes": [
+    "attn",
+    "mlp"
+   ],
+   "repeat": "L",
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "S",
+    "keys": "S",
+    "toy_tokens": 8,
+    "note": "Full self-attention over all N · p² ray tokens of a scene (2048 for 8 images of 16 × 16 patches), 16 heads of 72; no per-image masking."
+   },
+   "steps": [
+    {
+     "label": "adaLN: c → 6 × D",
+     "shape": [
+      "B",
+      "6*D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "LN, modulate",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "self-attention, all tokens",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "gated residual",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "LN, modulate, MLP 4D",
+     "shape": [
+      "B",
+      "S",
+      "d_ff"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "gated residual",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Ray head and training loss",
+   "purpose": "Reads one 6-number ray out of every token and trains the network to output the clean rays, for both the regression and the diffusion model [Stated, §3.2, §3.3, Eqs. 8 and 10].",
+   "input": {
+    "md": "Tokens `(B, S, D) = (8, 2048, 1152)`, conditioning c, and during training the target rays r `(B, N, 6, p, p)` from 3.2.",
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ]
+   },
+   "operations": "Final layer: LayerNorm without affine parameters, shift and scale from c (adaLN, not zero-initialised in the code), linear 1152 → 6; reshape to `(B, N, 6, p, p)` [Assumed, `dit.py:L119–138, L275–284`]. The output is read as the clean rays x̂0 = ⟨d̂, m̂⟩ (x0 parametrization) [Stated, §3.3]; [Assumed, `config.yaml:L26`]. Loss: mean squared error between predicted and ground-truth rays over all scenes, images, patches and the 6 channels; Adam with learning rate 10⁻⁴, batch 64, mixed precision; 300k iterations for regression and 450k for diffusion [Stated, Eqs. 8, 10]; [Assumed, `train.py:L111–113, L306–318`; `eval_jobs.py:L21, L39`].",
+   "output": {
+    "md": "Predicted rays `(B, N, 6, p, p) = (8, 8, 6, 16, 16)` and a scalar loss.",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ]
+   },
+   "connections": "From the last DiT block (3.6); the predicted rays go to the sampler (3.8) and the solver (3.9).",
+   "plain": "After the transformer, each token is turned back into six numbers, its predicted ray. During training these are compared with the true rays of the patch, and the network is pushed to make the difference small. The loss is the same for regression and diffusion; the only difference is what the network was shown as the \"current guess\" of the rays. Because the network always outputs a full ray bundle, a camera can be read off at any point, which 3.8 uses to stop early.",
+   "why": "The paper keeps the regression loss for the diffusion model (\"conveniently, our time-conditioned ray denoiser can be trained with the same L2 loss function\") [Stated, §3.3], which is the x0 parametrization of DDPM. A loss on rays rather than on camera parameters means the network is never asked to produce the compact representation it struggles with [Stated, §3.1]; its effect is the comparison of Table 1 (ray regression 89.2 against R+T regression 56.5 percent on 8 seen-category images). The paper gives no ablation of x0 versus ε prediction. A cost of the plain L2 loss is that it treats all 6 coordinates equally, although moments scale with scene size; the normalisation of 3.1 keeps them comparable on CO3D, and for MegaDepth the paper rescales scenes so that the moment spread is constant (Fig. 10).",
+   "example": "The final layer has 2 · 1152² + 2 · 1152 + 1152 · 6 + 6 = 2,663,430 parameters [Derived, §4.4]. The loss averages 8 · 8 · 256 · 6 = 98,304 squared errors per batch [Derived]. With 450k iterations at batch 64, the diffusion model sees 28.8M scenes during training [Derived].",
+   "pitfalls": [
+    "The released loss is a mean, not the sum of Eq. 8; only the effective learning rate differs.",
+    "The code's training draws N per batch, not per scene; all scenes of a batch have the same N [Assumed, `train.py:L246–249`].",
+    "Unit directions are not enforced by the loss; normalise d̂ before using it (3.8, 3.9)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\mathcal L_{recon} = \\sum_{i=1}^{N}\\big\\lVert \\hat{\\mathcal R}_i - \\mathcal R_i\\big\\rVert_2^2 \\\\\n&\\mathcal L(\\theta) = \\mathbb E_{t, x_0, \\epsilon}\\,\\big\\lVert x_0 - f_\\theta(x_t, t)\\big\\rVert^2\n\\end{aligned}",
+     "where": "𝓡̂_i are the predicted rays of image i and 𝓡_i its ground-truth rays; the squared L2 norm sums over all p² rays and 6 coordinates (Eq. 8). For the diffusion model the same loss is taken in expectation over random steps t, clean samples x_0 (here ray bundles) and noise ε: f_θ receives the noisy x_t and t and must return x_0 (Eq. 10). Predicting x_0 rather than the noise ε means the network's output is always a ray bundle that can be turned into cameras, at any step."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass FinalLayer(nn.Module):\n    def __init__(self, D, out=6):\n        super().__init__()\n        self.norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.linear = nn.Linear(D, out)\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n\n    def forward(self, x, c):\n        shift, scale = self.ada(c)[:, None].chunk(2, -1)\n        return self.linear(self.norm(x) * (1 + scale) + shift)\n\nB, N, p, D = 2, 8, 16, 96\nhead = FinalLayer(D)\ntok, c = torch.randn(B, N * p * p, D, requires_grad=True), torch.randn(B, D)\nx0_hat = head(tok, c).reshape(B, N, p, p, 6).permute(0, 1, 4, 2, 3)\ntarget = torch.randn(B, N, 6, p, p)\nloss = F.mse_loss(x0_hat, target)\nloss.backward()\nassert x0_hat.shape == (B, N, 6, p, p) and loss.ndim == 0\nassert sum(q.numel() for q in FinalLayer(1152).parameters()) == 2_663_430",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §3.3, Eqs. 8 and 10"
+   },
+   "nodes": [
+    "head",
+    "loss"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-2"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N*m_r",
+    "width": "6",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "adaLN, Linear D → 6",
+     "shape": [
+      "B",
+      "S",
+      "6"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "reshape to ray maps x̂0",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "MSE to clean rays",
+     "shape": [
+      "1"
+     ],
+     "op": "training only",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Inference: DDPM over rays with early stopping (regression: one pass)",
+   "purpose": "Produces the final ray bundles at test time: one forward pass for the regression model; for the diffusion model a reverse DDPM chain from random rays, without stochastic noise, whose clean-ray prediction at t = 30 is returned [Stated, §3.4, Fig. 12].",
+   "input": {
+    "md": "Images `(1, N, 3, 224, 224)` with crop parameters; for the diffusion model random rays x_T `(1, N, 6, p, p)`.",
+    "shape": [
+     "B",
+     "N",
+     "6",
+     "p",
+     "p"
+    ]
+   },
+   "operations": "Compute DINOv2 features and pixel coordinates once. Loop t = 99, 98, …: predict x̂0 = f_θ(x_t, t), renormalise its directions to unit length and remove the component of the moment along the direction, then step to x_{t−1} with the DDPM posterior mean (variance set to zero), and clip values to ±5; return the x̂0 predicted at loop index 70, i.e. t = 29, which the paper calls T = 30 [Stated, §3.4, Fig. 12]; [Assumed, `ddpm.py:L74–156`; `eval_jobs.py:L26–27, L53`; `/demo.py:L92`]. With more than 8 images, each step processes random mini-batches of 8 images that always include the first image and averages the first image's predictions [Stated, Table 5]; [Assumed, `ddpm.py:L98–117`]. Regression: one call with random rays and t = 100 [Assumed, `predict.py:L106–141`].",
+   "output": {
+    "md": "Rays `(N, p², 6) = (8, 256, 6)` per scene (from x̂0 at t = 29).",
+    "shape": [
+     "N",
+     "m_r",
+     "6"
+    ]
+   },
+   "connections": "Calls 3.4–3.7 once per step with the same image features; hands the rays to 3.9.",
+   "plain": "The diffusion model starts with a random guess of all rays and repeatedly asks the network \"what are the clean rays, given this guess and the images?\", then moves the guess a step towards the answer. In the first steps, while the guess is mostly noise, the network effectively chooses which of the plausible configurations to aim for; in later steps it only fine-tunes around that choice. The paper found that the fine-tuning steps do not help accuracy and even hurt slightly, so it stops after 70 of the 100 steps and reads off the network's clean-ray estimate at that point.",
+   "why": "Removing the stochastic noise and stopping early \"produced better performance\" [Stated, §3.4]; the paper's explanation is that early steps select among distinct modes, while later steps produce samples around a mode, which hurts metrics that prefer the mode itself. Fig. 12 is the ablation: accuracy of the predicted x̂0 after each step on CO3D with 8 images peaks before the end of the chain, and the evaluation uses t = 30 [Stated, Fig. 12]. The cost of sampling is the main price of diffusion: 11.1 s for 8 images with 100 steps against 0.133 s for ray regression (Table 6), for 4.1 points of rotation accuracy on seen categories (Table 1). Sampling several times and keeping different modes is possible (Fig. 7) but not used in the reported numbers.",
+   "example": "With the code's schedule, stopping at t = 29 skips 29 of 100 network calls, about 29 percent of the sampling time [Derived]; 71 calls × 2048 tokens × 16 blocks remain per scene. Memory stays small: 2877 MiB for 2 images and 3095 MiB for 8, of which 2637 MiB is loading the model (Table 7) [Stated, Table 7]. With 43 images, each step runs ⌈42 / 7⌉ = 6 mini-batches of 8 images [Derived].",
+   "pitfalls": [
+    "The DDPM clipping slices the last tensor axis (a spatial axis of the `(B, N, 6, p, p)` layout), not the ray channels; since both bounds are 5 the effect is a plain ±5 clip [Assumed, `ddpm.py:L154–156`].",
+    "`predict_cameras` returns `rays_intermediate[-2]` as \"final\"; the reported camera comes from the additional x̂0 at index 70 [Assumed, `predict.py:L68–69`; `/demo.py:L92–97`].",
+    "The regression model is evaluated at t = 100, one step outside its training index 99; keep the code's convention when reproducing its numbers [Assumed, `predict.py:L118`; `train.py:L271–274`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&x_{t-1} = \\frac{\\sqrt{\\bar\\alpha_{t-1}}\\,\\beta_t}{1-\\bar\\alpha_t}\\,\\hat x_0 + \\frac{\\sqrt{\\alpha_t}\\,(1-\\bar\\alpha_{t-1})}{1-\\bar\\alpha_t}\\,x_t \\;(+\\,\\sigma_t z,\\ \\sigma_t = 0) \\\\\n&\\hat x_0 = f_\\theta(x_t, t)\n\\end{aligned}",
+     "where": "This is the mean of the DDPM posterior q(x_{t−1} | x_t, x̂0): a weighted average of the network's clean-ray estimate x̂0 and the current noisy rays x_t, with weights given by the schedule (α_t = 1 − β_t). Normally Gaussian noise σ_t z is added; the paper removes it (\"removing the stochastic noise in DDPM inference\"), so the only randomness is the starting point x_T [Stated, §3.4]. Different starting points can lead to different modes (Fig. 7)."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\nT = 100\nbetas = torch.linspace(1e-4, 0.2, T); alphas = 1 - betas; abar = torch.cumprod(alphas, 0)\n\n@torch.no_grad()\ndef sample(net, B, N, p, stop_t=29):\n    x = torch.randn(B, N, 6, p, p)\n    for t in range(T - 1, stop_t - 1, -1):\n        x0 = net(x, torch.full((B,), t))\n        d = F.normalize(x0[:, :, :3], dim=2)\n        m = x0[:, :, 3:] - (d * x0[:, :, 3:]).sum(2, keepdim=True) * d   # moment orthogonal to d\n        x0 = torch.cat([d, m], 2)\n        if t == stop_t:\n            return x0\n        w0 = abar[t - 1].sqrt() * betas[t] / (1 - abar[t])\n        wt = alphas[t].sqrt() * (1 - abar[t - 1]) / (1 - abar[t])\n        x = (w0 * x0 + wt * x).clamp(-5, 5)\n\ntoy = lambda x, t: 0.5 * x + 0.1                         # stand-in for 3.4-3.7\nout = sample(toy, 1, 8, 16)\nassert out.shape == (1, 8, 6, 16, 16)\nassert torch.allclose(out[:, :, :3].norm(dim=2), torch.ones(1, 8, 16, 16), atol=1e-5)\nassert torch.allclose((out[:, :, :3] * out[:, :, 3:]).sum(2), torch.zeros(1, 8, 16, 16), atol=1e-5)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Fig. 12"
+   },
+   "nodes": [
+    "ddpm"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-4",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N*m_r",
+    "width": "6",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "x_T ~ N(0, I)",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "x̂0 = f(x_t, t) (3.4–3.7)",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "unit d, m ⟂ d",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "posterior mean, σ = 0",
+     "shape": [
+      "B",
+      "N",
+      "6",
+      "p",
+      "p"
+     ],
+     "op": "t = 99 … 30",
+     "type": "sample"
+    },
+    {
+     "label": "keep x̂0 at t = 30",
+     "shape": [
+      "N",
+      "m_r",
+      "6"
+     ],
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Ray bundle to camera: least-squares centre, DLT rotation and intrinsics",
+   "purpose": "Converts each image's predicted ray bundle back into a classical camera (K, R, t), so that the output is usable by downstream reconstruction and comparable with other methods [Stated, §3.1, Eqs. 4–5, Fig. 2].",
+   "input": {
+    "md": "Predicted rays `(N, p², 6) = (8, 256, 6)` and the grid pixel coordinates u `(N, p², 2)`.",
+    "shape": [
+     "N",
+     "m_r",
+     "6"
+    ]
+   },
+   "operations": "Centre: least-squares point closest to all rays of the image, solved in closed form as a 3 × 3 linear system (each ray contributes the projector orthogonal to its direction) [Stated, Eq. 4]; [Assumed, `norm.py:L25–51`]. Rotation and intrinsics: the 3 × 3 matrix P minimising the algebraic error ‖H d_i × u_i‖ over unit-norm H, computed by the direct linear transform (two linear equations per ray, smallest singular vector), then split as P ∝ K R by an RQ decomposition with a positive diagonal of K and K₃₃ = 1 [Stated, Eq. 5]. Translation from rotation and centre [Stated, §3.1]. The released evaluation path instead assumes a known focal length and finds R by orthogonal Procrustes (SVD) between predicted directions and identity-camera directions; a homography variant uses OpenCV RANSAC (threshold 0.2) and a QL decomposition [Assumed, `rays.py:L296–352, L372–491`; `eval_category.py:L27`].",
+   "output": {
+    "md": "Per image R `(3, 3)`, t `(3,)` and K `(3, 3)`; per scene `(N, 3, 3)`, `(N, 3)`, `(N, 3, 3)`.",
+    "shape": [
+     "N",
+     "3",
+     "4"
+    ],
+    "extra": [
+     {
+      "name": "K",
+      "shape": [
+       "N",
+       "3",
+       "3"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.8 (or the regression output). The cameras are the method's output; in evaluation, relative rotations of all pairs and similarity-aligned centres are compared with ground truth [Stated, §4.2].",
+   "plain": "Turning rays back into a camera is a fitting problem. Where all predicted rays of an image pass closest to each other is the camera's position. The way the ray directions are arranged over the image grid tells the camera's orientation and lens: an identity camera at the origin would have a known fan of directions at the same pixels, and the rotation plus intrinsics is the transformation that turns that fan into the predicted one. Because hundreds of rays enter a fit with only a handful of unknowns, errors of individual rays average out, which is a large part of why the distributed representation gives precise cameras.",
+   "why": "Least squares makes the conversion robust and closed-form, and the ray bundle over-determines the camera, which is the point of the over-parameterization [Stated, §1, §3.1]. Recovering the intrinsics as well makes the representation independent of a known focal length; the paper calls the ray bundle \"an encoding of a generic camera\" [Stated, §1]. The paper gives no ablation of the solver itself; the indirect evidence is the camera-centre accuracy of Table 2 (84.1 percent within 0.1 of scene scale for ray diffusion on 8 seen-category images, against 61.9 for PoseDiffusion, which predicts centres directly) and Table 3, where more rays per image give better centres (72.5 to 89.8 percent). A limitation the paper names: the fit does not enforce geometric consistency between images, unlike bundle adjustment in classical pipelines [Stated, §5].",
+   "example": "Per image: 256 rays give 256 · 2 = 512 DLT equations for 9 unknowns (8 up to scale), and a 3 × 3 system for the centre [Derived]. On exact rays of a synthetic camera the solver recovers R, t and K to machine precision (the §6.1 skeleton checks this at 10⁻⁶). With an unknown principal point and focal length, K has 4 free entries here (fx, fy, cx, cy) and zero skew comes out automatically for exact rays.",
+   "pitfalls": [
+    "Fix the sign before RQ: P is only defined up to scale, including −1; choose the sign with det(P) > 0 and make the diagonal of K positive.",
+    "Normalise the predicted directions; the DLT's algebraic error weights rays by the length of d.",
+    "Mixing conventions breaks the translation: PyTorch3D uses row vectors (X R + T), which is why the code writes T = −Rᵀc [Assumed, `rays.py:L351`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&c = \\arg\\min_{p\\in\\mathbb R^3}\\sum_{\\langle d, m\\rangle\\in\\mathcal R}\\lVert p\\times d - m\\rVert^2 \\\\\n&P = \\arg\\min_{\\lVert H\\rVert = 1}\\sum_{i=1}^{m}\\lVert H d_i \\times u_i\\rVert \\\\\n&P \\simeq K R \\\\\n&t = -R\\,c\n\\end{aligned}",
+     "where": "The first problem (Eq. 4) finds the point c whose moment with respect to each predicted ray, p × d, best matches the predicted moment m; for a point on the ray the two are equal, so c is where the rays come closest to meeting. It is quadratic in p and has a closed-form solution. The second (Eq. 5) finds the homography H that maps each predicted world direction d_i onto the identity-camera direction through the same pixel, u_i (homogeneous, K = I, R = I); the cross product is zero when the two are parallel, so scale does not matter, and the constraint ‖H‖ = 1 excludes the trivial solution. Because a true camera has u ∝ K R d, the optimum is P = K R up to scale; K is upper triangular and R orthonormal, which an RQ decomposition separates. The paper writes t = −Rᵀc; with x_cam = R x + t the translation is −R c (§6.3)."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef camera_center(rays):                                 # (m, 6) -> (3,)\n    d, mom = F.normalize(rays[:, :3], dim=-1), rays[:, 3:]\n    p = torch.cross(d, mom, dim=-1)                      # closest point of each ray to the origin\n    A = torch.eye(3, dtype=rays.dtype) - d[:, :, None] * d[:, None, :]\n    return torch.linalg.solve(A.sum(0), (A @ p[:, :, None]).sum(0))[:, 0]\n\ndef dlt_KR(d, uv):                                       # d (m,3), uv (m,2): H d_i x u_i = 0\n    u = torch.cat([uv, torch.ones(len(uv), 1, dtype=d.dtype)], -1)\n    z = torch.zeros_like(d)\n    rows = torch.cat([torch.cat([z, -u[:, 2:] * d, u[:, 1:2] * d], 1),\n                      torch.cat([u[:, 2:] * d, z, -u[:, :1] * d], 1)])           # (2m, 9)\n    H = torch.linalg.svd(rows).Vh[-1].reshape(3, 3)\n    H = H if torch.linalg.det(H) > 0 else -H\n    Pf = torch.flip(torch.eye(3, dtype=d.dtype), [0])\n    Q, Ut = torch.linalg.qr((Pf @ H).T)                   # RQ via flipped QR\n    K, R = Pf @ Ut.T @ Pf, Pf @ Q.T\n    S = torch.diag(torch.sign(torch.diag(K)))\n    K, R = K @ S, S @ R\n    return K / K[2, 2], R\n\ntorch.manual_seed(0)\nQ, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64))\nR_gt = Q * torch.sign(torch.linalg.det(Q))\nc_gt = torch.tensor([0.3, -0.2, -2.0], dtype=torch.float64)\nK_gt = torch.tensor([[1.8, 0, 0.05], [0, 1.8, -0.02], [0, 0, 1]], dtype=torch.float64)\nlin = torch.linspace(0.9, -0.9, 16, dtype=torch.float64)\nuv = torch.stack(torch.meshgrid(lin, lin, indexing=\"xy\"), -1).reshape(-1, 2)\nd = F.normalize((R_gt.T @ torch.linalg.inv(K_gt) @ torch.cat([uv, torch.ones(256, 1, dtype=torch.float64)], -1).T).T, dim=-1)\nrays = torch.cat([d, torch.cross(c_gt.expand_as(d), d, dim=-1)], -1)\nc = camera_center(rays)\nK, R = dlt_KR(d, uv)\nt = -R @ c\nassert rays.shape == (256, 6) and torch.allclose(c, c_gt, atol=1e-8)\nassert torch.allclose(R, R_gt, atol=1e-8) and torch.allclose(K, K_gt, atol=1e-8)\nassert torch.allclose(t, -R_gt @ c_gt, atol=1e-8)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eqs. 4–5, Fig. 2"
+   },
+   "nodes": [
+    "solve",
+    "cams"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "N*m_r",
+    "width": "6",
+    "length_label": "rays"
+   },
+   "steps": [
+    {
+     "label": "centre: 3 × 3 least squares",
+     "shape": [
+      "N",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "DLT: 2·m_r × 9 system",
+     "shape": [
+      "N",
+      "2*m_r",
+      "9"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "SVD → P ≈ K R",
+     "shape": [
+      "N",
+      "3",
+      "3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "RQ → K, R; t = −R c",
+     "shape": [
+      "N",
+      "3",
+      "4"
+     ],
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "dataset",
+   "value": "CO3Dv2, 51 categories; 41 for training, 10 held out",
+   "group": "Data",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "crops",
+   "value": "square, tight around the object box; jitter scale 1.1–1.2, shift ±0.07 in training",
+   "group": "Data",
+   "prov_text": "[Stated, §3.4]; [Assumed, `co3d_v2.py:L226–227`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "image normalisation",
+   "value": "resize to 224, mean 0.5, std 0.5 per channel",
+   "group": "Data",
+   "prov_text": "[Assumed, `co3d_v2.py:L305–310`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`co3d_v2.py:L305–310`"
+   }
+  },
+  {
+   "name": "normalisation",
+   "value": "origin closest to all optical axes; camera 1 rotation I; ‖t₁‖ = 1",
+   "group": "Scene",
+   "prov_text": "[Stated, §3.4]; [Assumed, `norm.py:L93–153`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "representation",
+   "value": "Plücker ⟨d, m⟩, unit d, half-pixel-centred 16 × 16 grid in NDC",
+   "group": "Rays",
+   "prov_text": "[Stated, §3.1]; [Assumed, `rays.py:L494–545`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "features",
+   "value": "DINOv2 ViT-S/14, frozen, patch tokens resized to p × p",
+   "group": "Encoder",
+   "prov_text": "[Stated, §3.4]; [Assumed, `fe.py:L56–57`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "DiT",
+   "value": "16 blocks, width 1152, 16 heads, MLP ratio 4, adaLN-Zero",
+   "group": "Transformer",
+   "prov_text": "[Stated, §3.4] (16 blocks); [Assumed, `dit.py:L148–155`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "steps / schedule",
+   "value": "T = 100; linear β from 10⁻⁴ to 0.2",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.4] (T); [Assumed, `config.yaml:L36–40`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "target",
+   "value": "predict x0 (clean rays), L2 loss",
+   "group": "Diffusion",
+   "prov_text": "[Stated, Eq. 10]; [Assumed, `config.yaml:L26`; `train.py:L306–310`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 10"
+   }
+  },
+  {
+   "name": "timestep",
+   "value": "fixed t = 100 (paper); code trains with index 99, infers with 100",
+   "group": "Regression",
+   "prov_text": "[Stated, §3.4]; [Assumed, `train.py:L271–274`; `predict.py:L118`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "optimiser",
+   "value": "Adam, LR 10⁻⁴, mixed precision",
+   "group": "Training",
+   "prov_text": "[Assumed, `train.py:L111–113`; `config.yaml:L9–10`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L111–113`; `config.yaml:L9–10`"
+   }
+  },
+  {
+   "name": "iterations / batch",
+   "value": "diffusion 450k, regression 300k; batch 64",
+   "group": "Training",
+   "prov_text": "[Assumed, `eval_jobs.py:L21, L39`; `docs/train.md:L23, L34`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`eval_jobs.py:L21, L39`; `docs/train.md:L23, L34`"
+   }
+  },
+  {
+   "name": "compute",
+   "value": "regression about 2 days, diffusion about 4 days on 8 A6000",
+   "group": "Training",
+   "prov_text": "[Stated, §3.4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4"
+   }
+  },
+  {
+   "name": "sampler",
+   "value": "DDPM, x0 parametrization, no stochastic noise, keep x̂0 at t = 30",
+   "group": "Inference",
+   "prov_text": "[Stated, §3.4, Fig. 12]; [Assumed, `eval_jobs.py:L26, L53`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, Fig. 12"
+   }
+  },
+  {
+   "name": "more than 8 images",
+   "value": "random mini-batches of 8 per DDPM step, first image always included",
+   "group": "Inference",
+   "prov_text": "[Stated, Table 5]; [Assumed, `ddpm.py:L98–117`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "name": "rotation / intrinsics",
+   "value": "DLT homography + RQ (paper); evaluation code: Procrustes with a fixed focal length",
+   "group": "Solver",
+   "prov_text": "[Stated, §3.1]; [Assumed, `rays.py:L296–352`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  }
+ ],
+ "config_note": "Shapes follow one training batch of the released configuration: B = 8 scenes per GPU, each with the maximum of N = 8 images (training draws N uniformly from 2 to 8 per batch), 224 × 224 crops and a 16 × 16 ray grid [Stated, §3.4, Table 3]; [Assumed, `conf/config.yaml:L13, L31–32`; `train.py:L246–249`]. Values found only in the code are [Assumed] with file and line at commit `f53303a`. File abbreviations (paths under `ray_diffusion/` unless absolute): `dit.py` = `model/dit.py`; `diffuser.py` = `model/diffuser.py`; `fe.py` = `model/feature_extractors.py`; `sched.py` = `model/scheduler.py`; `rays.py` = `utils/rays.py`; `norm.py` = `utils/normalize.py`; `ddpm.py` = `inference/ddpm.py`; `predict.py` = `inference/predict.py`; `co3d_v2.py` = `dataset/co3d_v2.py`; `eval_jobs.py` = `eval/eval_jobs.py`; `config.yaml` = `/conf/config.yaml`; `train.py` = `/train.py`.",
+ "notation_extra": [
+  {
+   "md": "Camera convention on this page: a world point x maps to camera coordinates R x + t and to pixels u ∝ K (R x + t); the camera centre is c = −Rᵀ t. The official code uses PyTorch3D's row-vector convention (see §6.3)."
+  }
+ ],
+ "stages_intro": "The walkthrough follows one training batch through the network (3.1–3.7) and then the test-time path (3.8–3.9). Shapes use B = 8 scenes, N = 8 images, p = 16 (2048 tokens per scene). Stages 3.4–3.7 are shared by the regression and the diffusion model; they differ only in which timestep and which ray input the network sees.",
+ "interactions": {
+  "intro": "The method has a fixed geometric front and back end around one learned model. Stages 3.1–3.2 turn cameras into ray bundles and 3.9 turns ray bundles back into cameras; neither has parameters. Everything learned sits in 3.4–3.7: a token embedding, a 16-block DiT and a linear ray head on top of frozen DINOv2 features. The regression and the diffusion model are the same network trained with different timestep distributions; the diffusion model is called repeatedly at inference (3.8), the regression model once.",
+  "roles": [
+   {
+    "component": "Crops and scene normalisation",
+    "text": "a unique target frame (first camera = identity, unit scale, origin at the object) and object-centred inputs."
+   },
+   {
+    "component": "Cameras → rays",
+    "text": "the distributed, patch-aligned prediction target (6 numbers per patch)."
+   },
+   {
+    "component": "Frozen DINOv2",
+    "text": "one transferable descriptor per patch, aligned with the ray grid."
+   },
+   {
+    "component": "Token assembly",
+    "text": "feature + noisy ray + pixel coordinate per patch, image- and patch-index encodings, time embedding."
+   },
+   {
+    "component": "Forward noise",
+    "text": "training inputs at all noise levels (diffusion) or at the maximum level (regression)."
+   },
+   {
+    "component": "DiT blocks",
+    "text": "joint reasoning over all patches of all images, modulated by time."
+   },
+   {
+    "component": "Ray head and L2 loss",
+    "text": "clean-ray (x0) prediction and supervision."
+   },
+   {
+    "component": "DDPM sampler",
+    "text": "deterministic reverse chain from random rays, stopped at t = 30."
+   },
+   {
+    "component": "Ray → camera solver",
+    "text": "least-squares centre, DLT homography + RQ for rotation and intrinsics."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample a batch of 8 scenes from 41 CO3Dv2 training categories, load 8 frames each, crop squares with jitter, normalise the cameras of each scene (3.1)."
+     },
+     {
+      "md": "Draw the number of images N uniformly in 2–8 for the batch and truncate (3.1)."
+     },
+     {
+      "md": "Compute target rays r = ⟨d, m⟩ on the 16 × 16 grid and the grid's pixel coordinates (3.2)."
+     },
+     {
+      "md": "Draw t per scene: uniform in 0–99 (diffusion) or 99 (regression); r_t = √ᾱ_t r + √(1 − ᾱ_t) ε (3.5)."
+     },
+     {
+      "md": "Compute frozen DINOv2 features; build 392-channel tokens, embed to 1152, add encodings; embed t (3.3, 3.4)."
+     },
+     {
+      "md": "Run 16 DiT blocks and the ray head; loss ‖x̂0 − r‖²; Adam step with LR 10⁻⁴ (3.6, 3.7)."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Crop the N images around the object (boxes given or from masks) and compute crop parameters (3.1)."
+     },
+     {
+      "md": "Compute DINOv2 features and pixel coordinates once (3.3, 3.4)."
+     },
+     {
+      "md": "Regression: one forward pass with random rays at t = 100. Diffusion: start from x_T ~ N(0, I) and iterate x̂0 = f_θ(x_t, t), posterior mean without noise, for t = 99 … 29; keep x̂0 at t = 29 (3.8)."
+     },
+     {
+      "md": "For more than 8 images, run each step on random groups of 8 that include the first image (3.8)."
+     },
+     {
+      "md": "For every image, solve for the centre, rotation and intrinsics, and translation (3.9); cameras are expressed in the first camera's frame up to scale."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-11"
+  ]
+ },
+ "params": [
+  {
+   "name": "DINOv2 ViT-S/14 (frozen)",
+   "value": 22056576,
+   "how": "144 · C_f² + 2143 · C_f (patch, CLS, mask, 1370 positions, 12 blocks of 12C_f² + 15C_f, final norm)",
+   "nodes": [
+    "dino"
+   ],
+   "expr": "144*C_f^2 + 2143*C_f",
+   "prov": {
+    "label": "derived",
+    "formula": "144 · C_f² + 2143 · C_f (patch, CLS, mask, 1370 positions, 12 blocks of 12C_f² + 15C_f, final norm) (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "Token embedding (1x1, 392 -> 1152)",
+   "value": 452736,
+   "how": "C_in · D + D",
+   "nodes": [
+    "tok"
+   ],
+   "expr": "C_in*D + D",
+   "prov": {
+    "label": "derived",
+    "formula": "C_in · D + D (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "Timestep embedding",
+   "value": 1624320,
+   "how": "d_t · D + D + D² + D",
+   "nodes": [
+    "temb"
+   ],
+   "expr": "d_t*D + D + D^2 + D",
+   "prov": {
+    "label": "derived",
+    "formula": "d_t · D + D + D² + D (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "Attention (16 blocks)",
+   "value": 85008384,
+   "how": "L · (4D² + 4D)",
+   "nodes": [
+    "attn"
+   ],
+   "expr": "L*(4*D^2 + 4*D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L · (4D² + 4D) (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "MLP (16 blocks)",
+   "value": 169961472,
+   "how": "L · (2 · D · d_ff + d_ff + D)",
+   "nodes": [
+    "mlp"
+   ],
+   "expr": "L*(2*D*d_ff + d_ff + D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L · (2 · D · d_ff + d_ff + D) (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "adaLN-Zero modulation (16 blocks)",
+   "value": 127512576,
+   "how": "L · (6D² + 6D)",
+   "nodes": [
+    "attn",
+    "mlp"
+   ],
+   "expr": "L*(6*D^2 + 6*D)",
+   "prov": {
+    "label": "derived",
+    "formula": "L · (6D² + 6D) (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  },
+  {
+   "name": "Final layer",
+   "value": 2663430,
+   "how": "2D² + 2D + 6D + 6",
+   "nodes": [
+    "head"
+   ],
+   "expr": "2*D^2 + 2*D + 6*D + 6",
+   "prov": {
+    "label": "derived",
+    "formula": "2D² + 2D + 6D + 6 (§6.1 skeleton, meta device; DiT rows equal the official dit.py class)"
+   }
+  }
+ ],
+ "params_note": "The paper does not report a parameter count; it states only DINOv2 ViT-S/14 and 16 DiT blocks [Stated, §3.4], and that loading the model takes 2637 MiB of GPU memory [Stated, Table 7]. The counts below are [Derived] from the page's §6.1 skeleton on the meta device with the code's widths (D = 1152, 16 heads, MLP ratio 4, d_t = 256, C_in = 392). They match the official `DiT` class instantiated from `dit.py` at commit `f53303a` exactly (387,222,918) [Derived, `work/raydiffusion/official_check.py`]. DINOv2 is counted with the hub model's layout (518-pixel position table, mask token, LayerScale); timm's `vit_small_patch14_dinov2` without the mask token has 384 fewer (22,056,192).\n\nTotal: 409,279,494 parameters (trainable 387,222,918 + frozen 22,056,576): 94.6% are trained and 5.4% belong to the frozen DINOv2 encoder [Derived]. The 16 DiT blocks hold 382,482,432 (93.5%); almost a third of all weights sit in the adaLN-Zero modulation layers, which only turn the timestep into per-block scales, shifts and gates, and the regression model, whose timestep is constant, carries them as well. In fp32 the weights take about 1561 MiB [Derived], which is consistent with the 2637 MiB reported for loading the model with its CUDA context (Table 7).",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Crops + scene normalisation",
+    "input": "images, boxes, COLMAP cameras",
+    "ops": "square jittered crops to 224; origin at optical-axis meeting point, R₁ = I, ‖t₁‖ = 1",
+    "output": "`(8, 8, 3, 224, 224)`, R `(8, 8, 3, 3)`, t `(8, 8, 3)`",
+    "prov": "[Stated, §3.4]; crop size [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Cameras → Plücker rays",
+    "input": "cameras, crop params",
+    "ops": "u on 16 × 16 grid, d = RᵀK⁻¹u, m = c × d",
+    "output": "`(8, 8, 6, 16, 16)`",
+    "prov": "[Stated, §3.1, Eq. 3]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "DINOv2 ViT-S/14 (frozen)",
+    "input": "`(64, 3, 224, 224)`",
+    "ops": "patch 14, 12 blocks, patch tokens, resize to p × p",
+    "output": "`(8, 8, 384, 16, 16)`",
+    "prov": "[Stated, §3.4]; C_f [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Token assembly",
+    "input": "features, r_t, uv, t",
+    "ops": "concat 392, 1 × 1 → 1152, image + patch sinusoids, time MLP",
+    "output": "`(8, 2048, 1152)`, c `(8, 1152)`",
+    "prov": "[Stated, Eqs. 7, 11]; widths [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Forward noise",
+    "input": "`(8, 8, 6, 16, 16)`",
+    "ops": "t ~ U{0…99} (reg.: 99), r_t = √ᾱ r + √(1−ᾱ) ε, linear β to 0.2",
+    "output": "`(8, 8, 6, 16, 16)`",
+    "prov": "[Stated, Eqs. 9, 12, §3.4]; schedule [Assumed]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "DiT × 16",
+    "input": "`(8, 2048, 1152)`",
+    "ops": "adaLN-Zero, self-attention 16 × 72 over all tokens, MLP 4608",
+    "output": "`(8, 2048, 1152)`",
+    "prov": "[Stated, §3.4]; widths [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Ray head + loss",
+    "input": "`(8, 2048, 1152)`",
+    "ops": "adaLN, Linear → 6, MSE to clean rays",
+    "output": "`(8, 8, 6, 16, 16)`, scalar",
+    "prov": "[Stated, Eqs. 8, 10]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "DDPM sampling",
+    "input": "x_T `(1, 8, 6, 16, 16)`",
+    "ops": "x̂0-param., σ = 0, unit d, stop at t = 30",
+    "output": "`(8, 256, 6)`",
+    "prov": "[Stated, §3.4, Fig. 12]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Rays → cameras",
+    "input": "`(8, 256, 6)`",
+    "ops": "centre by least squares, DLT + RQ, t = −R c",
+    "output": "K, R `(8, 3, 3)`, t `(8, 3)`",
+    "prov": "[Stated, §3.1, Eqs. 4–5]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for one training batch (B = 8 scenes, N = 8 images, p = 16)."
+ },
+ "impl": {
+  "intro": "The official repository (jasonyzhang/RayDiffusion, commit `f53303a`, cloned 2026-11-25) contains the model (`RayDiffuser` = DINOv2 + DiT), the ray utilities, CO3Dv2 data loading, training with Hugging Face Accelerate and Hydra, DDPM and regression inference, evaluation scripts and a demo. Checkpoints were not downloaded and nothing from the repository was run except instantiating its `DiT` class on the meta device for a parameter count (`official_check.py`, with the unused `ipdb` import stubbed); PyTorch3D and OpenCV, which the ray utilities need, are not installed, so the page's own skeleton re-implements the geometry in plain PyTorch.",
+  "full_code": "\"\"\"Cameras as Rays (Ray Regression / Ray Diffusion) — full PyTorch skeleton.\n\nPaper: Zhang et al., ICLR 2024 (arXiv 2402.14817). Sizes the paper leaves open follow the official code\njasonyzhang/RayDiffusion @ f53303a (DiT width 1152, 16 heads, MLP ratio 4, 256-wide time sinusoid,\nlinear beta schedule 1e-4 .. 0.2 over T = 100). Camera convention (column vectors): x_cam = R x_world + t,\npixel u ~ K x_cam, camera centre c = -R^T t.\n\"\"\"\nimport math\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n# ----------------------------------------------------------------------------- 3.1 scene normalisation\n\n\ndef closest_point_to_lines(p, d):\n    \"\"\"Least-squares point closest to lines {p_i + s d_i}: sum_i (I - d_i d_i^T)(x - p_i) = 0.  p, d: (M, 3).\"\"\"\n    d = F.normalize(d, dim=-1)\n    A = torch.eye(3, dtype=p.dtype) - d[:, :, None] * d[:, None, :]          # (M, 3, 3)\n    return torch.linalg.solve(A.sum(0), (A @ p[:, :, None]).sum(0))[:, 0]     # (3,)\n\n\ndef normalize_scene(R, t):\n    \"\"\"R: (N, 3, 3), t: (N, 3). World origin at the point closest to all optical axes, first camera rotation = I,\n    first camera translation of unit norm (paper §3.4).\"\"\"\n    N = R.shape[0]\n    assert R.shape == (N, 3, 3) and t.shape == (N, 3)\n    c = -(R.transpose(1, 2) @ t[:, :, None])[..., 0]                         # camera centres (N, 3)\n    axis = R[:, 2, :]                                                         # optical axes in world (N, 3)\n    o = closest_point_to_lines(c, axis)                                       # (3,)\n    R0 = R[0]\n    # new world point x' = R0 (x - o): rotate so camera 0 has identity rotation\n    R_new = R @ R0.T                                                          # (N, 3, 3)\n    c_new = (c - o) @ R0.T                                                    # (N, 3)\n    t_new = -(R_new @ c_new[:, :, None])[..., 0]\n    s = t_new[0].norm()\n    t_new = t_new / s\n    assert torch.allclose(R_new[0], torch.eye(3), atol=1e-5) and abs(t_new[0].norm() - 1) < 1e-5\n    return R_new, t_new\n\n\ndef ndc_grid(p, crop=None):\n    \"\"\"Patch-centre pixel coordinates of a p x p grid in the NDC of the uncropped image.\n    crop = (cx, cy, width) of the square crop in NDC; None = whole image [-1, 1]^2.  Returns (p, p, 2).\"\"\"\n    cx, cy, w = (0.0, 0.0, 2.0) if crop is None else crop\n    half = 1 - 1 / p                                                          # half-pixel offset\n    lin = torch.linspace(half, -half, p)\n    y, x = torch.meshgrid(lin, lin, indexing=\"ij\")\n    return torch.stack([x * w / 2 - cx, y * w / 2 - cy], -1)\n\n\n# ----------------------------------------------------------------------------- 3.2 cameras -> Plücker rays\n\n\ndef cameras_to_rays(R, t, K, uv):\n    \"\"\"R (N,3,3), t (N,3), K (N,3,3), uv (N,m,2) -> Plücker rays (N, m, 6) = <d, m>, Eq. 3.\"\"\"\n    N, m, _ = uv.shape\n    u = torch.cat([uv, torch.ones(N, m, 1, dtype=uv.dtype)], -1)                              # homogeneous pixels (N, m, 3)\n    d = (R.transpose(1, 2) @ torch.linalg.inv(K) @ u.transpose(1, 2)).transpose(1, 2)\n    d = F.normalize(d, dim=-1)                                                # unit directions\n    c = -(R.transpose(1, 2) @ t[:, :, None])[..., 0]                          # centres (N, 3)\n    mom = torch.cross(c[:, None, :].expand_as(d), d, dim=-1)                  # m = c x d\n    rays = torch.cat([d, mom], -1)\n    assert rays.shape == (N, m, 6)\n    return rays\n\n\n# ----------------------------------------------------------------------------- 3.3 frozen DINOv2 ViT-S/14\n\n\nclass DinoBlock(nn.Module):\n    def __init__(self, D=384, heads=6):\n        super().__init__()\n        self.norm1, self.norm2 = nn.LayerNorm(D, eps=1e-6), nn.LayerNorm(D, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(D, 3 * D), nn.Linear(D, D)\n        self.fc1, self.fc2 = nn.Linear(D, 4 * D), nn.Linear(4 * D, D)\n        self.ls1, self.ls2 = nn.Parameter(torch.full((D,), 1e-5)), nn.Parameter(torch.full((D,), 1e-5))\n        self.h = heads\n\n    def forward(self, x):\n        B, S, D = x.shape\n        q, k, v = self.qkv(self.norm1(x)).view(B, S, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)\n        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, S, D)\n        x = x + self.ls1 * self.proj(a)\n        return x + self.ls2 * self.fc2(F.gelu(self.fc1(self.norm2(x))))\n\n\nclass DinoV2S14(nn.Module):\n    \"\"\"Parameter layout of DINOv2 ViT-S/14 (hub 'dinov2_vits14': 518-px position table, mask token, LayerScale).\"\"\"\n\n    def __init__(self, D=384, depth=12, heads=6, patch=14, pos_grid=37):\n        super().__init__()\n        self.patch_embed = nn.Conv2d(3, D, patch, patch)\n        self.cls_token = nn.Parameter(torch.zeros(1, 1, D))\n        self.mask_token = nn.Parameter(torch.zeros(1, D))\n        self.pos_embed = nn.Parameter(torch.zeros(1, 1 + pos_grid ** 2, D))\n        self.blocks = nn.ModuleList([DinoBlock(D, heads) for _ in range(depth)])\n        self.norm = nn.LayerNorm(D, eps=1e-6)\n        self.g, self.D = pos_grid, D\n\n    def forward(self, img):                                                   # (B*N, 3, 224, 224)\n        x = self.patch_embed(img)                                             # (B*N, D, 16, 16)\n        b, D, gh, gw = x.shape\n        x = x.flatten(2).transpose(1, 2)\n        pos = self.pos_embed[:, 1:].reshape(1, self.g, self.g, D).permute(0, 3, 1, 2)\n        pos = F.interpolate(pos, size=(gh, gw), mode=\"bicubic\", align_corners=False).flatten(2).transpose(1, 2)\n        x = torch.cat([self.cls_token.expand(b, -1, -1) + self.pos_embed[:, :1], x + pos], 1)\n        for blk in self.blocks:\n            x = blk(x)\n        x = self.norm(x)[:, 1:]                                               # patch tokens only\n        return x.transpose(1, 2).reshape(b, D, gh, gw)\n\n\n# ----------------------------------------------------------------------------- 3.4 tokens\n\n\ndef sincos_table(n, D, base):\n    pos = torch.arange(n, dtype=torch.float64)[:, None]\n    j = torch.arange(D)[None]\n    ang = pos / base ** (2 * (j // 2) / D)\n    return torch.where(j % 2 == 0, torch.sin(ang), torch.cos(ang)).float()   # (n, D)\n\n\nclass TimestepEmbedder(nn.Module):\n    def __init__(self, D, f=256):\n        super().__init__()\n        self.mlp = nn.Sequential(nn.Linear(f, D), nn.SiLU(), nn.Linear(D, D))\n        self.f = f\n\n    def forward(self, t):                                                     # (B,)\n        half = self.f // 2\n        freqs = torch.exp(-math.log(10000) * torch.arange(half) / half)\n        a = t[:, None].float() * freqs[None]\n        return self.mlp(torch.cat([torch.cos(a), torch.sin(a)], -1))         # (B, D)\n\n\n# ----------------------------------------------------------------------------- 3.6 DiT block (adaLN-Zero)\n\n\ndef modulate(x, shift, scale):\n    return x * (1 + scale[:, None]) + shift[:, None]\n\n\nclass DiTBlock(nn.Module):\n    def __init__(self, D, heads, mlp_ratio=4.0):\n        super().__init__()\n        self.norm1 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.norm2 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(D, 3 * D), nn.Linear(D, D)\n        hid = int(D * mlp_ratio)\n        self.fc1, self.fc2 = nn.Linear(D, hid), nn.Linear(hid, D)\n        self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n        self.h = heads\n\n    def attn(self, x):\n        B, S, D = x.shape\n        q, k, v = self.qkv(x).view(B, S, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)\n        return self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, S, D))\n\n    def forward(self, x, c):                                                  # x (B, S, D), c (B, D)\n        sh1, sc1, g1, sh2, sc2, g2 = self.adaLN(c).chunk(6, dim=1)\n        x = x + g1[:, None] * self.attn(modulate(self.norm1(x), sh1, sc1))\n        x = x + g2[:, None] * self.fc2(F.gelu(self.fc1(modulate(self.norm2(x), sh2, sc2)), approximate=\"tanh\"))\n        return x\n\n\nclass FinalLayer(nn.Module):\n    def __init__(self, D, out=6):\n        super().__init__()\n        self.norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.linear = nn.Linear(D, out)\n        self.adaLN = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n\n    def forward(self, x, c):\n        shift, scale = self.adaLN(c).chunk(2, dim=1)\n        return self.linear(modulate(self.norm(x), shift, scale))\n\n\nclass RayDiT(nn.Module):\n    \"\"\"f_Regress / f_Diffuse: tokens (B, N, C_in, p, p) + t -> rays (B, N, 6, p, p).\"\"\"\n\n    def __init__(self, C_in=392, D=1152, depth=16, heads=16, p=16, max_images=8):\n        super().__init__()\n        self.x_embedder = nn.Conv2d(C_in, D, 1)                               # 1x1 \"patch\" embedding, P = 1\n        self.t_embedder = TimestepEmbedder(D)\n        self.register_buffer(\"img_pe\", sincos_table(max_images, D, 10000), persistent=False)\n        self.register_buffer(\"tok_pe\", sincos_table(p * p, D, 70007), persistent=False)\n        self.blocks = nn.ModuleList([DiTBlock(D, heads) for _ in range(depth)])\n        self.final = FinalLayer(D, 6)\n        for blk in self.blocks:                                               # adaLN-Zero\n            nn.init.zeros_(blk.adaLN[-1].weight)\n            nn.init.zeros_(blk.adaLN[-1].bias)\n        self.D, self.p = D, p\n\n    def forward(self, x, t):\n        B, N, C, p, _ = x.shape\n        assert p == self.p\n        x = self.x_embedder(x.reshape(B * N, C, p, p))                        # (B*N, D, p, p)\n        x = x.flatten(2).transpose(1, 2).reshape(B, N, p * p, self.D)\n        x = x + self.img_pe[:N][None, :, None] + self.tok_pe[None, None]      # image index + patch index\n        x = x.reshape(B, N * p * p, self.D)                                   # one joint set of tokens\n        c = self.t_embedder(t)\n        for blk in self.blocks:\n            x = blk(x, c)\n        y = self.final(x, c)                                                  # (B, N*p*p, 6)\n        y = y.reshape(B, N, p, p, 6).permute(0, 1, 4, 2, 3)\n        assert y.shape == (B, N, 6, p, p)\n        return y\n\n\n# ----------------------------------------------------------------------------- 3.5 / 3.7 / 3.8 diffusion\n\n\nclass LinearSchedule:\n    def __init__(self, T=100, beta0=1e-4, beta1=0.2):\n        self.T = T\n        self.betas = torch.linspace(beta0, beta1, T)\n        self.alphas = 1 - self.betas\n        self.abar = torch.cumprod(self.alphas, 0)\n\n\nclass RayDiffuser(nn.Module):\n    def __init__(self, D=1152, depth=16, heads=16, p=16, C_f=384, max_images=8, dino=None, regression=False):\n        super().__init__()\n        self.dino = dino if dino is not None else DinoV2S14()\n        for q in self.dino.parameters():\n            q.requires_grad_(False)                                           # frozen\n        self.dit = RayDiT(C_f + 6 + 2, D, depth, heads, p, max_images)\n        self.sched, self.p, self.regression = LinearSchedule(), p, regression\n\n    def features(self, images):                                               # (B, N, 3, 224, 224)\n        B, N = images.shape[:2]\n        f = self.dino(images.flatten(0, 1))                                   # (B*N, C_f, 16, 16)\n        f = F.interpolate(f, size=(self.p, self.p), mode=\"bilinear\", align_corners=False)\n        return f.reshape(B, N, -1, self.p, self.p)\n\n    def forward(self, feats, rays_noisy, ndc, t):\n        x = torch.cat([feats, rays_noisy, ndc], 2)                            # (B, N, C_f + 6 + 2, p, p)\n        return self.dit(x, t)                                                 # predicted x0 rays\n\n    def training_loss(self, images, rays, ndc):\n        B = rays.shape[0]\n        T = self.sched.T\n        t = torch.full((B,), T - 1) if self.regression else torch.randint(0, T, (B,))\n        ab = self.sched.abar[t].view(B, 1, 1, 1, 1)\n        eps = torch.randn_like(rays)\n        r_t = ab.sqrt() * rays + (1 - ab).sqrt() * eps                        # Eq. 12\n        pred = self(self.features(images), r_t, ndc, t)\n        return ((pred - rays) ** 2).mean()                                    # Eq. 8 / Eq. 10 (x0 target)\n\n    @torch.no_grad()\n    def sample(self, images, ndc, stop_t=29):\n        \"\"\"DDPM with x0-prediction, no stochastic noise; return the x0 predicted at t = stop_t (paper: T = 30).\"\"\"\n        B, N = images.shape[:2]\n        p, s = self.p, self.sched\n        feats = self.features(images)\n        x = torch.randn(B, N, 6, p, p)\n        for t in range(s.T - 1, stop_t - 1, -1):\n            x0 = self(feats, x, ndc, torch.full((B,), t))\n            x0 = torch.cat([F.normalize(x0[:, :, :3], dim=2), x0[:, :, 3:]], 2)\n            if t == stop_t:\n                return x0\n            ab, ab_prev = s.abar[t], s.abar[t - 1]\n            w0 = ab_prev.sqrt() * s.betas[t] / (1 - ab)\n            wt = s.alphas[t].sqrt() * (1 - ab_prev) / (1 - ab)\n            x = w0 * x0 + wt * x                                              # posterior mean, sigma_t = 0\n        return x\n\n\n# ----------------------------------------------------------------------------- 3.9 rays -> cameras\n\n\ndef camera_center(rays):\n    \"\"\"Eq. 4: c = argmin_p sum ||p x d - m||^2 (rays (m, 6)).\"\"\"\n    d, mom = F.normalize(rays[:, :3], dim=-1), rays[:, 3:]\n    p = torch.cross(d, mom, dim=-1)                                           # closest point of each ray to origin\n    return closest_point_to_lines(p, d)\n\n\ndef rq3(A):\n    \"\"\"A = K R with K upper triangular (positive diagonal), R orthonormal.\"\"\"\n    P = torch.flip(torch.eye(3, dtype=A.dtype), [0])\n    Q, U = torch.linalg.qr((P @ A).T)\n    K, R = P @ U.T @ P, P @ Q.T\n    S = torch.diag(torch.sign(torch.diag(K)))\n    return K @ S, S @ R\n\n\ndef rotation_intrinsics_dlt(d, uv):\n    \"\"\"Eq. 5: P = argmin_{||H||=1} sum ||H d_i x u_i||, P ~ K R; d (m,3) predicted directions, uv (m,2) pixels.\"\"\"\n    u = torch.cat([uv, torch.ones(len(uv), 1, dtype=d.dtype)], -1)\n    rows = []\n    for di, ui in zip(d, u):                                                  # cross-product constraints, 2 per ray\n        x, y, w = ui\n        z = torch.zeros(3, dtype=d.dtype)\n        rows.append(torch.cat([z, -w * di, y * di]))\n        rows.append(torch.cat([w * di, z, -x * di]))\n    A = torch.stack(rows)                                                     # (2m, 9)\n    H = torch.linalg.svd(A).Vh[-1].reshape(3, 3)\n    if torch.linalg.det(H) < 0:\n        H = -H\n    K, R = rq3(H)\n    return R, K / K[2, 2]\n\n\ndef rays_to_camera(rays, uv):\n    c = camera_center(rays)\n    R, K = rotation_intrinsics_dlt(F.normalize(rays[:, :3], dim=-1), uv)\n    t = -R @ c\n    return R, t, K\n\n\n# ----------------------------------------------------------------------------- tests\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n\n    def rotz(a):\n        return torch.tensor([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])\n\n    def look_at(cam, target=torch.zeros(3)):\n        z = F.normalize(target - cam, dim=0)\n        x = F.normalize(torch.cross(torch.tensor([0, 0, 1.0]), z, dim=0), dim=0)\n        y = torch.cross(z, x, dim=0)\n        R = torch.stack([x, y, z])                                            # rows = camera axes in world\n        return R, -R @ cam\n\n    # 3.1 + 3.2 + 3.9 geometry round trip (double precision)\n    N, p = 4, 16\n    cams = [look_at(torch.tensor([3 * math.cos(a), 3 * math.sin(a), 0.5]) + 0.3) for a in torch.linspace(0, 2, N)]\n    R = torch.stack([c[0] for c in cams]).double()\n    t = torch.stack([c[1] for c in cams]).double()\n    Rn, tn = normalize_scene(R.float(), t.float())\n    Rn, tn = Rn.double(), tn.double()\n    K = torch.tensor([[1.7, 0, 0.05], [0, 1.7, -0.03], [0, 0, 1.0]], dtype=torch.float64).expand(N, 3, 3)\n    uv = ndc_grid(p, crop=(0.1, -0.05, 1.2)).reshape(1, p * p, 2).expand(N, -1, -1).double()\n    rays = cameras_to_rays(Rn, tn, K, uv).double()\n    for i in range(N):\n        Ri, ti, Ki = rays_to_camera(rays[i], uv[i])\n        assert torch.allclose(Ri, Rn[i], atol=1e-6), (Ri, Rn[i])\n        assert torch.allclose(ti, tn[i], atol=1e-6)\n        assert torch.allclose(Ki, K[i], atol=1e-6)\n    print(\"geometry round trip ok (centre Eq. 4, DLT Eq. 5 + RQ, t = -R c)\")\n\n    # small model forward / loss / sampling (D = 96, 2 blocks, p = 4) with a tiny DINO stand-in\n    B, N, p = 2, 3, 4\n    dino = DinoV2S14(D=384, depth=1, heads=6)\n    model = RayDiffuser(D=96, depth=2, heads=4, p=p, dino=dino)\n    imgs = torch.randn(B, N, 3, 224, 224)\n    f = model.features(imgs)\n    assert f.shape == (B, N, 384, p, p)\n    ndc = ndc_grid(p).permute(2, 0, 1).expand(B, N, 2, p, p)\n    rays_gt = torch.randn(B, N, 6, p, p)\n    loss = model.training_loss(imgs, rays_gt, ndc)\n    loss.backward()\n    assert loss.ndim == 0 and model.dit.blocks[0].adaLN[-1].weight.grad is not None\n    assert all(q.grad is None for q in model.dino.parameters())\n    out = model.sample(imgs, ndc, stop_t=29)\n    assert out.shape == (B, N, 6, p, p)\n    assert torch.allclose(out[:, :, :3].norm(dim=2), torch.ones(B, N, p, p), atol=1e-5)\n    print(\"forward / loss / DDPM-x0 sampling ok\")\n\n    # parameter counts of the main configuration (meta device)\n    with torch.device(\"meta\"):\n        full = RayDiffuser()\n    dit = full.dit\n    cnt = lambda m: sum(q.numel() for q in m.parameters())\n    rows = {\n        \"DINOv2 ViT-S/14 (frozen)\": cnt(full.dino),\n        \"Token embedding (1x1, 392 -> 1152)\": cnt(dit.x_embedder),\n        \"Timestep embedding\": cnt(dit.t_embedder),\n        \"Attention (16 blocks)\": sum(cnt(b.qkv) + cnt(b.proj) for b in dit.blocks),\n        \"MLP (16 blocks)\": sum(cnt(b.fc1) + cnt(b.fc2) for b in dit.blocks),\n        \"adaLN-Zero modulation (16 blocks)\": sum(cnt(b.adaLN) for b in dit.blocks),\n        \"Final layer\": cnt(dit.final),\n    }\n    for k, v in rows.items():\n        print(f\"{k:40s} {v:>13,}\")\n    print(f\"{'Ray transformer total (trainable)':40s} {cnt(dit):>13,}\")\n    print(f\"{'All (incl. frozen DINOv2)':40s} {cnt(full):>13,}\")\n    assert cnt(dit) == sum(v for k, v in rows.items() if \"DINO\" not in k)\n    # tokens for the main configuration\n    print(\"tokens per scene N*p^2 =\", 8 * 16 * 16)",
+  "notes": [
+   "DiT weights: Xavier-uniform for all linear layers with zero biases, the 1 × 1 token embedding initialised like a linear layer, the timestep MLP with normal std 0.02, and the last linear layer of every block's adaLN branch at zero (adaLN-Zero) [Assumed, `dit.py:L202–224`]. Unlike the original DiT, the final layer's adaLN and linear projection are not zeroed, so the untrained model already outputs non-zero rays.",
+   "DINOv2 is frozen and used in evaluation mode for features; its LayerNorm output (`x_norm_patchtokens`) is the feature [Assumed, `fe.py:L50–51`].",
+   "Normalization: LayerNorm without affine parameters (ε = 10⁻⁶) before attention, MLP and the head, with shift and scale from the timestep embedding [Assumed, `dit.py:L75, L85, L126`].",
+   "Positional information: fixed sinusoidal tables for the image index (base 10⁴, up to 8 images) and the patch index (base 70007, p² entries), added after the token embedding; there is no learned position embedding in the DiT [Assumed, `dit.py:L287–347`]. The crop position enters through the pixel-coordinate channels, the scene frame through the first image's index.",
+   "Rays: unit directions; moments not normalised but bounded by the scene normalisation of 3.1; at inference directions are renormalised and moments made orthogonal to directions after every step [Assumed, `ddpm.py:L119–126`; `eval_jobs.py:L27`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Translation formula",
+    "md": "Translation formula. The paper writes t = −Rᵀc after recovering R and c (§3.1). With the column-vector convention x_cam = R x + t, the centre is c = −Rᵀt and therefore t = −R c; the paper's expression matches PyTorch3D's row-vector convention, in which the code stores R transposed and computes T = −Rᵀc [Assumed, `rays.py:L351`]. The page uses t = −R c; the §6.1 skeleton verifies it on synthetic cameras. Test: convert a known camera to rays and back with both formulas."
+   },
+   {
+    "title": "Solver used for the reported numbers",
+    "md": "Solver used for the reported numbers. The paper describes a DLT homography plus RQ decomposition that recovers R and K (Eq. 5). The evaluation code defaults to `calculate_intrinsics=False`, which aligns predicted directions to those of an identity camera with a fixed focal length (3.453 in NDC) by orthogonal Procrustes, and the homography path uses OpenCV RANSAC with a 0.2 reprojection threshold and a QL decomposition [Assumed, `eval_category.py:L27`; `rays.py:L296–352, L450–491`]. Rotation accuracy is unaffected by the focal length only to first order. The page describes the paper's solver. Test: evaluate both solvers on the CO3D test split."
+   },
+   {
+    "title": "Regression input",
+    "md": "Regression input. Eq. 7 has no ray input and §3.4 says the regression model uses t = 100. The code trains the regression model with the same 392-channel input, filled with forward-noised rays at index 99 (√ᾱ ≈ 0.005), and evaluates it with pure Gaussian rays at t = 100, one past the largest training index [Assumed, `train.py:L271–281`; `predict.py:L118–123`]. The noise input is effectively a random distraction for the regression model. Test: evaluate the regression checkpoint with zero rays and with t = 99."
+   },
+   {
+    "title": "Noise schedule",
+    "md": "Noise schedule. The paper states only T = 100; the released config uses a linear β schedule from 10⁻⁴ to 0.2, while the scheduler's own defaults are T = 1000 and β up to 0.02 [Assumed, `config.yaml:L36–40`; `sched.py:L10–20`]. The page follows the config."
+   },
+   {
+    "title": "Early-stopping index",
+    "md": "Early-stopping index. Fig. 12 and §3.4 say x̂0 is taken at T = 30; the code takes the prediction of loop iteration 70 of 100, i.e. t = 29 in 0-based indexing [Assumed, `eval_jobs.py:L53`; `/demo.py:L92`]. Equivalent descriptions of the same step."
+   },
+   {
+    "title": "Transformer width and heads",
+    "md": "Transformer width and heads. Not stated in the paper; the code uses DiT-XL's width 1152 with 16 heads and MLP ratio 4 [Assumed, `diffuser.py:L17`; `dit.py:L148–155`]. The page's parameter counts depend on this."
+   },
+   {
+    "title": "Training compute and batch",
+    "md": "Training compute and batch. Paper: about 2 (regression) and 4 (diffusion) days on 8 A6000 GPUs [Stated, §3.4]. Repository docs: 4 A6000s with a total batch of 64, while the example command uses 8 processes with batch 8 each; 300k and 450k iterations [Assumed, `docs/train.md:L20–34`; `eval_jobs.py:L21, L39`]."
+   },
+   {
+    "title": "Image normalisation for DINOv2",
+    "md": "Image normalisation for DINOv2. The data loader normalises to [−1, 1] (mean and std 0.5), not with ImageNet statistics [Assumed, `co3d_v2.py:L309`]. Unclear whether the paper's models were trained this way; the released checkpoints presumably were."
+   },
+   {
+    "title": "Table 3 header",
+    "md": "Table 3 header. The ablation's second column is labelled \"CC@0.01\"; all other tables use 0.1 and the values (72.5–89.8) are in the range of CC@0.1 results. The page reads it as CC@0.1."
+   },
+   {
+    "title": "Moment scale for scene-level data",
+    "md": "Moment scale for scene-level data. For MegaDepth the paper rescales scenes so that the standard deviation of ground-truth moments is constant and puts the first camera at the origin (Fig. 10); the code's `normalize_first_camera` option implements the frame but not the moment rescaling [Assumed, `norm.py:L156–170`; `config.yaml:L23`]."
+   },
+   {
+    "title": "Clipping during sampling",
+    "md": "Clipping during sampling. The code clips `x_t[..., :3]` and `x_t[..., 3:]` with separate bounds, intended for directions and moments, but the last axis is a spatial axis of the `(B, N, 6, p, p)` tensor; with both bounds at 5 the result is a uniform clip [Assumed, `ddpm.py:L154–156`]."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 skeleton.py` round-trips synthetic cameras through rays and back (centre, DLT + RQ, t = −R c to 10⁻⁶), runs a 2-block model with a 1-block DINOv2 stand-in on 2 scenes × 3 images with p = 4, back-propagates the x0 loss without touching the frozen encoder, and samples with early stopping; all asserts pass.",
+   "Parameter counts match §4.4: DiT 387,222,918 (skeleton and official `DiT` class), DINOv2 ViT-S/14 22,056,576, total 409,279,494; the paper reports no count to compare.",
+   "Shapes: tokens `(8, 2048, 1152)` for 8 scenes of 8 images; rays `(8, 8, 6, 16, 16)`; per-image solver input `(256, 6)`.",
+   "Schedule: √ᾱ at t = 29 ≈ 0.638, at t = 99 ≈ 0.005 with linear β from 10⁻⁴ to 0.2.",
+   "Main results: 8 seen-category images, rotation @ 15° ≈ 93.3 (diffusion) and 89.2 (regression); centre @ 0.1 ≈ 84.1 and 76.2 (Tables 1–2); unseen 88.1 / 81.9 and 71.4 / 63.9.",
+   "Ray-resolution ablation: 2 × 2 → 16 × 16 rays, Rot@15 52.5 → 84.0 (Table 3).",
+   "Early stopping: accuracy of x̂0 per step peaks before t = 0; t = 30 used (Fig. 12)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

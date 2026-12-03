@@ -1,0 +1,2157 @@
+{
+ "schema_version": 1,
+ "id": "playground-v3",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper alone (arXiv 2409.10695v2, 21 Oct 2024, PDF read in full; it has no appendix). It is a closed technical report: no official code, weights or training recipe exist; only the CapsBench dataset is public. Third-party reimplementations were not used. doc.md is generated from doc_src.md + fig*.svg (gen_figs.py) + sk/s*.py + skeleton.py by rebuild.sh.",
+   "Llama3-8B public configuration (hidden size 4096, 32 heads, 8 KV heads, FFN width 14336, 32 layers) is tagged Assumed (public config, not in the paper); the paper states only 32 layers, and that the image blocks match the LLM's hidden size, head count and head dimension. The VAE factor f, patch size p and text length S are Not specified; f = 8, p = 2, S = 7 are illustrative inputs only.",
+   "Parameter check: the mirrored-block count comes from a clean-room skeleton on the meta device (skeleton.py): one block 218,112,000, 32 blocks 6,979,584,000 (29.1% of the stated 24B). The paper's 24B (Sec. 1) is therefore NOT reproduced by the described structure (adding the frozen LLM still gives only about 15B); the report never says what the 24B counts, so this is an unexplained gap, not a demonstrated error, and the viewer correctly shows no match. The 24B, the frozen LLM (8B from its name) and the unspecified rows are not derived.",
+   "Paper text vs its tables (see doc §6.3 item 9): Sec. 6.3 'much better score on object and position reasoning' vs Table 3, where the object columns are Single 0.99 (tied with SD3 and Flux-dev) and Two 0.95 vs SD3 0.94 (position 0.50 vs 0.43/0.33 does support it); Sec. 6.5.2 'PGv3 achieves the best FID and FD DINOv2 for both caption sets' (1024 px open-source comparison) vs Table 6, where SD3-Medium has the better original-caption FD DINOv2 (194.97 vs 238.07). Unexplained, not contradicted: the stated 24B vs the 6.98B of mirrored blocks. Gaps: Fig. 14 has no printed percentages; SFT and model merging are mentioned (Sec. 1, 3) but not described.",
+   "Not specified in the paper: total size breakdown, VAE factor and loss, patch size, text K,V projection source in prose (Fig. 2 draws them on the LLM side), time conditioning, norms, skip merge rule and middle-layer range, EDM constants and sampler, optimiser, learning rate, batch size, steps, data size, SFT and merging recipe, gradient thresholds, caption level definitions.",
+   "Tags: all reused from the existing catalog vocabulary (no new tag)."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2409.10695"
+ },
+ "meta": {
+  "title": "Playground v3 — Deep-Fusion with an LLM",
+  "short_name": "Playground v3",
+  "byline": "Liu et al., 2024 · Paper: https://arxiv.org/abs/2409.10695 · Code: none released (closed model; CapsBench dataset only)",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2409.10695",
+   "pdf": "https://arxiv.org/pdf/2409.10695"
+  },
+  "year": 2024,
+  "authors": [
+   "Liu et al."
+  ],
+  "summary": "Text-to-image models read the prompt through a separate text encoder, usually T5 or CLIP, and most of them hand the diffusion network only the output of that encoder's last layer. That one vector has to carry everything the network needs to know about long, detailed prompts, so layouts, counts, small objects and rendered text are often wrong. Earlier systems that tried to use a large language model either swapped it in as one more encoder or used it only to rewrite prompts for a T5 or CLIP model. Playground v3 removes T5 and CLIP completely. Its image transformer copies the shape of a frozen Llama3-8B block by block, and image block number l reads the hidden state of language-model layer l through a single joint attention, so the image model follows the language model's whole chain of reasoning instead of one summary. Three supporting parts are trained alongside: an in-house autoencoder with 16 latent channels, an in-house captioner that writes six captions of different detail for every image, and a new captioning benchmark called CapsBench. The report states the model has 24B parameters. On the DPG-bench prompt-following test it scores 87.04 against 84.08 for SD3-Medium, and on the authors' harder GPT-4o-judged version it scores 88.62 against 80.12 for Ideogram-2.0. It is a closed technical report, so no code, training recipe or full parameter breakdown is public.",
+  "overview": [
+   {
+    "md": "The task is text-to-image generation: turn a prompt, ideally a long and detailed one, into an image that contains every requested object, attribute, position and piece of text. The paper's starting point is that the architecture of large text-to-image models has moved from UNet-based models (latent diffusion, ref. [52] in the paper) to transformer-based ones (DiT, ref. [44]) because they scale simply [Stated, §1]. The weak point it targets is how the text reaches the image network.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The usual design takes a pre-trained T5 [49] or CLIP [48] text encoder and feeds the diffusion model the output of its final layer; some work also uses the penultimate layer [Stated, §2.1.1]. DALL-E 3 [4], Imagen 2 [54] and Stable Diffusion 3 [15] are the models the paper lists as sharing this goal, and it calls T5 and CLIP \"insufficient\" [Stated, §2.1]. The paper's own argument against the last-layer recipe has two parts [Stated, §2.1.1]: every layer of a transformer holds different word-level and sentence-level information, and choosing which layers to condition on is \"cumbersome\", especially for a decoder-only language model whose internal representations are richer. The paper gives no ablation that compares layer-wise conditioning with last-layer conditioning, so this is a design argument backed by end results, not by a measured switch."
+   },
+   {
+    "md": "A second family of earlier work uses language models in one of two ways, either as the text encoder replacing T5 and CLIP, or to adapt or revise prompts for a pre-trained T5/CLIP model (refs. [19, 56, 47, 24, 38, 3]) [Stated, §2.1]. Playground v3 follows the first route, from the first day of training and with no T5 or CLIP at all."
+   },
+   {
+    "md": "Captions are a further problem. Earlier work such as DALL-E 3 [4] and SD3 [15] re-captioned datasets with machine-generated captions [Stated, §3]. A single long caption per image can create dataset bias and over-fitting to one text style, which the paper tries to reduce with captions of several lengths per image."
+   },
+   {
+    "md": "Next, the evaluation tools were weak. The open DPG-bench uses a VQA model that, the authors found, \"often makes errors\" even when the generated image is correct [Stated, §6.2.2], and there was no benchmark for very detailed captions: reference-based metrics (BLEU, CIDEr, METEOR, SPICE) are bound to one reference format, and reference-free ones such as CLIPScore use semantic vectors that cannot represent long, dense captions [Stated, §4.2]."
+   },
+   {
+    "md": "Last, the VAE sets the ceiling for fine detail. Emu [11] raised the latent channels from 4 to 16 to render small faces and words better [Stated, §2.1.3]. Open models compared by the paper on MSCOCO or DPG-bench include SDXL, PixArt-Sigma, Hunyuan-DiT, Lumina-Next, SD3-Medium and Flux; on the DPG-bench Playground v2.5 scored 75.47 and SDXL 74.65 [Stated, Table 1]. The gap this paper closes: a text-to-image model whose conditioning uses the whole depth of a language model, trained on multi-level captions with a stronger VAE, and evaluated with benchmarks that can actually tell prompt-following apart."
+   },
+   {
+    "md": "Key idea: the knowledge of a language model is spread over all its layers, so instead of reading one layer, build the image network as a mirror of the language model and let each image block read the hidden state of the matching language-model layer [Stated, §2.1.1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Deep-Fusion architecture. An image transformer whose blocks match Llama3-8B's blocks in hidden size, number of attention heads and head dimension, with one joint attention and one feed-forward layer per block, conditioned on that layer's hidden state; only the image side is trained and the LLM runs once per prompt [Stated, §2.1.2]. It fixes the last-layer bottleneck of 1.1. Evidence: end results only (DPG-bench 87.04, DPG-bench Hard 88.62, GenEval 0.76); no isolating ablation."
+   },
+   {
+    "md": "2. A 16-channel in-house VAE trained progressively at 256 and 512 pixels. It fixes the detail ceiling. Evidence: Table 7, for example PSNR 33.44 against 28.11 for the SDXL 4-channel VAE at 1024 px."
+   },
+   {
+    "md": "3. Multi-level captions from an in-house captioner (PG Captioner), six captions per image, one sampled per visit. It fixes caption bias and over-fitting. Evidence: qualitative (Figs. 3, 4); the paper reports no ablation number for it."
+   },
+   {
+    "md": "4. CapsBench, a question-based benchmark with 200 images and 2471 yes/no questions across 17 categories, plus DPG-bench Hard (2,400 prompts, GPT-4o judge). It fixes the evaluation gap. Evidence: PG Captioner 72.19% against Claude-3.5 Sonnet 71.78% and GPT-4o 70.66%."
+   },
+   {
+    "md": "5. A training-stability fix: discard a training iteration when too many gradient values are large, because clipping did not stop loss spikes [Stated, §3]. Evidence: described, no numbers."
+   },
+   {
+    "md": "Think of the language model as a person reading a prompt slowly, forming a rougher understanding in the early layers and a more refined one in the later layers. A normal text-to-image model interviews that reader only at the end. Playground v3 puts a painter next to the reader: after each stage of reading, the painter takes one step of work, looking at what the reader understands at exactly that stage.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step by step:"
+   },
+   {
+    "md": "1. Each training image has six captions written by PG Captioner, from very detailed to coarse. At each visit one caption is drawn at random."
+   },
+   {
+    "md": "2. The image goes through the in-house VAE, which compresses it to a latent with 16 channels (SDXL's VAE has 4). Diffusion happens in this latent space; the paper says the model is a Latent Diffusion Model trained with the EDM formulation [Stated, §2.1]."
+   },
+   {
+    "md": "3. The caption goes through the frozen Llama3-8B once. Instead of keeping only the final output, the hidden state after every one of the 32 layers is kept. During sampling this costs one language-model pass per prompt, not one per denoising step [Stated, §2.1.2]."
+   },
+   {
+    "md": "4. The noisy latent is cut into tokens, with 2D rotary position embedding (RoPE) added inside attention. The paper chose the plain \"expand\" version of the ids, which keeps working at unseen aspect ratios."
+   },
+   {
+    "md": "5. The image transformer has the same number of blocks as the language model (32) and each block uses the same hidden size, head count and head dimension. In block l, the image queries attend to the concatenation of the image keys and the text keys from language-model layer l: a joint attention. One feed-forward layer follows. The text side is never changed by the image blocks."
+   },
+   {
+    "md": "6. U-Net-style skip connections link image blocks, and in the middle layers the image keys and values are shortened four times, so the network behaves like a convolutional U-Net with one level of downsampling; the paper saw no quality loss and slightly faster training and inference."
+   },
+   {
+    "md": "7. The network predicts the clean latent through the EDM formulation; training uses buckets of image shapes (256 px squares first, then 512 and 1024 px with several aspect ratios). If too many gradients are large, the iteration is thrown away."
+   },
+   {
+    "md": "8. At the end the VAE decoder turns the latent into pixels. Evaluation uses the paper's CapsBench, DPG-bench, a harder GPT-4o-judged variant, GenEval, a text-rendering test and a human preference study against designer-made images."
+   },
+   {
+    "md": "Not given in the paper: image resolution of the latent grid, the patch size, how time is injected, how the skip connections are merged, optimiser and learning rate, batch size, step counts, data size, the number of sampling steps and guidance. These stay \"Not specified\" below."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| DPG-bench (prompt following), overall | score, higher is better | SD3-Medium 84.08, DALLE 3 83.50, PixArt-Sigma 80.54, Playground v2.5 75.47 | 87.04 | Table 1 |\n| DPG-bench, Entity and Relation columns | score | SD3-Medium Entity 91.01, DALLE 3 Entity 89.61, DALLE 3 Relation 90.58 | Entity 85.71, Relation 90.00 (loses) | Table 1 |\n| DPG-bench Hard (GPT-4o judge), overall | accuracy % | Ideogram-2.0 80.12, Ideogram-1.0 79.75, Flux-pro 78.69, DALLE 3 67.71 | 88.62 | Table 2 |\n| DPG-bench Hard, Text / Count / Position | accuracy % | Ideogram-2.0 Text 75.32, Flux-pro Text 69.47; Ideogram-2.0 Count 83.72, Position 83.33 | Text 82.09, Count 84.30, Position 87.21 | Table 2 |\n| GenEval | overall, higher is better | SD3 0.74, Flux-dev 0.68, DALLE 3 0.67, SDXL 0.55 | 0.76 (Position 0.50 vs SD3 0.33; Colors 0.82 vs SD3 0.89, loses) | Table 3 |\n| Mario-text-1k text rendering | OCR F-score | Flux-pro 35.28, Flux-dev 34.98, SD3-Medium 18.29 | 40.35 | Table 4 |\n| Graphic design user study | preferred over designer-made images | Human designer images (about 4k) | preferred in all 12 categories, most for stickers, art and mobile wallpaper | Fig. 14, §6.1 |\n| MSCOCO 1024 px, PG Captioner prompts | FID / FD DINOv2, lower is better | Flux-dev 13.54 / 124.83, SD3-Medium 14.42 / 128.28 | 8.58 / 82.59 | Table 6 |\n| MSCOCO 1024 px, original short captions | FID / FD DINOv2 | SD3-Medium 19.77 / 194.97 (best FD DINOv2) | 18.38 (best FID) / 238.07 (loses on FD DINOv2) | Table 6 |\n| ImageNet 256 px (val) | FID / FD DINOv2 | Playground v2.5 21.18 / 231.05, EDM2-xxl-CLIP 16.37 / 118.74 | 14.67 / 102.91 | Table 5 |\n| VAE reconstruction, 1024 px | PSNR / SSIM / LPIPS | SDXL VAE (4 channels) 28.11 / 0.840 / 0.116 | 16 channels 33.44 / 0.939 / 0.060 | Table 7 |\n| CapsBench captioning accuracy | combined score % | GPT-4o 70.66, Claude-3.5 Sonnet 71.78 | PG Captioner 72.19 | §7 |\n| Ablation: positional ids | resolution generalisation | interpolating-PE (heavy over-fitting to training resolutions) | expand-PE (no resolution over-fitting seen), used in the final model | §2.1.2 |\n| Ablation: gradient handling for loss spikes | stability | lower Adam betas, gradient clipping, lower learning rate: \"none proved effective\" | discard iteration when too many large gradients | §3 |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The numbers show a model that leads on prompt-following and text rendering and, on the paper's own harder test, leads every sub-category (88.62 vs 80.12, a gap of 8.50 points). It is not best everywhere: on the open DPG-bench the Entity column is lower than SD3-Medium and DALLE 3, on GenEval the Colors and Attribution scores trail SD3, and on MSCOCO with short original captions SD3-Medium has a better FD DINOv2 at 1024 px, and Playground v2.5 has the better FID at 256 and 512 px (11.41 vs 11.94; 10.63 vs 13.79). The paper's text says PGv3 achieves \"the best FID and FD DINOv2 for both caption sets\" in the 1024 px comparison, which Table 6 does not show for FD DINOv2 with original captions (see 6.3 item 9). Admitted limits: the model does not recognise or generate non-English text because no non-English text-rendering data was used, the captioner hallucinates unreadable text and loses accuracy across many subjects, and several comparisons use images collected by the authors from commercial APIs. The graphic-design study compares against a human-designed set, not against other models. The paper gives no training cost, data size or inference speed."
+   }
+  ],
+  "catalog_no": "243",
+  "focus": "Deep-fusion with an LLM",
+  "venue": "arXiv",
+  "tags": {
+   "task": [
+    "text-to-image"
+   ],
+   "family": [
+    "DiT",
+    "latent diffusion"
+   ],
+   "modality": [
+    "text → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens"
+   ]
+  },
+  "takeaways": [
+   "**Deep fusion**: the image transformer mirrors the 32 blocks of a frozen Llama3-8B, and image block l attends jointly to the hidden state of LLM layer l; no T5 or CLIP. No ablation against last-layer conditioning in the paper; evidence is end results [Stated, §2.1.1, §2.1.2].",
+   "**Results**: DPG-bench 87.04 vs SD3-Medium 84.08; DPG-bench Hard 88.62 vs Ideogram-2.0 80.12 (text 82.09 vs 75.32); GenEval 0.76 vs 0.74; Mario-text-1k OCR F-score 40.35 vs Flux-pro 35.28; it loses the DPG Entity column and short-caption FD DINOv2 at 1024 px [Stated, Tables 1 to 6].",
+   "**Supporting parts**: 16-channel in-house VAE (PSNR 33.44 vs 28.11 for the SDXL 4-channel VAE at 1024 px), six captions per image from PG Captioner, expand-PE 2D RoPE, U-Net skips with 4x shorter image K,V in middle layers, and an iteration-skipping rule for loss spikes [Stated, §2.1.2, §2.1.3, §3, Table 7].",
+   "**Closed report**: 24B parameters are stated, but the 32 mirrored Llama3-8B-shaped blocks come to about 6.98B [Derived, Assumed Llama3 config]; the report does not say what the 24B counts (it may include parts the report does not describe), and the VAE factor, EDM constants and the whole training recipe are Not specified. Fig. 2 draws the text K,V on the LLM side."
+  ],
+  "bibtex": "@article{liu2024playgroundv3,\n  title = {Playground v3: Improving Text-to-Image Alignment with Deep-Fusion Large Language Models},\n  author = {Liu, Bingchen and Akhgari, Ehsan and Visheratin, Alexander and Kamko, Aleks and Xu, Linmiao and Shrirao, Shivam and Lambert, Chase and Souza, Joao and Doshi, Suhail and Li, Daiqing},\n  journal = {arXiv preprint arXiv:2409.10695},\n  year = {2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 720\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Playground v3: an image DiT whose 32 blocks mirror the 32 blocks of a frozen Llama3-8B, fused layer by layer</text>\n  <text x=\"20\" y=\"46\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">The paper does not state the image-token count, patch size or total layout; sizes below are symbolic. Total stated: 24B parameters (Sec. 1).</text>\n  <g data-claude-anchor=\"captions\">\n    <rect x=\"20\" y=\"70\" width=\"260\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"150.0\" y=\"94.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Captions [3.1]</text>\n    <text x=\"150.0\" y=\"109.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">PG Captioner, 6 levels per image</text>\n    <text x=\"150.0\" y=\"124.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">one level sampled each iteration</text>\n  </g>\n  <g data-claude-anchor=\"vae\">\n    <rect x=\"20\" y=\"190\" width=\"260\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"150.0\" y=\"214.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image x [3.2]</text>\n    <text x=\"150.0\" y=\"229.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">in-house VAE, 16 latent channels</text>\n    <text x=\"150.0\" y=\"244.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">z = E(x)</text>\n  </g>\n  <g data-claude-anchor=\"edm\">\n    <rect x=\"20\" y=\"310\" width=\"260\" height=\"74\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"150.0\" y=\"336.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noising [3.4]</text>\n    <text x=\"150.0\" y=\"351.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">EDM formulation, multi-aspect buckets</text>\n    <text x=\"150.0\" y=\"366.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">256 -&gt; 512 -&gt; 1024 px</text>\n  </g>\n  <line x1=\"150\" y1=\"260\" x2=\"150\" y2=\"308\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <text x=\"158\" y=\"290\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">z</text>\n  <g data-claude-anchor=\"llm\">\n    <rect x=\"350\" y=\"70\" width=\"270\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"485.0\" y=\"94.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen Llama3-8B [3.3]</text>\n    <text x=\"485.0\" y=\"109.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">run ONCE: hidden states of all 32 layers</text>\n    <text x=\"485.0\" y=\"124.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">h_1 ... h_32</text>\n  </g>\n  <line x1=\"280\" y1=\"105\" x2=\"348\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <text x=\"314\" y=\"98\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">text</text>\n  <g data-claude-anchor=\"tok\">\n    <rect x=\"350\" y=\"310\" width=\"270\" height=\"74\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"485.0\" y=\"336.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image tokens + 2D RoPE [3.5]</text>\n    <text x=\"485.0\" y=\"351.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">expand-PE (not interpolating)</text>\n    <text x=\"485.0\" y=\"366.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, N, D)</text>\n  </g>\n  <line x1=\"280\" y1=\"347\" x2=\"348\" y2=\"347\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <text x=\"314\" y=\"340\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z_t</text>\n  <g data-claude-anchor=\"block\">\n    <rect x=\"700\" y=\"70\" width=\"300\" height=\"250\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"850.0\" y=\"161.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Deep-fusion block x 32 [3.6]</text>\n    <text x=\"850.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">block l sees LLM hidden state h_l</text>\n    <text x=\"850.0\" y=\"191.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">image Q attends to [image K ; text K]</text>\n    <text x=\"850.0\" y=\"206.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">single joint attention + one FFN</text>\n    <text x=\"850.0\" y=\"221.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same width / heads / head dim as Llama3-8B</text>\n    <text x=\"850.0\" y=\"236.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(text stream is not updated by the image block)</text>\n  </g>\n  <line x1=\"620\" y1=\"105\" x2=\"698\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <text x=\"625\" y=\"97\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">h_1..h_32</text>\n  <line x1=\"620\" y1=\"340\" x2=\"698\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <text x=\"618\" y=\"372\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">image (B,N,D)</text>\n  <g data-claude-anchor=\"unet\">\n    <rect x=\"700\" y=\"370\" width=\"300\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"850.0\" y=\"394.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">U-Net skips + mid-layer downsample [3.7]</text>\n    <text x=\"850.0\" y=\"409.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">image K,V shortened 4x in middle layers</text>\n    <text x=\"850.0\" y=\"424.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">skip links between image blocks</text>\n  </g>\n  <line x1=\"850\" y1=\"320\" x2=\"850\" y2=\"368\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#pa1)\"/>\n  <g data-claude-anchor=\"out\">\n    <rect x=\"1060\" y=\"70\" width=\"120\" height=\"74\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1120.0\" y=\"96.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output [3.4]</text>\n    <text x=\"1120.0\" y=\"111.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">denoised z</text>\n    <text x=\"1120.0\" y=\"126.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">-&gt; VAE decode</text>\n  </g>\n  <line x1=\"1000\" y1=\"130\" x2=\"1058\" y2=\"110\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa1)\"/>\n  <g data-claude-anchor=\"stab\">\n    <rect x=\"1060\" y=\"200\" width=\"120\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-reference-tint)\"/>\n    <text x=\"1120.0\" y=\"224.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Stability [3.8]</text>\n    <text x=\"1120.0\" y=\"239.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">skip a step if too</text>\n    <text x=\"1120.0\" y=\"254.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">many big grads</text>\n  </g>\n  <g data-claude-anchor=\"eval\">\n    <rect x=\"20\" y=\"470\" width=\"560\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"300.0\" y=\"499.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">CapsBench + evaluations [3.9]</text>\n    <text x=\"300.0\" y=\"514.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">200 images, 2,471 yes/no questions; DPG-bench, DPG-bench Hard,</text>\n    <text x=\"300.0\" y=\"529.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">GenEval, Mario-text-1k, MSCOCO, ImageNet, graphic-design user study</text>\n  </g>\n  <g data-claude-anchor=\"results\">\n    <rect x=\"640\" y=\"470\" width=\"540\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"910.0\" y=\"499.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Headline results (Sec. 6)</text>\n    <text x=\"910.0\" y=\"514.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">DPG-bench 87.04 vs SD3-Medium 84.08;  DPG-bench Hard 88.62 vs Ideogram-2.0 80.12</text>\n    <text x=\"910.0\" y=\"529.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">GenEval 0.76 vs SD3 0.74;  Mario-text-1k OCR F-score 40.35 vs Flux-pro 35.28</text>\n  </g>\n  <rect x=\"20\" y=\"600\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"611\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">transformer / attention</text>\n  <rect x=\"195\" y=\"600\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"215\" y=\"611\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tokens / embedding</text>\n  <rect x=\"370\" y=\"600\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"390\" y=\"611\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen LLM / evaluation</text>\n  <rect x=\"545\" y=\"600\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"565\" y=\"611\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">data / VAE</text>\n  <rect x=\"720\" y=\"600\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"740\" y=\"611\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">noising / U-Net / sampling</text>\n  <text x=\"20\" y=\"640\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Dashed = path whose details the paper does not give. cf. paper Fig. 2 (simplified block), Sec. 2.1.1-2.1.3, Sec. 3.</text>\n</svg>",
+   "caption": "Figure 1. End-to-end Playground v3. Left: captions and the in-house 16-channel VAE feed the noising step. Top centre: the frozen Llama3-8B is run once and gives one hidden state per layer. Centre: image tokens go through 32 deep-fusion blocks, block l joined to LLM layer l. Right: output, skips and the training safeguard. Bottom: CapsBench and evaluations with the headline results (cf. paper Fig. 2, Sec. 2.1).",
+   "number": "1",
+   "anchors": {
+    "captions": "s3-1",
+    "vae": "s3-2",
+    "llm": "s3-3",
+    "edm": "s3-4",
+    "tok": "s3-5",
+    "block": "s3-6",
+    "unet": "s3-7",
+    "out": "s3-4",
+    "stab": "s3-8",
+    "eval": "s3-9",
+    "results": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1060 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Multi-level captions: one image, six captions from fine-grained to coarse; one is drawn per visit</text>\n  <g data-claude-anchor=\"cap-image\">\n    <rect x=\"20\" y=\"100\" width=\"170\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training image</text>\n    <text x=\"105.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(small objects, light,</text>\n    <text x=\"105.0\" y=\"159.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">style, effects)</text>\n  </g>\n  <g data-claude-anchor=\"cap-model\">\n    <rect x=\"250\" y=\"80\" width=\"250\" height=\"120\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"375.0\" y=\"121.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">PG Captioner [3.1]</text>\n    <text x=\"375.0\" y=\"136.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">vision encoder (high-res)</text>\n    <text x=\"375.0\" y=\"151.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">+ vision-language adapter</text>\n    <text x=\"375.0\" y=\"166.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">+ decoder-only LM</text>\n  </g>\n  <line x1=\"190\" y1=\"140\" x2=\"248\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l1\">\n    <rect x=\"580\" y=\"50\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690.0\" y=\"72.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 1: most detailed</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"68\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l2\">\n    <rect x=\"580\" y=\"100\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690.0\" y=\"122.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 2</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"118\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l3\">\n    <rect x=\"580\" y=\"150\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"690.0\" y=\"172.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 3</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"168\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l4\">\n    <rect x=\"580\" y=\"200\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690.0\" y=\"222.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 4</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"218\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l5\">\n    <rect x=\"580\" y=\"250\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690.0\" y=\"272.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 5</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"268\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-l6\">\n    <rect x=\"580\" y=\"300\" width=\"220\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"690.0\" y=\"322.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">level 6: coarse concept</text>\n  </g>\n  <line x1=\"500\" y1=\"140\" x2=\"578\" y2=\"318\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa2)\"/>\n  <g data-claude-anchor=\"cap-sample\">\n    <rect x=\"860\" y=\"150\" width=\"170\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"945.0\" y=\"179.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training step</text>\n    <text x=\"945.0\" y=\"194.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">c ~ Uniform{1..6}</text>\n    <text x=\"945.0\" y=\"209.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">-&gt; Llama3-8B</text>\n  </g>\n  <line x1=\"800\" y1=\"168\" x2=\"858\" y2=\"190\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#pa2)\"/>\n  <rect x=\"20\" y=\"345\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"40\" y=\"356\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">captioner / captions</text>\n  <rect x=\"195\" y=\"345\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"215\" y=\"356\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">training step</text>\n  <text x=\"400\" y=\"359\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Level lengths are not given; the paper shows one example (Fig. 3). cf. paper Sec. 3, Figs. 3-5.</text>\n</svg>",
+   "caption": "Figure 2. Multi-level captions: one image, six captions from fine to coarse, one drawn per training visit (cf. paper Fig. 3, Sec. 3).",
+   "number": "2",
+   "anchors": {
+    "cap-image": "s3-1",
+    "cap-model": "s3-1",
+    "cap-l1": "s3-1",
+    "cap-l2": "s3-1",
+    "cap-l3": "s3-1",
+    "cap-l4": "s3-1",
+    "cap-l5": "s3-1",
+    "cap-l6": "s3-1",
+    "cap-sample": "s3-1"
+   },
+   "paper_ref": "cf. paper Figs. 3-5"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1060 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VAE: 4 latent channels (SDXL VAE) -&gt; 16 latent channels (PGv3 VAE), trained at 256 then 512 px</text>\n  <g data-claude-anchor=\"vae-in\">\n    <rect x=\"20\" y=\"90\" width=\"170\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"121.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image</text>\n    <text x=\"105.0\" y=\"136.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 3, H, W)</text>\n  </g>\n  <g data-claude-anchor=\"vae-enc\">\n    <rect x=\"250\" y=\"80\" width=\"210\" height=\"90\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"355.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Encoder E [3.2]</text>\n    <text x=\"355.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">in-house, progressive</text>\n    <text x=\"355.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">256 -&gt; 512 px training</text>\n  </g>\n  <g data-claude-anchor=\"vae-z\">\n    <rect x=\"520\" y=\"80\" width=\"190\" height=\"90\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"615.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Latent z</text>\n    <text x=\"615.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">16 channels</text>\n    <text x=\"615.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 16, h, w)</text>\n  </g>\n  <g data-claude-anchor=\"vae-dec\">\n    <rect x=\"770\" y=\"80\" width=\"210\" height=\"90\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"875.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Decoder D [3.2]</text>\n    <text x=\"875.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">reconstruct pixels</text>\n    <text x=\"875.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">PSNR 33.44 at 1024 px</text>\n  </g>\n  <line x1=\"190\" y1=\"125\" x2=\"248\" y2=\"125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa3)\"/>\n  <line x1=\"460\" y1=\"125\" x2=\"518\" y2=\"125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa3)\"/>\n  <text x=\"489\" y=\"118\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z</text>\n  <line x1=\"710\" y1=\"125\" x2=\"768\" y2=\"125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa3)\"/>\n  <g data-claude-anchor=\"vae-tried\">\n    <rect x=\"250\" y=\"210\" width=\"460\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"480.0\" y=\"236.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Tried and dropped (Sec. 2.1.3)</text>\n    <text x=\"480.0\" y=\"251.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Emu frequency loss: no gain; CLIP / DINOv2 encoders: unstable diffusion</text>\n  </g>\n  <rect x=\"20\" y=\"295\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"40\" y=\"306\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">VAE parts</text>\n  <rect x=\"195\" y=\"295\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"215\" y=\"306\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">latent</text>\n  <rect x=\"370\" y=\"295\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"390\" y=\"306\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">negative results</text>\n  <text x=\"560\" y=\"309\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Sec. 2.1.3, Table 7.</text>\n</svg>",
+   "caption": "Figure 3. The 16-channel VAE and what was tried (cf. paper Sec. 2.1.3, Table 7).",
+   "number": "3",
+   "anchors": {
+    "vae-in": "s3-2",
+    "vae-enc": "s3-2",
+    "vae-z": "s3-2",
+    "vae-dec": "s3-2",
+    "vae-tried": "s3-2"
+   },
+   "paper_ref": "cf. paper §2.1.3, Table 7"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1160 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Layer-wise conditioning (PGv3) versus last-layer conditioning (usual T5 / CLIP practice)</text>\n  <text x=\"20\" y=\"50\" font-size=\"13\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Standard practice [3.3]</text>\n  <g data-claude-anchor=\"llm-old-enc\">\n    <rect x=\"20\" y=\"62\" width=\"120\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"80.0\" y=\"91.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">text encoder</text>\n  </g>\n  <g data-claude-anchor=\"llm-old-last\">\n    <rect x=\"200\" y=\"62\" width=\"140\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-reference-tint)\"/>\n    <text x=\"270.0\" y=\"91.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">last layer only</text>\n  </g>\n  <g data-claude-anchor=\"llm-old-blocks\">\n    <rect x=\"400\" y=\"62\" width=\"330\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"565.0\" y=\"91.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">every diffusion block cross-attends to the same vector</text>\n  </g>\n  <line x1=\"140\" y1=\"87\" x2=\"198\" y2=\"87\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <line x1=\"340\" y1=\"87\" x2=\"398\" y2=\"87\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"20\" y=\"150\" font-size=\"13\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">PGv3 [3.3, 3.6]</text>\n  <g data-claude-anchor=\"llm-l1\">\n    <rect x=\"60\" y=\"170\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"130.0\" y=\"196.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Llama3 layer 1</text>\n  </g>\n  <g data-claude-anchor=\"img-b1\">\n    <rect x=\"60\" y=\"330\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"130.0\" y=\"356.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">image block 1</text>\n  </g>\n  <line x1=\"130\" y1=\"214\" x2=\"130\" y2=\"328\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"136\" y=\"275\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">h1</text>\n  <g data-claude-anchor=\"llm-l2\">\n    <rect x=\"260\" y=\"170\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"330.0\" y=\"196.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Llama3 layer 2</text>\n  </g>\n  <g data-claude-anchor=\"img-b2\">\n    <rect x=\"260\" y=\"330\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"330.0\" y=\"356.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">image block 2</text>\n  </g>\n  <line x1=\"330\" y1=\"214\" x2=\"330\" y2=\"328\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"336\" y=\"275\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">h2</text>\n  <g data-claude-anchor=\"llm-l3\">\n    <rect x=\"460\" y=\"170\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"530.0\" y=\"196.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Llama3 layer 3</text>\n  </g>\n  <g data-claude-anchor=\"img-b3\">\n    <rect x=\"460\" y=\"330\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"530.0\" y=\"356.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">image block 3</text>\n  </g>\n  <line x1=\"530\" y1=\"214\" x2=\"530\" y2=\"328\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"536\" y=\"275\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">h3</text>\n  <g data-claude-anchor=\"llm-l4\">\n    <rect x=\"840\" y=\"170\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"910.0\" y=\"196.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Llama3 layer 32</text>\n  </g>\n  <g data-claude-anchor=\"img-b4\">\n    <rect x=\"840\" y=\"330\" width=\"140\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"910.0\" y=\"356.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">image block 32</text>\n  </g>\n  <line x1=\"910\" y1=\"214\" x2=\"910\" y2=\"328\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"916\" y=\"275\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">h32</text>\n  <line x1=\"200\" y1=\"192\" x2=\"258\" y2=\"192\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <line x1=\"400\" y1=\"192\" x2=\"458\" y2=\"192\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <line x1=\"200\" y1=\"352\" x2=\"258\" y2=\"352\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <line x1=\"400\" y1=\"352\" x2=\"458\" y2=\"352\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"640\" y=\"197\" font-size=\"18\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">. . .</text>\n  <text x=\"640\" y=\"357\" font-size=\"18\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">. . .</text>\n  <g data-claude-anchor=\"llm-out\">\n    <rect x=\"1010\" y=\"330\" width=\"130\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1075.0\" y=\"356.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">denoised z</text>\n  </g>\n  <line x1=\"980\" y1=\"352\" x2=\"1008\" y2=\"352\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa4)\"/>\n  <text x=\"20\" y=\"410\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Text stream: Llama3 runs once per prompt (not per sampling step); image stream: one pass per step.</text>\n  <rect x=\"20\" y=\"430\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"40\" y=\"441\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen Llama3-8B</text>\n  <rect x=\"195\" y=\"430\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"215\" y=\"441\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">trained image blocks</text>\n  <rect x=\"370\" y=\"430\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-reference-tint)\"/>\n  <text x=\"390\" y=\"441\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">single layer output</text>\n  <text x=\"600\" y=\"444\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Fig. 2, Sec. 2.1.1.</text>\n</svg>",
+   "caption": "Figure 4. Layer-wise conditioning: block l reads LLM layer l, versus the usual single last-layer vector (cf. paper Fig. 2, Sec. 2.1.1).",
+   "number": "4",
+   "anchors": {
+    "llm-old-enc": "s3-3",
+    "llm-old-last": "s3-3",
+    "llm-old-blocks": "s3-3",
+    "llm-l1": "s3-3",
+    "img-b1": "s3-3",
+    "llm-l2": "s3-3",
+    "img-b2": "s3-3",
+    "llm-l3": "s3-3",
+    "img-b3": "s3-3",
+    "llm-l4": "s3-3",
+    "img-b4": "s3-3",
+    "llm-out": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa5\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Interpolating-PE versus expand-PE across resolutions (illustrative integers; the paper gives no numbers)</text>\n  <text x=\"20\" y=\"60\" font-size=\"13\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Interpolating-PE [3.5]: start and end ids fixed</text>\n  <g data-claude-anchor=\"pe-int-small\">\n    <rect x=\"20\" y=\"72\" width=\"480\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"260.0\" y=\"98.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">small image: ids 0 . . . . . . . . . . . . . . . 15</text>\n  </g>\n  <g data-claude-anchor=\"pe-int-large\">\n    <rect x=\"20\" y=\"130\" width=\"480\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"260.0\" y=\"156.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">large image: ids 0 . . . . . . . . . . . . . . . 15 (denser)</text>\n  </g>\n  <text x=\"20\" y=\"205\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Same id range for every size -&gt; model overfits training resolutions</text>\n  <text x=\"580\" y=\"60\" font-size=\"13\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Expand-PE [3.5]: id = position (vanilla)</text>\n  <g data-claude-anchor=\"pe-exp-small\">\n    <rect x=\"580\" y=\"72\" width=\"240\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"700.0\" y=\"98.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">small image: ids 0 .. 15</text>\n  </g>\n  <g data-claude-anchor=\"pe-exp-large\">\n    <rect x=\"580\" y=\"130\" width=\"480\" height=\"44\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"820.0\" y=\"156.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">large image: ids 0 . . . . . . . . . . . . . . 31</text>\n  </g>\n  <text x=\"580\" y=\"205\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Ids grow with size -&gt; generalises to unseen aspect ratios</text>\n  <g data-claude-anchor=\"pe-result\">\n    <rect x=\"20\" y=\"250\" width=\"1040\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"540.0\" y=\"276.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Paper finding (Sec. 2.1.2): interpolating-PE overfits heavily on training resolutions and fails on unseen aspect ratios;</text>\n    <text x=\"540.0\" y=\"291.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">expand-PE shows no resolution overfitting, so the final model uses the traditional (expand) 2D RoPE.</text>\n  </g>\n  <rect x=\"20\" y=\"335\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"40\" y=\"346\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">interpolating-PE</text>\n  <rect x=\"195\" y=\"335\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"215\" y=\"346\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">expand-PE</text>\n  <text x=\"500\" y=\"349\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Sec. 2.1.2.</text>\n</svg>",
+   "caption": "Figure 5. Interpolating-PE versus expand-PE; integer ids are illustrative (cf. paper Sec. 2.1.2).",
+   "number": "5",
+   "anchors": {
+    "pe-int-small": "s3-5",
+    "pe-int-large": "s3-5",
+    "pe-exp-small": "s3-5",
+    "pe-exp-large": "s3-5",
+    "pe-result": "s3-5"
+   },
+   "paper_ref": "cf. paper §2.1.2"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1160 520\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa6\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One deep-fusion block: text keys and values join the image keys and values; the image queries attend to the pool</text>\n  <g data-claude-anchor=\"blk-llm\">\n    <rect x=\"20\" y=\"90\" width=\"190\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"115.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Llama3 layer l</text>\n    <text x=\"115.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">hidden state h_l</text>\n    <text x=\"115.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, S, D)</text>\n  </g>\n  <g data-claude-anchor=\"blk-x\">\n    <rect x=\"20\" y=\"300\" width=\"190\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"115.0\" y=\"331.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image tokens x_l</text>\n    <text x=\"115.0\" y=\"346.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, N, D)</text>\n  </g>\n  <g data-claude-anchor=\"blk-textkv\">\n    <rect x=\"300\" y=\"90\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"405.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Text K, V [3.6]</text>\n    <text x=\"405.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">LLM side, as drawn in</text>\n    <text x=\"405.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">paper Fig. 2 (prose silent)</text>\n  </g>\n  <g data-claude-anchor=\"blk-imgqkv\">\n    <rect x=\"300\" y=\"300\" width=\"210\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"405.0\" y=\"324.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image Q, K, V [3.6]</text>\n    <text x=\"405.0\" y=\"339.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">QKV projection</text>\n    <text x=\"405.0\" y=\"354.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">RoPE on q, k</text>\n  </g>\n  <line x1=\"210\" y1=\"125\" x2=\"298\" y2=\"125\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <line x1=\"210\" y1=\"335\" x2=\"298\" y2=\"335\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <g data-claude-anchor=\"blk-concat\">\n    <rect x=\"600\" y=\"190\" width=\"200\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"700.0\" y=\"219.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Concat K, V [3.6]</text>\n    <text x=\"700.0\" y=\"234.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K = [K_img ; K_txt]</text>\n    <text x=\"700.0\" y=\"249.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">V = [V_img ; V_txt]</text>\n  </g>\n  <line x1=\"510\" y1=\"130\" x2=\"598\" y2=\"215\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <text x=\"520\" y=\"160\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">K, V txt</text>\n  <line x1=\"510\" y1=\"330\" x2=\"598\" y2=\"250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <text x=\"520\" y=\"305\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">K, V img</text>\n  <g data-claude-anchor=\"blk-attn\">\n    <rect x=\"890\" y=\"190\" width=\"200\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"990.0\" y=\"219.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Joint attention [3.6]</text>\n    <text x=\"990.0\" y=\"234.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">softmax(Q K^T / sqrt(d)) V</text>\n    <text x=\"990.0\" y=\"249.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">heads / head dim = Llama3-8B</text>\n  </g>\n  <line x1=\"800\" y1=\"230\" x2=\"888\" y2=\"230\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <line x1=\"510\" y1=\"350\" x2=\"960\" y2=\"272\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <text x=\"650\" y=\"345\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Q img (N queries)</text>\n  <g data-claude-anchor=\"blk-ffn\">\n    <rect x=\"890\" y=\"350\" width=\"200\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"990.0\" y=\"376.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Add + FFN [3.6]</text>\n    <text x=\"990.0\" y=\"391.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">one FFN, residual</text>\n  </g>\n  <line x1=\"990\" y1=\"270\" x2=\"990\" y2=\"348\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <g data-claude-anchor=\"blk-out\">\n    <rect x=\"600\" y=\"440\" width=\"490\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"845.0\" y=\"469.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output x_{l+1} (B, N, D): image stream only; no text-side update</text>\n  </g>\n  <line x1=\"990\" y1=\"410\" x2=\"990\" y2=\"438\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa6)\"/>\n  <rect x=\"20\" y=\"460\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"40\" y=\"471\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen LLM side</text>\n  <rect x=\"195\" y=\"460\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"215\" y=\"471\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">attention</text>\n  <rect x=\"370\" y=\"460\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"390\" y=\"471\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">image / FFN</text>\n  <rect x=\"545\" y=\"460\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"565\" y=\"471\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">concat</text>\n  <text x=\"20\" y=\"500\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Fig. 2 (simplified) and Sec. 2.1.2. Fig. 2 draws no norms, softmax, output projection, FFN residual, time input or skips; those are not described.</text>\n</svg>",
+   "caption": "Figure 6. One deep-fusion block: text K,V join image K,V; image queries attend over the pool (cf. paper Fig. 2).",
+   "number": "6",
+   "anchors": {
+    "blk-llm": "s3-6",
+    "blk-x": "s3-6",
+    "blk-textkv": "s3-6",
+    "blk-imgqkv": "s3-6",
+    "blk-concat": "s3-6",
+    "blk-attn": "s3-6",
+    "blk-ffn": "s3-6",
+    "blk-out": "s3-6"
+   },
+   "paper_ref": "cf. paper Fig. 2"
+  },
+  {
+   "id": "fig-7",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa7\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">U-Net-style skips over the 32 image blocks, and 4x shorter image keys/values in the middle layers</text>\n  <g data-claude-anchor=\"un-top\">\n    <rect x=\"20\" y=\"70\" width=\"150\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"95.0\" y=\"91.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">blocks 1-n</text>\n    <text x=\"95.0\" y=\"106.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">full length N</text>\n  </g>\n  <g data-claude-anchor=\"un-mid1\">\n    <rect x=\"250\" y=\"140\" width=\"150\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"325.0\" y=\"161.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">early-mid blocks</text>\n    <text x=\"325.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K, V: N/4</text>\n  </g>\n  <g data-claude-anchor=\"un-bot\">\n    <rect x=\"430\" y=\"210\" width=\"190\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"525.0\" y=\"231.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">middle blocks</text>\n    <text x=\"525.0\" y=\"246.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K, V: N/4 (one level)</text>\n  </g>\n  <g data-claude-anchor=\"un-mid2\">\n    <rect x=\"650\" y=\"140\" width=\"150\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"725.0\" y=\"161.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">late-mid blocks</text>\n    <text x=\"725.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">K, V: N/4</text>\n  </g>\n  <g data-claude-anchor=\"un-out\">\n    <rect x=\"880\" y=\"70\" width=\"160\" height=\"50\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"960.0\" y=\"91.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">last blocks</text>\n    <text x=\"960.0\" y=\"106.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">full length N</text>\n  </g>\n  <line x1=\"170\" y1=\"100\" x2=\"250\" y2=\"160\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa7)\"/>\n  <line x1=\"400\" y1=\"170\" x2=\"430\" y2=\"225\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa7)\"/>\n  <line x1=\"620\" y1=\"235\" x2=\"650\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa7)\"/>\n  <line x1=\"800\" y1=\"160\" x2=\"880\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#pa7)\"/>\n  <line x1=\"170\" y1=\"80\" x2=\"878\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#pa7)\"/>\n  <text x=\"520\" y=\"68\" font-size=\"10.5\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">skip connections between corresponding image blocks</text>\n  <g data-claude-anchor=\"un-note\">\n    <rect x=\"20\" y=\"300\" width=\"1020\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"530.0\" y=\"326.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Paper (Sec. 2.1.2): speeds up training and inference slightly, no observed performance degradation;</text>\n    <text x=\"530.0\" y=\"341.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">the exact block ranges, skip merge rule and downsampling operator are not specified.</text>\n  </g>\n  <rect x=\"20\" y=\"375\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"386\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">full-length blocks</text>\n  <rect x=\"195\" y=\"375\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"215\" y=\"386\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">shortened-K/V blocks</text>\n  <text x=\"500\" y=\"389\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">cf. paper Sec. 2.1.2 (U-DiT-style skips).</text>\n</svg>",
+   "caption": "Figure 7. Skips and shortened image keys/values in the middle blocks; ranges are not specified (cf. paper Sec. 2.1.2).",
+   "number": "7",
+   "anchors": {
+    "un-top": "s3-7",
+    "un-mid1": "s3-7",
+    "un-bot": "s3-7",
+    "un-mid2": "s3-7",
+    "un-out": "s3-7",
+    "un-note": "s3-7"
+   },
+   "paper_ref": "cf. paper §2.1.2"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1060 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"pa8\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DPG-bench Hard overall accuracy (%), paper Table 2 (GPT-4o as VQA judge)</text>\n  <text x=\"20\" y=\"70\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">SD3-Medium</text>\n  <rect x=\"190\" y=\"50\" width=\"398.475\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"596.475\" y=\"69\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">53.13</text>\n  <text x=\"20\" y=\"108\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">PixArt-Sigma</text>\n  <rect x=\"190\" y=\"88\" width=\"471.675\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"669.675\" y=\"107\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">62.89</text>\n  <text x=\"20\" y=\"146\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Midjourney v6.0</text>\n  <rect x=\"190\" y=\"126\" width=\"484.72499999999997\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"682.7249999999999\" y=\"145\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">64.63</text>\n  <text x=\"20\" y=\"184\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">DALLE 3</text>\n  <rect x=\"190\" y=\"164\" width=\"507.82499999999993\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"705.8249999999999\" y=\"183\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">67.71</text>\n  <text x=\"20\" y=\"222\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Flux-pro</text>\n  <rect x=\"190\" y=\"202\" width=\"590.175\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"788.175\" y=\"221\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">78.69</text>\n  <text x=\"20\" y=\"260\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Ideogram-1.0</text>\n  <rect x=\"190\" y=\"240\" width=\"598.125\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"796.125\" y=\"259\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">79.75</text>\n  <text x=\"20\" y=\"298\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Ideogram-2.0</text>\n  <rect x=\"190\" y=\"278\" width=\"600.9000000000001\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"798.9000000000001\" y=\"297\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">80.12</text>\n  <text x=\"20\" y=\"336\" font-size=\"12\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\">Playground v3</text>\n  <g data-claude-anchor=\"ev-pgv3\">\n    <rect x=\"190\" y=\"316\" width=\"664.6500000000001\" height=\"26\" rx=\"4\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  </g>\n  <text x=\"862.6500000000001\" y=\"335\" font-size=\"12\" text-anchor=\"start\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">88.62</text>\n  <g data-claude-anchor=\"ev-note\">\n    <rect x=\"20\" y=\"365\" width=\"1020\" height=\"36\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"530.0\" y=\"387.0\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sub-scores: Text 82.09 (Ideogram-2.0 75.32, Flux-pro 69.47); Count 84.30; Position 87.21 -- all best in the table</text>\n  </g>\n</svg>",
+   "caption": "Figure 8. DPG-bench Hard overall accuracy of eight models, copied from Table 2 (cf. paper Fig. 16, Table 2).",
+   "number": "8",
+   "anchors": {
+    "ev-pgv3": "s3-9",
+    "ev-note": "s3-9"
+   },
+   "paper_ref": "cf. paper Fig. 16, Table 2"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  CAP[\"caption (one of 6 levels) 3.1\"] --> LLM[\"frozen Llama3-8B 3.3\"]\n  IMG[\"training image\"] --> VAE[\"16-channel VAE 3.2\"]\n  VAE -->|\"z (B,16,h,w)\"| EDM[\"EDM noising 3.4\"]\n  EDM -->|\"noisy z\"| TOK[\"tokens + 2D RoPE 3.5\"]\n  LLM -->|\"h1..h32 (B,S,D)\"| BLK[\"32 deep-fusion blocks 3.6\"]\n  TOK -->|\"(B,N,D)\"| BLK\n  BLK -->|\"(B,N,D)\"| SK[\"skips + mid downsample 3.7\"]\n  SK -->|\"denoised z\"| OUT[\"output / loss 3.4\"]\n  OUT -.->|\"inference\"| DEC[\"VAE decoder 3.2\"]\n  OUT -.-> STAB[\"skip-step rule 3.8\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class BLK,SK attn\n  class LLM,VAE,DEC,TOK mlp\n  class CAP,IMG,EDM,OUT,STAB norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "CAP",
+      "label": "caption (one of 6 levels) 3.1",
+      "type": "preprocess",
+      "stage": "s3-1"
+     },
+     {
+      "id": "LLM",
+      "label": "frozen Llama3-8B 3.3",
+      "type": "embed",
+      "stage": "s3-3"
+     },
+     {
+      "id": "IMG",
+      "label": "training image",
+      "type": "io",
+      "stage": "s3-2"
+     },
+     {
+      "id": "VAE",
+      "label": "16-channel VAE 3.2",
+      "type": "vae",
+      "stage": "s3-2"
+     },
+     {
+      "id": "EDM",
+      "label": "EDM noising 3.4",
+      "type": "diffusion",
+      "stage": "s3-4"
+     },
+     {
+      "id": "TOK",
+      "label": "tokens + 2D RoPE 3.5",
+      "type": "embed",
+      "stage": "s3-5"
+     },
+     {
+      "id": "BLK",
+      "label": "32 deep-fusion blocks 3.6",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "SK",
+      "label": "skips + mid downsample 3.7",
+      "type": "pool",
+      "stage": "s3-7"
+     },
+     {
+      "id": "OUT",
+      "label": "output / loss 3.4",
+      "type": "loss",
+      "stage": "s3-4"
+     },
+     {
+      "id": "DEC",
+      "label": "VAE decoder 3.2",
+      "type": "vae",
+      "stage": "s3-2"
+     },
+     {
+      "id": "STAB",
+      "label": "skip-step rule 3.8",
+      "type": "other",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "CAP",
+      "to": "LLM",
+      "kind": "main"
+     },
+     {
+      "from": "IMG",
+      "to": "VAE",
+      "kind": "main"
+     },
+     {
+      "from": "VAE",
+      "to": "EDM",
+      "kind": "main",
+      "label": "z (B,16,h,w)"
+     },
+     {
+      "from": "EDM",
+      "to": "TOK",
+      "kind": "main",
+      "label": "noisy z"
+     },
+     {
+      "from": "LLM",
+      "to": "BLK",
+      "kind": "main",
+      "label": "h1..h32 (B,S,D)"
+     },
+     {
+      "from": "TOK",
+      "to": "BLK",
+      "kind": "main",
+      "label": "(B,N,D)"
+     },
+     {
+      "from": "BLK",
+      "to": "SK",
+      "kind": "main",
+      "label": "(B,N,D)"
+     },
+     {
+      "from": "SK",
+      "to": "OUT",
+      "kind": "main",
+      "label": "denoised z"
+     },
+     {
+      "from": "OUT",
+      "to": "DEC",
+      "kind": "residual",
+      "label": "inference"
+     },
+     {
+      "from": "OUT",
+      "to": "STAB",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow: frozen LLM on the left supplies per-layer states to the 32 image blocks; training updates only the image model (cf. paper Fig. 2).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "2 (worked examples)",
+   "prov_text": "example",
+   "value": 2,
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height in pixels",
+   "kind": "input",
+   "display": "1024 (illustrative)",
+   "prov_text": "[Stated, §3] 1024 px is a training scale; exact H, W per bucket Not specified",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "min": 256,
+   "max": 2048,
+   "step": 64
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width in pixels",
+   "kind": "input",
+   "display": "1024 (illustrative)",
+   "prov_text": "[Stated, §3]",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "min": 256,
+   "max": 2048,
+   "step": 64
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "VAE latent channels",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Stated, §2.1.3] \"trained our in-house VAE with 16 channels\"",
+   "value": 16,
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.3"
+   }
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "VAE spatial downsampling factor",
+   "kind": "input",
+   "display": "8 (illustrative)",
+   "prov_text": "Not specified in the paper; 8 is the common value, used only for examples",
+   "value": 8,
+   "prov": {
+    "label": "unspecified"
+   },
+   "min": 4,
+   "max": 16,
+   "step": 4
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "latent height H/f",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 1024/8 (illustrative)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f"
+  },
+  {
+   "id": "w",
+   "latex": "w",
+   "name": "latent width W/f",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 1024/8 (illustrative)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f"
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "patch size of the image tokenizer",
+   "kind": "input",
+   "display": "2 (illustrative)",
+   "prov_text": "Not specified in the paper",
+   "value": 2,
+   "prov": {
+    "label": "unspecified"
+   },
+   "min": 1,
+   "max": 4,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "number of image tokens (h/p)·(w/p)",
+   "kind": "derived",
+   "display": "4096",
+   "prov_text": "[Derived] 64·64 (illustrative; depends on f and p)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "(h/p)*(w/p)"
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "number of image blocks = LLM layers",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Stated, §2.1.2] \"Among the 32 layers\"",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2"
+   }
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "hidden width of image and LLM blocks",
+   "kind": "const",
+   "display": "4096",
+   "prov_text": "[Assumed, Llama3-8B public config; not in the paper] the paper says only \"matching ... hidden dimension size\"",
+   "value": 4096,
+   "prov": {
+    "label": "assumed",
+    "cite": "Llama3-8B public config; not in the paper"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "32",
+   "prov_text": "[Assumed, Llama3-8B public config; not in the paper]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "Llama3-8B public config; not in the paper"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head dimension D/n_h",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 4096/32",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "n_kv",
+   "latex": "n_{\\text{kv}}",
+   "name": "key/value heads in the mirrored block",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Assumed, Llama3-8B public config; not in the paper]; whether the image block copies grouped-query attention is Not specified",
+   "value": 8,
+   "prov": {
+    "label": "assumed",
+    "cite": "Llama3-8B public config; not in the paper"
+   }
+  },
+  {
+   "id": "d_ff",
+   "latex": "d_{\\text{ff}}",
+   "name": "feed-forward hidden width",
+   "kind": "const",
+   "display": "14336",
+   "prov_text": "[Assumed, Llama3-8B public config; not in the paper]",
+   "value": 14336,
+   "prov": {
+    "label": "assumed",
+    "cite": "Llama3-8B public config; not in the paper"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "number of text tokens",
+   "kind": "input",
+   "display": "Not specified",
+   "prov_text": "the paper gives no prompt length limit; examples use S = 7",
+   "prov": {
+    "label": "unspecified"
+   },
+   "value": 7,
+   "min": 1,
+   "max": 256,
+   "step": 1
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "captions per image",
+   "kind": "const",
+   "display": "6",
+   "prov_text": "[Stated, §3] \"captions of six different lengths\"",
+   "value": 6,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "id": "Q_n",
+   "latex": "Q_{\\text{n}}",
+   "name": "CapsBench questions",
+   "kind": "const",
+   "display": "2471",
+   "prov_text": "[Stated, §4.2]",
+   "value": 2471,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Playground v3: 32 image blocks mirroring Llama3-8B, 24B parameters stated",
+   "values": {},
+   "reported_params": {
+    "value": 24000000000.0,
+    "display": "24B",
+    "tolerance": 0.03,
+    "prov": {
+     "label": "stated",
+     "cite": "§1 (scale it to 24B parameters)"
+    }
+   }
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "caps",
+    "label": "Multi-level captions",
+    "type": "preprocess",
+    "stage": "s3-1",
+    "sublabel": "6 levels, 1 sampled"
+   },
+   {
+    "id": "img",
+    "label": "Training image",
+    "type": "io",
+    "stage": "s3-2"
+   },
+   {
+    "id": "vae",
+    "label": "VAE encoder (16 ch)",
+    "type": "vae",
+    "stage": "s3-2",
+    "sublabel": "z = E(x)"
+   },
+   {
+    "id": "llm",
+    "label": "Frozen Llama3-8B",
+    "type": "embed",
+    "stage": "s3-3",
+    "sublabel": "hidden state of all 32 layers"
+   },
+   {
+    "id": "edm",
+    "label": "EDM noising",
+    "type": "diffusion",
+    "stage": "s3-4",
+    "sublabel": "sigma, preconditioning",
+    "phase": "train"
+   },
+   {
+    "id": "tok",
+    "label": "Patchify + 2D RoPE",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "expand-PE"
+   },
+   {
+    "id": "attn",
+    "label": "Joint attention (image Q, [img;txt] K,V)",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "heads / head dim = Llama3-8B"
+   },
+   {
+    "id": "ffn",
+    "label": "Feed-forward + residual",
+    "type": "mlp",
+    "stage": "s3-6"
+   },
+   {
+    "id": "unet",
+    "label": "U-Net skips + mid downsample",
+    "type": "pool",
+    "stage": "s3-7",
+    "sublabel": "K,V 4x shorter"
+   },
+   {
+    "id": "out",
+    "label": "Denoised latent / loss",
+    "type": "loss",
+    "stage": "s3-4",
+    "phase": "train"
+   },
+   {
+    "id": "stab",
+    "label": "Skip-step rule",
+    "type": "other",
+    "stage": "s3-8",
+    "sublabel": "discard iteration",
+    "phase": "train"
+   },
+   {
+    "id": "dec",
+    "label": "VAE decoder",
+    "type": "vae",
+    "stage": "s3-2",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "vae",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "vae",
+    "to": "edm",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "caps",
+    "to": "llm"
+   },
+   {
+    "from": "edm",
+    "to": "tok",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "tok",
+    "to": "attn",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "llm",
+    "to": "attn",
+    "kind": "cross"
+   },
+   {
+    "from": "attn",
+    "to": "ffn",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "ffn",
+    "to": "unet",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "unet",
+    "to": "out",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   {
+    "from": "out",
+    "to": "stab",
+    "phase": "train"
+   },
+   {
+    "from": "out",
+    "to": "dec",
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "blk",
+    "label": "Deep-fusion block × L",
+    "nodes": [
+     "attn",
+     "ffn"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Multi-level captions and PG Captioner",
+   "purpose": "Caption generator and sampler: PG Captioner writes six captions of different detail for each training image, and training draws one at random [Stated, §3, §4.1].",
+   "input": {
+    "md": "An image `(3, H, W)`; output per image: K = 6 captions (text). Illustrative batch: B = 4 images.",
+    "shape": [
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "The captioner is a standard vision-language model: a vision encoder, a vision-language adapter and a decoder-only language model [Stated, §4.1]. It is trained with synthetic data generation workflows and iterative self-improvement. The six captions run from fine-grained details (small objects, lighting, style, visual effects) to coarse concepts (Fig. 3). At each training visit one caption level is drawn uniformly. The paper says \"randomly sampled\", uniform is the natural reading [Assumed, not stated].",
+   "plain": "Every image is described several times, from a long paragraph naming every small object and lighting effect down to a short phrase naming only the main idea. During training the model sees one of those descriptions at a time, and the same image appears again later with another description. The idea is that the model learns which words are general and which are specific, so a short prompt such as \"a woman at a market\" produces varied pictures, while a long prompt is followed closely.",
+   "why": "Earlier work re-captioned datasets with machine captions [Stated, §3: DALL-E 3 [4], SD3 [15]], but one caption style per image creates dataset bias and risks over-fitting. The paper argues that several levels help the model learn a \"linguistic concept hierarchy\", give more diverse outputs for short prompts, follow detailed prompts more closely, and, when the SFT dataset is small, prevent over-fitting and spread the good image properties of the SFT set to other domains. The paper gives no ablation number for multi-level captions, only the qualitative short-prompt samples of Fig. 4 and the downstream results. Cost: running a large captioner over the whole training set, six times per image, and the captioner itself needs a large model and a high-resolution vision encoder, since the paper reports that small models need far more data to produce coherent long captions. The captions also decide what the language model ever sees: levels that omit shapes, sizes or artifacts teach the image model nothing about them, which is exactly the gap CapsBench exposes in 3.9. The paper also found an inverse relation between captioner size and data needed: small models need far more data to write coherent long captions [Stated, §4.1], and a high-resolution vision encoder matters for detail.",
+   "example": "Four images, six captions each: 24 captions stored. At iteration t, `torch.randint(0, 6, (4,))` picks one level per image. A caption of the example in Fig. 5 runs to several hundred words (a Milky Way scene with a figure on a rock); the coarse level of the same image can be one phrase.",
+   "pitfalls": [
+    "Sample the level per image per iteration, not once per epoch, otherwise the model sees one text style for a whole pass.",
+    "Level lengths, the exact six formats and the sampling weights are not given; do not assume equal weight is what the authors used.",
+    "Evaluation prompts in the paper are long PG Captioner outputs (Fig. 9 prompts); a model trained on six levels should also be tested on short prompts."
+   ],
+   "equations": [
+    {
+     "latex": "c_t \\sim \\mathrm{Uniform}\\{c^{(1)}, \\dots, c^{(K)}\\}, \\quad K = 6",
+     "where": "c^{(k)} is the k-th caption of the image, K is six, and c_t is the caption used in iteration t. The equation says the same picture is seen with different amounts of text detail in different iterations [Derived] from §3.\n4. Output. One caption string per image per iteration, which Llama3-8B encodes in 3.3.\n5. Connections. Feeds 3.3. Captions are also the prompts used to create the human-designer comparison (6.1) and the MSCOCO long-caption test (Table 6)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\nclass MultiLevelCaptions:\n    \"\"\"Each image owns K = 6 captions (fine -> coarse); one is drawn per visit.\"\"\"\n    def __init__(self, captions_per_image, K=6):\n        assert all(len(c) == K for c in captions_per_image)\n        self.caps, self.K = captions_per_image, K\n    def sample(self, idx, g):\n        level = torch.randint(0, self.K, (len(idx),), generator=g)       # uniform over the K levels\n        return [self.caps[i][int(l)] for i, l in zip(idx, level)]\n\ncaps = [[f\"img{i}-level{k}\" for k in range(6)] for i in range(4)]\nds = MultiLevelCaptions(caps)\ng = torch.Generator().manual_seed(0)\nout = ds.sample([0, 1, 2, 3], g)\nassert len(out) == 4 and all(o.startswith(\"img\") for o in out)\nprint(\"s1 ok\", out)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.1"
+   },
+   "nodes": [
+    "caps"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "'caption'"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "1",
+    "length_label": "caption tokens"
+   },
+   "steps": [
+    {
+     "label": "image → PG Captioner",
+     "shape": [
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "K = 6 captions, fine → coarse",
+     "shape": [
+      "K"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "c ~ Uniform{1..K} per visit",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "In-house 16-channel VAE",
+   "purpose": "The autoencoder that maps images to the latent space where diffusion runs and back; the paper trains its own with 16 channels instead of using a 4-channel VAE [Stated, §2.1.3].",
+   "input": {
+    "md": "Image `(B, 3, H, W)` = (2, 3, 1024, 1024) illustrative; output latent `(B, C_z, h, w)` = (2, 16, 128, 128) if f = 8 (f Not specified).",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Encoder E compresses the image; decoder D reconstructs it. The training was progressive from low to high resolution: not only 256 x 256 but also 512 x 512, which \"further enhanced reconstruction performance\" [Stated, §2.1.3]. The paper's Table 7 evaluates at 256, 512 and 1024 px.",
+   "plain": "Diffusion would be too expensive on raw pixels, so the image is squeezed into a small grid of numbers first. The grid has 16 numbers at every position rather than 4, so fine detail such as small faces, thin strokes and small lettering survives the squeeze. The decoder turns the generated grid back into pixels.",
+   "why": "Emu [11] raised the channels from 4 to 16 to improve small faces and words, and the paper follows it [Stated, §2.1.3]. Training at 512 px as well as 256 px gave better reconstruction. Table 7 gives the effect: at 1024 px the SDXL 4-channel VAE reaches PSNR 28.11, SSIM 0.840, LPIPS 0.116 and the new VAE 33.44, 0.939, 0.060; at 256 px 24.96 vs 29.76 PSNR. Negative results: adding Emu's frequency method gave no improvement, and replacing the VAE with pre-trained CLIP or DINOv2 encoders gave comparable reconstruction but latent spaces that made diffusion training unstable, whether frozen or fine-tuned [Stated, §2.1.3]. The trade-off is that a 16-channel latent is a harder target for diffusion than 4 channels, because the network has four times as many numbers to predict at each position; the paper gives no direct measurement of that cost, and the only related evidence is the failed CLIP and DINOv2 latent spaces, which shows that a good reconstruction alone is not enough.",
+   "example": "1024 x 1024 x 3 = 3,145,728 values; at f = 8 and 16 channels the latent has 16 x 128 x 128 = 262,144 values (illustrative, f assumed), a 12x reduction; a 4-channel latent would hold 65,536.",
+   "pitfalls": [
+    "The downsampling factor f is not in the paper. Do not hard-code 8 into your model without checking it against the checkpoint you reproduce.",
+    "A better PSNR does not guarantee an easier diffusion target; the paper's CLIP/DINOv2 experiment shows reconstruction can match while diffusion training becomes unstable.",
+    "Progressive training means the same weights see 256 then 512 px; test reconstruction at the generation resolution, as Table 7 does."
+   ],
+   "equations": [
+    {
+     "latex": "z = E(x) \\in \\mathbb{R}^{C_z \\times h \\times w}, \\quad \\hat{x} = D(z), \\quad C_z = 16",
+     "where": "x is the image, z the latent with C_z = 16 channels, x-hat the reconstruction. The equation says the diffusion model works on z and the final picture is D applied to the generated z [Derived]. Loss terms and the architecture of E and D are Not specified.\n4. Output. A latent with four times the channels of SDXL's VAE per spatial position (16 vs 4), so each latent position stores more detail.\n5. Connections. E feeds the noising step 3.4; D is the last step at inference."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass TinyVAE(nn.Module):\n    \"\"\"16-channel VAE sketch. The downsampling factor f is NOT stated in the paper; f = 8 is only illustrative.\"\"\"\n    def __init__(self, C_z=16, f=8, width=8):\n        super().__init__()\n        n = {8: 3}[f]\n        layers, c = [], 3\n        for _ in range(n):\n            layers += [nn.Conv2d(c, width, 3, 2, 1), nn.SiLU()]; c = width\n        self.enc = nn.Sequential(*layers, nn.Conv2d(c, C_z, 3, 1, 1))\n        dec = [nn.Conv2d(C_z, width, 3, 1, 1), nn.SiLU()]\n        for _ in range(n):\n            dec += [nn.Upsample(scale_factor=2), nn.Conv2d(width, width, 3, 1, 1), nn.SiLU()]\n        self.dec = nn.Sequential(*dec, nn.Conv2d(width, 3, 3, 1, 1))\n        self.C_z, self.f = C_z, f\n    def forward(self, x):\n        B, _, H, W = x.shape\n        z = self.enc(x)\n        assert z.shape == (B, self.C_z, H // self.f, W // self.f)\n        xr = self.dec(z)\n        assert xr.shape == x.shape\n        return z, xr\n\nvae = TinyVAE()\nz, xr = vae(torch.randn(2, 3, 64, 64))\nprint(\"s2 ok\", tuple(z.shape))",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.3"
+   },
+   "nodes": [
+    "img",
+    "vae",
+    "dec"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "encoder E (16 channels)",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "latent z",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "decoder D",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "vae"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Frozen Llama3-8B: one hidden state per layer",
+   "purpose": "The text encoder: Llama3-8B, kept frozen, run once on the caption to produce the hidden state after each of its 32 layers [Stated, §2.1.1, §2.1.2].",
+   "input": {
+    "md": "Caption tokens `(B, S)` with S = 7 in the example (prompt length limit Not specified); output list of L = 32 tensors, each `(B, S, D)` with D = 4096 [Assumed, Llama3-8B public config].",
+    "shape": [
+     "B",
+     "S"
+    ]
+   },
+   "operations": "A causal (decoder-only) transformer reads the tokens; after every block the hidden state is saved. The paper says \"hidden embedding outputs from each corresponding layer\" are used as conditioning at each respective layer of the image model. The LLM \"only needs to run once to generate all the intermediate hidden embeddings\" during diffusion sampling [Stated, §2.1.2]. Whether a final norm is applied, whether there is a system prompt or instruction template, and the padding scheme are Not specified.",
+   "plain": "The prompt is read by the language model exactly as it normally would be. But instead of keeping only the final answer, every intermediate state is recorded. Early layers hold mostly word-level information, later layers hold sentence-level meaning, and the image network gets all of them, each at its matching depth.",
+   "why": "The usual T5 or CLIP recipe takes the last layer, sometimes the penultimate one. The paper says choosing the best layers is cumbersome and that the continuity of information through every layer is what gives a decoder-only language model its generative power, so \"the knowledge within the LLM spans across all its layers\" [Stated, §2.1.1]. Mirroring all layers removes the need to pick one. The paper gives no ablation comparing this with last-layer conditioning, so the benefit is supported by results only: DPG-bench 87.04 vs SD3-Medium 84.08 (SD3 uses T5 and CLIP in its own design) and the DPG-bench Hard gains of Table 2; those differences also include data, VAE and model size, so they do not isolate this one choice. Cost: storing 32 per-layer text states per prompt (32 x S x 4096 hidden values, or the per-layer text K and V if they are taken from the LLM side as Fig. 2 draws them) and a frozen 8B-class model in memory; benefit: one language-model pass per prompt rather than per step. One further point: Llama3 is causal, so a token's hidden state only sees earlier tokens; how the paper's joint attention handles that is Not specified.",
+   "example": "S = 7 tokens, B = 2: 32 tensors of `(2, 7, 4096)`, i.e. 32 x 2 x 7 x 4096 = 1,835,008 values per prompt batch.",
+   "pitfalls": [
+    "Run the LLM once and cache all 32 states; recomputing per denoising step wastes the central efficiency claim.",
+    "Keep it frozen and in eval mode (no dropout); gradients must not flow into it, the paper trains \"only the image model component\".",
+    "Take the output of each block, not its input; the paper says \"hidden embedding outputs from each corresponding layer\". Check the off-by-one for layer 1 against your implementation."
+   ],
+   "equations": [
+    {
+     "latex": "H^{(0)} = \\mathrm{Embed}(\\text{tokens}), \\qquad H^{(l)} = \\mathrm{LLMBlock}_l\\big(H^{(l-1)}\\big), \\quad l = 1,\\dots,32",
+     "where": "H^(l) is the hidden state after language-model layer l, and image block l is conditioned on H^(l). The equation says the text condition is a stack of 32 states, one per layer, not one tensor [Derived] from §2.1.1.\n4. Output. Thirty-two `(B, S, D)` tensors, cached for all sampling steps.\n5. Connections. Each H^(l) goes to image block l in 3.6."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass TinyCausalLM(nn.Module):\n    \"\"\"Stand-in for the frozen decoder-only LLM: returns the hidden state after EVERY layer (L of them).\"\"\"\n    def __init__(self, vocab=100, D=32, heads=4, L=4):\n        super().__init__()\n        self.emb = nn.Embedding(vocab, D)\n        self.layers = nn.ModuleList(nn.TransformerEncoderLayer(D, heads, 4 * D, batch_first=True, norm_first=True) for _ in range(L))\n        for p in self.parameters(): p.requires_grad_(False)         # frozen\n    @torch.no_grad()\n    def forward(self, tokens):\n        B, S = tokens.shape\n        mask = torch.triu(torch.ones(S, S, dtype=torch.bool), 1)    # causal\n        h, outs = self.emb(tokens), []\n        for lyr in self.layers:\n            h = lyr(h, src_mask=mask)\n            assert h.shape == (B, S, self.emb.embedding_dim)\n            outs.append(h)\n        return outs\n\nlm = TinyCausalLM()\nhs = lm(torch.randint(0, 100, (2, 7)))                               # computed ONCE per prompt\nassert len(hs) == 4 and hs[0].shape == (2, 7, 32)\nprint(\"s3 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.1, §2.1.2"
+   },
+   "nodes": [
+    "llm"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "S",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "L states",
+      "shape": [
+       "L",
+       "B",
+       "S",
+       "D"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "S",
+    "width": "D",
+    "length_label": "text tokens"
+   },
+   "steps": [
+    {
+     "label": "token embedding",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "frozen block 1 → h1",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "... blocks 2 to 31",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "frozen block 32 → h32",
+     "shape": [
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "cache all 32 states (once per prompt)",
+     "shape": [
+      "L",
+      "B",
+      "S",
+      "D"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Noising, EDM training and multi-aspect buckets",
+   "purpose": "The diffusion formulation and the training data layout: EDM noise schedule, with square 256 px training first and multi-aspect buckets at 512 and 1024 px [Stated, §3].",
+   "input": {
+    "md": "Clean latent `(B, 16, h, w)`; output a noisy latent and the training loss.",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "The paper says only that the model is trained with the EDM formulation [27] and that it keeps the EDM schedule from PGv2.5 instead of moving to flow matching, with \"no specific reason\" except that no limits had been seen. It tried EDM2's dynamic timestep weighting with no significant gain, suspecting that its much larger and more diverse data differ from the ImageNet setting of EDM2 [Stated, §3]. The EDM equations below come from the EDM paper, not from this report. The sigma sampling constants (P_mean, P_std), sigma_data and the loss weighting are Not specified in the PGv3 paper.",
+   "plain": "The clean latent is corrupted with a random amount of noise and the transformer is asked to recover it. The same network sees many different noise levels. Images are grouped by shape (buckets), so the model sees wide, tall and square images instead of only squares and can generate several aspect ratios.",
+   "why": "Flow matching (used by SD3 and others) is the current trend; the paper keeps EDM only because it saw no performance limit and EDM2's timestep weighting gave no gain [Stated, §3]. No ablation compares EDM with flow matching. Starting at low resolution is cheaper, and online bucketing lets the same model handle aspect ratios; the paper gives no cost numbers. The practical consequence is that sampler details (steps, solver, guidance scale) are Not specified in the report, so a reproduction has to pick EDM defaults and tune them; the report's only statement about the formulation is that it stayed with the schedule it used for PGv2.5.",
+   "example": "Illustrative: B = 2 latents `(2, 16, 128, 128)`; one sigma per sample, noise of the same shape; the denoiser returns `(2, 16, 128, 128)`. With the EDM default sigma_data = 0.5 (EDM paper), c_skip = 0.25/(sigma² + 0.25).",
+   "pitfalls": [
+    "Do not copy EDM constants from this report; it gives none. P_mean = -1.2, P_std = 1.2 and sigma_data = 0.5 in the sketch are the EDM paper's defaults only.",
+    "Latent standardisation matters for sigma_data; the report does not say how the 16-channel latent is scaled.",
+    "Bucketed batches must contain images of one shape, otherwise token counts differ within a batch."
+   ],
+   "equations": [
+    {
+     "latex": "D_\\theta(z+n;\\sigma) = c_{\\mathrm{skip}}(\\sigma)(z+n) + c_{\\mathrm{out}}(\\sigma)\\,F_\\theta\\big(c_{\\mathrm{in}}(\\sigma)(z+n);\\, c_{\\mathrm{noise}}(\\sigma)\\big)"
+    },
+    {
+     "latex": "\\mathcal{L} = \\mathbb{E}_{\\sigma, z, n}\\big[\\lambda(\\sigma)\\,\\lVert D_\\theta(z+n;\\sigma) - z\\rVert^2\\big], \\quad n \\sim \\mathcal{N}(0,\\sigma^2 I)",
+     "where": "z is the clean latent, n Gaussian noise of standard deviation sigma, F_theta the image transformer, c_skip, c_out, c_in and c_noise are EDM's preconditioning functions, and lambda(sigma) the loss weight. The equations say the network is wrapped so that its input and output are well-scaled at every noise level, and the loss measures how close the denoised latent is to the clean one [Derived: EDM paper, not PGv3]. Multi-aspect training follows PGv2.5 [33]: start with 256 px squares, then online bucketing at 512 and 1024 px.\n4. Output. A denoised latent estimate and a scalar loss.\n5. Connections. Receives z from 3.2, tokens from 3.5, text states from 3.3 and returns the target to 3.6's output."
+    }
+   ],
+   "code": "import torch\n\n# EDM preconditioning (Karras et al. 2022). PGv3 says only \"trained using the EDM formulation\";\n# P_mean, P_std and sigma_data below are the EDM paper's defaults, NOT values stated by PGv3.\nP_mean, P_std, sigma_data = -1.2, 1.2, 0.5\n\ndef edm_step(denoiser, z, g):\n    B = z.shape[0]\n    sigma = torch.exp(P_mean + P_std * torch.randn(B, generator=g)).view(B, 1, 1, 1)\n    n = torch.randn(z.shape, generator=g) * sigma\n    c_skip = sigma_data**2 / (sigma**2 + sigma_data**2)\n    c_out = sigma * sigma_data / (sigma**2 + sigma_data**2).sqrt()\n    c_in = 1 / (sigma**2 + sigma_data**2).sqrt()\n    F = denoiser(c_in * (z + n), sigma)                              # image DiT output\n    D = c_skip * (z + n) + c_out * F\n    lam = (sigma**2 + sigma_data**2) / (sigma * sigma_data) ** 2\n    loss = (lam * (D - z) ** 2).mean()\n    assert D.shape == z.shape and loss.ndim == 0\n    return loss\n\ng = torch.Generator().manual_seed(0)\nz = torch.randn(2, 16, 8, 8)\nprint(\"s4 ok\", float(edm_step(lambda x, s: x * 0.0, z, g)))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   },
+   "nodes": [
+    "edm",
+    "out"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ],
+    "extra": [
+     {
+      "name": "loss",
+      "shape": [
+       "1"
+      ]
+     }
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-6"
+    ],
+    "to": [
+     "s3-5",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "h*w",
+    "width": "C_z",
+    "length_label": "latent positions"
+   },
+   "steps": [
+    {
+     "label": "sigma from the EDM schedule",
+     "shape": [
+      "B"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "z + n, n ~ N(0, sigma² I)",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "preconditioned denoiser D",
+     "shape": [
+      "B",
+      "C_z",
+      "h",
+      "w"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "weighted MSE to z",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Image tokens and 2D rotary position embedding",
+   "purpose": "Turn the noisy latent into a token sequence and encode where each token sits using a 2D Rotary Position Embedding (RoPE), the same family as Llama3's [Stated, §2.1.2].",
+   "input": {
+    "md": "Noisy latent `(B, 16, h, w)`; output tokens `(B, N, D)` with N = (h/p)(w/p); patch size p Not specified.",
+    "shape": [
+     "B",
+     "C_z",
+     "h",
+     "w"
+    ]
+   },
+   "operations": "The latent is divided into patches and projected to width D. Positions use 2D RoPE: part of each query/key vector rotates with the row id and part with the column id (the split is Not specified). The paper tested two id schemes. \"Interpolating-PE\" keeps the first and last position id fixed whatever the sequence length and interpolates in between, an idea used by SD3 and others. \"Expand-PE\" increases the id with the sequence length, ordinary positional embedding [Stated, §2.1.2].",
+   "plain": "Attention does not know where a token came from unless told. RoPE rotates each token's query and key by an angle that depends on its row and column, so nearby tokens match more strongly. The choice of how to count positions decides whether the model can later draw an image shape it never saw in training.",
+   "why": "Interpolating-PE squeezes any image into the same id range, which is neat for one fixed model but \"caused the model to overfit heavily on training resolutions and failed to generalize to unseen aspect ratios\"; expand-PE \"performed well, showing no signs of resolution overfitting\", so the traditional version was kept [Stated, §2.1.2]. The paper gives no numbers for this comparison. Cost: ids grow with image size, so very large images use position ids never seen in training; the paper does not discuss extrapolation limits. The comparison also covers only these two variants: other ways of writing 2D RoPE exist and the paper says several prior works explored them, but it tested only the interpolating and expand types.",
+   "example": "A 4 x 6 token grid, head dim 8: row ids 0..3 and column ids 0..5 under expand-PE; under interpolating-PE with n_ref = 16 the same grid gets row ids 0, 5, 10, 15 (illustrative). A larger 8 x 12 grid under expand-PE reuses ids 0..3 and extends to 7 and 11.",
+   "pitfalls": [
+    "The split of head dimensions between rows and columns, the RoPE base and the patch size are not given.",
+    "Do not interpolate ids when you want aspect-ratio generalisation; the paper reports that variant over-fits.",
+    "Text tokens are not given RoPE ids in the paper's description; how text positions are handled in joint attention is Not specified."
+   ],
+   "equations": [
+    {
+     "latex": "q_i' = R(\\mathrm{pos}_i)\\, q_i, \\qquad k_j' = R(\\mathrm{pos}_j)\\, k_j, \\qquad \\mathrm{id}^{\\mathrm{expand}}_r = r, \\quad \\mathrm{id}^{\\mathrm{interp}}_r = r\\,\\frac{n_{\\mathrm{ref}}-1}{n-1}",
+     "where": "R(pos) is the rotation matrix of RoPE for a position, r the row (or column) index, n the number of rows (columns) of this image and n_ref the fixed range of the interpolating variant. The equations say that attention scores depend on the relative offset of two tokens; they are [Derived] from the paper's prose and illustrate the two schemes, since the paper gives no formulas.\n4. Output. Image tokens carrying position through RoPE in later attention.\n5. Connections. Output tokens go to 3.6; RoPE is applied to image queries and keys in each block."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\ndef rope_ids(h, w, mode, ref=16):\n    \"\"\"2D position ids for an h x w token grid. expand: id = index. interpolating: fixed start/end, ids stretched.\"\"\"\n    if mode == \"expand\":\n        r, c = torch.arange(h).float(), torch.arange(w).float()\n    else:\n        r = torch.linspace(0, ref - 1, h); c = torch.linspace(0, ref - 1, w)\n    return r, c\n\ndef rope_2d(x, r, c):\n    \"\"\"x: (B, N, H, d_h); first half of d_h rotates with the row id, second half with the column id.\"\"\"\n    B, N, Hh, d = x.shape\n    h, w = len(r), len(c)\n    assert N == h * w and d % 4 == 0\n    pos_r = r.repeat_interleave(w); pos_c = c.repeat(h)              # (N,) row-major\n    def rot(t, pos):\n        half = t.shape[-1] // 2\n        freq = 1.0 / (10000 ** (torch.arange(half).float() / half))\n        ang = pos[None, :, None, None] * freq\n        t1, t2 = t[..., :half], t[..., half:]\n        return torch.cat([t1 * ang.cos() - t2 * ang.sin(), t1 * ang.sin() + t2 * ang.cos()], -1)\n    return torch.cat([rot(x[..., : d // 2], pos_r), rot(x[..., d // 2:], pos_c)], -1)\n\nfor mode in (\"expand\", \"interp\"):\n    r, c = rope_ids(4, 6, mode)\n    out = rope_2d(torch.randn(1, 24, 2, 8), r, c)\n    assert out.shape == (1, 24, 2, 8)\nprint(\"s5 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2"
+   },
+   "nodes": [
+    "tok"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "image tokens"
+   },
+   "steps": [
+    {
+     "label": "patchify (p Not specified)",
+     "shape": [
+      "B",
+      "N",
+      "'C_in'"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "linear to width D",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "expand-PE row / column ids",
+     "shape": [
+      "N",
+      "2"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Deep-fusion transformer block with joint attention",
+   "purpose": "The core block, repeated 32 times, whose width, head count and head dimension match the corresponding Llama3-8B block and which attends jointly to image tokens and the text hidden state of layer l [Stated, §2.1.2, Fig. 2].",
+   "input": {
+    "md": "Image tokens `(B, N, D)` = (2, 4096, 4096) illustrative; text state H^(l) `(B, S, D)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "text state h_l",
+      "shape": [
+       "B",
+       "S",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Each block has one attention layer and one feed-forward layer, like Llama3. The image tokens give queries, keys and values; the text state gives keys and values. Keys and values from both are concatenated, and the image queries attend over the pool, extracting features from the combined image and text values. Compared with separate self- and cross-attention of UNet models, this is one operation, \"primarily motivated by the desire to reduce computational costs and inference time\" [Stated, §2.1.2]. What the paper's Fig. 2 draws, read directly from the rendered figure: only the image latents pass through the block's \"QKV Projection\", giving image Q, K and V; the text K and V are drawn as separate rows in the LLM's orange colour that enter the block already formed, with no projection of their own inside the PGv3 block; a \"K concat\" and a \"V concat\" join them to the image K and V; one \"matmul\" combines Q with the concatenated K and a second \"matmul\" applies the result to the concatenated V; an \"Add\" box sums the attention output with the block input (a residual line runs from the input latents), and an \"FFN\" box follows. In the left panel, an arrow runs from the LLM token column after each Llama3 block down to the matching PGv3 block. The figure is labelled \"simplified\": it draws no normalisation, no softmax or output projection, no residual around the FFN, no time-step input, no patchify step and no U-Net skips. The prose never says whose weights produce the text K and V; Fig. 2's drawing is most directly read as K and V coming from the LLM side (for example the LLM layer's own key/value projections), and the page's sketches follow that reading, tagged [Assumed, Fig. 2]. Time-step conditioning, norms and masking are Not specified.",
+   "plain": "In every block, each patch of the image looks at the other patches and at all the words of the prompt at the same time, as understood by the language model at this depth, and updates itself. The words are never rewritten by the image; they stay as the language model left them.",
+   "why": "SD3's MMDiT lets text and image interact at every layer too; the paper says PGv3's block \"shares a similar spirit\" and, treating an LLM block plus an image block as one layer, has the same philosophy, but is \"more minimalist and leverages the text encoder more thoroughly\" [Stated, §2.1.2]. PGv3 was finalised before SD3 was published. The paper reports \"several structural tweaks\" that did not help, without details. There is no ablation of the joint attention against cross-attention, or of any layer mapping; the evidence is the final results (Tables 1 to 4). Cost and trade-off: copying Llama3's width makes the image network very large; the paper counts 24B in total, and the arithmetic on the mirrored blocks (see 4.4) does not account for that number.",
+   "example": "B = 2, N = 4096 image tokens (illustrative, from f = 8, p = 2 at 1024 px), S = 7 text tokens, D = 4096, 32 heads of 128 (assumed Llama3-8B config): queries `(2, 32, 4096, 128)`, concatenated keys `(2, 8, 4103, 128)` with the 8 grouped KV heads, each shared by 4 query heads, attention scores per head 4096 x 4103, output `(2, 4096, 4096)`. Only N queries exist, so the text adds only S columns to the score matrix.",
+   "pitfalls": [
+    "Only image tokens produce queries; if you also create text queries you silently build an MMDiT-style two-stream block, which is not what Fig. 2 shows.",
+    "The head count and head dimension must equal Llama3's for the mirrored shapes; with grouped-query attention in Llama3 (public config) the K,V width differs from D.",
+    "The prose does not say whether text K,V use new trained projections; Fig. 2 draws them on the LLM side with no projection inside the image block, which is what the sketches follow (see 6.3 item 3).",
+    "If the text K,V are the LLM's own grouped-query keys and values (8 KV heads in the public Llama3-8B config), the image K,V must use the same grouping to be concatenated head by head; this is another reason the image block would copy Llama3's attention layout exactly."
+   ],
+   "equations": [
+    {
+     "latex": "K = [K_{\\mathrm{img}};\\, K_{\\mathrm{txt}}], \\quad V = [V_{\\mathrm{img}};\\, V_{\\mathrm{txt}}], \\quad A = \\mathrm{softmax}\\!\\Big(\\frac{Q_{\\mathrm{img}} K^{\\top}}{\\sqrt{d_h}}\\Big) V"
+    },
+    {
+     "latex": "x_l' = x_l + W_O A, \\qquad x_{l+1} = x_l' + \\mathrm{FFN}(x_l')",
+     "where": "Q_img, K_img and V_img come from the image tokens, K_txt and V_txt from H^(l), d_h is the head dimension and W_O the output projection. The first equation says each image token takes a weighted mix of both image and text values [Derived] from §2.1.2 and Fig. 2. The second is the Llama-style residual structure: Fig. 2 draws the \"Add\" after attention, while W_O, the norms and the residual around the FFN are [Assumed, Llama3 block structure] because the block \"mirrors\" Llama3 but the figure omits them. Only the image stream is updated.\n4. Output. Updated image tokens `(B, N, D)`.\n5. Connections. Receives tokens from 3.5 (or the previous block), H^(l) from 3.3; passes to the next block and the skip stash in 3.7."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass DeepFusionBlock(nn.Module):\n    \"\"\"Image block with ONE joint attention (image Q over [image K ; text K]) and ONE FFN.\n    Following paper Fig. 2: only the image tokens go through this block's QKV projection; the text K, V arrive\n    already formed from the LLM side (here: the frozen LLM layer's own k/v projections) [Assumed, Fig. 2; prose is silent].\n    Norms, W_O and the FFN residual are Llama-style assumptions; Fig. 2 ('simplified') does not draw them.\"\"\"\n    def __init__(self, D=64, heads=4, d_ff=128):\n        super().__init__()\n        self.h, self.dh = heads, D // heads\n        self.qkv = nn.Linear(D, 3 * D, bias=False)                     # image latents only (Fig. 2 'QKV Projection')\n        self.o = nn.Linear(D, D, bias=False)\n        self.n1, self.n2 = nn.RMSNorm(D), nn.RMSNorm(D)\n        self.ffn = nn.Sequential(nn.Linear(D, d_ff, bias=False), nn.SiLU(), nn.Linear(d_ff, D, bias=False))\n    def forward(self, x, kt, vt):\n        B, N, D = x.shape\n        S = kt.shape[2]\n        assert kt.shape == vt.shape == (B, self.h, S, self.dh)          # text K, V from LLM layer l\n        q, k, v = self.qkv(self.n1(x)).chunk(3, -1)\n        sp = lambda t: t.view(B, -1, self.h, self.dh).transpose(1, 2)\n        K = torch.cat([sp(k), kt], 2)                                   # 'K concat': (B, h, N+S, dh)\n        V = torch.cat([sp(v), vt], 2)                                   # 'V concat'\n        a = F.scaled_dot_product_attention(sp(q), K, V)                 # (B, h, N, dh): N queries only\n        x = x + self.o(a.transpose(1, 2).reshape(B, N, D))              # 'Add' with the block input\n        x = x + self.ffn(self.n2(x))                                    # 'FFN'\n        assert x.shape == (B, N, D)\n        return x\n\n# stand-in for the frozen LLM layer l: its own k/v projections applied to its input hidden state\nD, heads, S = 64, 4, 7\nllm_kv = nn.Linear(D, 2 * D, bias=False).requires_grad_(False)\nh_l = torch.randn(2, S, D)\nkt, vt = (t.view(2, S, heads, D // heads).transpose(1, 2) for t in llm_kv(h_l).chunk(2, -1))\nblk = DeepFusionBlock()\nout = blk(torch.randn(2, 24, 64), kt, vt)\nassert not any(p.requires_grad for p in llm_kv.parameters())\nprint(\"s6 ok\", tuple(out.shape))",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2, Fig. 2"
+   },
+   "nodes": [
+    "attn",
+    "ffn"
+   ],
+   "repeat": "L",
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-3"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N + S",
+    "width": "D",
+    "length_label": "tokens in attention"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N + S",
+    "toy_tokens": 8,
+    "note": "Joint attention: only the N image tokens are queries; keys and values are the image tokens concatenated with the text hidden state of the matching LLM layer. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "image Q, K, V projection",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "text K, V from h_l",
+     "shape": [
+      "B",
+      "n_h",
+      "S",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "concat K, V",
+     "shape": [
+      "B",
+      "n_h",
+      "N + S",
+      "d_h"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "softmax(QK^T/sqrt(d_h))V, output proj, residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "feed-forward + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "mlp"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "U-Net skips and middle-layer downsampling",
+   "purpose": "Two efficiency and quality tweaks across the 32 image blocks: U-Net-style skip connections and four-times shorter image keys and values in the middle layers [Stated, §2.1.2].",
+   "input": {
+    "md": "Image tokens `(B, N, D)` and the stored outputs of earlier blocks; output tokens of the same shape.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "A U-Net skip connection links image blocks, \"across all the image blocks\", as in U-DiT [58]. In the middle layers the sequence length of the image keys and values is reduced four times, so the whole network resembles a convolutional U-Net with one level of downsampling. The merge rule of a skip (concatenate-and-project or add), which layers form the middle and the pooling operator are Not specified.",
+   "plain": "The big image grid is summarised in the middle of the network where the computation is heaviest, as a U-Net does with convolutions, and early features are sent straight to late layers so detail is not lost. Only the keys and values are shortened, so every image token still gets its own query and its own output, and the network never has to rebuild a lost grid at the end. The text side is not touched by any of this: the language-model states keep their full length in every block.",
+   "why": "The paper says the key/value shortening \"slightly speeds up both training and inference time, and we did not observe any performance degradation\" [Stated, §2.1.2]; no numbers or ablation are given for speed or quality. The skips were adopted after trying several structural changes, \"we did not observe significant benefits from most of them\". Trade-off: shortening key/value length loses some fine-grained attention in the middle blocks, which the authors say did not show in their tests. Neither tweak is drawn in the paper's Fig. 2, which shows a single block and a plain chain of blocks, so the skip pairing, the merge rule and the shortening operator have no figure to check against.",
+   "example": "N = 4096 image tokens (illustrative, from f = 8, p = 2 at 1024 px): keys/values in middle blocks have 1024 positions; the score matrix per head per middle block shrinks from 4096 x (4096 + S) to 4096 x (1024 + S).",
+   "pitfalls": [
+    "Shorten only keys and values, not queries; the output length must stay N for the output head.",
+    "Pair skips symmetrically; an off-by-one in the pairing changes which features meet.",
+    "The report does not give block ranges for the middle layers; document your choice."
+   ],
+   "equations": [
+    {
+     "latex": "K_{\\mathrm{img}}^{\\downarrow} \\in \\mathbb{R}^{(N/4)\\times d_h}, \\qquad x_{l} \\leftarrow \\mathrm{merge}\\big(x_{l},\\, x_{L-l}\\big)",
+     "where": "K_img-down is the shortened image key (values are shortened the same way), N the number of image tokens and merge the skip rule joining block l with its mirror block L - l. The equation says the middle blocks attend over four times fewer image positions and later blocks receive early features directly [Derived] from §2.1.2.\n4. Output. Tokens of unchanged length (queries stay at N).\n5. Connections. Wraps the block stack of 3.6."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch, torch.nn as nn\n\ndef shorten_kv(k, factor=4):\n    \"\"\"Reduce the image key/value sequence 4x (here: mean-pool over groups of 4 tokens; the operator is not specified).\"\"\"\n    B, N, D = k.shape\n    assert N % factor == 0\n    return k.view(B, N // factor, factor, D).mean(2)\n\nclass SkipStack(nn.Module):\n    \"\"\"U-Net style skips between image blocks: block i's input is saved, block L-1-i adds it (merge rule not specified).\"\"\"\n    def __init__(self, L=6, D=16):\n        super().__init__()\n        self.blocks = nn.ModuleList(nn.Linear(D, D) for _ in range(L))\n        self.merge = nn.ModuleList(nn.Linear(2 * D, D) for _ in range(L // 2))\n        self.L = L\n    def forward(self, x):\n        stash = []\n        for i, b in enumerate(self.blocks):\n            if i >= self.L // 2:\n                x = self.merge[i - self.L // 2](torch.cat([x, stash.pop()], -1))\n            x = b(x)\n            if i < self.L // 2:\n                stash.append(x)\n        return x\n\nx = torch.randn(2, 16, 16)\nassert shorten_kv(x).shape == (2, 4, 16)\nassert SkipStack()(x).shape == x.shape\nprint(\"s7 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2"
+   },
+   "nodes": [
+    "unet"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "image tokens"
+   },
+   "steps": [
+    {
+     "label": "stash block outputs for skips",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "middle blocks: K,V of length N/4",
+     "shape": [
+      "B",
+      "N/4",
+      "D"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "merge skip into mirror block",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Training stability and the sampling flow",
+   "purpose": "A rule that discards a training iteration when too many gradient values are large, and the way the parts run at sampling time [Stated, §3, §2.1.2].",
+   "input": {
+    "md": "Per-parameter gradients; at sampling, noise and the cached LLM states.",
+    "shape": [
+     "'gradients'"
+    ]
+   },
+   "operations": "In later training the loss spiked without becoming NaN and the model could no longer generate content. Lower Adam betas, gradient clipping and a lower learning rate did not help. The fix: loop over all gradients and count how many exceed a value threshold; if the count exceeds a predefined count threshold, drop the iteration (no update). The count threshold came from the count observed many iterations before a spike. Both thresholds are Not specified [Stated, §3]. At sampling the LLM runs once; the image model runs every step and the VAE decodes at the end. The sampler, steps and guidance are Not specified.",
+   "plain": "Training a very large model sometimes falls off a cliff: the loss jumps and never recovers. The authors noticed the number of large gradients climbs a few iterations before a spike, so they watch that count and simply refuse to apply an update when it is too high. Nothing about the weights changes on a skipped iteration, which is why the run stays on the healthy path that it was on before the bad batch appeared. At sampling time none of this matters: the language model runs once, the image model runs at every step, and the decoder runs at the end.",
+   "why": "Gradient clipping only shrinks gradient magnitude, it \"does not alter the direction of the weight updates\", so weights could still move toward collapse; discarding the whole batch of gradients avoids that [Stated, §3]. No ablation numbers are given, only the account that other fixes failed and this helped. Cost: some iterations are wasted; how many is not reported.",
+   "example": "Illustrative thresholds: tau_g = 1.0 and tau_n = 2; a batch with 3 gradient entries above 1.0 is skipped, one with 1 entry is applied.",
+   "pitfalls": [
+    "Counting over all parameters each step adds a pass over gradients; do it on the device.",
+    "Set the count threshold from a healthy-run history as the paper did; a threshold taken from another model is meaningless.",
+    "Reset the optimiser gradients on a skipped step so stale values do not leak into the next one."
+   ],
+   "equations": [
+    {
+     "latex": "\\text{skip step } t \\iff \\sum_{i} \\mathbb{1}\\big[\\,|g_{t,i}| > \\tau_g\\,\\big] > \\tau_n",
+     "where": "g_{t,i} is the gradient value of parameter i at step t, tau_g the value threshold, tau_n the count threshold. The equation says an iteration is discarded when more entries than normal are large [Derived] from §3.\n4. Output. Either a normal weight update or none.\n5. Connections. Wraps the optimiser step on the trainable image model (3.4 to 3.7)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\ndef step_or_skip(model, opt, loss, grad_tau, count_tau):\n    \"\"\"Discard the whole iteration when too many gradient entries exceed grad_tau (thresholds not given in the paper).\"\"\"\n    opt.zero_grad(); loss.backward()\n    n_big = sum(int((p.grad.abs() > grad_tau).sum()) for p in model.parameters() if p.grad is not None)\n    if n_big > count_tau:\n        opt.zero_grad(); return False                                  # skip: no update at all (not clipping)\n    opt.step(); return True\n\nm = nn.Linear(4, 4); opt = torch.optim.AdamW(m.parameters(), 1e-3)\nok = step_or_skip(m, opt, m(torch.randn(8, 4)).pow(2).mean(), grad_tau=1.0, count_tau=2)\nskip = step_or_skip(m, opt, m(torch.randn(8, 4)).pow(2).mean() * 1e6, grad_tau=1.0, count_tau=2)\nassert ok in (True, False) and skip is False\nprint(\"s8 ok\", ok, skip)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §2.1.2"
+   },
+   "nodes": [
+    "stab"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "1",
+    "length_label": "iterations"
+   },
+   "steps": [
+    {
+     "label": "count gradient values above tau_g",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "count > tau_n → discard iteration",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "else apply the optimiser step",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "CapsBench and the evaluation protocols",
+   "purpose": "The benchmarks the paper uses to judge captioning (CapsBench) and image prompt-following (DPG-bench Hard, GenEval, Mario-text-1k, user study) [Stated, §4.2, §6, §7].",
+   "input": {
+    "md": "CapsBench: 200 images with 2471 yes/no questions (about 12 per image), 17 categories; DPG-bench Hard: 2,400 prompts. Output: accuracy percentages.",
+    "shape": [
+     "'caption'"
+    ]
+   },
+   "operations": "CapsBench: from an image, generate yes/no question-answer pairs; the judge LLM answers each question using only the candidate caption, with the options yes, no or n/a, and the answers are compared with the reference to give accuracy. Question answering used Claude-3.5 Sonnet, run three times, consensus taken [Stated, §7]. DPG-bench Hard: k-means with 120 clusters on a curated user-rated dataset, 20 images near each centre, GPT-4o captions of about 256 tokens (not PG Captioner, to avoid prompt-style bias), about 30 yes/no questions per prompt, four images per prompt, GPT-4o answers questions on each image; the error margin of the judge was below 5% [Stated, §6.2.2].",
+   "plain": "Instead of comparing a caption with a reference sentence, the benchmark asks questions about the image (\"is the cape green?\", \"are there seven knights?\") and checks whether someone who reads only the caption could answer them. The harder prompt-following test does the opposite for generated images: a judge looks at the picture and answers the questions the prompt implies.",
+   "why": "Reference-based scores are tied to one reference format, and reference-free ones cannot represent long dense captions [Stated, §4.2]. The open DPG-bench VQA judge often errs even when the image is right, so the paper rebuilt it with GPT-4o and prompts that average about 256 tokens, 40% of them graphic-design types [Stated, §6.2.2]. Evidence for the benefit is the judge error bound (below 5%), not a controlled comparison. Limits: the judge is a proprietary LLM; the authors collected Flux-pro and Ideogram-2 images specially for the test and did not collect more models for later tables. CapsBench shows that captioners rarely describe object shapes, sizes or visual artifacts.",
+   "example": "In the CapsBench sample image of seven knights, PG Captioner scored 58.3% on that image; the paper notes it hallucinated text on a blurred flag. A set of 12 questions has pass rate = correct/12 for that caption.",
+   "pitfalls": [
+    "Majority of reference answers are \"yes\"; a captioner that never says \"no\" scores higher than it deserves, so look at per-category scores.",
+    "Keep the same judge model and prompt across systems; the paper uses Claude-3.5 Sonnet with three runs and consensus.",
+    "Do not mix scores from the open DPG-bench (VQA judge) and DPG-bench Hard (GPT-4o judge); they are different tests."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Acc}_{\\mathrm{caps}} = \\frac{1}{|Q|}\\sum_{q \\in Q} \\mathbb{1}\\big[\\mathrm{LLM}(q \\mid \\text{caption}) = \\mathrm{gt}(q)\\big]"
+    },
+    {
+     "latex": "\\mathrm{Acc}_{\\mathrm{DPG\\text{-}Hard}} = \\frac{\\#\\ \\text{\"yes\" answers of GPT-4o}}{\\#\\ \\text{questions asked}}",
+     "where": "Q is the set of questions, gt(q) the reference answer and LLM(q | caption) the judge's answer from the caption alone; the second equation counts \"yes\" answers over all questions for generated images. The first says a caption is good if it lets a reader answer the image's questions correctly; the second says an image is good if a VQA judge confirms the prompt's details [Derived] from §4.2, §6.2.2, §7.\n4. Output. CapsBench: PG Captioner 72.19%, Claude-3.5 Sonnet 71.78%, GPT-4o 70.66%. Image evaluations: Tables 1 to 4.\n5. Connections. Uses PG Captioner of 3.1 for the user study and MSCOCO long captions, and the model of 3.6 for images."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "def capsbench_accuracy(gt, answers):\n    \"\"\"gt, answers: lists (per question) of 'yes' / 'no' / 'n/a'. The judge LLM answers from the CAPTION ONLY.\"\"\"\n    assert len(gt) == len(answers) > 0\n    return sum(a == g for a, g in zip(answers, gt)) / len(gt)\n\ndef consensus(three_runs):\n    \"\"\"Paper: question answering is run three times per caption and the consensus answer is used.\"\"\"\n    from collections import Counter\n    return [Counter(col).most_common(1)[0][0] for col in zip(*three_runs)]\n\ngt = [\"yes\", \"yes\", \"no\", \"yes\"]\nruns = [[\"yes\", \"no\", \"no\", \"n/a\"], [\"yes\", \"yes\", \"no\", \"yes\"], [\"yes\", \"yes\", \"no\", \"n/a\"]]\nacc = capsbench_accuracy(gt, consensus(runs))\nassert abs(acc - 0.75) < 1e-9\nprint(\"s9 ok\", acc)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, §6, §7"
+   },
+   "nodes": [],
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "1",
+    "length_label": "benchmarks"
+   },
+   "steps": [
+    {
+     "label": "questions from the image / caption",
+     "shape": [
+      "Q_n"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "judge LLM answers yes / no / n/a",
+     "shape": [
+      "Q_n"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "accuracy vs reference answers",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "model type",
+   "value": "latent diffusion, DiT-style, EDM formulation",
+   "group": "Architecture",
+   "prov_text": "[Stated, §2.1, §2.1.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, §2.1.2"
+   }
+  },
+  {
+   "name": "total parameters",
+   "value": "24B",
+   "group": "Architecture",
+   "prov_text": "[Stated, §1] \"scale it to 24B parameters\"; whether it includes the frozen LLM is Not specified",
+   "prov": {
+    "label": "stated",
+    "cite": "§1"
+   }
+  },
+  {
+   "name": "text encoder",
+   "value": "frozen Llama3-8B only; no T5, no CLIP",
+   "group": "Architecture",
+   "prov_text": "[Stated, §2.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1"
+   }
+  },
+  {
+   "name": "positional embedding",
+   "value": "2D RoPE, \"expand-PE\"",
+   "group": "Architecture",
+   "prov_text": "[Stated, §2.1.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2"
+   }
+  },
+  {
+   "name": "extras",
+   "value": "U-Net skips over all image blocks; image K,V 4x shorter in middle layers",
+   "group": "Architecture",
+   "prov_text": "[Stated, §2.1.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.2"
+   }
+  },
+  {
+   "name": "latent channels",
+   "value": "16, trained at 256 then 512 px",
+   "group": "VAE",
+   "prov_text": "[Stated, §2.1.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1.3"
+   }
+  },
+  {
+   "name": "noise schedule",
+   "value": "EDM (as in PGv2.5); EDM2 timestep weighting tried, no gain",
+   "group": "Training",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "resolutions",
+   "value": "256 square start, online bucketing at 512 and 1024",
+   "group": "Training",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "captions",
+   "value": "6 levels per image, one sampled per iteration",
+   "group": "Training",
+   "prov_text": "[Stated, §3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "stability",
+   "value": "discard iteration if the count of large gradients exceeds a threshold",
+   "group": "Training",
+   "prov_text": "[Stated, §3]; thresholds Not specified",
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "name": "optimiser, learning rate, batch size, steps, data size, SFT details, model merging",
+   "value": "Not specified",
+   "group": "Training",
+   "prov_text": "the paper mentions SFT and model merging (§1, §3) but gives no recipe"
+  },
+  {
+   "name": "DPG-bench Hard",
+   "value": "2,400 prompts, about 30 questions each, 4 images per prompt, GPT-4o judge",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §6.2.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.2.2"
+   }
+  },
+  {
+   "name": "CapsBench",
+   "value": "200 images, 2471 questions, Claude-3.5 Sonnet answers, 3 runs, consensus",
+   "group": "Evaluation",
+   "prov_text": "[Stated, §4.2, §7]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, §7"
+   }
+  }
+ ],
+ "config_note": "The paper has no equations. Equations below are labelled [Derived] from its prose or taken from the cited EDM paper and flagged as such. Latents are channel-first `(B, C_z, h, w)`, token sequences `(B, N, D)`. The VAE factor f = 8 and patch size p = 2 used in examples are illustrative inputs chosen by this page, not values from the paper (the report gives neither, and its Fig. 2 shows no patchify step); every shape built from them (h, w, N and the 4096-token examples) is illustrative too.",
+ "stages_intro": "The stages follow the data: captions (3.1), VAE (3.2), frozen LLM hidden states (3.3), noising and the training setup (3.4), image tokens with 2D RoPE (3.5), the deep-fusion block (3.6), skips and middle-layer downsampling (3.7), training stability and the sampling flow (3.8), and the evaluation protocols with CapsBench (3.9).",
+ "interactions": {
+  "intro": "Playground v3 is two models stacked at depth: a frozen LLM that only supplies hidden states, and a trained image network that mirrors it. The VAE and the captioner sit outside the diffusion loop.",
+  "roles": [
+   {
+    "component": "PG Captioner",
+    "text": "writes six captions of different detail per image; it is a vision encoder, an adapter and a decoder-only LM [Stated, §4.1]."
+   },
+   {
+    "component": "VAE (16 channels)",
+    "text": "moves images to and from the latent space where diffusion runs."
+   },
+   {
+    "component": "Frozen Llama3-8B",
+    "text": "reads the caption once and exposes 32 hidden states."
+   },
+   {
+    "component": "Image transformer (32 blocks)",
+    "text": "denoises the latent; block l reads the hidden state of LLM layer l by joint attention."
+   },
+   {
+    "component": "Skips and shortened keys/values",
+    "text": "move early features forward and make the middle layers cheaper."
+   },
+   {
+    "component": "Gradient-skip rule",
+    "text": "keeps training from collapsing."
+   },
+   {
+    "component": "CapsBench and DPG-bench Hard",
+    "text": "measure caption and prompt-following quality."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample an image and draw one of its six captions (3.1)."
+     },
+     {
+      "md": "Encode the image to a latent z with the VAE (3.2), no gradient to the VAE (the paper trains the VAE separately)."
+     },
+     {
+      "md": "Run Llama3-8B on the caption and keep the 32 hidden states, no gradients (3.3)."
+     },
+     {
+      "md": "Draw a noise level sigma, add noise to z (EDM) (3.4)."
+     },
+     {
+      "md": "Tokenise the noisy latent and add 2D RoPE (3.5)."
+     },
+     {
+      "md": "Run 32 deep-fusion blocks with skips and middle shortening (3.6, 3.7)."
+     },
+     {
+      "md": "Compute the EDM loss, back-propagate into the image model only, and skip the update if too many gradients are large (3.4, 3.8)."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Run Llama3-8B once on the prompt and cache all 32 hidden states [Stated, §2.1.2]."
+     },
+     {
+      "md": "Start from noise in the latent space of the chosen aspect ratio."
+     },
+     {
+      "md": "At every denoising step run the image model with the cached states (sampler, step count and guidance are Not specified)."
+     },
+     {
+      "md": "Decode the final latent with the VAE decoder."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "Image blocks mirroring Llama3-8B (32)",
+   "value": 6979584000,
+   "how": "L·(2D² + 2·D·n_kv·d_h + 3·D·d_ff + 2D) = 32·(2·4096² + 2·4096·1024 + 3·4096·14336 + 8192)",
+   "expr": "L*(2*D^2 + 2*D*n_kv*d_h + 3*D*d_ff + 2*D)",
+   "nodes": [
+    "attn",
+    "ffn"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(2D² + 2·D·n_kv·d_h + 3·D·d_ff + 2D) = 32·(2·4096² + 2·4096·1024 + 3·4096·14336 + 8192)"
+   }
+  },
+  {
+   "name": "Time conditioning, patch input, output head, skip merges",
+   "how": "the paper gives no sizes",
+   "nodes": [
+    "tok"
+   ],
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "name": "16-channel VAE (not trained with the image model)",
+   "how": "the paper gives no size",
+   "nodes": [
+    "vae"
+   ],
+   "in_total": false,
+   "prov": {
+    "label": "unspecified"
+   }
+  },
+  {
+   "name": "Frozen Llama3-8B",
+   "value": 8000000000.0,
+   "how": "from the model name only; not counted in the total; the paper gives no count",
+   "nodes": [
+    "llm"
+   ],
+   "in_total": false,
+   "prov": {
+    "label": "assumed",
+    "cite": "model name only; the paper gives no count"
+   }
+  }
+ ],
+ "params_note": "The paper states a total of 24B parameters (§1) and the model size of Llama3-8B by name; it gives no per-module breakdown. The table below counts only what can be computed from stated structure plus the public Llama3-8B configuration (not in the paper): the 32 mirrored blocks. Everything else is Not specified. The counts come from the clean-room skeleton `work/playground-v3/skeleton.py` run on the meta device.\n\nThe Total row is the paper's own figure, 24,000,000,000 parameters (stated as 24B in §1, not derived), and the Llama3-8B row is 8,000,000,000 taken from the model name only. Read this table as \"what the report lets us count\", not as a contradiction. The 32 mirrored blocks, computed from Llama3-8B's public config (an assumption, since the report only says the blocks match the LLM's hidden size, head count and head dimension), come to about 6.98B, 29.1% of 24B. Every combination the report's text allows stays well below 24B: adding the frozen Llama3-8B gives about 15B, separate trained text K,V projections would add about 0.27B, and full 32-head keys and values instead of grouped ones would raise the blocks to about 7.8B. The report itself never says what the 24B counts, and it leaves out the parts that could hold the rest: time-step conditioning, the patch input and output heads, the U-Net skip merges, the middle-layer downsampling operator, possible image-specific feed-forward widths, the VAE, or any components not described in the simplified Fig. 2. So the 24B is unexplained by the described structure rather than shown to be wrong; the viewer's mismatch mark records only that the countable part does not reach the stated total.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Multi-level captions",
+    "input": "image `(3, H, W)`",
+    "ops": "PG Captioner, 6 captions, sample one",
+    "output": "caption string",
+    "prov": "[Stated, §3, §4.1]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "16-channel VAE",
+    "input": "`(2, 3, 1024, 1024)`",
+    "ops": "encoder / decoder, 16 channels",
+    "output": "`(2, 16, 128, 128)`",
+    "prov": "[Stated, §2.1.3]; f Not specified",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Frozen Llama3-8B",
+    "input": "tokens `(2, 7)`",
+    "ops": "all 32 layer outputs",
+    "output": "32 x `(2, 7, 4096)`",
+    "prov": "[Stated, §2.1.2]; D [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "EDM noising",
+    "input": "`(2, 16, 128, 128)`",
+    "ops": "sigma, noise, preconditioning, loss",
+    "output": "noisy z, loss",
+    "prov": "[Stated, §3]; constants Not specified",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Tokens + 2D RoPE",
+    "input": "`(2, 16, 128, 128)`",
+    "ops": "patchify, expand-PE RoPE",
+    "output": "`(2, 4096, 4096)`",
+    "prov": "[Stated, §2.1.2]; p Not specified",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Deep-fusion block x 32",
+    "input": "`(2, 4096, 4096)` + `(2, 7, 4096)`",
+    "ops": "joint attention, FFN",
+    "output": "`(2, 4096, 4096)`",
+    "prov": "[Stated, §2.1.2, Fig. 2]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Skips + downsample",
+    "input": "`(2, 4096, 4096)`",
+    "ops": "U-Net skips, K/V 4x shorter",
+    "output": "same",
+    "prov": "[Stated, §2.1.2]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Stability rule",
+    "input": "gradients",
+    "ops": "discard iteration if many large",
+    "output": "update or none",
+    "prov": "[Stated, §3]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "CapsBench + evals",
+    "input": "captions, images",
+    "ops": "yes/no questions, LLM judge",
+    "output": "accuracy %",
+    "prov": "[Stated, §4.2, §6, §7]",
+    "stage": "s3-9"
+   }
+  ],
+  "intro": "Shapes for B = 2, 1024 px, f = 8, p = 2 (illustrative; f and p are not specified), S = 7."
+ },
+ "impl": {
+  "intro": "Sources. No code exists for the model: it is a closed technical report (arXiv 2409.10695v2, 21 Oct 2024). Only the CapsBench dataset is released on Hugging Face. The page uses the paper alone; the Llama3-8B configuration (hidden size 4096, 32 heads, 8 KV heads, FFN width 14336) is public information tagged [Assumed, Llama3-8B public config; not in the paper]. No third-party reimplementation was consulted.",
+  "full_code": "import torch, torch.nn as nn, torch.nn.functional as F\n\n# ---- Llama3-8B public config (NOT in the PGv3 paper; the paper only says the image blocks match hidden size, heads, head dim, and 32 layers)\nLLAMA = dict(L=32, D=4096, n_heads=32, n_kv=8, d_ff=14336)\n\n\nclass LlamaShapedBlock(nn.Module):\n    \"\"\"Parameter-count skeleton of one image block that mirrors a Llama3-8B block: q,k,v,o + gated FFN + 2 RMSNorm.\n    GQA (8 KV heads) and the gated FFN are Llama3-8B facts [Assumed, public config]; the paper does not say the image block copies them.\"\"\"\n    def __init__(self, D, n_heads, n_kv, d_ff):\n        super().__init__()\n        dh = D // n_heads\n        self.q = nn.Linear(D, D, bias=False); self.k = nn.Linear(D, n_kv * dh, bias=False)\n        self.v = nn.Linear(D, n_kv * dh, bias=False); self.o = nn.Linear(D, D, bias=False)\n        self.gate = nn.Linear(D, d_ff, bias=False); self.up = nn.Linear(D, d_ff, bias=False); self.down = nn.Linear(d_ff, D, bias=False)\n        self.n1, self.n2 = nn.RMSNorm(D), nn.RMSNorm(D)\n\n\ndef count(m): return sum(p.numel() for p in m.parameters())\n\n\n# 1) exact count of the mirrored block with the real dims, on the meta device (no memory)\nwith torch.device(\"meta\"):\n    blk = LlamaShapedBlock(LLAMA[\"D\"], LLAMA[\"n_heads\"], LLAMA[\"n_kv\"], LLAMA[\"d_ff\"])\nper_block = count(blk)\nD, dh = LLAMA[\"D\"], LLAMA[\"D\"] // LLAMA[\"n_heads\"]\nclosed = 2 * D * D + 2 * D * LLAMA[\"n_kv\"] * dh + 3 * D * LLAMA[\"d_ff\"] + 2 * D\nassert per_block == closed == 218_112_000, per_block\ntotal_mirror = LLAMA[\"L\"] * per_block\nassert total_mirror == 6_979_584_000\nprint(\"per block\", per_block, \"x32 =\", total_mirror, \"| stated total 24e9 -> unexplained\", 24_000_000_000 - total_mirror)\n\n\n# 2) tiny runnable wiring of the whole PGv3 idea (toy sizes): frozen LM states -> L deep-fusion blocks -> z prediction\nclass TinyPGv3(nn.Module):\n    def __init__(self, L=4, D=32, heads=4, C_z=16, vocab=100):\n        super().__init__()\n        self.L, self.D, self.h = L, D, heads\n        self.emb = nn.Embedding(vocab, D)\n        self.lm = nn.ModuleList(nn.TransformerEncoderLayer(D, heads, 4 * D, batch_first=True, norm_first=True) for _ in range(L))\n        # stand-in for each LLM layer's own k/v projection: Fig. 2 draws the text K, V on the LLM side [Assumed, Fig. 2]\n        self.lm_kv = nn.ModuleList(nn.Linear(D, 2 * D, bias=False) for _ in range(L))\n        for p in list(self.emb.parameters()) + list(self.lm.parameters()) + list(self.lm_kv.parameters()): p.requires_grad_(False)   # frozen LLM\n        self.inp = nn.Linear(C_z, D)\n        self.qkv = nn.ModuleList(nn.Linear(D, 3 * D, bias=False) for _ in range(L))   # image latents only\n        self.o = nn.ModuleList(nn.Linear(D, D, bias=False) for _ in range(L))\n        self.ffn = nn.ModuleList(nn.Sequential(nn.Linear(D, 2 * D), nn.SiLU(), nn.Linear(2 * D, D)) for _ in range(L))\n        self.out = nn.Linear(D, C_z)\n\n    @torch.no_grad()\n    def llm_states(self, tok):                                        # once per prompt: per-layer text K, V cache\n        S = tok.shape[1]; mask = torch.triu(torch.ones(S, S, dtype=torch.bool), 1)\n        h, hs = self.emb(tok), []\n        for lyr, kv in zip(self.lm, self.lm_kv):\n            h = lyr(h, src_mask=mask); hs.append(kv(h).chunk(2, -1))\n        return hs\n\n    def forward(self, z_t, hs):\n        B, N, C = z_t.shape\n        x = self.inp(z_t)\n        assert x.shape == (B, N, self.D) and len(hs) == self.L\n        sp = lambda t: t.view(B, -1, self.h, self.D // self.h).transpose(1, 2)\n        for l in range(self.L):                                       # image block l sees LLM layer l\n            q, k, v = self.qkv[l](x).chunk(3, -1); kt, vt = hs[l]\n            a = F.scaled_dot_product_attention(sp(q), torch.cat([sp(k), sp(kt)], 2), torch.cat([sp(v), sp(vt)], 2))\n            x = x + self.o[l](a.transpose(1, 2).reshape(B, N, self.D))\n            x = x + self.ffn[l](x)\n        y = self.out(x)\n        assert y.shape == (B, N, C)\n        return y\n\n\nm = TinyPGv3()\nhs = m.llm_states(torch.randint(0, 100, (2, 7)))\ny = m(torch.randn(2, 24, 16), hs)\ntrainable = sum(p.numel() for p in m.parameters() if p.requires_grad)\nprint(\"tiny model ok\", tuple(y.shape), \"trainable\", trainable)",
+  "notes": [
+   "Initialisation: the paper states none. Only the image model is trained while Llama3-8B is left untouched [Stated, §2.1.2]; whether the image blocks are initialised from scratch or from the LLM's weights is Not specified. If the text K,V come from the LLM side as Fig. 2 draws them, they need no initialisation at all.",
+   "Normalisation: blocks are \"identical to the corresponding block in the LLM\", which suggests RMSNorm as in Llama3 [Assumed, Llama3 structure]; this is not spelled out for the image side. Time-step conditioning is Not specified.",
+   "Positional encoding: 2D RoPE with expand-PE ids, not interpolating-PE [Stated, §2.1.2]; dimension split and base Not specified.",
+   "Latents: 16 channels; scaling and downsampling factor Not specified.",
+   "Precision, EMA, parallelism: Not specified."
+  ],
+  "ambiguities": [
+   {
+    "title": "Parameter count",
+    "md": "Parameter count. The paper says \"24B parameters\" (§1) and gives no breakdown. Mirroring Llama3-8B's block (public config) gives 218,112,000 parameters per block and 6,979,584,000 for 32 blocks, 29.1% of 24B; even with 32 KV heads the blocks would reach about 7.8B. Consequence: the stated size is not explained by the structure the report describes; it may count components the report does not describe (wider image-side feed-forward layers, conditioning or output modules, the LLM, or others), and nothing in the report settles which. Assumption: the page reports both numbers and does not derive a total. Test: count a candidate architecture's trainable parameters and compare with 24B."
+   },
+   {
+    "title": "Does 24B include the frozen LLM? Not stated",
+    "md": "Does 24B include the frozen LLM? Not stated. Even adding Llama3-8B (about 8B by name) to the 6.98B of mirrored blocks gives about 15B, so the LLM alone does not close the gap either. Test: same as item 1."
+   },
+   {
+    "title": "Source of the text K,V projections",
+    "md": "Source of the text K,V projections. The prose does not say. Fig. 2 draws the text K and V in the LLM's colour, entering the image block already formed, and routes only the image latents through the block's \"QKV Projection\"; the left panel draws an arrow from the LLM's per-layer token column to each PGv3 block. The most direct reading is that the text K,V are produced on the LLM side (for example by the frozen LLM layer's own key/value projections), which also fits the paper's remark that an LLM block plus an image block together act like one MMDiT layer. Consequence: trainable parameters and cache contents change (with LLM-side K,V, the cache holds per-layer K and V instead of hidden states; separate trained text projections would add 2·D·n_kv·d_h = 8,388,608 per block, about 0.27B over 32 blocks, under the assumed config). Assumption in the sketches: LLM-side K,V, [Assumed, Fig. 2]. Test: train both variants on a small setup."
+   },
+   {
+    "title": "Which LLM state feeds block l",
+    "md": "Which LLM state feeds block l: \"hidden embedding outputs from each corresponding layer\". Output of layer l (used here) or its input is not defined for the first and last layers; final norm unspecified."
+   },
+   {
+    "title": "Causal masking",
+    "md": "Causal masking. Llama3 is decoder-only; whether the image queries see all text tokens (yes, per the concatenation) is fine, but whether padding is masked and whether text positions get RoPE ids is Not specified."
+   },
+   {
+    "title": "VAE details",
+    "md": "VAE details. Downsampling factor, loss terms and architecture are not given; only 16 channels and 256 to 512 px progressive training."
+   },
+   {
+    "title": "EDM details",
+    "md": "EDM details. The paper gives no sigma distribution, sigma_data, weighting or sampler; the page uses EDM-paper defaults only in sketches."
+   },
+   {
+    "title": "Multi-level caption levels",
+    "md": "Multi-level caption levels. Six lengths are stated but not their definitions, sampling weights or generation prompts; SFT and \"model merging during the post-training phase\" are mentioned in §1 but not described in §3."
+   },
+   {
+    "title": "Paper text versus tables (only claims the text makes and its own table does not support)",
+    "md": "Paper text versus tables (only claims the text makes and its own table does not support). (a) §6.3: \"our model has a much better score on object and position reasoning\". Position supports it (0.50 vs SD3 0.33 and DALLE 3 0.43), but the object columns of Table 3 do not: Single object is 0.99, tied with SD3 and Flux-dev, and Two objects is 0.95 vs SD3 0.94. (b) §6.5.2, in the paragraph about the 1024 px comparison with open-source models: \"PGv3 achieves the best FID and FD DINOv2 for both caption sets\". Table 6 confirms three of the four cells (original-caption FID 18.38 best; PG-Captioner FID 8.58 and FD DINOv2 82.59 best) but not original-caption FD DINOv2, where SD3-Medium has 194.97 and Flux-dev 281.77 against PGv3's 238.07. Results the text makes no claim about, such as the lower DPG-bench Entity score or Playground v2.5's better original-caption FID at 256 and 512 px, are reported in 1.4 as results, not listed here."
+   },
+   {
+    "title": "Fig",
+    "md": "Fig. 14 gives no numeric preference percentages, only bars; the text gives at least 7 votes per pair and majority vote, about 4k human images, and states stickers, art and mobile wallpaper are the strongest categories. The page quotes no percentages."
+   },
+   {
+    "title": "Table 5 layout",
+    "md": "Table 5 layout: the extracted table has empty cells for some class-conditional rows, so only the three text-conditioned rows are used."
+   },
+   {
+    "title": "Comparability",
+    "md": "Comparability. Flux-dev and Flux-pro images were generated through public APIs; \"Flux-dev\" GenEval numbers were measured by the authors (Table 3 footnote); other baselines use official numbers. The comparisons are therefore not all run under one protocol."
+   }
+  ],
+  "checklist": [
+   "Run the §6.1 skeleton: tiny model forward gives `(2, 24, 16)` and the meta-device block count equals 218,112,000 (x32 = 6,979,584,000).",
+   "Every stage sketch in `work/playground-v3/sk/` runs.",
+   "The LLM is frozen: no parameter of it has requires_grad.",
+   "Each image block l receives H^(l); there are 32 blocks and 32 states.",
+   "Image queries only (N queries), keys and values are N + S long.",
+   "Expand-PE ids grow with grid size; interpolating-PE ids do not.",
+   "CapsBench: 200 images, 2471 questions, 17 categories (check on the released dataset).",
+   "Reported numbers: DPG-bench 87.04, DPG-bench Hard 88.62, GenEval 0.76, Mario-text-1k OCR-F 40.35."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

@@ -1,0 +1,280 @@
+\section{Native 3D latents}\label{sec:06_native3d}
+
+Fig.~\ref{fig:m-native3d} illustrates the representations of this section and of Sec.~\ref{sec:07_gaussians}. The methods of Sec.~\ref{sec:05_transfer} borrow a 2D or video prior and must recover 3D structure from its outputs.
+The methods in this section take the opposite route: in the terms of Sec.~\ref{sec:04_framework}, the denoiser operates
+on a native 3D latent, which is also the consistency mechanism. They first train an autoencoder that maps a 3D asset (a mesh,
+a signed distance field, an occupancy volume or a set of rendered views) to a compact latent, and then train a
+diffusion or flow-matching denoiser directly on that latent. A sample is decoded once into geometry, so 3D
+consistency holds by construction: there are no views to reconcile. Of the 49 core papers of this group counted in
+Fig.~\ref{fig:f2}, 43 have the native 3D latent as their primary consistency mechanism, and 43 use a transformer of some kind
+as the denoiser (26 DiT, 3 MM-DiT and 14 other transformers), against 4 hybrid U-Net--transformer and 2 pure U-Net
+designs. %NUM-OK: 26+3+14=43 transformer denoisers out of 49 (tables.md T1)
+The design question is therefore not \emph{whether} to use a transformer, but
+\emph{what set of tokens the transformer denoises}: how many there are, where they sit in space, and how a decoder
+turns them back into a surface. We organize the section by that choice (Table~\ref{tab:06_native3d-1}): unordered vector sets
+(Sec.~\ref{sec:06_native3d-vecset}), sparse voxels with structured latents (Sec.~\ref{sec:06_native3d-sparse}),
+and triplanes, primitives and other fields (Sec.~\ref{sec:06_native3d-other}). Sec.~\ref{sec:06_native3d-parts}
+covers parts, scenes and editing built on these latents, and Sec.~\ref{sec:06_native3d-tradeoff} draws out the
+trade-offs.
+
+\subsection{Unordered vector-set latents}\label{sec:06_native3d-vecset}
+
+\paragraph{Mechanism.}
+\citet{3dshape2vecset} introduced the template that most later object generators reuse. A surface point cloud is
+encoded by cross-attention from a smaller set of queries into 512 latent vectors of 32 channels; self-attention layers
+mix the set; and a cross-attention decoder answers occupancy queries at arbitrary 3D points, from which Marching Cubes
+extracts a mesh. The latent is an unordered set
+with no positional encoding, so a plain transformer without spatial priors can denoise it; the original model uses
+EDM. Two properties explain the template's spread. First, the decoder is a continuous field, so output resolution is set by the meshing grid, not by the token
+count. Second, the token count is a free parameter of the encoder, which later work scales up and down.
+\citet{michelangelo} keep the vecset but add a contrastive head token aligned to CLIP image and text space before
+diffusion, so that the latent is semantically organized.
+\paragraph{The vecset autoencoder, formally.}
+Let $P = \{p_j\}_{j=1}^{n}$ be points sampled on the surface and $\mathrm{PE}$ a Fourier positional embedding. The
+encoder compresses $P$ into $M \ll n$ vectors by cross-attention from $M$ queries $Q$ (learned, or the embeddings of a
+farthest-point subset of $P$), and the decoder answers an occupancy query at any $x \in \mathbb{R}^3$ by
+cross-attention back into the set:
+\begin{equation}
+  Z = \mathrm{CrossAttn}\big( Q, \mathrm{PE}(P) \big) \in \mathbb{R}^{M \times C}, \qquad
+  \hat{o}(x) = \sigma\Big( \mathrm{FC}\big( \mathrm{CrossAttn}( \mathrm{PE}(x), \mathrm{SA}(Z) ) \big) \Big),
+  \label{eq:06_native3d-vecset}
+\end{equation}
+where $\mathrm{SA}$ is a stack of self-attention layers, FC a linear head and $\sigma$ the logistic function. In the
+KL variant the encoder predicts a diagonal Gaussian $q(Z \mid P)$ from which $Z$ is sampled, and training minimizes
+\begin{equation}
+  \mathcal{L}_{\mathrm{VAE}} = \mathbb{E}_{x} \, \mathrm{BCE}\big( \hat{o}(x), o(x) \big)
+  + \lambda_{\mathrm{KL}} \, \mathrm{KL}\big( q(Z \mid P) \,\|\, \mathcal{N}(0, I) \big),
+  \label{eq:06_native3d-vae}
+\end{equation}
+with $o(x) \in \{0, 1\}$ the true occupancy at query points drawn in the volume and near the surface
+($\lambda_{\mathrm{KL}} = 0.001$ in 3DShape2VecSet) \citep{3dshape2vecset}. The denoiser of Eq.~\eqref{eq:objectives}
+then runs on $z_0 = Z$, so $N = M$: the encoder chooses the token count, and the density at which $\hat{o}$ is queried
+chooses the output resolution. Later vecset VAEs keep this structure but may regress a signed distance instead of
+occupancy: TripoSG does, while Hunyuan3D 2.0 describes SDF regression and its code decodes an occupancy logit
+\citep{triposg,hunyuan3d-2}.
+
+\paragraph{Scaling the vecset recipe.}
+The papers that moved from category-level ShapeNet models to general image-to-3D attribute the step mainly to
+scale rather than to a new representation. \citet{clay} train a 1.5B-parameter DiT on 527K standardized meshes, growing the latent length
+progressively from 512 to 2048 tokens of 64 channels. \citet{hunyuan3d-2} use 3072 tokens and a 1.1B flow-matching DiT with
+FLUX-style dual- and single-stream blocks. \citet{hunyuan3d-2-1} release a 21-block
+model with mixture-of-experts layers (about 3.05B parameters counted on the page). \citet{triposg} scale to 2M curated shapes and a 1.5B dense or 4B
+mixture-of-experts rectified-flow model. Its ablations isolate the
+role of data: improving data quality and then quantity lowers Normal-FID from 11.61 to 9.47 to 5.81, whereas the
+choice of sampler (DDPM 9.63, EDM 9.50, rectified flow 9.47) matters little. \citet{step1x-3d} curate about 2M assets
+from more than 5M and use an MM-DiT over 2048 shape tokens jointly with 1370 condition tokens, and \citet{seed3d} train
+a 1.5B MM-DiT first at 256 tokens and then at 4096. \citet{craftsman3d} condition a 768-token DiT
+on four generated views, and \citet{hunyuan3d-omni} show that the same latent accepts extra controls cheaply: point
+clouds, voxels, boxes and skeletons are all encoded as point sets and appended to the image tokens of the Hunyuan3D
+2.1 DiT (evaluated qualitatively only).
+
+\paragraph{What the encoder sees.}
+Because a vecset VAE reads only a few thousand surface samples, uniform sampling misses thin and sharp features. Two
+papers change the input distribution rather than the latent size. \citet{hunyuan3d-2} sample half of the point
+queries on edges and corners; at 1024 tokens its ShapeVAE reaches volume IoU 93.6\% and surface IoU 89.16\%,
+against 87.88\% and 80.66\% for a 3DShape2VecSet baseline, a gap the paper attributes to importance sampling without
+a separate ablation. \citet{dora} place half of the input points on sharp mesh edges and
+attend to the two halves with separate cross-attentions. With 256 codes it already beats a fine-tuned dense XCube
+VAE on its new Dora-Bench (Chamfer 3.356 vs 4.015, $\times10^4$). \citet{triposg} make a related change on the query side: queries
+are a farthest-point subset of the 20,480 input points rather than learned embeddings, so one set of VAE weights
+trained at 512 and 2048 tokens is used at 4096 without retraining.
+
+\paragraph{Shorter sequences and faster sampling.}
+A second line of work treats the vecset length as a cost to minimize. \citet{cod-vae} compress shapes into 64
+tokens of 32 channels, 8 to 16 times fewer than VecSet's 512 to 1024, by pairing a point-patch encoder with a
+triplane decoder; on ShapeNet the autoencoder reaches IoU 96.5 against 96.3 for the 512-token VecSet, and the paper reports 13.9 and
+20.84 times higher diffusion throughput.
+\citet{ziptok3d} train a prefix tokenizer with nested dropout so that a single token reconstructs ShapeNet at IoU
+96.8; generation is shown only with a small class-conditional model over 2 tokens. \citet{lagem} build a three-level hierarchy of 128, 512
+and 2048 tokens with cascaded EDM denoisers. At the other end, \citet{lattice} replace learned queries by the centers of coarse voxels from an
+external generator. Token positions are then known, so the DiT can use 3D rotary embeddings and the token count can
+grow at test time, from 6,144 at the end of training to 30,720.
+Sampling cost is attacked separately by \citet{flashvdm}, which distils Hunyuan3D-2 to 5 steps and accelerates the
+vecset decoder with hierarchical volume decoding: end-to-end generation falls from 34.85 s to 1.041 s, at a small cost in reconstruction (volume IoU 95.55\% vs
+96.11\%); decoding, which evaluates the field on a dense grid by cross-attention, was the dominant cost (22.33 s).
+
+\subsection{Sparse voxels and structured latents}\label{sec:06_native3d-sparse}
+
+\paragraph{Mechanism: structure first, then detail.}
+A vecset spreads every token over the whole shape. Sparse-voxel methods instead attach latents to occupied cells of
+a grid, which gives each token a position and lets the token count follow surface area. The price is a two-stage
+pipeline, because the set of occupied cells must itself be generated. \citet{xcube} established the hierarchy with
+sparse-structure VAEs and cascaded U-Net latent diffusion: a dense $16^3$ latent at level 1, then a sparse $128^3$
+latent on the decoded coarse grid, up to $1024^3$ voxels for Waymo driving scenes. \citet{trellis} turned this into the most reused design of the group
+(Fig.~\ref{fig:f3}). Stage $G_S$ is a flow transformer over a dense $16^3\times8$ structure latent (4096 tokens,
+according to the released configuration) that decides which cells of a $64^3$ grid are occupied. Stage $G_L$ is a
+sparse flow transformer over the Structured Latent (SLAT): an 8-channel vector per active voxel, about 20K active
+voxels on average. The SLAT encoder averages multi-view DINOv2 features into each voxel; the same latent decodes to Gaussians,
+radiance fields or meshes.
+The XL model was trained on about 500K assets and generates an asset in about 10 seconds.
+\paragraph{The structured latent, formally.}
+A sparse latent is a set of positioned features,
+\begin{equation}
+  z = \{ (p_i, z_i) \}_{i=1}^{L}, \qquad p_i \in \{0, \dots, R-1\}^3, \quad z_i \in \mathbb{R}^{C},
+  \label{eq:06_native3d-slat}
+\end{equation}
+where $p_i$ are the active cells of an $R^3$ grid, $z_i$ their features and $L$ the number of active cells, which
+varies from asset to asset. Because a denoiser cannot easily generate a set whose size and support are unknown, the
+distribution is factorized into structure and features,
+\begin{equation}
+  p(z \mid c) = p_{\theta_S}\big( \{p_i\} \mid c \big) \; p_{\theta_L}\big( \{z_i\} \mid \{p_i\}, c \big),
+  \label{eq:06_native3d-factor}
+\end{equation}
+with one flow model per factor. In TRELLIS the first factor is generated as a dense low-resolution latent that
+decodes to the occupancy of a $64^3$ grid, and the second by a sparse transformer whose tokens sit at the decoded
+positions, so $N = L$ in the second stage \citep{trellis}. The factorization gives tokens a spatial meaning and lets
+$L$ follow surface area, but a cell that the first stage misses cannot be recovered by the second.
+
+
+\paragraph{Pushing resolution: token budget against active voxels.}
+Later systems keep the two stages and fight over how many active tokens the second stage can afford.
+\citet{trellis2} use a sparse-convolution VAE with 16 times spatial downsampling, so a $1024^3$ asset becomes about
+9.6K tokens on a $64^3$ grid; three DiTs of about 1.3B parameters each
+generate structure, shape and PBR material. The resolution gain is visible in reconstruction: normal-map PSNR on Toys4k is 43.11 at $1024^3$ against
+39.54 at $512^3$. \citet{direct3d-s2} take the other branch and keep more tokens: a sparse SDF latent with 8 times
+downsampling produces about 45,904 tokens at $1024^3$, and spatial sparse
+attention makes the DiT trainable on 8 A100 GPUs. \citet{ultra3d} avoid generating the sparse structure voxel by voxel: a
+VecSet DiT first produces a coarse mesh that is voxelized at 128, after which a 1.8B DiT generates per-voxel latents
+for about 60K active voxels (about 20K at 64). Its Part Attention restricts attention to semantic parts and speeds up
+DiT training 3.1 times and inference 3.3 times; in its user study 78.7\% of answers saw no difference from full
+attention. \citet{sparc3d} and \citet{sparseflex} change the VAE input rather than the generator: Sparc3D
+converts raw meshes into watertight sparse cubes at $1024^3$, SparseFlex trains a sparse FlexiCubes VAE from rendering
+losses alone, which supports open surfaces, and both fine-tune TRELLIS on the new latents. \citet{hi3dgen} fine-tune
+TRELLIS-L on normal maps estimated from the image instead of RGB.
+
+\paragraph{Replacing one stage.}
+Because the two stages are decoupled, several papers swap a single stage. \citet{dvd} replace the continuous
+structure flow with discrete diffusion over a $64^3$ binary occupancy grid, patchified into 4,096 tokens of
+$4\times4\times4$ voxels with no VAE, which avoids thresholding artifacts (Chamfer 0.0024 vs 0.0039 for TRELLIS on
+its training subset) at the cost of 256 steps. \citet{flux3d} replace stage 2: per-voxel latents are
+frozen FLUX image-VAE latents averaged over views, so no 3D encoder is trained, and a sparse MM-DiT generates them;
+Toys4k reconstruction PSNR rises from 31.54 for TRELLIS to 34.12. \citet{amodal3r} fine-tune both stages for occluded inputs, lowering FID on occluded GSO from 58.82 for
+TRELLIS to 30.64. Texture-only systems apply the same
+idea to appearance on a given mesh: \citet{textrix} encode a $1024^3$ attribute grid into a sparse $128^3$ latent
+(single-view texturing PSNR 30.0985 against 25.5405 for TRELLIS), and \citet{texgen} denoise a UV texture map directly
+with hybrid UV convolutions and 3D point attention.
+
+\paragraph{From objects to scenes and assistants.}
+The structured latent scales beyond single objects. \citet{earthcrafter} generate 600~m geographic tiles with dual
+sparse VAEs and three flow models trained on 50,028 aerial scenes; each voxel decodes to 16 2D Gaussians. \citet{sam3d} keep TRELLIS's two-stage design but generate shape and camera-frame
+layout jointly with a 1.2B mixture-of-transformers model over 4096 shape tokens plus layout tokens, followed by a
+600M texture model; the main change is data, including a
+model-in-the-loop engine of about 1M real images. \citet{eva01} attach a generation expert to a vision-language
+model that generates TRELLIS.2 latents, enabling mesh captioning and multi-turn editing in one sequence.
+
+\subsection{Triplanes, primitives and other fields}\label{sec:06_native3d-other}
+
+Several groups reach a fixed-length token set without either a vecset or a sparse grid. Triplanes roll three axis-aligned
+feature planes out into an image-like latent: \citet{direct3d} encode 81,920 surface points into a
+$3\times32\times32\times16$ latent that a DiT sees as 768 patches, with DINOv2 tokens concatenated into
+self-attention and CLIP tokens added through cross-attention; \citet{ln3diff} instead encode posed images into a
+$32\times32\times3$-plane latent of 3072 tokens supervised by rendering. Primitives give each token a location and a
+local payload: \citet{3dtopia-xl} represent a textured mesh as 2048 voxel primitives, each a token of position, scale
+and a compressed local latent, generated by a DiT of about 909M parameters. \citet{mosaic-sdf} fit 1024 local $7^3$ SDF grids per shape (a $1024\times347$ matrix)
+with no learned encoder and generate them with a permutation-equivariant 328M flow-matching transformer.
+Wavelets compress without learning: \citet{make-a-shape} pack a $256^3$ TSDF into a wavelet-tree grid and
+train a U-ViT on more than 10 million shapes, and \citet{wala} add a VQ-VAE that shrinks the wavelet tree so that the
+U-ViT denoises only 1728 tokens.
+Finally, some models denoise the output representation itself. \citet{point-e} generate a colored point cloud
+with plain transformers; \citet{shap-e} generate
+1024 latent tokens that become the weights of an implicit MLP rendering both as a NeRF and as a textured SDF;
+\citet{dit-3d} voxelize noisy point clouds to $32^3$ and denoise 512 patch tokens (patch size 4) with a DiT initialized from
+ImageNet weights; \citet{functional-diffusion} denoise SDF values sampled at 49152 context points without any latent;
+and \citet{spar3d} diffuse only a 512-point colored cloud and let a regression model produce the mesh in about
+0.7~s. These designs make the representation explicit and the decoder trivial, but they either cap resolution
+(Point-E, DiT-3D) or depend on per-shape fitting (Mosaic-SDF) or a separate decoder (SPAR3D).
+
+\subsection{Parts, scenes and editing on native latents}\label{sec:06_native3d-parts}
+
+Once a strong object latent exists, structure above the object level is added by reinterpreting the token set rather
+than by a new representation. Three papers generate parts as several vecsets. \citet{holopart} complete one
+incomplete part segment at a time with a DiT over a TripoSG latent.
+\citet{partcrafter} denoise $N$ sets of 512 tokens jointly, up to 16 parts, alternating attention within a part and
+across parts; it improves Objaverse part Chamfer over HoloPart (0.1726 vs 0.1916). \citet{partpacker} avoid a variable part count by packing
+parts into two volumes so that touching parts never share one; a single 8192-token sequence ($2\times4096$) is
+generated regardless of the number of parts. \citet{omnipart} plan part boxes with an autoregressive
+transformer and then fill all parts jointly with a fine-tuned TRELLIS stage 2. For scenes, \citet{midi} treat the
+batch axis as an instance axis: up to 7 instances share keys and values in some attention layers, so objects are
+generated in a common scene frame from one image.
+
+Editing and alignment exploit the fact that the latent is already 3D. \citet{voxhammer} edit an asset without
+training: they invert it through frozen TRELLIS, then overwrite the latents and attention keys and values of the
+preserved region while denoising the edit. On their Edit3D-Bench this keeps the unedited region far
+closer to the source than native TRELLIS editing (masked PSNR 41.68 vs 23.64). \citet{dvd} obtain inpainting from
+block-perturbation fine-tuning of the discrete structure model, and \citet{eva01} edit through clean-latent context
+in a multi-turn sequence. Preference fine-tuning is equally direct: \citet{dso} label self-generated TRELLIS
+samples as stable or unstable with a physics simulator and fine-tune only the structure stage with LoRA and DPO,
+raising the stable fraction from 85.1\% to 99.0\% at no test-time cost; \citet{sam3d} end
+their staged recipe with a DPO preference stage.
+
+\subsection{Trade-offs across native latents}\label{sec:06_native3d-tradeoff}
+
+\paragraph{Token budget against geometric resolution.}
+The records show two regimes (Table~\ref{tab:06_native3d-1}). Vecset denoisers work with a few hundred to a few
+thousand tokens, from 512 to 4096 \citep{3dshape2vecset,triposg,step1x-3d,hunyuan3d-2,hunyuan3d-2-1,seed3d}, and resolution is delegated to the field decoder and the meshing grid. Sparse-voxel denoisers spend
+several thousand to tens of thousands of tokens (about 9.6K for TRELLIS.2 at $1024^3$, 20K for TRELLIS \citep{trellis} at $64^3$, 45,904
+for Direct3D-S2 at $1024^3$, 60K for Ultra3D \citep{ultra3d} at 128) and need sparse attention, part-restricted attention or strong VAE
+downsampling to stay trainable. \citet{trellis2} and \citet{direct3d-s2} reach the same $1024^3$ output with token
+counts that differ almost fivefold, so the VAE's spatial compression (16 vs 8 times per axis), not the output
+resolution, sets the cost. %NUM-OK: 45904/9600 = 4.8
+The vecset side shows that fewer tokens can suffice for reconstruction (64 for COD-VAE \citep{cod-vae}, 1 to 4 for ZipTok3D \citep{ziptok3d}), but
+no record demonstrates large-scale conditional generation at those lengths, and Dora \citep{dora} reports that its
+reconstruction degrades as tokens are reduced further.
+
+\paragraph{Where consistency and priors come from.}
+Consistency is not the hard part here: decoding one latent yields one shape (Sec.~\ref{sec:04_framework}). The difficulty moves to fidelity,
+which depends on the encoder's input sampling \citep{dora,hunyuan3d-2}, the decoder's resolution \citep{sparc3d,trellis2} and
+data. Conditioning is almost uniform: image tokens from a frozen DINOv2 (or DINOv3 in TRELLIS.2 and TEXTRIX \citep{textrix}) enter
+by cross-attention, and DINOv2 is the second most reused condition encoder among core papers after CLIP
+(Fig.~\ref{fig:f3}), and TRELLIS itself is the most reused 3D model (Sec.~\ref{sec:12_crosscutting}). Object training data are synthetic and Objaverse-centered: about 500K assets for TRELLIS \citep{trellis}, 527K
+for CLAY \citep{clay}, about 2M for TripoSG \citep{triposg} and Step1X-3D \citep{step1x-3d}, and more than 10
+million (mostly CAD-like) shapes for Make-A-Shape \citep{make-a-shape}, whose authors note the resulting imbalance. Real captured data appear mainly at scene level (Waymo LiDAR sequences in XCube \citep{xcube}, Google
+Earth frames in EarthCrafter \citep{earthcrafter}) and in SAM 3D \citep{sam3d}, whose recipe adds a model-in-the-loop engine of about 1M real images.
+
+\paragraph{What is verifiable.}
+The audit (Fig.~\ref{fig:f4}) records 697 open-question items for the 50 papers discussed here (the 49 core papers and
+the background DiT-3D), 160 of them paper-versus-code differences. The token count, the variable this section is
+organized around, often differs between paper and release, in Hunyuan3D 2.1, HoloPart, Michelangelo, PartCrafter,
+COD-VAE and TripoSG among others \citep{hunyuan3d-2-1,holopart,michelangelo,partcrafter,cod-vae,triposg}; Sec.~\ref{sec:13_audit}
+lists the values. Headline geometry scores also resist comparison: Hunyuan3D-2, Hunyuan3D 2.1, LATTICE, Seed3D and
+FlashVDM \citep{hunyuan3d-2,hunyuan3d-2-1,lattice,seed3d,flashvdm} all report ULIP and Uni3D similarities, but each on
+its own image set and against its own baselines, and several native 3D papers report no geometric metric at all
+(Sec.~\ref{sec:11_evaluation}).
+
+\begin{table*}[!htbp]
+\centering
+\caption{Representative native 3D latent generators. Tokens are those of the main generative stage as recorded.
+Values marked $^\dagger$ come from released code. RF = rectified flow / flow matching.}
+\label{tab:06_native3d-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{lYYYYYYY}
+\toprule
+Method & Latent type & Tokens / sample & Denoiser & Objective & Data (assets) & Conditioning & Output \\
+\midrule
+3DShape2VecSet \cite{3dshape2vecset} & vecset, $512\times32$ & 512 & transformer & EDM & ShapeNet (55 classes) & class, image, text, points & cross-attn.\ occupancy, mesh \\
+CLAY \cite{clay} & vecset, $L\times64$ & 512 $\to$ 2048 & DiT, 1.5B & $v$-prediction & 527K & text, image, points & occupancy, mesh + PBR stage \\
+TripoSG \cite{triposg} & vecset, $L\times64$ & 2048 (4096 MoE) & DiT, 1.5B / 4B & RF & 2M & image (DINOv2) & SDF, mesh \\
+Hunyuan3D 2.1 \cite{hunyuan3d-2-1} & vecset, $4096\times64$ & 4096 (paper: 3072) & DiT + MoE, about 3.05B & RF & 100K+ & image (DINOv2) & SDF, mesh + PBR stage \\
+COD-VAE \cite{cod-vae} & vecset, $64\times32$ & 64 & transformer & EDM & ShapeNet, about 150K Objaverse & class & triplane occupancy \\
+LATTICE \cite{lattice} & voxel-anchored set & 6,144 (30,720 at test) & DiT, 0.6B--4.5B & RF & not specified & image + coarse voxels & SDF, mesh \\
+XCube \cite{xcube} & sparse voxel hierarchy & 4096 dense + about 62,500 sparse$^\dagger$ & U-Net & diffusion & about 800K Objaverse & class, text, points & sparse voxels, mesh \\
+TRELLIS \cite{trellis} & structure + SLAT ($L\times8$) & 4096$^\dagger$ + about 20K & DiT & RF & about 500K & image, text & Gaussians, radiance field, mesh \\
+TRELLIS.2 \cite{trellis2} & sparse SC-VAE, 32 ch & about 9.6K at $1024^3$ & 3 DiTs, about 1.3B each & RF & about 800K & image (DINOv3) & PBR mesh (O-Voxel) \\
+Direct3D-S2 \cite{direct3d-s2} & sparse SDF, 16 ch & about 45,904 at $1024^3$ & DiT, sparse attention & RF & about 452K & image (DINOv2) & sparse SDF, mesh \\
+3DTopia-XL \cite{3dtopia-xl} & 2048 primitives & 2048 & DiT, about 909M & diffusion & 256k Objaverse & image, text & PrimX SDF, PBR mesh \\
+WaLa \cite{wala} & wavelet VQ grid, $12^3\times4$ & 1728 & U-ViT, 956M & diffusion & 10M & image, points, voxels, text & wavelet TSDF, mesh \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\paragraph{Takeaways.}
+(i) Native 3D latents give 3D consistency by construction; the open problems are fidelity, data and cost, not
+consistency. (ii) Two token regimes coexist: vecsets of 512 to 4096 tokens that delegate resolution to a field
+decoder, and sparse structured latents of roughly 10K to 60K tokens that need sparse or part-restricted attention;
+the VAE's spatial compression, more than output resolution, sets the token budget. (iii) The papers of the vecset line attribute
+their gains mostly to data curation, encoder sampling of sharp features and scale, while samplers barely matter in the
+one ablation that tests them (TripoSG). (iv) TRELLIS's two-stage structured latent has become a platform: many
+papers replace or fine-tune one stage for occlusion, texture, physics, parts or editing. (v) Unresolved: generation
+at very short token lengths, real-image training data beyond Objaverse-scale synthetic assets, and a shared
+geometry benchmark, since ULIP/Uni3D numbers are reported on incompatible test sets and released token counts often
+differ from the papers.

@@ -1,0 +1,3905 @@
+{
+ "schema_version": 1,
+ "id": "occsora",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv v1, 30 May 2024) and the official code; completion added symbol kinds/expressions, main graph, stage shapes/steps/attention/track/links, parameter expressions (match §4.4 and the official modules exactly: 174,188,944), and anchors for Figures 1, 3 and 10.",
+   "Code pinned at wzzheng/OccSora@9f8d1f0. No checkpoint was downloaded. The tokenizer classes were executed verbatim from model/VAE/vae_2d_resnet.py:L513-778 (VAERes2D itself needs mmengine) and the DiT was imported from models.py; per-module parameter counts equal the skeleton's, and the official DiT's weights load into the skeleton with strict=True and max |Δ| = 0.",
+   "Paper vs code (page follows the code for architecture): tokenizer width 512 (paper 8·D·c′ = 1024); condition through adaLN per sample (paper: per-token g); L_simple + L_vb from step 0 (paper: L_simple first); tokenizer lr 1e-3 / 200 epochs / batch 1 (paper lr 1e-5, 150 epochs, batch 2); DiT weight decay 0 (paper 0.01); no dropout. See doc §6.3.",
+   "Trajectory content ambiguous: the DiT reads 32 × 2 values per clip from gt_mode-2/, not produced by released scripts (step02.py writes pose_mode minus its last column). The page uses the paper's description (ego x, y).",
+   "B default 2 (per-GPU batch, also hard-coded in the DiT forward); T, H, W and c′ are what-if inputs; N = T_z·H_z·W_z, so the position-embedding count follows the grid (the code hard-codes 2,500).",
+   "Edge labels: the second edge of the fan-in at the condition node (ν(τ)), the fan-out to the output head (c) and the read-out fan-out (logits / argmax) carry a short label and no shape (viewer places fan labels at the midpoint); shapes stay in the stage cards.",
+   "Tags: new modality 'trajectory → 4D occupancy' and representation 'VQ tokens' (no existing value fits)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2405.20337"
+ },
+ "meta": {
+  "title": "#107 OccSora — 4D Occupancy Generation Models as World Simulators for Autonomous Driving",
+  "catalog_no": "107",
+  "short_name": "OccSora",
+  "byline": "Wang et al., 2024 · Paper: https://arxiv.org/abs/2405.20337 · Code: https://github.com/wzzheng/OccSora",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2405.20337",
+   "pdf": "https://arxiv.org/pdf/2405.20337",
+   "code": "https://github.com/wzzheng/OccSora/tree/9f8d1f0da59c4163d2719f00093abc3f1dd3085a",
+   "project": "https://wzzheng.net/OccSora"
+  },
+  "year": 2024,
+  "authors": [
+   "Wang et al."
+  ],
+  "summary": "Self-driving cars need a \"world model\" that can imagine how the 3D scene around them will evolve while they drive, so that a planner can try out manoeuvres before committing to one. Earlier occupancy world models such as OccWorld predict the future one frame at a time from recorded past frames, which needs history as input, is slow for long horizons and lets small errors pile up. OccSora instead compresses a whole 16-second clip of labelled 3D voxels into one small grid of tokens that covers space and time together, and trains a diffusion transformer to generate that entire grid at once from random noise, steered only by the path the car should drive. On nuScenes it generates 16-second occupancy videos with an FID of 8.348, and removing the trajectory input worsens FID to 17.48; the price is coarse detail, since a clip passed through its tokenizer keeps 27.4 mIoU against 65.7 for OccWorld's per-frame tokenizer [Stated, Abstract, Table 1–3].",
+  "overview": [
+   {
+    "md": "The task is generative 4D occupancy modelling for autonomous driving. A 3D occupancy frame describes the space around the ego car as a grid of 200 × 200 × 16 voxels, each labelled free or with one of 17 semantic classes (car, pedestrian, drivable surface, vegetation …); a sequence of such frames over time is \"4D occupancy\" [Stated, §2, §3.1]. A model that can generate plausible future occupancy for a chosen ego trajectory acts as a simulator: it shows what the world would look like if the car went straight, turned right or stopped [Stated, §1, §4.3]. Occupancy is attractive because it carries structure and semantics without the appearance details of camera images, and it is directly usable for 3D reasoning [Stated, §1, §3.1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches each leave a gap [Stated, §1, §2]:"
+   },
+   {
+    "md": "- Conventional driving stacks (e.g. UniAD) model the scene through the motion of individual instances (boxes, maps, predicted trajectories). They need perception outputs as input and do not learn how the scene as a whole evolves.\n- Image and video world models (GAIA-1, DriveDreamer, MagicDrive, DriveGAN) generate camera pixels conditioned on 3D boxes and maps. They produce 2D appearance, not 3D occupancy, and need boxes or layouts as input.\n- OccWorld learns a world model directly in 3D occupancy: it turns each frame into discrete tokens with a per-frame VQ-VAE and predicts the next frame's tokens (and the ego pose) autoregressively from past frames. This needs history frames, generates frame by frame, and is inefficient for long sequences [Stated, §1, §2].\n- Static 3D scene generators (SemCity, Pyramid Diffusion) diffuse outdoor occupancy scenes but have no time axis, so they cannot model scene evolution [Stated, §2]."
+   },
+   {
+    "md": "The gap OccSora sets out to close: a generative model of whole 4D occupancy sequences, controllable by the ego trajectory, that needs no boxes, maps or past frames as input, which the paper calls the first generative 4D occupancy world model [Stated, §2]."
+   },
+   {
+    "md": "Core idea: treat a 4D occupancy sequence the way Sora treats a video. Compress space and time together into a compact latent grid, then train a diffusion transformer to generate the whole grid at once, with the ego trajectory as the prompt [Stated, §1, Fig. 1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A 4D occupancy scene tokenizer. A VQ-VAE with 3D convolutions and axial attention compresses 32 frames by 8 in time and by 8 in each horizontal direction into a `128 × 4 × 25 × 25` token grid, and reconstructs occupancy from it [Stated, §3.2, Table 3]. This addresses OccWorld's per-frame tokens: time is inside the tokens, so long sequences become short token grids (2,500 tokens for 16 s)."
+   },
+   {
+    "md": "2. A diffusion-based world model. A DiT denoises all spatio-temporal tokens jointly instead of predicting the next frame [Stated, §3.3]. This addresses the inefficiency and error accumulation of autoregressive generation and removes the need for history frames."
+   },
+   {
+    "md": "3. Trajectory-controlled generation. An MLP embedding of the ego trajectory is added to the diffusion timestep embedding and conditions every transformer block [Stated, Eq. 3]. This addresses the missing action conditioning of earlier models: the same model produces different worlds for \"go straight\", \"turn right\" or \"motionless\" [Stated, Fig. 7, Fig. 10]."
+   },
+   {
+    "md": "4. Experiments on nuScenes with Occ3D labels: reconstruction (Table 1), generation FID (Table 2), component ablations (Table 3) and sampling-step studies (Table 4) [Stated, §4]."
+   },
+   {
+    "md": "OccSora is trained in two separate stages, and the second stage only ever sees the output of the first.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Stage 1, the 4D occupancy scene tokenizer. One training sample is a clip of T = 32 consecutive occupancy frames (about 16 s at 2 Hz). Each frame is a grid of H × W × D = 200 × 200 × 16 voxels, and each voxel holds a class number. Class numbers cannot be averaged or convolved, so every class is first replaced by a small learned vector of c′ = 8 numbers (a \"class embedding\"). The 16 voxels stacked vertically at one map position are then glued together into one 16 × 8 = 128-number feature, so the 4D grid becomes a 3D \"video\" with 128 channels whose axes are time, x and y. An encoder of 3D convolutions halves time, x and y three times (an 8× reduction along each), widening the features to C_h = 512 channels; four blocks of axial attention then let every cell exchange information along its own time line, row and column. A final 1 × 1 projection reduces each cell to c = 128 numbers, and a vector quantizer replaces each cell's vector by the nearest of 512 learned prototype vectors (the \"codebook\", Eq. 1). The result is a grid of 4 × 25 × 25 = 2,500 tokens that summarizes the whole clip. A decoder mirrors the encoder with transposed convolutions back to 128 × 32 × 200 × 200, and each voxel's class is read out by comparing its 8-number slice with the same class embeddings used at the input. The tokenizer is trained to reproduce its input (cross-entropy, a Lovász IoU loss and the usual codebook loss) and then frozen [Stated, §3.2; layer sizes Assumed, released code]."
+   },
+   {
+    "md": "Stage 2, the diffusion world model. Every training clip is encoded once, and its token grid (divided by 10 in the code) becomes a training example. Diffusion training adds Gaussian noise of a random strength τ (one of 1,000 levels) to the grid and asks a transformer to predict the added noise. The transformer first turns each of the 2,500 grid cells into a 256-number token with two small 3D convolutions and adds a sine-cosine code of the token's position (Eq. 2). Two control signals are merged into one 256-number condition vector: an embedding of the noise level τ and an MLP embedding of the ego trajectory, given as 32 (x, y) positions (Eq. 3). The condition does not enter as extra tokens; instead, in each of the 28 transformer blocks it sets per-channel scales, shifts and gates around the attention and feed-forward layers (adaLN-Zero, the DiT recipe). Because every token attends to every other token, the model sees all 16 seconds and the whole map at once. The output head predicts, per cell, the noise and a learned variance for the reverse step (Eq. 4) [Stated, §3.3; sizes Assumed, released code]."
+   },
+   {
+    "md": "Generation. Start from pure noise in the shape of a token grid, pick a trajectory, and run the 1,000 reverse diffusion steps, each removing a little noise according to the transformer's prediction. The final grid is multiplied back by 10 and passed through the frozen tokenizer decoder, which produces 32 frames of 200 × 200 × 16 semantic occupancy. An analogy: the tokenizer is a codec that writes a 16 s scene in a very short \"shorthand\", and the diffusion model learns to write new shorthand that matches a requested drive."
+   },
+   {
+    "md": "In the released code the tokenizer has 137.37 M parameters and the DiT 36.82 M, 174.19 M in total [Derived, §4.4; checked by instantiating the official modules]; the paper reports no parameter count."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| 4D occupancy reconstruction, nuScenes | IoU / mIoU (compression ratio) | OccWorld 62.2 / 65.7 (ratio 16) | OccSora 37.0 / 27.4 (ratio 512) | [Stated, Table 1] |\n| Generation quality (different datasets and data types) | FID | DiT 12.03 (ImageNet images), MagicDrive 14.46, DriveDreamer 14.9, DriveGAN 27.8 (nuScenes video), SemCity 40.63 (KITTI occupancy) | 8.348 (nuScenes 4D occupancy) | [Stated, Table 2] |\n| Ablation: timestep embedding | FID | without: 87.26 | with: 8.34 | [Stated, Table 3] |\n| Ablation: trajectory conditioning | FID | without: 17.48 | with: 8.34 | [Stated, Table 3] |\n| Ablation: class-embedding width c′ | IoU / mIoU / FID | 4: 29.67 / 23.21 / 34.24 | 8: 37.03 / 27.42 / 8.34 | [Stated, Table 3] |\n| Ablation: less compression (tokens 128 × 8 × 50 × 50) | IoU / mIoU / FID | 32.91 / 24.4 / 72.32 | 128 × 4 × 25 × 25: 37.03 / 27.42 / 8.34 | [Stated, Table 3] |\n| Ablation: 12-frame clips (tokens 64 × 3 × 50 × 50 / 64 × 3 × 25 × 25 / 32 × 3 × 25 × 25) | IoU / mIoU / FID | 26.73 / 14.12 / 187.78; 22.42 / 9.27 / 270.23; 13.60 / 3.85 / 465.18 | 32 frames: 37.03 / 27.42 / 8.34 | [Stated, Table 3] |\n| Sampling steps (full denoising, 32-frame model) | FID | 10 steps: 9.1; 100 steps: 10.08 | 1000 steps: 8.94 | [Stated, Table 4] |\n| Trajectory type (scene 1) | FID | turning right: 10.886; go straight: 8.902 | motionless: 5.257 | [Stated, Fig. 7] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. The trajectory and timestep embeddings are both necessary: without the trajectory the scenes lose motion control (FID 17.48), and without the timestep embedding generation fails (87.26). Compression is the central trade-off: OccSora reconstructs far worse than OccWorld (mIoU 27.4 vs 65.7; small dynamic classes such as bicycle drop to 0.0), but the aggressive 512× grid is what makes joint generation work, since the less-compressed 128 × 8 × 50 × 50 grid reconstructs similarly yet generates much worse (FID 72.32). Shorter 12-frame clips are worse on every metric. The number of sampling steps matters little. The FID comparison of Table 2 is across different datasets and data types, so it shows feasibility rather than a like-for-like win; the paper says it is the first 4D occupancy generator and has no direct baseline [Stated, Table 2 caption]. Costs and limitations: training the tokenizer needs about 42 GB per GPU for 150 epochs (50.6 h on 8 A100 GPUs) and the diffusion model about 47 GB per GPU for 1,200,000 steps (108 h) [Stated, §4.1]; generation runs 1,000 transformer passes. The paper admits that voxel granularity limits fine detail and that moving objects show inconsistent details, possibly because the training set is small [Stated, §5]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation. Section 3 walks through 12 stages: data (3.1), the tokenizer (3.2–3.7: class embedding, down-sampling convs, axial-attention residual stack, quantizer, decoder, class read-out with the reconstruction loss), and the world model (3.8–3.12: token embedding, conditioning, DiT blocks, output head, diffusion training and sampling). Section 4 gives training and inference flows and the parameter budget; section 6 gives a runnable skeleton checked against the official modules, and every place where paper and code disagree."
+   }
+  ],
+  "venue": "arXiv 2024",
+  "focus": "4D generation",
+  "tags": {
+   "task": [
+    "4D scene generation",
+    "interactive world model"
+   ],
+   "family": [
+    "DiT",
+    "diffusion",
+    "3D CNN",
+    "transformer"
+   ],
+   "modality": [
+    "trajectory → 4D occupancy"
+   ],
+   "representation": [
+    "voxels",
+    "VQ tokens",
+    "camera trajectory"
+   ]
+  },
+  "takeaways": [
+   "**Whole-sequence generation**: a VQ tokenizer compresses 32 occupancy frames (16 s) by 8 × 8 × 8 into a 128 × 4 × 25 × 25 token grid, and a DiT denoises all 2,500 tokens jointly instead of predicting frames autoregressively [Stated, §3.2, Table 3; Derived].",
+   "**Trajectory is the only control**: an MLP embedding of the ego trajectory is added to the timestep embedding (Eq. 3); without it FID rises from 8.34 to 17.48, without the timestep embedding to 87.26 [Stated, Table 3].",
+   "**Compression costs reconstruction**: ratio 512 vs OccWorld's 16 gives IoU 37.0 / mIoU 27.4 vs 62.2 / 65.7 [Stated, Table 1], yet generation FID is 8.348 [Stated, Table 2].",
+   "**174.2 M parameters in the released code**: tokenizer 137.4 M (mostly 3D convolutions), DiT 36.8 M (28 blocks of width 256) [Derived, §4.4]."
+  ],
+  "bibtex": "@article{wang2024occsora,\n  title={OccSora: 4D Occupancy Generation Models as World Simulators for Autonomous Driving},\n  author={Wang, Lening and Zheng, Wenzhao and Ren, Yilong and Jiang, Han and Cui, Zhiyong and Yu, Haiyang and Lu, Jiwen},\n  journal={arXiv preprint arXiv:2405.20337},\n  year={2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1120 600\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"28\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">OccSora: 4D occupancy → spatio-temporal tokens → trajectory-conditioned DiT → 4D occupancy</text>\n  <text x=\"20\" y=\"52\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">Stage 1 · 4D occupancy scene tokenizer (VQ-VAE)</text>\n  <g data-claude-anchor=\"input\">\n    <rect x=\"20\" y=\"70\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"85\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">4D occupancy [3.1]</text>\n    <text x=\"85\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">32 frames, 18 classes</text>\n    <text x=\"85\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 32, 200, 200, 16)</text>\n  </g>\n  <g data-claude-anchor=\"class-embed\">\n    <rect x=\"185\" y=\"70\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"255\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Class embed [3.2]</text>\n    <text x=\"255\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">18 × 8 table, fold D</text>\n    <text x=\"255\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">→ 128 channels</text>\n  </g>\n  <g data-claude-anchor=\"encoder\">\n    <rect x=\"360\" y=\"70\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"435\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">3D down-convs [3.3]</text>\n    <text x=\"435\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">3 × Conv3d k4 s2</text>\n    <text x=\"435\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ Conv3d k3, 512 ch</text>\n  </g>\n  <g data-claude-anchor=\"enc-res\">\n    <rect x=\"545\" y=\"70\" width=\"160\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"625\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Axial-attn res ×4 [3.4]</text>\n    <text x=\"625\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">BN · conv · attn (t, h, w)</text>\n    <text x=\"625\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 512, 4, 25, 25)</text>\n  </g>\n  <g data-claude-anchor=\"quantizer\">\n    <rect x=\"740\" y=\"70\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"815\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Quantizer [3.5]</text>\n    <text x=\"815\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">codebook 512 × 128</text>\n    <text x=\"815\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Eq. 1 nearest code</text>\n  </g>\n  <g data-claude-anchor=\"decoder\">\n    <rect x=\"740\" y=\"200\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"815\" y=\"224\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">3D decoder [3.6]</text>\n    <text x=\"815\" y=\"241\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">res ×4 + 3 × ConvT3d</text>\n    <text x=\"815\" y=\"257\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 128, 32, 200, 200)</text>\n  </g>\n  <g data-claude-anchor=\"readout\">\n    <rect x=\"545\" y=\"200\" width=\"160\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"625\" y=\"224\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Class read-out [3.7]</text>\n    <text x=\"625\" y=\"241\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">dot with class embeds</text>\n    <text x=\"625\" y=\"257\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">logits (…, 16, 18)</text>\n  </g>\n  <g data-claude-anchor=\"output\">\n    <rect x=\"360\" y=\"200\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"435\" y=\"224\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Occupancy out [3.7]</text>\n    <text x=\"435\" y=\"241\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">argmax per voxel</text>\n    <text x=\"435\" y=\"257\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 32, 200, 200, 16)</text>\n  </g>\n  <text x=\"20\" y=\"322\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">Stage 2 · diffusion-based world model (DiT on tokens)</text>\n  <g data-claude-anchor=\"traj\">\n    <rect x=\"20\" y=\"470\" width=\"130\" height=\"62\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"85\" y=\"494\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Trajectory [3.1]</text>\n    <text x=\"85\" y=\"511\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 32, 2) → 64</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"185\" y=\"470\" width=\"140\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"255\" y=\"494\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Condition [3.9]</text>\n    <text x=\"255\" y=\"511\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">g = ν(τ) + δ(Tr)  (Eq. 3)</text>\n  </g>\n  <g data-claude-anchor=\"noise\">\n    <rect x=\"20\" y=\"350\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"85\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Noisy tokens [3.12]</text>\n    <text x=\"85\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_τ, τ ∈ [0, 1000)</text>\n    <text x=\"85\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 128, 4, 25, 25)</text>\n  </g>\n  <g data-claude-anchor=\"tok-embed\">\n    <rect x=\"185\" y=\"350\" width=\"140\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"255\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Token embed [3.8]</text>\n    <text x=\"255\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">2 × Conv3d → 256</text>\n    <text x=\"255\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">flatten + pos (Eq. 2)</text>\n  </g>\n  <g data-claude-anchor=\"dit\">\n    <rect x=\"360\" y=\"350\" width=\"200\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"460\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">DiT blocks ×28 [3.10]</text>\n    <text x=\"460\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">adaLN-Zero, 16 heads</text>\n    <text x=\"460\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 2500, 256)</text>\n  </g>\n  <g data-claude-anchor=\"head\">\n    <rect x=\"595\" y=\"350\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"670\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Output head [3.11]</text>\n    <text x=\"670\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">adaLN + Linear 256→256</text>\n    <text x=\"670\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ε̂ ‖ v  (B, 256, 4, 25, 25)</text>\n  </g>\n  <g data-claude-anchor=\"diffusion\">\n    <rect x=\"780\" y=\"350\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"855\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">DDPM loss / sampler [3.12]</text>\n    <text x=\"855\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">L_simple + L_vb (train)</text>\n    <text x=\"855\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1000 steps (infer)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#ar)\">\n    <path d=\"M150,105 L183,105\"/>\n    <path d=\"M325,105 L358,105\"/>\n    <path d=\"M510,105 L543,105\"/>\n    <path d=\"M705,105 L738,105\"/>\n    <path d=\"M815,140 L815,198\"/>\n    <path d=\"M740,235 L707,235\"/>\n    <path d=\"M545,235 L512,235\"/>\n    <path d=\"M150,385 L183,385\"/>\n    <path d=\"M325,385 L358,385\"/>\n    <path d=\"M560,385 L593,385\"/>\n    <path d=\"M745,385 L778,385\"/>\n    <path d=\"M150,501 L183,501\"/>\n    <path d=\"M255,470 L255,440 L460,440 L460,422\"/>\n    <path d=\"M300,470 L300,450 L670,450 L670,422\"/>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#ar)\">\n    <path d=\"M890,105 L1000,105 L1000,330 L85,330 L85,348\"/>\n    <path d=\"M930,385 L1040,385 L1040,235 L892,235\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"335\" y=\"160\" text-anchor=\"middle\">(B, 128, 32, 200, 200)</text>\n    <text x=\"905\" y=\"98\">R_mi (B, 128, 4, 25, 25)</text>\n    <text x=\"905\" y=\"345\">train: R_mi / 10 + noise</text>\n    <text x=\"945\" y=\"228\">infer: tokens × 10</text>\n    <text x=\"160\" y=\"540\">(B, 256)</text>\n    <text x=\"570\" y=\"445\">c → every block</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"560\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"572\" fill=\"var(--cds-text-secondary)\">conv / MLP</text>\n    <rect x=\"130\" y=\"560\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"150\" y=\"572\" fill=\"var(--cds-text-secondary)\">attention</text>\n    <rect x=\"230\" y=\"560\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"250\" y=\"572\" fill=\"var(--cds-text-secondary)\">class embedding (shared)</text>\n    <rect x=\"410\" y=\"560\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"430\" y=\"572\" fill=\"var(--cds-text-secondary)\">quantization</text>\n    <rect x=\"530\" y=\"560\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"550\" y=\"572\" fill=\"var(--cds-text-secondary)\">diffusion process</text>\n    <line x1=\"680\" y1=\"567\" x2=\"710\" y2=\"567\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"716\" y=\"572\" fill=\"var(--cds-text-secondary)\">hand-over between stages (token files)</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end OccSora (cf. paper Fig. 2–4; sizes from the released code at `9f8d1f0`). Top: the 4D occupancy scene tokenizer is trained as a VQ-VAE to reconstruct 32-frame occupancy through a `(128, 4, 25, 25)` token grid. Bottom: the DiT is trained to denoise those token grids, conditioned on the timestep τ and the ego trajectory through adaLN (`c` goes to every block and to the output head). At inference the sampler starts from noise and the generated tokens go back through the tokenizer decoder (dashed path on the right). Bracketed numbers are §3 subsections.",
+   "number": "1",
+   "anchors": {
+    "input": "s3-1",
+    "traj": "s3-1",
+    "class-embed": "s3-2",
+    "encoder": "s3-3",
+    "enc-res": "s3-4",
+    "quantizer": "s3-5",
+    "decoder": "s3-6",
+    "readout": "s3-7",
+    "output": "s3-7",
+    "noise": "s3-12",
+    "tok-embed": "s3-8",
+    "cond": "s3-9",
+    "dit": "s3-10",
+    "head": "s3-11",
+    "diffusion": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 2–4"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  A[\"labels (B,T,H,W,D)\"] -->|\"(1,32,200,200,16)\"| E[\"class embedding 18x8\"]\n  E -->|\"(1,32,200,200,16,8)\"| R[\"merge D and c' to 128\"]\n  R -->|\"(1,32,200,200,128)\"| P[\"permute channels first\"]\n  P -->|\"(1,128,32,200,200)\"| O[\"3D down-convs 3.3\"]\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class E mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "A",
+      "label": "labels (B,T,H,W,D)",
+      "type": "other"
+     },
+     {
+      "id": "E",
+      "label": "class embedding 18x8",
+      "type": "mlp"
+     },
+     {
+      "id": "R",
+      "label": "merge D and c' to 128",
+      "type": "other"
+     },
+     {
+      "id": "P",
+      "label": "permute channels first",
+      "type": "other"
+     },
+     {
+      "id": "O",
+      "label": "3D down-convs 3.3",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "A",
+      "to": "E",
+      "kind": "main",
+      "label": "(1,32,200,200,16)"
+     },
+     {
+      "from": "E",
+      "to": "R",
+      "kind": "main",
+      "label": "(1,32,200,200,16,8)"
+     },
+     {
+      "from": "R",
+      "to": "P",
+      "kind": "main",
+      "label": "(1,32,200,200,128)"
+     },
+     {
+      "from": "P",
+      "to": "O",
+      "kind": "main",
+      "label": "(1,128,32,200,200)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Class tokenizer shape flow (cf. paper Fig. 3, \"Class Tokenizer\" and \"3D Embedded Tensor\").",
+   "number": "2",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1000 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Tokenizer pyramid: (C, T, H, W) per clip</text>\n  <g data-claude-anchor=\"embedded\">\n    <rect x=\"20\" y=\"60\" width=\"120\" height=\"160\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"80\" y=\"135\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">R_in′ [3.2]</text>\n    <text x=\"80\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">128 × 32 × 200²</text>\n  </g>\n  <g data-claude-anchor=\"down1\">\n    <rect x=\"190\" y=\"80\" width=\"110\" height=\"120\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"245\" y=\"135\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">conv1 [3.3]</text>\n    <text x=\"245\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 × 16 × 100²</text>\n  </g>\n  <g data-claude-anchor=\"down2\">\n    <rect x=\"350\" y=\"100\" width=\"100\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"400\" y=\"135\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">conv2 [3.3]</text>\n    <text x=\"400\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 × 8 × 50²</text>\n  </g>\n  <g data-claude-anchor=\"down3\">\n    <rect x=\"500\" y=\"110\" width=\"100\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"550\" y=\"135\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">conv3 + k3 [3.3]</text>\n    <text x=\"550\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 × 4 × 25²</text>\n  </g>\n  <g data-claude-anchor=\"res\">\n    <rect x=\"650\" y=\"110\" width=\"140\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"720\" y=\"135\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">res ×4 [3.4]</text>\n    <text x=\"720\" y=\"153\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 × 4 × 25²</text>\n  </g>\n  <g data-claude-anchor=\"vq\">\n    <rect x=\"840\" y=\"115\" width=\"140\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"910\" y=\"137\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">1×1 + VQ [3.5]</text>\n    <text x=\"910\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">128 × 4 × 25²</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#ar3)\">\n    <path d=\"M140,140 L188,140\"/>\n    <path d=\"M300,140 L348,140\"/>\n    <path d=\"M450,140 L498,140\"/>\n    <path d=\"M600,140 L648,140\"/>\n    <path d=\"M790,140 L838,140\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"164\" y=\"250\" text-anchor=\"middle\">k4 s2 + ReLU</text>\n    <text x=\"324\" y=\"250\" text-anchor=\"middle\">k4 s2 + ReLU</text>\n    <text x=\"474\" y=\"250\" text-anchor=\"middle\">k4 s2 + ReLU, k3</text>\n    <text x=\"624\" y=\"250\" text-anchor=\"middle\">BN · conv · axial</text>\n    <text x=\"814\" y=\"250\" text-anchor=\"middle\">512 → 128</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"270\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"282\" fill=\"var(--cds-text-secondary)\">Conv3d</text>\n    <rect x=\"110\" y=\"270\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"130\" y=\"282\" fill=\"var(--cds-text-secondary)\">axial attention block</text>\n    <rect x=\"270\" y=\"270\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"290\" y=\"282\" fill=\"var(--cds-text-secondary)\">quantization. Box height ∝ spatial size; the decoder mirrors this right to left.</text>\n  </g>\n</svg>",
+   "caption": "Figure 3. Tokenizer encoder pyramid (cf. paper Fig. 3, upper row). Each stride-2 convolution halves T, H and W; channels go 128 → 512 and back to 128 at the token interface. The decoder (3.6) mirrors the pyramid with transposed convolutions.",
+   "number": "3",
+   "anchors": {
+    "embedded": "s3-2",
+    "down1": "s3-3",
+    "down2": "s3-3",
+    "down3": "s3-3",
+    "res": "s3-4",
+    "vq": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X[\"x (B,512,4,25,25)\"] --> N1[\"BN + ReLU\"]\n  N1 --> C1[\"Conv3d k3 512 to 256\"]\n  C1 --> N2[\"BN + ReLU\"]\n  N2 --> C2[\"Conv3d k1 256 to 512\"]\n  C2 --> N3[\"BN + ReLU\"]\n  N3 -->|\"(B,4,25,25,512)\"| AT[\"attn along t (2 heads)\"]\n  N3 --> AH[\"attn along h\"]\n  N3 --> AW[\"attn along w\"]\n  AT --> S[\"sum\"]\n  AH --> S\n  AW --> S\n  S -->|\"(B,512,4,25,25)\"| R[\"+ x\"]\n  X -.-> R\n  classDef norm fill:#e5e7eb,stroke:#4b5563,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class N1,N2,N3 norm\n  class C1,C2 conv\n  class AT,AH,AW attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "x (B,512,4,25,25)",
+      "type": "other"
+     },
+     {
+      "id": "N1",
+      "label": "BN + ReLU",
+      "type": "norm"
+     },
+     {
+      "id": "C1",
+      "label": "Conv3d k3 512 to 256",
+      "type": "conv"
+     },
+     {
+      "id": "N2",
+      "label": "BN + ReLU",
+      "type": "norm"
+     },
+     {
+      "id": "C2",
+      "label": "Conv3d k1 256 to 512",
+      "type": "conv"
+     },
+     {
+      "id": "N3",
+      "label": "BN + ReLU",
+      "type": "norm"
+     },
+     {
+      "id": "AT",
+      "label": "attn along t (2 heads)",
+      "type": "attention"
+     },
+     {
+      "id": "AH",
+      "label": "attn along h",
+      "type": "attention"
+     },
+     {
+      "id": "AW",
+      "label": "attn along w",
+      "type": "attention"
+     },
+     {
+      "id": "S",
+      "label": "sum",
+      "type": "other"
+     },
+     {
+      "id": "R",
+      "label": "+ x",
+      "type": "add"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "N1",
+      "to": "C1",
+      "kind": "main"
+     },
+     {
+      "from": "C1",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "N2",
+      "to": "C2",
+      "kind": "main"
+     },
+     {
+      "from": "C2",
+      "to": "N3",
+      "kind": "main"
+     },
+     {
+      "from": "N3",
+      "to": "AT",
+      "kind": "main",
+      "label": "(B,4,25,25,512)"
+     },
+     {
+      "from": "N3",
+      "to": "AH",
+      "kind": "main"
+     },
+     {
+      "from": "N3",
+      "to": "AW",
+      "kind": "main"
+     },
+     {
+      "from": "AT",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "AH",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "AW",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "R",
+      "kind": "main",
+      "label": "(B,512,4,25,25)"
+     },
+     {
+      "from": "X",
+      "to": "R",
+      "kind": "residual"
+     }
+    ]
+   },
+   "caption": "Figure 4. One axial-attention residual block (cf. paper Fig. 3, \"Attention\"; layer order from `vae_2d_resnet.py:L513–552`). Four of these run in the encoder and four in the decoder.",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  Z[\"(B,512,4,25,25)\"] --> P[\"pre_vq_conv 1x1 512 to 128\"]\n  P --> Q[\"quant_conv 1x1\"]\n  Q -->|\"2500 x 128\"| D[\"L2 distance to 512 codes\"]\n  D --> A[\"argmin, lookup, straight-through\"]\n  A --> PQ[\"post_quant_conv 1x1\"]\n  PQ -->|\"R_mi (B,128,4,25,25)\"| O[\"decoder 3.6 / token file\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#e5e7eb,stroke:#4b5563,color:#111\n  class P,Q,PQ conv\n  class D,A norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "Z",
+      "label": "(B,512,4,25,25)",
+      "type": "other"
+     },
+     {
+      "id": "P",
+      "label": "pre_vq_conv 1x1 512 to 128",
+      "type": "conv"
+     },
+     {
+      "id": "Q",
+      "label": "quant_conv 1x1",
+      "type": "conv"
+     },
+     {
+      "id": "D",
+      "label": "L2 distance to 512 codes",
+      "type": "norm"
+     },
+     {
+      "id": "A",
+      "label": "argmin, lookup, straight-through",
+      "type": "norm"
+     },
+     {
+      "id": "PQ",
+      "label": "post_quant_conv 1x1",
+      "type": "conv"
+     },
+     {
+      "id": "O",
+      "label": "decoder 3.6 / token file",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "Z",
+      "to": "P",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "Q",
+      "kind": "main"
+     },
+     {
+      "from": "Q",
+      "to": "D",
+      "kind": "main",
+      "label": "2500 x 128"
+     },
+     {
+      "from": "D",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "PQ",
+      "kind": "main"
+     },
+     {
+      "from": "PQ",
+      "to": "O",
+      "kind": "main",
+      "label": "R_mi (B,128,4,25,25)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Quantization path (cf. paper Fig. 3, \"Codebook\", \"Quantizer\").",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T[\"R_mi (B,128,4,25,25)\"] --> P[\"post_vq_conv 128 to 512\"]\n  P --> R[\"res x4 + BN + ReLU\"]\n  R -->|\"(B,512,4,25,25)\"| U1[\"ConvT3d k4 s2 + ReLU\"]\n  U1 -->|\"(B,512,8,50,50)\"| U2[\"ConvT3d k4 s2 + ReLU\"]\n  U2 -->|\"(B,512,16,100,100)\"| U3[\"ConvT3d k4 s2 to 128\"]\n  U3 -->|\"(B,128,32,200,200)\"| O[\"read-out 3.7\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class P,U1,U2,U3 conv\n  class R attn",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T",
+      "label": "R_mi (B,128,4,25,25)",
+      "type": "other"
+     },
+     {
+      "id": "P",
+      "label": "post_vq_conv 128 to 512",
+      "type": "conv"
+     },
+     {
+      "id": "R",
+      "label": "res x4 + BN + ReLU",
+      "type": "attention"
+     },
+     {
+      "id": "U1",
+      "label": "ConvT3d k4 s2 + ReLU",
+      "type": "conv"
+     },
+     {
+      "id": "U2",
+      "label": "ConvT3d k4 s2 + ReLU",
+      "type": "conv"
+     },
+     {
+      "id": "U3",
+      "label": "ConvT3d k4 s2 to 128",
+      "type": "conv"
+     },
+     {
+      "id": "O",
+      "label": "read-out 3.7",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T",
+      "to": "P",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "R",
+      "kind": "main"
+     },
+     {
+      "from": "R",
+      "to": "U1",
+      "kind": "main",
+      "label": "(B,512,4,25,25)"
+     },
+     {
+      "from": "U1",
+      "to": "U2",
+      "kind": "main",
+      "label": "(B,512,8,50,50)"
+     },
+     {
+      "from": "U2",
+      "to": "U3",
+      "kind": "main",
+      "label": "(B,512,16,100,100)"
+     },
+     {
+      "from": "U3",
+      "to": "O",
+      "kind": "main",
+      "label": "(B,128,32,200,200)"
+     }
+    ]
+   },
+   "caption": "Figure 6. Decoder shape flow (cf. paper Fig. 3, lower row \"Decoder\").",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  Y[\"y_3 (B,128,32,200,200)\"] --> S[\"permute + split 128 to 16 x 8\"]\n  S -->|\"(B,32,200,200,16,8)\"| M[\"dot with E (8 x 18)\"]\n  M -->|\"logits (B,32,200,200,16,18)\"| A[\"argmax\"]\n  M --> L[\"10 CE + Lovasz + VQ loss\"]\n  A -->|\"(B,32,200,200,16)\"| O[\"4D occupancy\"]\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class M mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "Y",
+      "label": "y_3 (B,128,32,200,200)",
+      "type": "other"
+     },
+     {
+      "id": "S",
+      "label": "permute + split 128 to 16 x 8",
+      "type": "add"
+     },
+     {
+      "id": "M",
+      "label": "dot with E (8 x 18)",
+      "type": "mlp"
+     },
+     {
+      "id": "A",
+      "label": "argmax",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "10 CE + Lovasz + VQ loss",
+      "type": "loss"
+     },
+     {
+      "id": "O",
+      "label": "4D occupancy",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "Y",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "M",
+      "kind": "main",
+      "label": "(B,32,200,200,16,8)"
+     },
+     {
+      "from": "M",
+      "to": "A",
+      "kind": "main",
+      "label": "logits (B,32,200,200,16,18)"
+     },
+     {
+      "from": "M",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "O",
+      "kind": "main",
+      "label": "(B,32,200,200,16)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Weight-tied class read-out and tokenizer loss (cf. paper Fig. 3 \"Reshape\", \"Reconstruction Tensor\", \"Loss Design\").",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"x_tau (B,128,4,25,25)\"] --> C1[\"Conv3d k3 128 to 256\"]\n  C1 --> C2[\"Conv3d k3 256 to 256\"]\n  C2 -->|\"(B,256,4,25,25)\"| F[\"flatten to (B,2500,256)\"]\n  F --> A[\"+ pos_embed (1,2500,256)\"]\n  A -->|\"(B,2500,256)\"| O[\"DiT blocks 3.10\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class C1,C2 conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "x_tau (B,128,4,25,25)",
+      "type": "other"
+     },
+     {
+      "id": "C1",
+      "label": "Conv3d k3 128 to 256",
+      "type": "conv"
+     },
+     {
+      "id": "C2",
+      "label": "Conv3d k3 256 to 256",
+      "type": "conv"
+     },
+     {
+      "id": "F",
+      "label": "flatten to (B,2500,256)",
+      "type": "other"
+     },
+     {
+      "id": "A",
+      "label": "+ pos_embed (1,2500,256)",
+      "type": "embed"
+     },
+     {
+      "id": "O",
+      "label": "DiT blocks 3.10",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "C1",
+      "kind": "main"
+     },
+     {
+      "from": "C1",
+      "to": "C2",
+      "kind": "main"
+     },
+     {
+      "from": "C2",
+      "to": "F",
+      "kind": "main",
+      "label": "(B,256,4,25,25)"
+     },
+     {
+      "from": "F",
+      "to": "A",
+      "kind": "main"
+     },
+     {
+      "from": "A",
+      "to": "O",
+      "kind": "main",
+      "label": "(B,2500,256)"
+     }
+    ]
+   },
+   "caption": "Figure 8. Token embedding (cf. paper Fig. 4 \"Token\", \"Linear and Reshape\").",
+   "number": "8",
+   "paper_ref": "cf. paper Fig. 4"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  TS[\"tau (B,)\"] -->|\"sin/cos 256\"| TE[\"MLP 256-256-256\"]\n  TR[\"trajectory (B,32,2)\"] -->|\"(B,64)\"| TM[\"MLP 64-128-128-256\"]\n  TE -->|\"(B,256)\"| S[\"sum\"]\n  TM -->|\"(B,256)\"| S\n  S -->|\"c (B,256)\"| O[\"adaLN of 28 blocks + head\"]\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class TE,TM mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "TS",
+      "label": "tau (B,)",
+      "type": "other"
+     },
+     {
+      "id": "TE",
+      "label": "MLP 256-256-256",
+      "type": "mlp"
+     },
+     {
+      "id": "TR",
+      "label": "trajectory (B,32,2)",
+      "type": "other"
+     },
+     {
+      "id": "TM",
+      "label": "MLP 64-128-128-256",
+      "type": "mlp"
+     },
+     {
+      "id": "S",
+      "label": "sum",
+      "type": "other"
+     },
+     {
+      "id": "O",
+      "label": "adaLN of 28 blocks + head",
+      "type": "add"
+     }
+    ],
+    "edges": [
+     {
+      "from": "TS",
+      "to": "TE",
+      "kind": "main",
+      "label": "sin/cos 256"
+     },
+     {
+      "from": "TR",
+      "to": "TM",
+      "kind": "main",
+      "label": "(B,64)"
+     },
+     {
+      "from": "TE",
+      "to": "S",
+      "kind": "main",
+      "label": "(B,256)"
+     },
+     {
+      "from": "TM",
+      "to": "S",
+      "kind": "main",
+      "label": "(B,256)"
+     },
+     {
+      "from": "S",
+      "to": "O",
+      "kind": "main",
+      "label": "c (B,256)"
+     }
+    ]
+   },
+   "caption": "Figure 9. Condition path (cf. paper Fig. 4 \"Ego Car Trajectory\", \"Time Step\", \"Embedding\").",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 4"
+  },
+  {
+   "id": "fig-10",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar10\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One OccSora DiT block (×28), tokens (B, 2500, 256)</text>\n  <g data-claude-anchor=\"cond-in\">\n    <rect x=\"20\" y=\"230\" width=\"130\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"85\" y=\"252\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">c [3.9]</text>\n    <text x=\"85\" y=\"269\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 256)</text>\n  </g>\n  <g data-claude-anchor=\"ada\">\n    <rect x=\"190\" y=\"230\" width=\"170\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"275\" y=\"252\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">adaLN MLP [3.10]</text>\n    <text x=\"275\" y=\"269\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">SiLU, 256 → 6 × 256</text>\n  </g>\n  <g data-claude-anchor=\"ln1\">\n    <rect x=\"190\" y=\"70\" width=\"120\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"250\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">LN + mod [3.10]</text>\n    <text x=\"250\" y=\"109\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">γ₁, β₁</text>\n  </g>\n  <g data-claude-anchor=\"mhsa\">\n    <rect x=\"340\" y=\"70\" width=\"140\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"410\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">MHSA [3.10]</text>\n    <text x=\"410\" y=\"109\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">16 heads × 16</text>\n  </g>\n  <g data-claude-anchor=\"ln2\">\n    <rect x=\"540\" y=\"70\" width=\"120\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"600\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">LN + mod [3.10]</text>\n    <text x=\"600\" y=\"109\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">γ₂, β₂</text>\n  </g>\n  <g data-claude-anchor=\"mlp\">\n    <rect x=\"690\" y=\"70\" width=\"150\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"765\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">MLP [3.10]</text>\n    <text x=\"765\" y=\"109\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 → 1024 → 256</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#ar10)\">\n    <path d=\"M60,95 L188,95\"/>\n    <path d=\"M310,95 L338,95\"/>\n    <path d=\"M480,95 L538,95\"/>\n    <path d=\"M660,95 L688,95\"/>\n    <path d=\"M840,95 L885,95\"/>\n    <path d=\"M150,255 L188,255\"/>\n    <path d=\"M250,230 L250,122\"/>\n    <path d=\"M300,230 L300,190 L505,190 L505,108\"/>\n    <path d=\"M320,230 L320,205 L600,205 L600,122\"/>\n    <path d=\"M340,230 L340,215 L865,215 L865,108\"/>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.2\" stroke-dasharray=\"5 4\">\n    <path d=\"M60,95 L60,50 L505,50 L505,90\"/>\n    <path d=\"M505,50 L865,50 L865,90\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"22\" y=\"88\">x</text>\n    <text x=\"510\" y=\"140\">× α₁, + x</text>\n    <text x=\"845\" y=\"140\">× α₂, + x</text>\n    <text x=\"380\" y=\"45\">residual</text>\n    <text x=\"410\" y=\"185\">α₁ (gate)</text>\n    <text x=\"610\" y=\"200\">γ₂, β₂</text>\n    <text x=\"700\" y=\"228\">α₂ (gate)</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"300\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"312\" fill=\"var(--cds-text-secondary)\">attention</text>\n    <rect x=\"120\" y=\"300\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"140\" y=\"312\" fill=\"var(--cds-text-secondary)\">MLP</text>\n    <rect x=\"200\" y=\"300\" width=\"14\" height=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"220\" y=\"312\" fill=\"var(--cds-text-secondary)\">LayerNorm (no affine) + modulation</text>\n    <line x1=\"460\" y1=\"307\" x2=\"490\" y2=\"307\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"496\" y=\"312\" fill=\"var(--cds-text-secondary)\">residual</text>\n  </g>\n</svg>",
+   "caption": "Figure 10. adaLN-Zero DiT block as used by OccSora (cf. paper Fig. 4 right: \"Layer Norm\", \"Scale Shift\", \"Multi-Head Self-Attention\", \"Pointwise Feedforward\"). The condition c produces six 256-vectors per sample; gates α start at zero.",
+   "number": "10",
+   "anchors": {
+    "cond-in": "s3-9",
+    "ada": "s3-10",
+    "ln1": "s3-10",
+    "mhsa": "s3-10",
+    "ln2": "s3-10",
+    "mlp": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 4"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X0[\"x0 = R_mi / 10 (B,128,4,25,25)\"] -->|\"q(x_tau given x0)\"| XT[\"x_tau\"]\n  XT --> M[\"DiT 3.8-3.11\"]\n  C[\"c = nu(tau) + delta(Tr)\"] --> M\n  M -->|\"eps_hat, v (B,256,4,25,25)\"| L[\"L_simple + L_vb (train)\"]\n  N[\"x_1000 ~ N(0,I)\"] --> S[\"1000 x p_theta(x_tau-1 given x_tau)\"]\n  M --> S\n  S -->|\"T_o x 10\"| D[\"decoder 3.6-3.7\"]\n  D -->|\"(B,32,200,200,16)\"| O[\"generated 4D occupancy\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class M attn\n  class C mlp",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X0",
+      "label": "x0 = R_mi / 10 (B,128,4,25,25)",
+      "type": "other"
+     },
+     {
+      "id": "XT",
+      "label": "x_tau",
+      "type": "other"
+     },
+     {
+      "id": "M",
+      "label": "DiT 3.8-3.11",
+      "type": "attention"
+     },
+     {
+      "id": "C",
+      "label": "c = nu(tau) + delta(Tr)",
+      "type": "mlp"
+     },
+     {
+      "id": "L",
+      "label": "L_simple + L_vb (train)",
+      "type": "add"
+     },
+     {
+      "id": "N",
+      "label": "x_1000 ~ N(0,I)",
+      "type": "other"
+     },
+     {
+      "id": "S",
+      "label": "1000 x p_theta(x_tau-1 given x_tau)",
+      "type": "other"
+     },
+     {
+      "id": "D",
+      "label": "decoder 3.6-3.7",
+      "type": "other"
+     },
+     {
+      "id": "O",
+      "label": "generated 4D occupancy",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X0",
+      "to": "XT",
+      "kind": "main",
+      "label": "q(x_tau given x0)"
+     },
+     {
+      "from": "XT",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "L",
+      "kind": "main",
+      "label": "eps_hat, v (B,256,4,25,25)"
+     },
+     {
+      "from": "N",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "D",
+      "kind": "main",
+      "label": "T_o x 10"
+     },
+     {
+      "from": "D",
+      "to": "O",
+      "kind": "main",
+      "label": "(B,32,200,200,16)"
+     }
+    ]
+   },
+   "caption": "Figure 11. Diffusion training (top path) and sampling (bottom path) (cf. paper Fig. 4 \"Train Token\", \"Generate Token\", Fig. 6).",
+   "number": "11",
+   "paper_ref": "cf. paper Fig. 4, Fig. 6"
+  },
+  {
+   "id": "fig-12",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  O[\"4D occupancy (B,32,200,200,16)\"] --> TK[\"tokenizer encoder + VQ 3.2-3.5\"]\n  TK -->|\"R_mi (B,128,4,25,25)\"| F[\"token files\"]\n  F -->|\"x0 = R_mi / 10\"| DIT[\"DiT 3.8-3.11\"]\n  TR[\"trajectory (B,32,2)\"] --> C[\"condition 3.9\"]\n  C --> DIT\n  DIT -->|\"train\"| L[\"L_simple + L_vb\"]\n  DIT -->|\"infer: 1000 steps\"| G[\"generated tokens x 10\"]\n  G --> DEC[\"tokenizer decoder + read-out 3.6-3.7\"]\n  DEC -->|\"(B,32,200,200,16)\"| R[\"generated 4D occupancy\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class TK,DEC conv\n  class DIT attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "O",
+      "label": "4D occupancy (B,32,200,200,16)",
+      "type": "other"
+     },
+     {
+      "id": "TK",
+      "label": "tokenizer encoder + VQ 3.2-3.5",
+      "type": "conv"
+     },
+     {
+      "id": "F",
+      "label": "token files",
+      "type": "other"
+     },
+     {
+      "id": "DIT",
+      "label": "DiT 3.8-3.11",
+      "type": "attention"
+     },
+     {
+      "id": "TR",
+      "label": "trajectory (B,32,2)",
+      "type": "other"
+     },
+     {
+      "id": "C",
+      "label": "condition 3.9",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "L_simple + L_vb",
+      "type": "add"
+     },
+     {
+      "id": "G",
+      "label": "generated tokens x 10",
+      "type": "other"
+     },
+     {
+      "id": "DEC",
+      "label": "tokenizer decoder + read-out 3.6-3.7",
+      "type": "conv"
+     },
+     {
+      "id": "R",
+      "label": "generated 4D occupancy",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "O",
+      "to": "TK",
+      "kind": "main"
+     },
+     {
+      "from": "TK",
+      "to": "F",
+      "kind": "main",
+      "label": "R_mi (B,128,4,25,25)"
+     },
+     {
+      "from": "F",
+      "to": "DIT",
+      "kind": "main",
+      "label": "x0 = R_mi / 10"
+     },
+     {
+      "from": "TR",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "DIT",
+      "kind": "main"
+     },
+     {
+      "from": "DIT",
+      "to": "L",
+      "kind": "main",
+      "label": "train"
+     },
+     {
+      "from": "DIT",
+      "to": "G",
+      "kind": "main",
+      "label": "infer: 1000 steps"
+     },
+     {
+      "from": "G",
+      "to": "DEC",
+      "kind": "main"
+     },
+     {
+      "from": "DEC",
+      "to": "R",
+      "kind": "main",
+      "label": "(B,32,200,200,16)"
+     }
+    ]
+   },
+   "caption": "Figure 12. Information flow between the tokenizer and the world model in training and inference (cf. paper Fig. 2).",
+   "number": "12",
+   "paper_ref": "cf. paper Fig. 2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "clips per batch (per GPU)",
+   "kind": "input",
+   "display": "2",
+   "prov_text": "[Stated, §4.1] batch 2 per GPU; DiT forward hard-codes 2 [Assumed, `models.py:L463, L472, L493`]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "occupancy frames per clip",
+   "kind": "input",
+   "display": "32",
+   "prov_text": "[Stated, §4.1, Table 3]; [Assumed, `config/train_vqvae.py:L5`] `return_len_ = 32`",
+   "value": 32,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Table 3"
+   },
+   "min": 8,
+   "max": 64,
+   "step": 8
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "occupancy grid size along x",
+   "kind": "input",
+   "display": "200",
+   "prov_text": "[Stated, Table 3] 32x200x200",
+   "value": 200,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   },
+   "min": 40,
+   "max": 400,
+   "step": 8
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "occupancy grid size along y",
+   "kind": "input",
+   "display": "200",
+   "prov_text": "[Stated, Table 3]",
+   "value": 200,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   },
+   "min": 40,
+   "max": 400,
+   "step": 8
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "occupancy grid height (z cells)",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `config/train_vqvae.py:L99`] `_dim_ = 16`; Occ3D-nuScenes grid 200 × 200 × 16",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`config/train_vqvae.py:L99`"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "semantic classes incl. free space",
+   "kind": "const",
+   "display": "18",
+   "prov_text": "[Assumed, `config/train_vqvae.py:L133`]; class 17 = free [Assumed, `vae_2d_resnet.py:L291–292`]",
+   "value": 18,
+   "prov": {
+    "label": "assumed",
+    "cite": "`config/train_vqvae.py:L133`"
+   }
+  },
+  {
+   "id": "c_e",
+   "latex": "c_{\\text{e}}",
+   "name": "class-embedding width c′",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Stated, Table 3] \"Channel 8\"; [Assumed, `config/train_vqvae.py:L100`] `expansion = 8`",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   },
+   "min": 2,
+   "max": 16,
+   "step": 2
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "embedded input channels D·c′",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 16 × 8 = 128 [Assumed, `vae_2d_resnet.py:L219`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D*c_e"
+  },
+  {
+   "id": "f_s",
+   "latex": "f_{\\text{s}}",
+   "name": "down-sampling factor in T, H and W",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, §3.2] three times, T/8 × H/8 × W/8",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "id": "C_h",
+   "latex": "C_{\\text{h}}",
+   "name": "tokenizer hidden channels",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `vae_2d_resnet.py:L190, L192`] `Encoder(512, 4, (8,8,8))`; paper: 8·D·c′ = 1024 (see §6.3)",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`vae_2d_resnet.py:L190, L192`"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "token channels c",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, §4.1] \"increased its channel dimension to 128\"; [Stated, Table 3]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "T_z",
+   "latex": "T_{\\text{z}}",
+   "name": "token grid length in time t",
+   "kind": "derived",
+   "display": "4",
+   "prov_text": "[Derived] 32 / 8 = 4; [Stated, Table 3] 128x4x25x25",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T/f_s"
+  },
+  {
+   "id": "H_z",
+   "latex": "H_{\\text{z}}",
+   "name": "token grid size h",
+   "kind": "derived",
+   "display": "25",
+   "prov_text": "[Derived] 200 / 8 = 25",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f_s"
+  },
+  {
+   "id": "W_z",
+   "latex": "W_{\\text{z}}",
+   "name": "token grid size w",
+   "kind": "derived",
+   "display": "25",
+   "prov_text": "[Derived] 200 / 8 = 25",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f_s"
+  },
+  {
+   "id": "N_code",
+   "latex": "N_{\\text{code}}",
+   "name": "codebook entries N",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Assumed, `config/train_vqvae.py:L102`] `n_e_ = 512`",
+   "value": 512,
+   "prov": {
+    "label": "assumed",
+    "cite": "`config/train_vqvae.py:L102`"
+   }
+  },
+  {
+   "id": "n_res",
+   "latex": "n_{\\text{res}}",
+   "name": "axial-attention residual blocks (encoder and decoder each)",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, `vae_2d_resnet.py:L190, L192`]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "`vae_2d_resnet.py:L190, L192`"
+   }
+  },
+  {
+   "id": "n_ax",
+   "latex": "n_{\\text{ax}}",
+   "name": "heads in each axial attention",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `vae_2d_resnet.py:L525`] `AxialBlock(n_hiddens, 2)`",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`vae_2d_resnet.py:L525`"
+   }
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "DiT tokens hwt",
+   "kind": "derived",
+   "display": "2500",
+   "prov_text": "[Derived] 4 × 25 × 25 = 2,500; [Assumed, `models.py:L407`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T_z*H_z*W_z"
+  },
+  {
+   "id": "d",
+   "latex": "d",
+   "name": "DiT hidden width",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `models.py:L582`] `DiT_XL_2: hidden_size=256`",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L582`"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "DiT blocks",
+   "kind": "const",
+   "display": "28",
+   "prov_text": "[Assumed, `models.py:L582`] `depth=28`",
+   "value": 28,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L582`"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "DiT attention heads",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `models.py:L582`]",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L582`"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "DiT head width",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 256 / 16 = 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "d/n_h"
+  },
+  {
+   "id": "d_mlp",
+   "latex": "d_{\\text{mlp}}",
+   "name": "DiT MLP hidden width",
+   "kind": "derived",
+   "display": "1024",
+   "prov_text": "[Derived] 4 × 256, `mlp_ratio=4.0` [Assumed, `models.py:L390`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "4*d"
+  },
+  {
+   "id": "d_f",
+   "latex": "d_{\\text{f}}",
+   "name": "sinusoidal timestep-feature width",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `models.py:L233`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L233`"
+   }
+  },
+  {
+   "id": "d_tr",
+   "latex": "d_{\\text{tr}}",
+   "name": "flattened trajectory length t × 2",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 32 × 2; [Assumed, `models.py:L401, L463`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "2*T"
+  },
+  {
+   "id": "d_th",
+   "latex": "d_{\\text{th}}",
+   "name": "trajectory-MLP hidden width",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Assumed, `models.py:L401`]",
+   "value": 128,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L401`"
+   }
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "DiT \"patch size\" (only sets the output width)",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Assumed, `models.py:L414, L582`]",
+   "value": 2,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L414, L582`"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "diffusion steps",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Assumed, `diffusion/__init__.py:L18`]; 10 / 100 / 1000 compared [Stated, Table 4]",
+   "value": 1000,
+   "prov": {
+    "label": "assumed",
+    "cite": "`diffusion/__init__.py:L18`"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "Released 32-frame model (tokens 128 × 4 × 25 × 25)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "occ",
+    "label": "4D occupancy clip",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "32 frames × 200² × 16, 18 classes"
+   },
+   {
+    "id": "embed",
+    "label": "Class embedding + reshape",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "18 × 8 table, fold D → 128 ch"
+   },
+   {
+    "id": "down",
+    "label": "3D down-sampling convs",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "3 × Conv3d k4 s2 + Conv3d k3"
+   },
+   {
+    "id": "encres",
+    "label": "Axial-attention res ×4",
+    "type": "attention",
+    "stage": "s3-4",
+    "sublabel": "attn along t, h, w"
+   },
+   {
+    "id": "vq",
+    "label": "Codebook quantizer",
+    "type": "repr",
+    "stage": "s3-5",
+    "sublabel": "512 codes × 128 (Eq. 1)"
+   },
+   {
+    "id": "decres",
+    "label": "Decoder: 1×1 conv + res ×4",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "128 → 512"
+   },
+   {
+    "id": "up",
+    "label": "3 × ConvTranspose3d",
+    "type": "upsample",
+    "stage": "s3-6",
+    "sublabel": "k4 s2, 512 → 128"
+   },
+   {
+    "id": "readout",
+    "label": "Class read-out",
+    "type": "head",
+    "stage": "s3-7",
+    "sublabel": "dot with class embeddings"
+   },
+   {
+    "id": "recloss",
+    "label": "10·CE + Lovász + VQ loss",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "tokenizer training",
+    "phase": "train"
+   },
+   {
+    "id": "occout",
+    "label": "Generated 4D occupancy",
+    "type": "io",
+    "stage": "s3-7",
+    "sublabel": "argmax per voxel",
+    "phase": "infer"
+   },
+   {
+    "id": "noisy",
+    "label": "Noisy tokens x_τ",
+    "type": "diffusion",
+    "stage": "s3-12",
+    "sublabel": "train: R_mi/10 + noise; infer: N(0, I)"
+   },
+   {
+    "id": "tokemb",
+    "label": "Token embedding",
+    "type": "conv",
+    "stage": "s3-8",
+    "sublabel": "2 × Conv3d k3 → 256, + pos (Eq. 2)"
+   },
+   {
+    "id": "traj",
+    "label": "Ego trajectory",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "(x, y) per frame"
+   },
+   {
+    "id": "temb",
+    "label": "Timestep embedder",
+    "type": "embed",
+    "stage": "s3-9",
+    "sublabel": "sin-cos 256 + MLP"
+   },
+   {
+    "id": "trajmlp",
+    "label": "Trajectory MLP δ",
+    "type": "mlp",
+    "stage": "s3-9",
+    "sublabel": "64 → 128 → 128 → 256"
+   },
+   {
+    "id": "cond",
+    "label": "g = ν(τ) + δ(Tr)",
+    "type": "add",
+    "stage": "s3-9",
+    "sublabel": "Eq. 3"
+   },
+   {
+    "id": "blocks",
+    "label": "DiT block",
+    "type": "attention",
+    "stage": "s3-10",
+    "sublabel": "adaLN-Zero, 16 heads, MLP 1024"
+   },
+   {
+    "id": "head",
+    "label": "Output head",
+    "type": "head",
+    "stage": "s3-11",
+    "sublabel": "adaLN + Linear → ε̂ ‖ v"
+   },
+   {
+    "id": "dloss",
+    "label": "L_simple + L_vb",
+    "type": "loss",
+    "stage": "s3-12",
+    "sublabel": "Eq. 4",
+    "phase": "train"
+   },
+   {
+    "id": "sampler",
+    "label": "DDPM sampler",
+    "type": "sample",
+    "stage": "s3-12",
+    "sublabel": "1000 steps",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "occ",
+    "to": "embed",
+    "shape": [
+     "B",
+     "T",
+     "H",
+     "W",
+     "D"
+    ]
+   },
+   {
+    "from": "embed",
+    "to": "down",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "down",
+    "to": "encres",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   {
+    "from": "encres",
+    "to": "vq",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   {
+    "from": "vq",
+    "to": "decres",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ],
+    "phase": "train",
+    "label": "R_mi"
+   },
+   {
+    "from": "decres",
+    "to": "up",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   {
+    "from": "up",
+    "to": "readout",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "readout",
+    "to": "recloss",
+    "phase": "train",
+    "label": "logits"
+   },
+   {
+    "from": "readout",
+    "to": "occout",
+    "phase": "infer",
+    "label": "argmax"
+   },
+   {
+    "from": "vq",
+    "to": "noisy",
+    "phase": "train",
+    "label": "token files ÷ 10"
+   },
+   {
+    "from": "noisy",
+    "to": "tokemb",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   {
+    "from": "tokemb",
+    "to": "blocks",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   {
+    "from": "traj",
+    "to": "trajmlp",
+    "shape": [
+     "B",
+     "d_tr"
+    ]
+   },
+   {
+    "from": "temb",
+    "to": "cond",
+    "label": "ν(τ)"
+   },
+   {
+    "from": "trajmlp",
+    "to": "cond",
+    "shape": [
+     "B",
+     "d"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "blocks",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "d"
+    ],
+    "label": "c"
+   },
+   {
+    "from": "cond",
+    "to": "head",
+    "kind": "cross",
+    "label": "c"
+   },
+   {
+    "from": "blocks",
+    "to": "head",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   {
+    "from": "head",
+    "to": "dloss",
+    "shape": [
+     "B",
+     "2*C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "head",
+    "to": "sampler",
+    "phase": "infer",
+    "label": "ε̂, Σ"
+   },
+   {
+    "from": "sampler",
+    "to": "noisy",
+    "kind": "skip",
+    "phase": "infer",
+    "label": "x_τ−1"
+   },
+   {
+    "from": "sampler",
+    "to": "decres",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ],
+    "phase": "infer",
+    "label": "T_o × 10"
+   }
+  ],
+  "groups": [
+   {
+    "id": "tokenizer",
+    "label": "4D occupancy scene tokenizer (frozen for stage 2)",
+    "nodes": [
+     "embed",
+     "down",
+     "encres",
+     "vq",
+     "decres",
+     "up",
+     "readout"
+    ]
+   },
+   {
+    "id": "ditblk",
+    "label": "DiT block",
+    "nodes": [
+     "blocks"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Input: 4D occupancy clip and ego trajectory",
+   "purpose": "Provides the two inputs: a sequence of semantic occupancy grids (what the world looks like over time) and the ego-vehicle trajectory (how the car moves), which is the only control signal at generation time [Stated, §3.1].",
+   "input": {
+    "md": "Occ3D-nuScenes labels per keyframe, `(H, W, D) = (200, 200, 16)` integers in [0, 17], and the ego trajectory per frame.",
+    "shape": [
+     "B",
+     "T",
+     "H",
+     "W",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "trajectory",
+      "shape": [
+       "B",
+       "T",
+       "2"
+      ]
+     }
+    ]
+   },
+   "operations": "The dataset picks a random start index in a scene and stacks 32 consecutive keyframes of labels into `(T, H, W, D)` [Assumed, `dataset/dataset.py:L45–73`]. The trajectory is read for the same frames as a `(T, 2)` array and reshaped to a vector of length 2T for the trajectory MLP [Stated, §3.3]; in the code the training file holds a `(32, 2)` float array per clip [Assumed, `train_2.py:L120–136`, `models.py:L463`].",
+   "output": {
+    "md": "Occupancy `(B, T, H, W, D) = (1, 32, 200, 200, 16)` int64; trajectory `(B, 2T) = (2, 64)`.",
+    "shape": [
+     "B",
+     "T",
+     "H",
+     "W",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "flattened trajectory",
+      "shape": [
+       "B",
+       "d_tr"
+      ]
+     }
+    ]
+   },
+   "connections": "Occupancy goes to the class embedding (3.2); the trajectory goes to the condition MLP (3.9).",
+   "plain": "One training sample is 16 seconds of the world around the car, cut into 32 snapshots taken twice per second. Every snapshot is a 200 × 200 × 16 block of voxels covering the space around the car, each tagged as free space or as one of 17 classes (car, pedestrian, road, vegetation …). Alongside, the car's own path over the same 32 snapshots is a list of 32 (x, y) points. The first equation only states these two data types: one class number per voxel for every frame, and two numbers per frame for the trajectory, which is flattened into a single list of 64 numbers so that a small MLP can read it later. Nothing is learned here; the stage fixes what the model sees and what it can be asked to do.",
+   "why": "Earlier world models consumed richer inputs: image-based models need camera frames plus 3D boxes and maps, and OccWorld needs past occupancy frames from which it predicts the next one [Stated, §1, §2]. OccSora deliberately keeps only two things: occupancy, which the paper argues carries structure, semantics and time without image appearance [Stated, §3.1], and the trajectory, which is the \"action\" a planner would choose. Using the trajectory as the only control, with no maps, boxes or history, is what makes it a trajectory-controllable \"world simulator\" [Stated, §4]. The evidence that the trajectory is actually used: removing it raises FID from 8.34 to 17.48, and the generated scenes then show \"almost linear movement patterns\" from the data distribution [Stated, Table 3, §4.4]. The trade-off: without history frames the model cannot continue a specific observed scene; it generates a new plausible scene for the given drive. A 32-frame clip is long (better context, 16 s horizons) but large: 20.48 M voxels per sample.",
+   "example": "One clip is 32 × 200 × 200 × 16 = 20,480,000 voxels [Derived]; as uint8 labels that is 20.5 MB, as int64 (the dtype `nn.Embedding` wants) 163.8 MB [Derived]. The trajectory is 32 × 2 = 64 numbers. Figure 7 of the paper shows normalized positions in [0, 1], e.g. go-straight (0.966, 0.033) → (0.173, 0.834) over T = 0 … 25 [Stated, Fig. 7].",
+   "pitfalls": [
+    "Keep labels as integers. The class embedding indexes them; one-hot or float inputs need a different first layer.",
+    "The free-space class is 17 in the code's IoU (prediction ≠ 17 counts as occupied) [Assumed, `vae_2d_resnet.py:L291–292`]; other occupancy datasets number classes differently.",
+    "The trajectory file used for DiT training (`gt_mode-2/`) is not produced by the released scripts; `step02.py` writes the per-frame `pose_mode` vector with its last column dropped (see §6.3). Decide which signal you condition on and keep it identical at sampling time."
+   ],
+   "equations": [
+    {
+     "latex": "R_{in}\\in\\{0,\\dots,K-1\\}^{B\\times T\\times H\\times W\\times D},\\qquad R_{tr}\\in\\mathbb R^{B\\times T\\times 2}\\;\\xrightarrow{\\text{reshape}}\\;\\mathbb R^{B\\times 2T}",
+     "where": "`R_in` is the 4D occupancy (one class label per voxel, K = 18 with index 17 = free space), `R_tr` the ego trajectory with one (x, y) pair per frame, T = 32 frames, H = W = 200 and D = 16 cells."
+    }
+   ],
+   "code": "import torch\n\ndef make_inputs(B=1, T=32, H=200, W=200, D=16, K=18):\n    occ = torch.randint(0, K, (B, T, H, W, D))          # semantic labels, 17 = free\n    traj = torch.rand(B, T, 2)                         # ego (x, y) per frame\n    assert occ.shape == (B, T, H, W, D) and traj.reshape(B, -1).shape == (B, 2 * T)\n    return occ, traj",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "occ",
+    "traj"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T*H*W*D",
+    "width": "1",
+    "length_label": "voxels"
+   },
+   "steps": [
+    {
+     "label": "Occ3D labels per keyframe",
+     "shape": [
+      "H",
+      "W",
+      "D"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "32 consecutive frames",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D"
+     ],
+     "op": "random start in scene",
+     "type": "sample"
+    },
+    {
+     "label": "ego trajectory",
+     "shape": [
+      "B",
+      "T",
+      "2"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "flatten trajectory",
+     "shape": [
+      "B",
+      "d_tr"
+     ],
+     "op": "reshape",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Category embedding and reshape (class tokenizer)",
+   "purpose": "Turns each voxel's class label into a learnable vector b ∈ R^{c′} and folds the height axis into channels, so that a 3D convolution over (T, H, W) can process the 4D scene [Stated, §3.2 \"Category Embedding and Tokenizer\"].",
+   "input": {
+    "md": "`R_in`: `(B, T, H, W, D) = (1, 32, 200, 200, 16)` integer labels.",
+    "shape": [
+     "B",
+     "T",
+     "H",
+     "W",
+     "D"
+    ]
+   },
+   "operations": "Look up an 8-dimensional embedding per voxel; concatenate the 16 height cells' embeddings along the feature axis (16 × 8 = 128 features per (t, x, y) column); move features to the channel axis [Stated, §3.2]; [Assumed, `vae_2d_resnet.py:L210–225`].",
+   "output": {
+    "md": "`R_in′`: `(B, C_in, T, H, W) = (1, 128, 32, 200, 200)` float.",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From 3.1; goes to the 3D down-sampling convolutions (3.3). The same table E is reused by the read-out (3.7).",
+   "plain": "A class number such as \"car = 4\" is a name, not a quantity, so a network cannot average or convolve it. The class embedding replaces each name with a learned list of 8 numbers, so that similar classes can end up with similar vectors. Then the 16 voxels stacked vertically at one map position and one time step are glued together into one 128-number feature (16 heights × 8 numbers). In words, the equation says: look up each voxel's vector in the table, merge the height axis into the feature axis, and put features first. The 4D grid has become a 3D \"video\" with 128 channels, whose remaining axes are time, x and y, ready for 3D convolutions.",
+   "why": "OccWorld's tokenizer already used this trick per frame: learned class embeddings with the height folded into channels, followed by 2D convolutions over the bird's-eye view [Assumed, `vae_2d_resnet.py:L198, L210–225`, adapted from OccWorld]. OccSora keeps the class embedding and the height folding but keeps time as an axis, so that 3D convolutions can compress time together with space [Stated, §3.2]. Folding height is cheap because driving scenes are only 16 cells tall, and it avoids a fourth convolution axis. A learned embedding also lets the decoder classify by similarity to the same vectors (3.7). Ablation: halving the embedding width from 8 to 4 drops reconstruction mIoU from 27.42 to 23.21 (about 18% relative) and worsens FID from 8.34 to 34.24 [Stated, Table 3, §4.4]. The cost: the embedded clip is the largest activation of the model, 655 MB in fp32, and a wider embedding would multiply it.",
+   "example": "Embedding table: 18 × 8 = 144 parameters [Derived]. Output tensor 128 × 32 × 200 × 200 = 163,840,000 floats = 655 MB fp32 per clip [Derived], the largest activation of the whole model.",
+   "pitfalls": [
+    "The reshape order matters: the code merges `(D, c′)` as D-major (`reshape(bs, F, H, W, D*expansion)`), and the read-out in 3.7 splits it the same way. Mixing the order silently scrambles heights.",
+    "Gradients reach the table from both ends (input lookup and read-out dot product)."
+   ],
+   "equations": [
+    {
+     "latex": "R_{in}' = \\mathrm{permute}\\Big(\\mathrm{reshape}\\big(E[R_{in}]\\big)\\Big)\\in\\mathbb R^{B\\times (D c')\\times T\\times H\\times W},\\qquad E\\in\\mathbb R^{K\\times c'}",
+     "where": "`E` is the class-embedding table (K = 18 rows, c′ = 8 columns), `E[R_in]` the per-voxel lookup of shape `(B, T, H, W, D, c′)`, the reshape merges D and c′ into `D·c′ = 128`, and the permute moves that axis to position 1."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass ClassTokenizer(nn.Module):\n    def __init__(self, K=18, c_e=8):\n        super().__init__()\n        self.E = nn.Embedding(K, c_e)\n\n    def forward(self, occ):                       # (B, T, H, W, D) int64\n        B, T, H, W, D = occ.shape\n        x = self.E(occ).reshape(B, T, H, W, D * self.E.embedding_dim).permute(0, 4, 1, 2, 3)\n        assert x.shape == (B, D * self.E.embedding_dim, T, H, W)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2 \"Category Embedding and Tokenizer\""
+   },
+   "nodes": [
+    "embed"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "C_in",
+    "length_label": "voxel columns"
+   },
+   "steps": [
+    {
+     "label": "labels",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "class embedding lookup",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D",
+      "c_e"
+     ],
+     "op": "18 × 8 table",
+     "type": "embed"
+    },
+    {
+     "label": "merge D and c′",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "C_in"
+     ],
+     "op": "reshape",
+     "type": "other"
+    },
+    {
+     "label": "channels first",
+     "shape": [
+      "B",
+      "C_in",
+      "T",
+      "H",
+      "W"
+     ],
+     "op": "permute",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "3D video encoder: down-sampling convolutions",
+   "purpose": "Compresses the embedded 4D scene in time and space by 8× each, so that later stages work on a 4 × 25 × 25 grid instead of 32 × 200 × 200 [Stated, §3.2 \"3D Video Encoder\"].",
+   "input": {
+    "md": "`R_in′`: `(B, 128, 32, 200, 200)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Three SamePadConv3d layers with kernel 4 and stride 2 in all three axes, each followed by ReLU (128 → 512, 512 → 512, 512 → 512), then one SamePadConv3d with kernel 3 and stride 1 (512 → 512, no activation) [Assumed, `vae_2d_resnet.py:L748–778`]. \"Same\" padding pads (k − s) = 2 cells per axis, split 1/1, so every stride-2 layer exactly halves T, H and W [Assumed, `vae_2d_resnet.py:L720–741`].",
+   "output": {
+    "md": "`(B, C_h, T_z, H_z, W_z) = (1, 512, 4, 25, 25)`.",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "connections": "From 3.2; goes to the axial-attention residual stack (3.4).",
+   "plain": "Each stride-2 convolution looks at 4 × 4 × 4 neighbourhoods and keeps every second position along time, x and y. After three of them, one output cell summarizes 8 frames × 8 × 8 map cells × 16 heights of the original scene. The channels grow from 128 to 512 so that each summary can hold that much content. The equation says exactly this: three times \"pad, convolve with stride 2, apply ReLU\", then one ordinary 3 × 3 × 3 convolution that mixes neighbours without shrinking the grid. The 16 s, 200 × 200 scene is now a 4 × 25 × 25 grid of 512-number features.",
+   "why": "Earlier occupancy tokenizers compress each frame on its own (OccWorld: 200 × 200 → 50 × 50 per frame, ratio 16) and leave time to an autoregressive model [Stated, Table 1, §2]. OccSora compresses time inside the tokenizer, so that one token describes how a region changes over 8 frames and the generator only has to handle 2,500 tokens for the whole clip [Stated, §3.2, §4.2]. Ablation on the amount of compression: a 4× down-sampling (tokens 128 × 8 × 50 × 50) gives IoU 32.91 instead of 37.03 and, more importantly, FID 72.32 instead of 8.34, which the paper attributes to the generator lacking higher-level feature correlations with 8× more tokens [Stated, Table 3, §4.4]. The kernel-4, stride-2 convolutions are the VideoGPT encoder design on which the code is based [Assumed, `vae_2d_resnet.py:L748–778`]. The trade-off is detail: an 8 × 8 × 8 reduction (ratio 512) loses small objects, and this stage is also the most expensive part of the tokenizer (about 671 GMAC for the first layer alone).",
+   "example": "Shapes: `(128, 32, 200, 200)` → `(512, 16, 100, 100)` → `(512, 8, 50, 50)` → `(512, 4, 25, 25)` → conv k3 → `(512, 4, 25, 25)` [Derived]. Compute per clip: layer 1 has 512 × 16 × 100 × 100 = 81.9 M outputs × 128 × 64 MACs = 671 GMAC; layer 2 336 GMAC; layer 3 42 GMAC; the k3 conv 1.28 M × 512 × 27 = 17.7 GMAC [Derived]. Activations after layer 1: 81.9 M floats = 328 MB. Parameters: 128·512·64 + 512 + 2·(512·512·64 + 512) + 512·512·27 + 512 = 44,828,672 [Derived].",
+   "pitfalls": [
+    "The input sizes must be divisible by 8 (32 and 200 are). With the asymmetric \"same\" padding a non-divisible size gives off-by-one shapes that the decoder cannot invert.",
+    "The paper's Fig. 3 draws batch normalization after every down-sampling conv; the code has ReLU only there and puts BatchNorm inside the residual blocks.",
+    "Memory: layer 1 dominates. Train with gradient checkpointing or mixed precision if you do not have 80 GB GPUs (the paper reports about 42 GB per GPU) [Stated, §4.1]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&h_{i+1}=\\mathrm{ReLU}\\big(\\mathrm{Conv3d}_{4,2}(\\mathrm{pad}(h_i))\\big),\\; i=0,1,2; \\\\\n&h_{enc}=\\mathrm{Conv3d}_{3,1}(\\mathrm{pad}(h_3)) \\\\\n&R_{in}''\\in\\mathbb R^{B\\times C_h\\times \\frac{T}{8}\\times\\frac{H}{8}\\times\\frac{W}{8}}\n\\end{aligned}",
+     "where": "`h_0 = R_in′`; `Conv3d_{k,s}` is a 3D convolution with kernel k and stride s in (T, H, W); `C_h = 512` hidden channels; `R_in″` is the paper's name for the down-sampled tensor."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass DownConvs(nn.Module):\n    def __init__(self, C_in=128, C_h=512):\n        super().__init__()\n        self.convs = nn.ModuleList([nn.Conv3d(C_in if i == 0 else C_h, C_h, 4, stride=2) for i in range(3)])\n        self.conv_last = nn.Conv3d(C_h, C_h, 3)\n\n    def forward(self, x):                         # (B, 128, T, H, W)\n        B, _, T, H, W = x.shape\n        for c in self.convs:\n            x = F.relu(c(F.pad(x, (1, 1, 1, 1, 1, 1))))      # same padding for k4 s2\n        x = self.conv_last(F.pad(x, (1, 1, 1, 1, 1, 1)))\n        assert x.shape == (B, 512, T // 8, H // 8, W // 8)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2 \"3D Video Encoder\""
+   },
+   "nodes": [
+    "down"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "T_z*H_z*W_z",
+    "width": "C_h",
+    "length_label": "voxels"
+   },
+   "steps": [
+    {
+     "label": "embedded scene",
+     "shape": [
+      "B",
+      "C_in",
+      "T",
+      "H",
+      "W"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "Conv3d k4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T/2",
+      "H/2",
+      "W/2"
+     ],
+     "op": "128 → 512",
+     "type": "conv"
+    },
+    {
+     "label": "Conv3d k4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T/4",
+      "H/4",
+      "W/4"
+     ],
+     "op": "512 → 512",
+     "type": "conv"
+    },
+    {
+     "label": "Conv3d k4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "512 → 512",
+     "type": "conv"
+    },
+    {
+     "label": "Conv3d k3 s1",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "conv_last",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Axial-attention residual stack (the paper's cross-channel attention)",
+   "purpose": "Mixes information inside the compressed grid along each axis: across the 4 time steps, across x and across y. The paper calls this \"cross-channel attention after downsampling\" that captures \"relationships between features along different axes\" [Stated, §3.2].",
+   "input": {
+    "md": "`(B, C_h, T_z, H_z, W_z) = (1, 512, 4, 25, 25)`.",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "Four AttentionResidualBlocks, then BatchNorm3d + ReLU [Assumed, `vae_2d_resnet.py:L762–767`]. Each block computes BN → ReLU → Conv3d k3 (512 → 256, no bias) → BN → ReLU → Conv3d k1 (256 → 512, no bias) → BN → ReLU → AxialBlock, and adds the result to its input [Assumed, `vae_2d_resnet.py:L513–529`]. The AxialBlock moves channels last and sums three 2-head attentions, each restricted to one axis (w, h or t); every attention has bias-free Q/K/V projections 512 → 512 and an output projection with bias [Assumed, `vae_2d_resnet.py:L535–635`].",
+   "output": {
+    "md": "`(B, C_h, T_z, H_z, W_z) = (1, 512, 4, 25, 25)`, same shape.",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "connections": "From 3.3; goes to the pre-quantization 1 × 1 conv (3.5). The decoder (3.6) has an identical stack.",
+   "plain": "After the convolutions each cell only knows a local neighbourhood. Axial attention lets every cell look along its own row, its own column and its own time line, so after one block it has seen the whole 25-cell width, the whole 25-cell depth and all 4 time steps; after two blocks information can travel diagonally across the grid. The equation reads: first a small convolutional bottleneck (normalize, convolve to half the channels, convolve back) prepares the features; then three attentions, each restricted to one axis, are computed and summed; the sum is added back to the block's input, so a block can only refine, never erase, what came in. Each attention compares a cell's query with the keys of the cells on the same line and takes a weighted average of their values.",
+   "why": "Plain convolutional tokenizers (OccWorld's VQ-VAE, image VQ-VAEs) only mix information locally; full self-attention over all 2,500 cells would mix everything but costs 2,500² comparisons per head. Axial attention is the VideoGPT compromise: three cheap one-axis attentions (about 270 K scores per clip instead of 12.5 M) that still connect any two cells in two blocks [Assumed, `vae_2d_resnet.py:L513–552`]. The paper motivates it as \"cross-channel attention\" that captures relationships between features along different axes and between consecutive frames [Stated, §3.2]; driving scenes have long straight structures (roads, lane-aligned traffic) and motion along time, which this layout fits. The paper gives no ablation for this choice. The cost is parameters rather than compute: the four encoder blocks hold 27.3 M weights (15.7% of the model), and the decoder repeats them.",
+   "example": "Per block: BN 1,024 + conv 512·256·27 = 3,538,944 + BN 512 + conv 256·512 = 131,072 + BN 1,024 + 3 attentions × (4·512² + 512) = 3,147,264 → 6,819,840 parameters; four blocks plus the final BN: 27,280,384 [Derived]. Attention scores per block: time axis 625 × 2 heads × 4² = 20,000; h and w axes 100 × 2 × 25² = 125,000 each, about 270 K scores per clip (full attention over 2,500 cells with 2 heads would be 12.5 M) [Derived].",
+   "pitfalls": [
+    "The three axial outputs are summed, not applied in sequence, and the block output replaces nothing: it is added to the residual input.",
+    "BatchNorm with batch 1–2 clips: statistics come from 2,500 cells per channel, which works, but use eval mode (running statistics) when extracting tokens.",
+    "The paper says dropout follows the attention and feed-forward layers; the released block has none."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&u=\\mathrm{ReLU}(\\mathrm{BN}(\\mathrm{Conv}_{1}(\\mathrm{ReLU}(\\mathrm{BN}(\\mathrm{Conv}_{3}(\\mathrm{ReLU}(\\mathrm{BN}(x)))))))) \\\\\n&x' = x + \\sum_{a\\in\\{t,h,w\\}}\\mathrm{MHA}_a(u) \\\\\n&\\mathrm{MHA}_a(u)=W_o\\,\\mathrm{softmax}\\!\\Big(\\frac{Q_aK_a^\\top}{\\sqrt{256}}\\Big)V_a\n\\end{aligned}",
+     "where": "`x` is the block input, `Conv_3` / `Conv_1` the 3 × 3 × 3 and 1 × 1 × 1 convolutions, `MHA_a` multi-head attention over sequences that run along axis a only (for a = t: one length-4 sequence per (x, y) cell; for a = h or w: length-25 sequences), with 2 heads of width 512/2 = 256 and `W_o` the output projection."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass AxialAttnResBlock(nn.Module):\n    def __init__(self, C=512, heads=2):\n        super().__init__()\n        self.body = nn.Sequential(nn.BatchNorm3d(C), nn.ReLU(), nn.Conv3d(C, C // 2, 3, padding=1, bias=False),\n                                  nn.BatchNorm3d(C // 2), nn.ReLU(), nn.Conv3d(C // 2, C, 1, bias=False),\n                                  nn.BatchNorm3d(C), nn.ReLU())\n        self.mha = nn.ModuleList([nn.MultiheadAttention(C, heads, bias=False, batch_first=True) for _ in range(3)])\n\n    def forward(self, x):                         # (B, C, t, h, w)\n        B, C, t, h, w = x.shape\n        u = self.body(x).permute(0, 2, 3, 4, 1)   # (B, t, h, w, C)\n        out = 0\n        for ax, m in zip((1, 2, 3), self.mha):    # attend along t, h, w\n            seq = u.movedim(ax, 3).reshape(-1, u.shape[ax], C)\n            o, _ = m(seq, seq, seq)\n            out = out + o.reshape(u.movedim(ax, 3).shape).movedim(3, ax)\n        y = x + out.permute(0, 4, 1, 2, 3)\n        assert y.shape == x.shape\n        return y",
+   "extra": [
+    {
+     "md": "(`nn.MultiheadAttention` with `bias=False` also drops the output-projection bias; the official block keeps it, 512 parameters per attention.)"
+    }
+   ],
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   },
+   "nodes": [
+    "encres"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "repeat": "n_res",
+   "track": {
+    "length": "T_z*H_z*W_z",
+    "width": "C_h",
+    "length_label": "voxels"
+   },
+   "attention": {
+    "heads": "n_ax",
+    "queries": "H_z",
+    "keys": "H_z",
+    "toy_tokens": 8,
+    "note": "Axial attention: each query attends only along one axis (here h, 25 keys); the t-axis attention has T_z = 4 keys and the w-axis W_z. The three outputs are summed. Illustrative."
+   },
+   "steps": [
+    {
+     "label": "BN + ReLU + Conv3d k3",
+     "shape": [
+      "B",
+      "C_h/2",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "512 → 256, no bias",
+     "type": "conv"
+    },
+    {
+     "label": "BN + ReLU + Conv3d k1",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "256 → 512, no bias",
+     "type": "conv"
+    },
+    {
+     "label": "BN + ReLU, channels last",
+     "shape": [
+      "B",
+      "T_z",
+      "H_z",
+      "W_z",
+      "C_h"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "attn_t + attn_h + attn_w",
+     "shape": [
+      "B",
+      "T_z",
+      "H_z",
+      "W_z",
+      "C_h"
+     ],
+     "op": "2 heads each",
+     "type": "attention"
+    },
+    {
+     "label": "+ residual",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "after 4 blocks: BN + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Codebook quantization (Eq. 1)",
+   "purpose": "Maps every latent vector of the grid to its nearest entry in a learned codebook, so the scene is described by a finite vocabulary of spatio-temporal \"concepts\" such as \"this region is occupied by a car\" [Stated, §3.2 \"Codebook and Training Objective\"].",
+   "input": {
+    "md": "`(B, C_h, T_z, H_z, W_z) = (1, 512, 4, 25, 25)`.",
+    "shape": [
+     "B",
+     "C_h",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "`pre_vq_conv` (1 × 1 × 1, 512 → 128) [Assumed, `vae_2d_resnet.py:L189, L221`]; inside the quantizer another 1 × 1 × 1 conv `quant_conv` (128 → 128); flatten to 2,500 vectors of width 128; squared L2 distance to all 512 codes; argmin; look up; straight-through gradient; `post_quant_conv` (128 → 128) [Assumed, `quantizer.py:L49–50, L76–112`]. The VQ loss is ‖sg(z_q) − z‖² + β‖z_q − sg(z)‖² with β = 1 [Assumed, `quantizer.py:L104–109`, `config/train_vqvae.py:L139`].",
+   "output": {
+    "md": "`R_mi`: `(B, C_z, T_z, H_z, W_z) = (1, 128, 4, 25, 25)` (after `post_quant_conv`), plus indices `(1, 4, 25, 25)` in [0, 511].",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ],
+    "extra": [
+     {
+      "name": "code indices",
+      "shape": [
+       "B",
+       "T_z",
+       "H_z",
+       "W_z"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.4. In tokenizer training it goes to the decoder (3.6). For world-model training, `R_mi` (the continuous post-quant vectors, not the indices) is saved per clip and becomes the DiT's data (3.12) [Assumed, `step02.py:L240–244`].",
+   "plain": "The 2,500 cells each hold a 128-number summary; quantization snaps each summary to the closest of 512 prototype vectors. In words, Eq. 1 says: for every cell, measure the straight-line distance to all 512 codebook vectors and keep the nearest one. The loss in the second equation pulls the encoder's output toward its chosen code and the code toward the encoder's output, so both sides agree; the \"straight-through\" trick copies gradients past the non-differentiable choice. The decoder must then rebuild the whole 16 s scene from 2,500 choices out of 512, which forces the codebook to capture recurring patterns of road, buildings and moving objects.",
+   "why": "This is the standard VQ-VAE bottleneck, the same family OccWorld uses per frame [Stated, §2, §3.2]; OccSora applies it to spatio-temporal cells. A discrete bottleneck keeps the latent space compact and regular, which the paper wants as the input of the generator [Stated, §3.2]. The compression is extreme: 8 × 8 × 8 = 512 times fewer cells than the input grid against 16 for OccWorld, about 2.8 kB of codes per 16 s clip; the cost appears in reconstruction (mIoU 27.4 vs 65.7) [Stated, Table 1]. The paper gives no ablation of the codebook size (512 entries is a code setting). Note that the DiT is trained on the continuous vectors after `post_quant_conv`, so in practice the diffusion model sees a continuous latent whose training values lie on 512 points, and its outputs are not snapped back to the codebook (see §6.3).",
+   "example": "Distances: 2,500 × 512 = 1.28 M per clip [Derived]. Information content: 2,500 tokens × log2(512) = 9 bits = 22,500 bits ≈ 2.8 kB per 16 s clip, against 20.48 M voxels × log2(18) ≈ 85 Mbit of labels [Derived]. Parameters: pre-VQ 65,664 + codebook 65,536 + two 1 × 1 convs 33,024 = 164,224 [Derived].",
+   "pitfalls": [
+    "`legacy=True` puts β on the codebook term; with β = 1 the two forms are the same.",
+    "The codebook is initialized uniformly in ±1/512 [Assumed, `quantizer.py:L31`]; codebook collapse (few used codes) is common with this init. Track code usage.",
+    "Two consecutive 1 × 1 convolutions (`pre_vq_conv`, `quant_conv`) are redundant but both exist in the checkpoint layout."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\hat R_{mi}^{(ij)} = \\arg\\min_{b\\in\\zeta_{token}}\\big\\lVert \\tilde R_{mi}^{(ij)} - b\\big\\rVert_2 \\\\\n&\\mathcal L_{vq}=\\big\\lVert \\mathrm{sg}[\\hat R_{mi}]-\\tilde R_{mi}\\big\\rVert_2^2+\\beta\\big\\lVert \\hat R_{mi}-\\mathrm{sg}[\\tilde R_{mi}]\\big\\rVert_2^2\n\\end{aligned}",
+     "where": "`R̃_mi^(ij)` is the 128-dimensional latent at grid position (i, j) (here all 4 × 25 × 25 positions), `ζ_token ∈ R^{N×c}` the codebook with N = 512 codes of width c = 128, `sg` stop-gradient, β = 1. The first equation is the paper's Eq. 1; the loss is the standard VQ-VAE objective from the code."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass VQ(nn.Module):\n    def __init__(self, n_code=512, C_z=128, beta=1.0):\n        super().__init__()\n        self.codebook = nn.Embedding(n_code, C_z); self.beta = beta\n        self.codebook.weight.data.uniform_(-1 / n_code, 1 / n_code)\n\n    def forward(self, z):                         # (B, C, t, h, w)\n        B, C, t, h, w = z.shape\n        flat = z.permute(0, 2, 3, 4, 1).reshape(-1, C)\n        idx = torch.cdist(flat, self.codebook.weight).argmin(1)\n        zq = self.codebook(idx).view(B, t, h, w, C).permute(0, 4, 1, 2, 3)\n        loss = F.mse_loss(zq.detach(), z) + self.beta * F.mse_loss(zq, z.detach())\n        zq = z + (zq - z).detach()\n        assert zq.shape == z.shape\n        return zq, idx.view(B, t, h, w), loss",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2 \"Codebook and Training Objective\""
+   },
+   "nodes": [
+    "vq"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "T_z*H_z*W_z",
+    "width": "C_z",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "pre_vq_conv 1×1",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "512 → 128",
+     "type": "conv"
+    },
+    {
+     "label": "quant_conv 1×1, flatten",
+     "shape": [
+      "B*N",
+      "C_z"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "distances to codebook",
+     "shape": [
+      "B*N",
+      "N_code"
+     ],
+     "op": "‖z − b‖²",
+     "type": "other"
+    },
+    {
+     "label": "argmin + lookup (Eq. 1)",
+     "shape": [
+      "B*N",
+      "C_z"
+     ],
+     "op": "straight-through",
+     "type": "repr"
+    },
+    {
+     "label": "post_quant_conv 1×1",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "R_mi",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "3D video decoder",
+   "purpose": "Reconstructs the full-resolution embedded scene from the token grid with residual blocks and transposed 3D convolutions that up-sample time and space [Stated, §3.2 \"3D Video Decoder\"].",
+   "input": {
+    "md": "`R_mi`: `(B, 128, 4, 25, 25)`; at generation time the DiT output scaled by 10 (3.12).",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "`post_vq_conv` 1 × 1 × 1 (128 → 512) [Assumed, `vae_2d_resnet.py:L191, L229`]; four axial-attention residual blocks + BN + ReLU (as in 3.4); three SamePadConvTranspose3d layers, kernel 4, stride 2 (512 → 512 → 512 → 128) with ReLU between them but not after the last [Assumed, `vae_2d_resnet.py:L664–714`].",
+   "output": {
+    "md": "`y_3`: `(B, C_in, T, H, W) = (1, 128, 32, 200, 200)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From 3.5 (training) or 3.12 (generation); goes to the class read-out (3.7).",
+   "plain": "The decoder reverses the encoder: it first lets the tokens talk to each other along every axis with the same kind of axial-attention blocks, then doubles time, x and y three times with transposed convolutions, ending with 128 channels per (t, x, y) column, which is exactly 16 heights × 8 embedding numbers. The equation says: widen to 512 channels, refine with four residual blocks, then up-sample three times, with a ReLU after the first two up-samplings but not the last, because the last output is a vector to be compared with class embeddings, not a feature that must be positive.",
+   "why": "A mirrored decoder is the usual VQ-VAE design (VideoGPT, OccWorld) and keeps encoder and decoder at matching resolutions [Assumed, `vae_2d_resnet.py:L664–714`]; the paper describes \"cross-channel attention, residual blocks, and a series of 3D convolutions, enabling upsampling in both temporal and spatial dimensions\" [Stated, §3.2]. The same decoder is reused unchanged at generation time, so generated tokens are rendered exactly like reconstructed ones. The paper gives no ablation of the decoder itself; Table 1 and Fig. 5 show what it achieves from 2,500 tokens: IoU 37.0, mIoU 27.4, with large static classes (drivable surface 61.3) far better than small dynamic ones (bicycle 0.0, motorcycle 8.7) [Stated, Table 1]. The cost: about 1.1 TMAC per clip, mostly the last transposed convolution, and 65 M parameters (37.7 M in the transposed convolutions).",
+   "example": "Shapes `(128, 4, 25, 25)` → `(512, 4, 25, 25)` → res ×4 → `(512, 8, 50, 50)` → `(512, 16, 100, 100)` → `(128, 32, 200, 200)` [Derived]. Parameters: post-VQ 66,048; residual stack 27,280,384; transposed convs 2·(512·512·64 + 512) + 512·128·64 + 128 = 37,749,888 [Derived]. The last transposed conv alone costs 128 × 32 × 200 × 200 outputs × 512 × 64 / 8 ≈ 671 GMAC per clip [Derived, stride-2 transposed conv touches 1/8 of the kernel per output].",
+   "pitfalls": [
+    "`SamePadConvTranspose3d` pads the input by (k − s) then uses `padding = k − 1` in the transposed conv; with k = 4, s = 2 this gives exactly 2× up-sampling. Using `nn.ConvTranspose3d(…, padding=1)` alone gives the same size; check that weights still align if you port the checkpoint.",
+    "No ReLU after the last layer: its output is a vector in class-embedding space, not a probability.",
+    "The code's decoder squeezes dim 0 (`x.squeeze(0)`), so it only works for batch 1 [Assumed, `vae_2d_resnet.py:L233`]; the skeleton keeps the batch axis."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&y_0=\\mathrm{Res}^{\\times4}(\\mathrm{Conv}_{1}(R_{mi})) \\\\\n&y_{i+1}=\\sigma_i\\big(\\mathrm{ConvT3d}_{4,2}(y_i)\\big),\\;i=0,1,2 \\\\\n&\\sigma_0=\\sigma_1=\\mathrm{ReLU},\\;\\sigma_2=\\mathrm{id}\n\\end{aligned}",
+     "where": "`Res^{×4}` is the decoder's residual stack, `ConvT3d_{4,2}` a transposed 3D convolution with kernel 4 and stride 2 in (T, H, W), `y_3` the reconstructed embedded tensor."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass UpConvs(nn.Module):\n    def __init__(self, C_h=512, C_in=128):\n        super().__init__()\n        self.ups = nn.ModuleList([nn.ConvTranspose3d(C_h, C_in if i == 2 else C_h, 4, stride=2, padding=1) for i in range(3)])\n\n    def forward(self, y):                         # (B, 512, t, h, w) after the residual stack\n        B, _, t, h, w = y.shape\n        for i, u in enumerate(self.ups):\n            y = u(y)\n            if i < 2:\n                y = F.relu(y)\n        assert y.shape == (B, 128, 8 * t, 8 * h, 8 * w)\n        return y",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2 \"3D Video Decoder\""
+   },
+   "nodes": [
+    "decres",
+    "up"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-12"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "T*H*W",
+    "width": "C_in",
+    "length_label": "voxels"
+   },
+   "steps": [
+    {
+     "label": "post_vq_conv 1×1",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "128 → 512",
+     "type": "conv"
+    },
+    {
+     "label": "4 axial-attn res blocks + BN + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "ConvT3d k4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T/4",
+      "H/4",
+      "W/4"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "ConvT3d k4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "T/2",
+      "H/2",
+      "W/2"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "ConvT3d k4 s2",
+     "shape": [
+      "B",
+      "C_in",
+      "T",
+      "H",
+      "W"
+     ],
+     "op": "512 → 128",
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Class read-out and reconstruction loss",
+   "purpose": "Converts the decoder output back into per-voxel class scores by comparing it with the class embeddings, and trains the tokenizer [Stated, §3.2: \"The decoder then splits the result along the channel dimension to reconstruct the temporal dimension, yielding occupancy values for each voxel\"].",
+   "input": {
+    "md": "`y_3`: `(B, 128, 32, 200, 200)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "T",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Permute channels last and split 128 into (D, c′) = (16, 8); dot product with every row of the class-embedding table E (shared with 3.2) gives 18 logits per voxel [Assumed, `vae_2d_resnet.py:L240–245`]; argmax gives the label. Training loss: 10 × cross-entropy + Lovász-softmax + VQ loss [Assumed, `config/train_vqvae.py:L68–89`, `loss/recon_loss.py:L35, L53–57`].",
+   "output": {
+    "md": "Logits `(B, T, H, W, D, K) = (1, 32, 200, 200, 16, 18)`; labels `R_o`: `(1, 32, 200, 200, 16)`.",
+    "shape": [
+     "B",
+     "T",
+     "H",
+     "W",
+     "D",
+     "K"
+    ],
+    "extra": [
+     {
+      "name": "labels R_o",
+      "shape": [
+       "B",
+       "T",
+       "H",
+       "W",
+       "D"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.6. The loss back-propagates through the decoder, quantizer (straight-through) and encoder to the class embedding (3.2).",
+   "plain": "For every voxel the decoder outputs 8 numbers; the voxel's class is the one whose embedding vector points most in the same direction. In words, the equation computes one score per class as the dot product between the voxel's 8 numbers and that class's embedding, takes the highest score as the prediction, and trains with three terms: a cross-entropy that rewards a high score for the true class (weighted 10), a Lovász term that directly targets intersection-over-union, and the codebook loss from 3.5. Input and output therefore live in the same 8-dimensional \"class space\", and the same table both writes and reads the scene.",
+   "why": "A separate classifier head would add weights and could drift away from the input representation; tying the read-out to the input embeddings keeps the head at zero extra parameters and is inherited from OccWorld's tokenizer [Assumed, `vae_2d_resnet.py:L240–245`]. The Lovász loss is common in occupancy and LiDAR segmentation because cross-entropy alone is dominated by free space and large classes; it optimizes IoU, the evaluation metric. The paper gives no ablation of the read-out or of the loss weights (they are code settings) and reports only the result: IoU 37.0 / mIoU 27.4 [Stated, Table 1]. The cost is memory: the logits are 1.47 GB per clip in fp32, more than any activation inside the network.",
+   "example": "Logits per clip: 20.48 M voxels × 18 = 368.6 M floats = 1.47 GB fp32 [Derived], larger than any activation inside the network; computing the CE in chunks or bf16 saves memory. The matrix product is (20.48 M × 8) · (8 × 18) = 2.95 GMAC [Derived].",
+   "pitfalls": [
+    "No bias and no temperature: the logit scale is set only by the norms of E and of the decoder output.",
+    "`ignore_label = -100` means no class is ignored; free space (17) dominates the voxels, and the config uses no class weights (`use_weight=False`).",
+    "The released `VAERes2D.forward` replaces the encoded tokens with `np.load('/samples_array.npy') * 10` before decoding [Assumed, `vae_2d_resnet.py:L273–278`]; this is the generation/visualization path. Remove it to train or evaluate reconstruction."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\ell_{b,t,x,y,z,k} = \\big\\langle y_3[b,\\,t,x,y,\\,z,:],\\; E_k\\big\\rangle \\\\\n&\\hat R_o=\\arg\\max_k \\ell \\\\\n&\\mathcal L_{tok}=10\\,\\mathrm{CE}(\\ell,R_{in})+\\mathrm{Lov\\acute asz}(\\mathrm{softmax}(\\ell),R_{in})+\\mathcal L_{vq}\n\\end{aligned}",
+     "where": "`y_3[b, t, x, y, z, :]` is the 8-dimensional slice of the decoder output for height cell z, `E_k` the embedding of class k, `ℓ` the logits `(B, T, H, W, D, K)`, `R̂_o` the reconstructed occupancy, CE the cross-entropy over the K classes, Lovász the Lovász-softmax IoU surrogate."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch\n\ndef class_readout(y3, E, D=16):                   # y3: (B, D*c_e, T, H, W); E: (K, c_e)\n    B, C, T, H, W = y3.shape\n    c_e = C // D\n    v = y3.permute(0, 2, 3, 4, 1).reshape(B, T, H, W, D, c_e)\n    logits = v @ E.t()\n    assert logits.shape == (B, T, H, W, D, E.shape[0])\n    return logits",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2: \"The decoder then splits the result along the channel dimension to reconstruct the temporal dimension, yielding occupancy values for each voxel\""
+   },
+   "nodes": [
+    "readout",
+    "recloss",
+    "occout"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "T*H*W*D",
+    "width": "K",
+    "length_label": "voxels"
+   },
+   "steps": [
+    {
+     "label": "channels last, split (D, c′)",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D",
+      "c_e"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "dot with class embeddings",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D",
+      "K"
+     ],
+     "op": "weight-tied, no bias",
+     "type": "head"
+    },
+    {
+     "label": "argmax → occupancy",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "10·CE + Lovász + VQ (train)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Token embedding and positional encoding (Eq. 2)",
+   "purpose": "Turns a (noisy) token grid into a sequence of 2,500 DiT tokens of width 256 and adds positional information [Stated, §3.3 \"Token Embedding\"].",
+   "input": {
+    "md": "Noisy tokens `x_τ`: `(B, C_z, T_z, H_z, W_z) = (2, 128, 4, 25, 25)`.",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "Two 3 × 3 × 3 convolutions with padding 1 and no activation between them, 128 → 256 → 256 (\"MyNet\") [Assumed, `models.py:L346–355, L470`]; reshape to `(B, 256, 2500)` and transpose to `(B, 2500, 256)`; add `pos_embed`, a `(1, 2500, 256)` parameter initialized with a 1D sine-cosine code of the flattened index 1 … 2500 and left trainable [Assumed, `models.py:L409, L428–429, L553–574`]. There is no patchify: each token is one cell of the 4 × 25 × 25 grid, flattened t-major.",
+   "output": {
+    "md": "`(B, N, d) = (2, 2500, 256)`.",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "connections": "From the noisy tokens of 3.12; goes to the DiT blocks (3.10).",
+   "plain": "Each of the 2,500 cells becomes one token. Two small 3D convolutions widen its 128 numbers to 256 while mixing in the neighbouring cells, and a position code tells the transformer where in time and space the token sits. In words, Eq. 2 adds to every token a fixed pattern of sines and cosines of its index at many frequencies, so that nearby indices get similar codes and the transformer can tell positions apart; in the code this pattern is only the starting value of a learnable table.",
+   "why": "Image DiTs cut the latent into patches with a linear \"patch embedding\" and add a fixed 2D sine-cosine code [Stated, §3.3, follows DiT]. OccSora's tokens are already a compact grid, so it embeds each cell as one token with a small convolutional stem, and uses a 1D code over the flattened index because the paper treats the hwt tokens as one sequence [Stated, §3.3, Eq. 2]. Self-attention ignores order, so without a position code the model could not tell the start of the clip from the end [Stated, §3.3]. The paper gives no ablation of the stem or of the position code. Trade-off: a 1D code over a flattened 4 × 25 × 25 grid does not tell the model directly which tokens are vertical or temporal neighbours; making it trainable lets the model learn this, at the cost of 640,000 extra parameters and a fixed token count (2,500).",
+   "example": "Conv MACs: 2,500 × (128·256 + 256·256) × 27 = 6.6 GMAC per sample [Derived]. Parameters: (128·256 + 256·256)·27 + 2·256 = 2,654,720 for the convs and 2,500 × 256 = 640,000 for `pos_embed` [Derived].",
+   "pitfalls": [
+    "`pos_embed` is created with `requires_grad=True` and is updated by the optimizer, unlike in the original DiT where it is frozen.",
+    "N is hard-coded to 2,500 and the reshape to batch 2 (`x1.reshape(2,256,2500)`) [Assumed, `models.py:L407, L472`]; other grid sizes (Table 3 rows) need these constants changed.",
+    "Position index starts at 1, not 0 (`torch.arange(1, 2501)`)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&R_{re}^{(emb)} = \\mathrm{emb}_{d,i} + R_{re} \\\\\n&R_{re}\\in\\mathbb R^{B\\times N\\times d} \\\\\n&\\mathrm{emb}_{i,2k}=\\sin\\!\\big(i\\,\\omega_k\\big),\\;\\mathrm{emb}_{i,d/2+k}=\\cos\\!\\big(i\\,\\omega_k\\big),\\;\\omega_k=10000^{-2k/d}\n\\end{aligned}",
+     "where": "`R_re` is the flattened token sequence (the paper writes `B × c × (hwt)`), i = 1 … N the flattened position (N = hwt = 2,500), d = 256 the embedding width (the paper's C), k = 0 … d/2 − 1. This is the paper's Eq. 2 with the code's layout (sines in the first half, cosines in the second)."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass TokenEmbed(nn.Module):\n    def __init__(self, C_z=128, d=256, N=2500):\n        super().__init__()\n        self.c1, self.c2 = nn.Conv3d(C_z, d, 3, padding=1), nn.Conv3d(d, d, 3, padding=1)\n        i = torch.arange(1, N + 1, dtype=torch.float64)[:, None]\n        w = 1.0 / 10000 ** (torch.arange(d // 2, dtype=torch.float64) / (d / 2))\n        self.pos = nn.Parameter(torch.cat([(i * w).sin(), (i * w).cos()], 1).float()[None])\n\n    def forward(self, x):                         # (B, C_z, t, h, w)\n        B = x.shape[0]\n        tok = self.c2(self.c1(x)).flatten(2).transpose(1, 2) + self.pos\n        assert tok.shape == (B, self.pos.shape[1], self.pos.shape[2])\n        return tok",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Token Embedding\""
+   },
+   "nodes": [
+    "tokemb"
+   ],
+   "links": {
+    "from": [
+     "s3-12"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "noisy tokens",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "Conv3d k3 128 → 256",
+     "shape": [
+      "B",
+      "d",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "Conv3d k3 256 → 256",
+     "shape": [
+      "B",
+      "d",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "flatten, transpose",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "op": "t-major",
+     "type": "other"
+    },
+    {
+     "label": "+ position embedding (Eq. 2)",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "op": "sin-cos init, trainable",
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Timestep and trajectory conditioning (Eq. 3)",
+   "purpose": "Builds the conditioning vector from the diffusion timestep and the ego trajectory [Stated, §3.3 \"Trajectory Conditioning Embedding\"].",
+   "input": {
+    "md": "Timesteps τ: `(B,)` integers in [0, 999]; trajectory `(B, T, 2) = (2, 32, 2)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "trajectory",
+      "shape": [
+       "B",
+       "T",
+       "2"
+      ]
+     }
+    ]
+   },
+   "operations": "Timestep: 256-dimensional sinusoidal features (cos half, sin half), then Linear 256 → 256, SiLU, Linear 256 → 256 [Assumed, `models.py:L229–266`]. Trajectory: flatten to 64, then the MLP δ: Linear 64 → 128, ReLU, Linear 128 → 128, ReLU, Linear 128 → 256 [Stated, §3.3 \"Multilayer Perceptron\"; Assumed, `models.py:L359–371, L463–466`]. Sum the two [Stated, Eq. 3]; [Assumed, `models.py:L481`].",
+   "output": {
+    "md": "`c`: `(B, d) = (2, 256)`.",
+    "shape": [
+     "B",
+     "d"
+    ]
+   },
+   "connections": "Goes to the adaLN modulation of all 28 DiT blocks (3.10) and of the output head (3.11).",
+   "plain": "The timestep tells the network how noisy its input is; the trajectory tells it how the car should move. In words, Eq. 3 says: turn the noise level into a 256-number vector (sine-cosine features passed through a small MLP), turn the 64 trajectory numbers into another 256-number vector with a three-layer MLP, and add the two. The sum is one condition vector per sample, which then sets the scale, shift and gate of every normalization in the transformer, so the same weights produce a \"go straight\" world or a \"turn right\" world.",
+   "why": "DiT conditions on a class label by adding a label embedding to the timestep embedding; OccSora keeps that mechanism and replaces the label embedder with a trajectory MLP [Stated, §3.3; Assumed, `models.py:L405–406, L481`]. Earlier world models either used no action (static generators) or conditioned on boxes and maps [Stated, §2]. Ablations show both terms matter: without the timestep embedding FID degrades from 8.34 to 87.26; without the trajectory to 17.48, and the generated scenes \"lacked motion control and displayed almost linear movement\" [Stated, Table 3, §4.4]. Fig. 7 shows the effect of different trajectories on the same scene (FID 8.902 straight, 10.886 turning right, 5.257 motionless) [Stated, Fig. 7]. The trade-off: one global vector is cheap (58 K parameters for the trajectory MLP) but describes the whole 16 s drive at once, so the model must learn by itself which frames each part of the trajectory refers to; the paper's equation suggests a per-token condition, the code uses the global one (§6.3).",
+   "example": "Parameters: timestep MLP 256·256 + 256 + 256·256 + 256 = 131,584; trajectory MLP 64·128 + 128 + 128·128 + 128 + 128·256 + 256 = 57,856 [Derived]. The trajectory is the only input that varies between the three rows of paper Fig. 7 (go straight FID 8.902, turn right 10.886, motionless 5.257) [Stated, Fig. 7].",
+   "pitfalls": [
+    "The paper writes `δ(T_r), ν ∈ R^{B×c×(hwt)}`, i.e. one condition per token, and says g is \"embedded into the input sequence\"; the code uses one vector per sample through adaLN (see §6.3).",
+    "`y.reshape(2, 64)` fixes the batch at 2 and the trajectory at 32 × 2 [Assumed, `models.py:L463`].",
+    "There is no null trajectory and no condition dropout, so classifier-free guidance (`forward_with_cfg`) has nothing to contrast with."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&g = \\nu(\\tau) + \\delta(T_r) \\\\\n&\\nu(\\tau)=W_2\\,\\mathrm{SiLU}\\big(W_1[\\cos(\\tau\\omega);\\sin(\\tau\\omega)]+b_1\\big)+b_2 \\\\\n&\\delta(T_r)=\\mathrm{MLP}_{64\\to128\\to128\\to256}\\big(\\mathrm{vec}(T_r)\\big)\n\\end{aligned}",
+     "where": "`ν` is the timestep embedding with frequencies ω_k = 10000^{−k/128}, k = 0 … 127, `δ` the trajectory MLP, `vec(T_r)` the trajectory flattened to 2T = 64 numbers and `g` (the code's `c`) the condition, one 256-vector per sample."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass Condition(nn.Module):\n    def __init__(self, d=256, d_f=256, T=32):\n        super().__init__()\n        self.d_f = d_f\n        self.t_mlp = nn.Sequential(nn.Linear(d_f, d), nn.SiLU(), nn.Linear(d, d))\n        self.traj = nn.Sequential(nn.Linear(2 * T, 128), nn.ReLU(), nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, d))\n\n    def forward(self, tau, traj):                 # (B,), (B, T, 2)\n        B = tau.shape[0]\n        k = torch.arange(self.d_f // 2) / (self.d_f // 2)\n        a = tau[:, None].float() * torch.exp(-math.log(10000) * k)[None]\n        c = self.t_mlp(torch.cat([a.cos(), a.sin()], -1)) + self.traj(traj.reshape(B, -1))\n        assert c.shape == (B, self.t_mlp[-1].out_features)\n        return c",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Trajectory Conditioning Embedding\""
+   },
+   "nodes": [
+    "temb",
+    "trajmlp",
+    "cond"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-10",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "d",
+    "length_label": "condition vector"
+   },
+   "steps": [
+    {
+     "label": "sinusoidal features of τ",
+     "shape": [
+      "B",
+      "d_f"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "MLP 256 → 256 → 256 (SiLU)",
+     "shape": [
+      "B",
+      "d"
+     ],
+     "op": "ν(τ)",
+     "type": "mlp"
+    },
+    {
+     "label": "flatten trajectory",
+     "shape": [
+      "B",
+      "d_tr"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "MLP 64 → 128 → 128 → 256 (ReLU)",
+     "shape": [
+      "B",
+      "d"
+     ],
+     "op": "δ(Tr)",
+     "type": "mlp"
+    },
+    {
+     "label": "sum (Eq. 3)",
+     "shape": [
+      "B",
+      "d"
+     ],
+     "op": "g = ν + δ",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Diffusion transformer blocks (adaLN-Zero)",
+   "purpose": "The core of the world model: 28 transformer blocks that let all 2,500 spatio-temporal tokens attend to each other, modulated by the condition c [Stated, §3.3 \"Diffusion Transformer\", Fig. 4].",
+   "input": {
+    "md": "Tokens `(B, N, d) = (2, 2500, 256)` and condition `c`: `(2, 256)`.",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ],
+    "extra": [
+     {
+      "name": "condition c",
+      "shape": [
+       "B",
+       "d"
+      ]
+     }
+    ]
+   },
+   "operations": "Per block: SiLU(c) → Linear 256 → 1536, split into shift/scale/gate for attention and MLP; LayerNorm without affine → modulate → multi-head self-attention (16 heads of width 16, qkv bias) → gated residual; LayerNorm → modulate → MLP 256 → 1024 → 256 with tanh-GELU → gated residual [Assumed, `models.py:L303–324`]. The modulation Linear is zero-initialized, so every block starts as the identity [Assumed, `models.py:L440–443`].",
+   "output": {
+    "md": "`(B, N, d) = (2, 2500, 256)`, same shape, after 28 blocks.",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "connections": "From 3.8 (tokens) and 3.9 (condition); goes to the output head (3.11).",
+   "plain": "Every token can look at every other token, across all 4 time slots and the whole 25 × 25 map, so the transformer can make the road continue smoothly in space and keep objects consistent over time. The trajectory and the noise level do not enter as tokens; they rescale and shift the features inside every block. In words, the equation says: from the condition, compute six vectors; normalize the tokens, stretch and shift them with the first pair, run self-attention, scale its output by the first gate and add it back; then do the same around the feed-forward MLP with the second pair and gate. Because the gates start at zero, each block starts as \"do nothing\" and learns how much to change the tokens.",
+   "why": "This is the standard DiT block with adaLN-Zero conditioning, which the DiT paper found best among conditioning variants; the code is a fork of DiT [Stated, §3.3; Assumed, README]. What differs from DiT is the token set: 2,500 spatio-temporal tokens covering 16 s, and global attention over all of them is what replaces OccWorld's frame-by-frame autoregression, since the model denoises the whole sequence jointly [Stated, §1, §3.3]. The paper gives no ablation of the block design; Table 4 shows that token size and model scale matter far more than the number of sampling steps [Stated, Table 4, §4.4]. Trade-off: full attention costs about 5.2 GMAC per block and sample (145 GMAC per forward) and scales with the square of the token count, which is one reason the less-compressed 10,000-token grid was impractical; the blocks hold 33.1 M parameters, a third of them in the adaLN projections.",
+   "example": "Attention per block and sample: scores 16 heads × 2,500² = 100 M entries (400 MB fp32 if materialized; flash attention avoids it) [Derived]. MACs per block and sample: linear layers 2,500 × 12 × 256² = 1.97 G, attention products 2 × 2,500² × 256 = 3.2 G, about 5.2 GMAC; 28 blocks ≈ 145 GMAC per forward, 290 GMAC for the batch of 2 [Derived]. Parameters per block: qkv 197,376 + proj 65,792 + MLP 525,568 + adaLN 394,752 = 1,183,488; × 28 = 33,137,664 [Derived]. One third of each block's weights is the adaLN projection.",
+   "pitfalls": [
+    "The model is named \"DiT-XL/2\" in the code but has width 256 (DiT-XL uses 1152); depth 28 and 16 heads are kept, so heads are only 16 wide [Assumed, `models.py:L581–582`].",
+    "Self-attention is over 2,500 tokens; without memory-efficient attention the batch of 2 needs about 0.8 GB per block just for the score matrices.",
+    "adaLN-Zero: if you forget to zero-init the modulation layers the residual stream starts noisy and training is less stable."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&(\\beta_1,\\gamma_1,\\alpha_1,\\beta_2,\\gamma_2,\\alpha_2)=W_{ada}\\,\\mathrm{SiLU}(c)+b_{ada} \\\\\n&x\\leftarrow x+\\alpha_1\\odot\\mathrm{MHSA}\\big(\\mathrm{LN}(x)(1+\\gamma_1)+\\beta_1\\big) \\\\\n&x\\leftarrow x+\\alpha_2\\odot\\mathrm{MLP}\\big(\\mathrm{LN}(x)(1+\\gamma_2)+\\beta_2\\big)\n\\end{aligned}",
+     "where": "`β`, `γ`, `α` are per-sample shift, scale and gate vectors of width d = 256 broadcast over the 2,500 tokens, `LN` LayerNorm without learnable affine, `MHSA` self-attention with 16 heads of width 16, `MLP` the 256 → 1024 → 256 feed-forward."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass Block(nn.Module):\n    def __init__(self, d=256, heads=16):\n        super().__init__()\n        self.h = heads\n        self.n1 = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.n2 = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)\n        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(approximate=\"tanh\"), nn.Linear(4 * d, d))\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(d, 6 * d))\n        nn.init.zeros_(self.ada[1].weight); nn.init.zeros_(self.ada[1].bias)\n\n    def forward(self, x, c):                      # (B, N, d), (B, d)\n        B, N, d = x.shape\n        b1, g1, a1, b2, g2, a2 = self.ada(c)[:, None].chunk(6, -1)\n        h = self.n1(x) * (1 + g1) + b1\n        q, k, v = self.qkv(h).view(B, N, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)\n        x = x + a1 * self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, N, d))\n        x = x + a2 * self.mlp(self.n2(x) * (1 + g2) + b2)\n        assert x.shape == (B, N, d)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3 \"Diffusion Transformer\", Fig. 4"
+   },
+   "nodes": [
+    "blocks"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-9"
+    ],
+    "to": [
+     "s3-11"
+    ]
+   },
+   "repeat": "L",
+   "track": {
+    "length": "N",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 9,
+    "note": "Full self-attention over all 2,500 spatio-temporal tokens, 16 heads of width 16. Illustrative pattern."
+   },
+   "steps": [
+    {
+     "label": "adaLN: SiLU(c) → 6 × 256",
+     "shape": [
+      "B",
+      "6*d"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "LN + modulate (γ₁, β₁)",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "MHSA, 16 heads",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "gate α₁, + residual",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "LN + modulate (γ₂, β₂)",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "MLP 256 → 1024 → 256",
+     "shape": [
+      "B",
+      "N",
+      "d_mlp"
+     ],
+     "op": "tanh-GELU",
+     "type": "mlp"
+    },
+    {
+     "label": "gate α₂, + residual",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Output head: noise and variance prediction",
+   "purpose": "Projects the final tokens back to the token-grid layout with two outputs per cell: the predicted noise and the interpolation weight of the learned variance [Stated, §3.3: \"neural networks predict the statistical properties of p\", Eq. 4].",
+   "input": {
+    "md": "`(B, N, d) = (2, 2500, 256)` and `c`: `(2, 256)`.",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "operations": "adaLN with shift and scale (SiLU → Linear 256 → 512), LayerNorm without affine, modulate, Linear 256 → p²·64 = 256; transpose to `(B, 256, 2500)` and reshape to `(B, 256, 4, 25, 25)` [Assumed, `models.py:L327–344, L488–493`]. Both the modulation Linear and the output Linear are zero-initialized [Assumed, `models.py:L446–449`]. Channels 0–127 are ε̂, channels 128–255 the variance weights v [Assumed, `gaussian_diffusion.py:L285–293`].",
+   "output": {
+    "md": "`(B, 2C_z, T_z, H_z, W_z) = (2, 256, 4, 25, 25)`.",
+    "shape": [
+     "B",
+     "2*C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "connections": "From 3.10 and 3.9; goes to the loss or the sampler (3.12).",
+   "plain": "Each token is turned back into 256 numbers: 128 are the network's guess of the noise that was added to that cell, and 128 say how uncertain the denoising step should be. In words, the first equation is one last condition-dependent normalization followed by a linear layer and a reshape back to the 4 × 25 × 25 grid; the second says the variance of each reverse step is chosen between two known extremes (the forward-process variance and the posterior variance) by interpolating their logarithms with the predicted weight.",
+   "why": "Plain DDPM fixes the reverse variance and predicts only the noise; improved DDPM (Nichol and Dhariwal) also learns the variance, which allows good samples with fewer steps, and the paper states that it trains with the full KL term for this reason [Stated, §3.3]. The output width 2 × 128 matches DiT's `learn_sigma=True` convention; \"patch size\" 2 only enters as p² × 64 = 256, and there is no unpatchify because each token is one grid cell [Assumed, `models.py:L414`]. The paper gives no ablation of the learned variance; Table 4 shows FID barely changes between 10, 100 and 1000 sampling steps (9.1 / 10.08 / 8.94) [Stated, Table 4]. The cost is small (197 K parameters), but the zero-initialized output layer means the model predicts nothing useful at the start of training.",
+   "example": "Parameters: modulation 256 × 512 + 512 = 131,584; output 256 × 256 + 256 = 65,792; total 197,376 [Derived]. Output size 256 × 2,500 = 640,000 numbers per sample [Derived].",
+   "pitfalls": [
+    "The output width 256 is `patch_size² × 64` only by coincidence with 2 × C_z; changing p or C_z breaks the reshape.",
+    "The reshape from `(B, 2500, 256)` uses `permute(0, 2, 1)` then `reshape(…, 4, 25, 25)`, matching the t-major flattening of 3.8; keep both consistent."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&[\\hat\\epsilon_\\theta;\\,v_\\theta]=\\mathrm{reshape}\\big(W_o(\\mathrm{LN}(x)(1+\\gamma)+\\beta)+b_o\\big)\\in\\mathbb R^{B\\times 2c\\times t\\times h\\times w} \\\\\n&\\log\\Sigma_\\theta=\\tfrac{v_\\theta+1}{2}\\log\\beta_\\tau+\\tfrac{1-v_\\theta}{2}\\log\\tilde\\beta_\\tau\n\\end{aligned}",
+     "where": "`ε̂_θ` is the predicted noise (c = 128 channels), `v_θ` the variance output, `β_τ` the forward-process variance and `β̃_τ` the posterior variance at step τ; `Σ_θ` is the learned reverse-process variance of Eq. 4."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass OutHead(nn.Module):\n    def __init__(self, d=256, C_z=128, grid=(4, 25, 25)):\n        super().__init__()\n        self.grid, self.C_z = grid, C_z\n        self.norm = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(d, 2 * d))\n        self.lin = nn.Linear(d, 2 * C_z)\n\n    def forward(self, x, c):                      # (B, N, d), (B, d)\n        B = x.shape[0]\n        sh, sc = self.ada(c)[:, None].chunk(2, -1)\n        out = self.lin(self.norm(x) * (1 + sc) + sh).transpose(1, 2).reshape(B, 2 * self.C_z, *self.grid)\n        assert out.shape == (B, 2 * self.C_z, *self.grid)\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3: \"neural networks predict the statistical properties of p\", Eq. 4"
+   },
+   "nodes": [
+    "head"
+   ],
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-9"
+    ],
+    "to": [
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "2*C_z",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "LN + modulate (shift, scale)",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear 256 → 256",
+     "shape": [
+      "B",
+      "N",
+      "2*C_z"
+     ],
+     "op": "p² · 64",
+     "type": "head"
+    },
+    {
+     "label": "transpose + reshape to grid",
+     "shape": [
+      "B",
+      "2*C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "split ε̂ | v",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "learned-range variance",
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Diffusion training objective and sampling (Eq. 4)",
+   "purpose": "Defines how the DiT is trained on token grids and how new token grids are generated from noise and a trajectory [Stated, §3.3].",
+   "input": {
+    "md": "Training: token files `R_mi` `(B, 128, 4, 25, 25)` and trajectories; sampling: Gaussian noise of the same shape and a trajectory.",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "Training: divide tokens by 10 [Assumed, `train_2.py:L318`]; sample τ uniformly in [0, 999]; noise with the linear-β DDPM forward process; predict [ε̂, v]; loss = MSE(ε̂, ε) + L_vb, where L_vb is the KL term for the learned variance with the mean detached [Assumed, `gaussian_diffusion.py:L746–787`]; AdamW lr 1e−5; EMA 0.9999 [Stated, §4.1; Assumed, `train_2.py:L40–49, L224, L336`]. Sampling: start from x_1000 ~ N(0, I), run 1,000 ancestral DDPM steps (`p_sample_loop`), multiply the result by 10 and decode with 3.6–3.7 [Assumed, `sample.py:L96–114`, `vae_2d_resnet.py:L273–281`].",
+   "output": {
+    "md": "Training: a scalar loss. Sampling: generated tokens `T_o`: `(B, 128, 4, 25, 25)`, decoded to `R_o`: `(B, 32, 200, 200, 16)`.",
+    "shape": [
+     "B",
+     "C_z",
+     "T_z",
+     "H_z",
+     "W_z"
+    ],
+    "extra": [
+     {
+      "name": "decoded occupancy",
+      "shape": [
+       "B",
+       "T",
+       "H",
+       "W",
+       "D"
+      ]
+     }
+    ]
+   },
+   "connections": "Uses 3.8–3.11 as the denoiser and 3.6–3.7 (frozen) as the decoder; the trajectory reaches every step through 3.9.",
+   "plain": "During training a real 16 s token grid is drowned in a random amount of noise and the transformer learns to tell which part is noise, given the trajectory. In words, the first formula says a noisy grid is a mix of the clean grid (shrunk by a factor) and fresh Gaussian noise, with more noise at higher τ; the second is the training loss, the squared error between the true and the predicted noise; the third says each reverse step draws the slightly cleaner grid from a Gaussian whose mean and variance the network predicts. To generate, the model starts from pure noise and removes it step by step for 1,000 steps; whatever world remains is consistent with the requested trajectory, and the tokenizer decoder turns it into voxels.",
+   "why": "Autoregressive world models such as OccWorld generate one frame after another, so errors made early are fed back as input and accumulate over long horizons; a diffusion model generates the whole sequence jointly and refines all frames together [Stated, §1]. The DDPM recipe (linear noise schedule, noise prediction, learned variance) is taken from DiT and improved DDPM [Stated, §3.3]. The scaling by 10 brings the token values to a range where unit-variance noise is appropriate (the code's choice, not discussed in the paper). Evidence: generation quality improves steadily with training from 10,000 to 1,200,000 steps [Stated, Fig. 6]; fewer sampling steps change FID little (9.1 / 10.08 / 8.94 for 10 / 100 / 1000 steps), while stopping the denoising early leaves the scene unusable (FID ≥ 339 at 70% of the steps) [Stated, Table 4]. The cost is training time, 1.2 M steps and 108 h on 8 A100 GPUs, and sampling time, 1,000 transformer passes per clip with the released settings, although Table 4 suggests 10 steps would be nearly as good.",
+   "example": "One training step processes 16 clips (8 GPUs × 2) and costs about 3 × 290 GMAC ≈ 0.9 TMAC per GPU for the DiT [Derived]. 1,200,000 steps × 16 = 19.2 M clip-samples [Derived]; the paper reports 108 h on 8 A100 GPUs, about 3.1 steps per second [Derived from §4.1]. Sampling one clip with 1,000 steps costs about 1,000 × 145 GMAC = 145 TMAC for the DiT plus about 1.1 TMAC for one decoder pass (mostly the last transposed conv) [Derived].",
+   "pitfalls": [
+    "The paper says \"train first with L_simple, then with the full L\"; the code adds L_vb from the start (DiT's hybrid loss) [Assumed, `gaussian_diffusion.py:L746–787`].",
+    "`forward_with_cfg` duplicates the batch with the same trajectory (no null condition) and applies guidance to the first 3 channels only (an artifact of DiT's 4-channel latents); with identical conditional and unconditional halves, guidance is a no-op [Assumed, `models.py:L500–516`, `sample.py:L56–58`].",
+    "Generated tokens are decoded directly; they are not snapped back to the codebook. If you add re-quantization, compare FID both ways.",
+    "Data are read from hard-coded paths (`/step32-2/token/`, `/step32-2/gt_mode-2/`) [Assumed, `train_2.py:L259–260`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&q(x_\\tau\\mid x_0)=\\mathcal N\\big(\\sqrt{\\bar\\alpha_\\tau}\\,x_0,(1-\\bar\\alpha_\\tau)I\\big) \\\\\n&\\mathcal L_{simple}=\\big\\lVert\\epsilon-\\hat\\epsilon_\\theta(x_\\tau,\\tau,T_r)\\big\\rVert^2 \\\\\n&p_\\theta(x_{\\tau-1}\\mid x_\\tau)=\\mathcal N\\big(\\mu_\\theta(x_\\tau),\\Sigma_\\theta(x_\\tau)\\big)\n\\end{aligned}",
+     "where": "`x_0 = R_mi / 10` is the clean token grid (the paper's `R_re`), `ᾱ_τ = ∏_{s≤τ}(1 − β_s)` with β linear from 1e−4 to 0.02 over 1,000 steps, `ε ~ N(0, I)`, `ε̂_θ` and `Σ_θ` the outputs of 3.11, and `μ_θ` the posterior mean computed from ε̂_θ. The total loss is L_simple + L_vb (the paper's full variational bound, Eq. 4)."
+    }
+   ],
+   "figures": [
+    "fig-11"
+   ],
+   "code": "import torch\n\ndef q_sample(x0, tau, abar, noise):              # forward process, abar: (S,)\n    a = abar[tau].view(-1, 1, 1, 1, 1)\n    xt = a.sqrt() * x0 + (1 - a).sqrt() * noise\n    assert xt.shape == x0.shape\n    return xt\n\nS = 1000\nbetas = torch.linspace(1e-4, 0.02, S, dtype=torch.float64)\nabar = torch.cumprod(1 - betas, 0).float()\nx0 = torch.randn(2, 128, 4, 25, 25) / 10\ntau = torch.randint(0, S, (2,))\nxt = q_sample(x0, tau, abar, torch.randn_like(x0))",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "noisy",
+    "dloss",
+    "sampler"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-11"
+    ],
+    "to": [
+     "s3-8",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "C_z",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "x0 = R_mi / 10",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "x_τ = √ᾱ x0 + √(1−ᾱ) ε",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "τ ~ U{0..999}, linear β",
+     "type": "diffusion"
+    },
+    {
+     "label": "DiT → ε̂, v",
+     "shape": [
+      "B",
+      "2*C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "L_simple + L_vb (train)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "1000 ancestral steps (infer)",
+     "shape": [
+      "B",
+      "C_z",
+      "T_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "from N(0, I)",
+     "type": "sample"
+    },
+    {
+     "label": "× 10 → tokenizer decoder",
+     "shape": [
+      "B",
+      "T",
+      "H",
+      "W",
+      "D"
+     ],
+     "type": "vae"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "dataset",
+   "value": "nuScenes with Occ3D occupancy labels (`gts`), 32 consecutive frames per sample",
+   "group": "Data",
+   "prov_text": "[Stated, Abstract, §4.1]; [Assumed, `dataset/dataset.py:L45–73`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Abstract, §4.1"
+   }
+  },
+  {
+   "name": "clip length",
+   "value": "32 frames ≈ 16 s at 2 Hz keyframes",
+   "group": "Data",
+   "prov_text": "[Stated, Abstract] \"16s-videos\"; [Derived] 32 / 2 Hz",
+   "prov": {
+    "label": "stated",
+    "cite": "Abstract"
+   }
+  },
+  {
+   "name": "trajectory",
+   "value": "ego positions (x, y) per frame, `R_tr ∈ R^{B×T×2}`",
+   "group": "Data",
+   "prov_text": "[Stated, §3.1, §3.3, Fig. 7]; code reads per-frame vectors from `gt_mode-2/` (see §6.3) [Assumed, `train_2.py:L259–262`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.3, Fig. 7"
+   }
+  },
+  {
+   "name": "class embedding",
+   "value": "`nn.Embedding(18, 8)`, shared by input and read-out",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, §3.2]; [Assumed, `vae_2d_resnet.py:L198, L242–243`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "down-sampling convs",
+   "value": "3 × SamePadConv3d k4 s2 + ReLU, then SamePadConv3d k3",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, Fig. 3] 3 down-sampling Conv3d; [Assumed, `vae_2d_resnet.py:L751–778`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 3"
+   }
+  },
+  {
+   "name": "residual block",
+   "value": "BN-ReLU-Conv3d k3 (512→256, no bias)-BN-ReLU-Conv3d k1 (256→512)-BN-ReLU-axial attention, residual add",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, §3.2] \"cross-channel attention\"; [Assumed, `vae_2d_resnet.py:L513–552`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "quantizer",
+   "value": "nearest code (L2), straight-through, β = 1, legacy loss form",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, Eq. 1]; [Assumed, `quantizer.py:L94–112`, `config/train_vqvae.py:L135–141`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 1"
+   }
+  },
+  {
+   "name": "dropout",
+   "value": "0 (none in the residual stack)",
+   "group": "Tokenizer",
+   "prov_text": "[Assumed, `vae_2d_resnet.py:L513–529`]; paper mentions dropout (see §6.3)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`vae_2d_resnet.py:L513–529`"
+   }
+  },
+  {
+   "name": "loss",
+   "value": "10 × cross-entropy + 1 × Lovász-softmax + 1 × VQ embedding loss",
+   "group": "Tokenizer",
+   "prov_text": "[Assumed, `config/train_vqvae.py:L68–89`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`config/train_vqvae.py:L68–89`"
+   }
+  },
+  {
+   "name": "optimizer",
+   "value": "AdamW, lr 1e−3, weight decay 0.01, cosine to 1e−6, 200 warm-up iterations, grad-norm clip 35",
+   "group": "Tokenizer",
+   "prov_text": "[Assumed, `config/train_vqvae.py:L1–4, L17–23`, `train_1.py:L117–123, L223`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`config/train_vqvae.py:L1–4, L17–23`, `train_1.py:L117–123, L223`"
+   }
+  },
+  {
+   "name": "epochs / time",
+   "value": "150 epochs, 50.6 h, ≈ 42 GB per GPU",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, §4.1]; config says `max_epochs = 200` [Assumed, `config/train_vqvae.py:L3`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "batch",
+   "value": "2 per GPU on 8 A100",
+   "group": "Tokenizer",
+   "prov_text": "[Stated, §4.1]; config batch 1 and decoder `squeeze(0)` [Assumed, `config/train_vqvae.py:L54–58`, `vae_2d_resnet.py:L233`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "backbone",
+   "value": "DiT, 28 blocks, width 256, 16 heads, adaLN-Zero",
+   "group": "World model",
+   "prov_text": "[Stated, §3.3] DiT; sizes [Assumed, `models.py:L303–324, L582`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "token scaling",
+   "value": "tokens / 10 for training, × 10 before decoding",
+   "group": "World model",
+   "prov_text": "[Assumed, `train_2.py:L318`, `vae_2d_resnet.py:L275`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train_2.py:L318`, `vae_2d_resnet.py:L275`"
+   }
+  },
+  {
+   "name": "diffusion",
+   "value": "1,000 steps, linear β from 1e−4 to 0.02, ε-prediction, learned range variance",
+   "group": "World model",
+   "prov_text": "[Stated, §3.3] learned Σ; [Assumed, `diffusion/__init__.py:L10–46`, `gaussian_diffusion.py:L106–115`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "loss",
+   "value": "L_simple + L_vb (hybrid, in the same step)",
+   "group": "World model",
+   "prov_text": "[Stated, §3.3] \"first with L_simple, then with the full L\"; [Assumed, `gaussian_diffusion.py:L746–787`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   }
+  },
+  {
+   "name": "optimizer",
+   "value": "AdamW, lr 1e−5, weight decay 0, EMA 0.9999",
+   "group": "World model",
+   "prov_text": "[Stated, §4.1] lr 1e−5, weight decay 0.01; code wd 0 [Assumed, `train_2.py:L40–49, L224`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "steps / time",
+   "value": "1,200,000 steps, 108 h, ≈ 47 GB per GPU, 8 A100 × batch 2",
+   "group": "World model",
+   "prov_text": "[Stated, §4.1]; global batch 16 [Assumed, `train_2.py:L387`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "steps, guidance",
+   "value": "1,000 DDPM steps; `cfg_scale` 4.0 with no null condition",
+   "group": "Sampling",
+   "prov_text": "[Assumed, `sample.py:L56–58, L129–130`]; 10 / 100 / 1000 [Stated, Table 4]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`sample.py:L56–58, L129–130`"
+   }
+  }
+ ],
+ "config_note": "Shapes follow the code: occupancy is `(B, T, H, W, D)` with integer labels; feature tensors are channels first, `(B, C, T, H, W)`, as `nn.Conv3d` expects. The paper writes the same input as `R_in ∈ R^{B×D×H×W×T}` and the embedded tensor as `R_in' ∈ R^{B×(Dc')×T×H×W}` [Stated, §3.1–3.2]. One configuration is released (the 32-frame model of Tables 1–4, first row). Values found only in the code are [Assumed] with file and line at commit `9f8d1f0`. τ denotes the diffusion timestep (the paper overloads t for both token time and timestep).",
+ "stages_intro": "OccSora runs in 12 stages. Stages 3.2–3.7 are the tokenizer (trained first, then frozen); 3.8–3.12 are the world model. During world-model training the tokenizer only provides token files; during generation only its decoder (3.6–3.7) is used. Worked examples use the released configuration with B = 1 for the tokenizer and B = 2 for the DiT, fp32.",
+ "interactions": {
+  "intro": "The two parts are trained one after the other and only meet through token files. The tokenizer defines the space (2,500 cells × 128 channels per 16 s clip) and is frozen; the DiT learns the distribution of that space conditioned on the trajectory; at generation time the tokenizer decoder is the renderer. The trajectory never touches the tokenizer: control is entirely in the DiT's adaLN conditioning.",
+  "roles": [
+   {
+    "component": "Class embedding (3.2)",
+    "text": "turns labels into vectors and, weight-tied, turns decoder vectors back into labels (3.7)."
+   },
+   {
+    "component": "3D down-sampling convs (3.3)",
+    "text": "compress T, H, W by 8 each; most tokenizer compute."
+   },
+   {
+    "component": "Axial-attention residual stacks (3.4, 3.6)",
+    "text": "long-range mixing along time, x and y in the compressed grid."
+   },
+   {
+    "component": "Quantizer (3.5)",
+    "text": "discrete bottleneck, 512 codes of width 128."
+   },
+   {
+    "component": "Decoder and read-out (3.6–3.7)",
+    "text": "reconstruct 4D occupancy from tokens; also the renderer for generated tokens."
+   },
+   {
+    "component": "Token embedding (3.8)",
+    "text": "convolutional stem + positional code, one token per grid cell."
+   },
+   {
+    "component": "Condition path (3.9)",
+    "text": "timestep and trajectory into one 256-vector."
+   },
+   {
+    "component": "DiT blocks (3.10)",
+    "text": "joint denoising of all 2,500 spatio-temporal tokens."
+   },
+   {
+    "component": "Output head and diffusion (3.11–3.12)",
+    "text": "noise and variance prediction, DDPM training and 1,000-step sampling."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Tokenizer: sample 32-frame clips (3.1), forward 3.2–3.7, minimize 10·CE + Lovász + L_vq with AdamW (lr 1e−3 in the code, 1e−5 in the paper), 150 epochs in the paper on 8 A100 GPUs, about 50.6 h [Stated, §4.1; Assumed, `config/train_vqvae.py`]."
+     },
+     {
+      "md": "Token extraction: run the trained tokenizer on every clip and save `R_mi` (post-quant vectors, `(128, 4, 25, 25)`) together with the trajectory [Assumed, `step02.py:L218–244`]."
+     },
+     {
+      "md": "World model: for each batch, x0 = R_mi / 10, τ ~ U{0 … 999}, x_τ = √ᾱ_τ x0 + √(1 − ᾱ_τ) ε (3.12)."
+     },
+     {
+      "md": "Predict [ε̂, v] = DiT(x_τ, τ, T_r) through 3.8–3.11 and minimize L_simple + L_vb; AdamW lr 1e−5, EMA 0.9999; 1,200,000 steps, global batch 16, 108 h [Stated, §4.1; Assumed, `train_2.py`]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose a trajectory T_r (any of go straight, turn right, motionless, accelerate in the paper) [Stated, Fig. 7, Fig. 10]."
+     },
+     {
+      "md": "Draw x_1000 ~ N(0, I) of shape `(B, 128, 4, 25, 25)`."
+     },
+     {
+      "md": "For τ = 999 … 0: compute c = ν(τ) + δ(T_r), run the DiT, and sample x_{τ−1} ~ N(μ_θ, Σ_θ) (3.12)."
+     },
+     {
+      "md": "Multiply the result by 10 and decode with the frozen tokenizer decoder and class read-out (3.6–3.7) to get `(B, 32, 200, 200, 16)` labels, i.e. 16 s of 4D occupancy."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-12"
+  ]
+ },
+ "params": [
+  {
+   "name": "Class embedding",
+   "value": 144,
+   "how": "18 × 8",
+   "expr": "K*c_e",
+   "nodes": [
+    "embed"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "18 × 8"
+   }
+  },
+  {
+   "name": "Encoder down-sampling convs",
+   "value": 44828672,
+   "how": "128·512·64 + 2·512·512·64 + 512·512·27 + 4·512",
+   "expr": "C_in*C_h*64 + 2*C_h^2*64 + C_h^2*27 + 4*C_h",
+   "nodes": [
+    "down"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "128·512·64 + 2·512·512·64 + 512·512·27 + 4·512"
+   }
+  },
+  {
+   "name": "Encoder axial-attention residual stack",
+   "value": 27280384,
+   "how": "4 × (26·512² + 8·512) + 2·512",
+   "expr": "n_res*(26*C_h^2 + 8*C_h) + 2*C_h",
+   "nodes": [
+    "encres"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4 × (26·512² + 8·512) + 2·512"
+   }
+  },
+  {
+   "name": "Pre-VQ conv and quantizer",
+   "value": 164224,
+   "how": "512·128 + 128 + 512·128 + 2·(128·128 + 128)",
+   "expr": "C_h*C_z + C_z + N_code*C_z + 2*(C_z^2 + C_z)",
+   "nodes": [
+    "vq"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·128 + 128 + 512·128 + 2·(128·128 + 128)"
+   }
+  },
+  {
+   "name": "Post-VQ conv",
+   "value": 66048,
+   "how": "128·512 + 512",
+   "expr": "C_z*C_h + C_h",
+   "nodes": [
+    "decres"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "128·512 + 512"
+   }
+  },
+  {
+   "name": "Decoder axial-attention residual stack",
+   "value": 27280384,
+   "how": "4 × (26·512² + 8·512) + 2·512",
+   "expr": "n_res*(26*C_h^2 + 8*C_h) + 2*C_h",
+   "nodes": [
+    "decres"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4 × (26·512² + 8·512) + 2·512"
+   }
+  },
+  {
+   "name": "Decoder transposed convs",
+   "value": 37749888,
+   "how": "2·512·512·64 + 512·128·64 + 2·512 + 128",
+   "expr": "2*C_h^2*64 + C_h*C_in*64 + 2*C_h + C_in",
+   "nodes": [
+    "up"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·512·512·64 + 512·128·64 + 2·512 + 128"
+   }
+  },
+  {
+   "name": "DiT token embedding convs",
+   "value": 2654720,
+   "how": "(128·256 + 256·256)·27 + 2·256",
+   "expr": "(C_z*d + d^2)*27 + 2*d",
+   "nodes": [
+    "tokemb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(128·256 + 256·256)·27 + 2·256"
+   }
+  },
+  {
+   "name": "DiT position embedding",
+   "value": 640000,
+   "how": "2500 × 256",
+   "expr": "N*d",
+   "nodes": [
+    "tokemb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2500 × 256"
+   }
+  },
+  {
+   "name": "Timestep embedder",
+   "value": 131584,
+   "how": "256·256 + 256 + 256·256 + 256",
+   "expr": "d_f*d + d + d^2 + d",
+   "nodes": [
+    "temb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "256·256 + 256 + 256·256 + 256"
+   }
+  },
+  {
+   "name": "Trajectory MLP",
+   "value": 57856,
+   "how": "64·128 + 128 + 128·128 + 128 + 128·256 + 256",
+   "expr": "d_tr*d_th + d_th + d_th^2 + d_th + d_th*d + d",
+   "nodes": [
+    "trajmlp"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "64·128 + 128 + 128·128 + 128 + 128·256 + 256"
+   }
+  },
+  {
+   "name": "DiT blocks (28)",
+   "value": 33137664,
+   "how": "28 × (18·256² + 15·256)",
+   "expr": "L*(18*d^2 + 15*d)",
+   "nodes": [
+    "blocks"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "28 × (18·256² + 15·256)"
+   }
+  },
+  {
+   "name": "DiT output head",
+   "value": 197376,
+   "how": "256·512 + 512 + 256·256 + 256",
+   "expr": "d*2*d + 2*d + d*2*C_z + 2*C_z",
+   "nodes": [
+    "head"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "256·512 + 512 + 256·256 + 256"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter count. All counts are [Derived] from the layer sizes at commit `9f8d1f0` and match the official modules instantiated without weights (§6.4). BatchNorm running statistics are buffers and not counted.\n\nTotal = tokenizer 137,369,744 + DiT 36,819,200 [Derived]. Per residual block 26·512² + 8·512 = 6,819,840: conv k3 13.5·512², conv k1 0.5·512², three axial attentions 3 × (4·512² + 512), three BatchNorms 2·512 + 512 + 2·512 [Derived]. Per DiT block 18·256² + 15·256 = 1,183,488: qkv 3d² + 3d, projection d² + d, MLP 8d² + 5d, adaLN 6d² + 6d [Derived]. Compute is the reverse of the parameter split: one tokenizer encode is about 1.1 TMAC per clip (mostly the first down-sampling conv), while one DiT forward is about 0.15 TMAC; sampling with 1,000 steps makes the DiT dominate generation [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Input occupancy and trajectory",
+    "input": "Occ3D labels, ego poses",
+    "ops": "32 consecutive frames, trajectory (T, 2) → 2T",
+    "output": "`(1, 32, 200, 200, 16)`, `(2, 64)`",
+    "prov": "T, H, W [Stated, Table 3]; D [Assumed, config]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Class embedding + reshape",
+    "input": "`(1, 32, 200, 200, 16)`",
+    "ops": "Embedding 18 × 8, merge D·c′ = 128, channels first",
+    "output": "`(1, 128, 32, 200, 200)`",
+    "prov": "[Stated, §3.2, Table 3]; [Assumed, code]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "3D down-sampling convs",
+    "input": "`(1, 128, 32, 200, 200)`",
+    "ops": "3 × Conv3d k4 s2 + ReLU, Conv3d k3",
+    "output": "`(1, 512, 4, 25, 25)`",
+    "prov": "3 × down [Stated, §3.2]; layers [Assumed, code]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Axial-attention residual stack",
+    "input": "`(1, 512, 4, 25, 25)`",
+    "ops": "4 × (BN-ReLU-conv k3-BN-ReLU-conv k1-BN-ReLU-axial attn t/h/w, residual), BN, ReLU",
+    "output": "`(1, 512, 4, 25, 25)`",
+    "prov": "attention [Stated, §3.2]; block [Assumed, code]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Quantizer",
+    "input": "`(1, 512, 4, 25, 25)`",
+    "ops": "1 × 1 conv 512 → 128, nearest of 512 codes (Eq. 1), straight-through",
+    "output": "`(1, 128, 4, 25, 25)`",
+    "prov": "Eq. 1 [Stated]; sizes [Assumed, config]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "3D decoder",
+    "input": "`(1, 128, 4, 25, 25)`",
+    "ops": "1 × 1 conv → 512, 4 residual blocks, 3 × ConvT3d k4 s2",
+    "output": "`(1, 128, 32, 200, 200)`",
+    "prov": "[Stated, §3.2]; layers [Assumed, code]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Class read-out + loss",
+    "input": "`(1, 128, 32, 200, 200)`",
+    "ops": "split (16, 8), dot with class embeddings, 10 CE + Lovász + VQ",
+    "output": "`(1, 32, 200, 200, 16, 18)`",
+    "prov": "[Stated, §3.2]; tying, loss [Assumed, code]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Token embedding",
+    "input": "`(2, 128, 4, 25, 25)`",
+    "ops": "2 × Conv3d k3 → 256, flatten, + sin-cos position (Eq. 2)",
+    "output": "`(2, 2500, 256)`",
+    "prov": "Eq. 2 [Stated]; stem [Assumed, code]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Condition",
+    "input": "τ `(2,)`, trajectory `(2, 32, 2)`",
+    "ops": "sinusoidal + MLP, trajectory MLP 64-128-128-256, sum (Eq. 3)",
+    "output": "`(2, 256)`",
+    "prov": "Eq. 3 [Stated]; widths [Assumed, code]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "DiT blocks ×28",
+    "input": "`(2, 2500, 256)`, c `(2, 256)`",
+    "ops": "adaLN-Zero, MHSA 16 heads, MLP 1024",
+    "output": "`(2, 2500, 256)`",
+    "prov": "DiT [Stated, §3.3]; sizes [Assumed, code]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Output head",
+    "input": "`(2, 2500, 256)`",
+    "ops": "adaLN, Linear 256 → 256, reshape",
+    "output": "`(2, 256, 4, 25, 25)`",
+    "prov": "learned Σ [Stated, §3.3]; [Assumed, code]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Diffusion loss / sampler",
+    "input": "`(2, 128, 4, 25, 25)`",
+    "ops": "tokens / 10, linear β 1000 steps, L_simple + L_vb; 1000-step sampling, × 10, decode",
+    "output": "loss; `(2, 32, 200, 200, 16)`",
+    "prov": "Eq. 4 [Stated]; schedule, scaling [Assumed, code]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for the released configuration; tokenizer B = 1, DiT B = 2."
+ },
+ "impl": {
+  "intro": "The official repository (wzzheng/OccSora, commit `9f8d1f0`) contains training and sampling code for both stages, adapted from OccWorld (tokenizer, data) and DiT (world model). Several values are hard-coded (batch 2 and 2,500 tokens in the DiT, batch 1 in the decoder, absolute data paths), and the tokenizer's forward pass contains a debugging substitution for generated tokens. The skeleton below follows the released architecture and parameter layout but keeps batch and grid sizes general. No checkpoint was downloaded.",
+  "full_code": "import math\nimport torch, torch.nn as nn, torch.nn.functional as F\n\n\n# ---------------------------------------------------------------- 4D occupancy scene tokenizer (3.2-3.7)\ndef same_pad(k, s):\n    p = [k - s] * 3\n    return sum([(q // 2 + q % 2, q // 2) for q in p[::-1]], ())\n\n\nclass SamePadConv3d(nn.Module):\n    def __init__(self, cin, cout, k, stride=1, bias=True):\n        super().__init__()\n        self.pad = same_pad(k, stride)\n        self.conv = nn.Conv3d(cin, cout, k, stride=stride, bias=bias)\n\n    def forward(self, x):\n        return self.conv(F.pad(x, self.pad))\n\n\nclass SamePadConvTranspose3d(nn.Module):\n    def __init__(self, cin, cout, k, stride=1):\n        super().__init__()\n        self.pad = same_pad(k, stride)\n        self.convt = nn.ConvTranspose3d(cin, cout, k, stride=stride, padding=k - 1)\n\n    def forward(self, x):\n        return self.convt(F.pad(x, self.pad))\n\n\nclass AxialMHA(nn.Module):\n    \"\"\"Multi-head attention along one axis of a (B, T, H, W, C) tensor (VideoGPT axial attention).\"\"\"\n    def __init__(self, dim, heads, axis):\n        super().__init__()\n        self.h, self.dk, self.axis = heads, dim // heads, axis      # axis: 1 = t, 2 = h, 3 = w\n        self.q = nn.Linear(dim, dim, bias=False)\n        self.k = nn.Linear(dim, dim, bias=False)\n        self.v = nn.Linear(dim, dim, bias=False)\n        self.fc = nn.Linear(dim, dim)\n\n    def forward(self, x):\n        B, T, H, W, C = x.shape\n        def split(y):                                                # -> (B, heads, other axes..., L, dk)\n            y = y.view(B, T, H, W, self.h, self.dk).movedim(4, 1)    # (B, h, T, H, W, dk)\n            return y.movedim(self.axis + 1, -2)\n        q, k, v = split(self.q(x)), split(self.k(x)), split(self.v(x))\n        a = torch.softmax(q @ k.transpose(-1, -2) / math.sqrt(self.dk), dim=-1) @ v\n        a = a.movedim(-2, self.axis + 1).movedim(1, 4).reshape(B, T, H, W, C)\n        return self.fc(a)\n\n\nclass AttnResBlock(nn.Module):\n    \"\"\"BN-ReLU-Conv3d(k3, C->C/2)-BN-ReLU-Conv3d(k1, C/2->C)-BN-ReLU-axial attention (t, h, w), plus residual.\"\"\"\n    def __init__(self, C, heads=2):\n        super().__init__()\n        self.body = nn.Sequential(nn.BatchNorm3d(C), nn.ReLU(), SamePadConv3d(C, C // 2, 3, bias=False),\n                                  nn.BatchNorm3d(C // 2), nn.ReLU(), SamePadConv3d(C // 2, C, 1, bias=False),\n                                  nn.BatchNorm3d(C), nn.ReLU())\n        self.attn = nn.ModuleList([AxialMHA(C, heads, ax) for ax in (3, 2, 1)])   # w, h, t\n\n    def forward(self, x):\n        h = self.body(x).movedim(1, -1)                              # (B, t, h, w, C)\n        h = sum(a(h) for a in self.attn).movedim(-1, 1)\n        return x + h\n\n\nclass OccTokenizer(nn.Module):\n    def __init__(self, K=18, c_e=8, D=16, C_h=512, C_z=128, n_res=4, n_down=3, n_code=512):\n        super().__init__()\n        self.K, self.c_e, self.D = K, c_e, D\n        C_in = D * c_e                                               # 128\n        self.class_embeds = nn.Embedding(K, c_e)                     # 3.2\n        self.down = nn.ModuleList([SamePadConv3d(C_in if i == 0 else C_h, C_h, 4, stride=2) for i in range(n_down)])\n        self.conv_last = SamePadConv3d(C_h, C_h, 3)                  # 3.3\n        self.enc_res = nn.Sequential(*[AttnResBlock(C_h) for _ in range(n_res)], nn.BatchNorm3d(C_h), nn.ReLU())  # 3.4\n        self.pre_vq = SamePadConv3d(C_h, C_z, 1)                     # 3.5\n        self.quant_conv = nn.Conv3d(C_z, C_z, 1)\n        self.codebook = nn.Embedding(n_code, C_z)\n        self.post_quant_conv = nn.Conv3d(C_z, C_z, 1)\n        self.post_vq = SamePadConv3d(C_z, C_h, 1)                    # 3.6\n        self.dec_res = nn.Sequential(*[AttnResBlock(C_h) for _ in range(n_res)], nn.BatchNorm3d(C_h), nn.ReLU())\n        self.up = nn.ModuleList([SamePadConvTranspose3d(C_h, C_in if i == n_down - 1 else C_h, 4, stride=2)\n                                 for i in range(n_down)])\n\n    def encode(self, occ):                                           # occ: (B, T, H, W, D) int64 labels\n        B, T, H, W, D = occ.shape\n        x = self.class_embeds(occ)                                   # (B, T, H, W, D, c_e)\n        x = x.reshape(B, T, H, W, D * self.c_e).permute(0, 4, 1, 2, 3)   # (B, D*c_e, T, H, W)\n        assert x.shape == (B, D * self.c_e, T, H, W)\n        for conv in self.down:\n            x = F.relu(conv(x))\n        x = self.enc_res(self.conv_last(x))\n        z = self.pre_vq(x)\n        assert z.shape == (B, 128, T // 8, H // 8, W // 8)\n        return z\n\n    def quantize(self, z):\n        z = self.quant_conv(z)\n        B, C, t, h, w = z.shape\n        flat = z.permute(0, 2, 3, 4, 1).reshape(-1, C)\n        d = flat.pow(2).sum(1, keepdim=True) + self.codebook.weight.pow(2).sum(1) - 2 * flat @ self.codebook.weight.t()\n        idx = d.argmin(1)                                            # Eq. 1\n        zq = self.codebook(idx).view(B, t, h, w, C).permute(0, 4, 1, 2, 3)\n        loss = F.mse_loss(zq.detach(), z) + F.mse_loss(zq, z.detach())    # beta = 1\n        zq = z + (zq - z).detach()                                   # straight-through\n        return self.post_quant_conv(zq), idx.view(B, t, h, w), loss\n\n    def decode(self, zq, B, T, H, W):\n        x = self.dec_res(self.post_vq(zq))\n        for i, ct in enumerate(self.up):\n            x = ct(x)\n            if i < len(self.up) - 1:\n                x = F.relu(x)\n        assert x.shape == (B, self.D * self.c_e, T, H, W)\n        x = x.permute(0, 2, 3, 4, 1).reshape(B, T, H, W, self.D, self.c_e)\n        logits = x @ self.class_embeds.weight.t()                   # 3.7: (B, T, H, W, D, K)\n        return logits\n\n    def forward(self, occ):\n        B, T, H, W, D = occ.shape\n        z = self.encode(occ)\n        zq, idx, vq_loss = self.quantize(z)\n        logits = self.decode(zq, B, T, H, W)\n        assert logits.shape == (B, T, H, W, D, self.K)\n        return logits, zq, idx, vq_loss\n\n\n# ---------------------------------------------------------------- diffusion-based world model (3.8-3.11)\ndef modulate(x, shift, scale):\n    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)\n\n\ndef sincos_1d(dim, pos):\n    omega = 1.0 / 10000 ** (torch.arange(dim // 2, dtype=torch.float64) / (dim / 2))\n    out = pos.double()[:, None] * omega[None]\n    return torch.cat([out.sin(), out.cos()], 1).float()\n\n\nclass TimestepEmbedder(nn.Module):\n    def __init__(self, d, d_freq=256):\n        super().__init__()\n        self.d_freq = d_freq\n        self.mlp = nn.Sequential(nn.Linear(d_freq, d), nn.SiLU(), nn.Linear(d, d))\n\n    def forward(self, t):\n        half = self.d_freq // 2\n        freqs = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n        args = t[:, None].float() * freqs[None]\n        return self.mlp(torch.cat([args.cos(), args.sin()], -1))\n\n\nclass TrajMLP(nn.Module):                                            # delta in Eq. 3\n    def __init__(self, d_in=64, d_hid=128, d=256):\n        super().__init__()\n        self.fc1, self.fc2, self.fc3 = nn.Linear(d_in, d_hid), nn.Linear(d_hid, d_hid), nn.Linear(d_hid, d)\n\n    def forward(self, y):\n        return self.fc3(F.relu(self.fc2(F.relu(self.fc1(y)))))\n\n\nclass DiTBlock(nn.Module):\n    def __init__(self, d, heads, mlp_ratio=4.0):\n        super().__init__()\n        self.heads = heads\n        self.norm1 = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)\n        self.norm2 = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)\n        self.fc1, self.fc2 = nn.Linear(d, int(d * mlp_ratio)), nn.Linear(int(d * mlp_ratio), d)\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(d, 6 * d))\n\n    def attn(self, x):\n        B, N, d = x.shape\n        q, k, v = self.qkv(x).view(B, N, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)\n        a = F.scaled_dot_product_attention(q, k, v)                  # (B, heads, N, d/heads)\n        return self.proj(a.transpose(1, 2).reshape(B, N, d))\n\n    def forward(self, x, c):\n        s1, g1, a1, s2, g2, a2 = self.ada(c).chunk(6, dim=1)         # shift, scale, gate (x2)\n        x = x + a1.unsqueeze(1) * self.attn(modulate(self.norm1(x), s1, g1))\n        x = x + a2.unsqueeze(1) * self.fc2(F.gelu(self.fc1(modulate(self.norm2(x), s2, g2)), approximate=\"tanh\"))\n        return x\n\n\nclass OccDiT(nn.Module):\n    def __init__(self, C_z=128, d=256, depth=28, heads=16, n_tok=2500, T=32, p=2):\n        super().__init__()\n        self.C_z = C_z\n        self.tok1 = nn.Conv3d(C_z, d, 3, padding=1)                  # 3.8 \"MyNet\": two 3x3x3 convs, no activation\n        self.tok2 = nn.Conv3d(d, d, 3, padding=1)\n        self.pos_embed = nn.Parameter(sincos_1d(d, torch.arange(1, n_tok + 1))[None])   # learnable, sin-cos init\n        self.t_embedder = TimestepEmbedder(d)                        # 3.9\n        self.traj = TrajMLP(2 * T, 128, d)\n        self.blocks = nn.ModuleList([DiTBlock(d, heads) for _ in range(depth)])   # 3.10\n        self.norm_f = nn.LayerNorm(d, elementwise_affine=False, eps=1e-6)        # 3.11\n        self.ada_f = nn.Sequential(nn.SiLU(), nn.Linear(d, 2 * d))\n        self.linear_f = nn.Linear(d, p * p * 64)                     # = 2*C_z (eps + variance) when p = 2\n\n    def forward(self, x, t, traj):\n        B, C, tt, h, w = x.shape\n        assert C == self.C_z and traj.shape == (B, traj.shape[1], 2)\n        y = self.traj(traj.reshape(B, -1))                           # (B, d)\n        tok = self.tok2(self.tok1(x)).reshape(B, -1, tt * h * w).transpose(1, 2)   # (B, N, d)\n        tok = tok + self.pos_embed\n        c = self.t_embedder(t) + y                                   # Eq. 3: g = nu(t) + delta(Tr)\n        for blk in self.blocks:\n            tok = blk(tok, c)\n        sh, sc = self.ada_f(c).chunk(2, dim=1)\n        out = self.linear_f(modulate(self.norm_f(tok), sh, sc))      # (B, N, 2*C_z)\n        out = out.transpose(1, 2).reshape(B, 2 * C, tt, h, w)\n        assert out.shape == (B, 2 * self.C_z, tt, h, w)\n        return out                                                   # [:C] = predicted noise, [C:] = variance interp.\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    # ---- shape check on a reduced clip (full size: T=32, H=W=200 -> tokens (128, 4, 25, 25))\n    B, T, H, W, D = 1, 8, 40, 40, 16\n    tok = OccTokenizer()\n    occ = torch.randint(0, 18, (B, T, H, W, D))\n    logits, zq, idx, l = tok(occ)\n    print(\"tokenizer:\", tuple(logits.shape), tuple(zq.shape), tuple(idx.shape), float(l))\n    dit = OccDiT(n_tok=(T // 8) * (H // 8) * (W // 8), T=T)\n    x_t = torch.randn(2, 128, T // 8, H // 8, W // 8)\n    out = dit(x_t, torch.randint(0, 1000, (2,)), torch.randn(2, T, 2))\n    print(\"dit:\", tuple(out.shape))\n    # ---- parameter counts at the released configuration\n    tok = OccTokenizer(); dit = OccDiT()\n    n = lambda *ms: sum(p.numel() for m in ms for p in m.parameters())\n    rows = {\n        \"class_embeds\": n(tok.class_embeds), \"enc_down\": n(tok.down, tok.conv_last), \"enc_res\": n(tok.enc_res),\n        \"pre_vq+quantizer\": n(tok.pre_vq, tok.quant_conv, tok.codebook, tok.post_quant_conv),\n        \"post_vq\": n(tok.post_vq), \"dec_res\": n(tok.dec_res), \"dec_up\": n(tok.up),\n        \"tok_embed\": n(dit.tok1, dit.tok2), \"pos_embed\": dit.pos_embed.numel(), \"t_embedder\": n(dit.t_embedder),\n        \"traj_mlp\": n(dit.traj), \"blocks\": n(dit.blocks), \"final\": n(dit.ada_f, dit.linear_f),\n    }\n    for k, v in rows.items():\n        print(f\"{k:18s} {v:>12,d}\")\n    print(\"tokenizer total\", f\"{n(tok):,}\", \" dit total\", f\"{n(dit):,}\", \" sum\", f\"{n(tok) + n(dit):,}\")\n    print(\"one DiT block\", f\"{n(dit.blocks[0]):,}\", \" one res block\", f\"{n(tok.enc_res[0]):,}\")",
+  "notes": [
+   "Tokenizer normalization: BatchNorm3d inside every residual block and after each residual stack; no normalization in the down-sampling convs [Assumed, `vae_2d_resnet.py:L513–529, L762–767`]. Activations ReLU.",
+   "Axial attention: Q, K, V and output-projection weights ~ N(0, std = 1/√512) (n_layer = 1) [Assumed, `vae_2d_resnet.py:L568–578`]; no positional encoding inside the tokenizer (convolutions provide position).",
+   "Codebook: uniform in [−1/512, 1/512] [Assumed, `quantizer.py:L31`]; class embedding: PyTorch default N(0, 1).",
+   "DiT: Xavier-uniform for all Linear layers, zero bias; timestep MLP weights N(0, 0.02); adaLN modulation and the final Linear zero-initialized (adaLN-Zero) [Assumed, `models.py:L417–449`]. The token-embedding convolutions and the trajectory MLP keep PyTorch defaults.",
+   "DiT positions: 1D sine-cosine over flattened indices 1 … 2,500 (sin half, cos half), stored in a trainable parameter [Stated, Eq. 2; Assumed, `models.py:L409, L428–429`]. No separate temporal and spatial codes.",
+   "DiT normalization: LayerNorm without affine parameters (eps 1e−6) before attention, MLP and output; the affine role is taken by adaLN."
+  ],
+  "ambiguities": [
+   {
+    "title": "Tokenizer width",
+    "md": "Tokenizer width. The paper states `R_in″ ∈ R^{B×(8·D·c′)×T/8×H/8×W/8}`, i.e. 8 × 128 = 1,024 channels after down-sampling [Stated, §3.2]; the code uses 512 hidden channels and a 512 → 128 projection before quantization [Assumed, `vae_2d_resnet.py:L189–192`]. Consequence: about 4× more tokenizer parameters with the paper's width. Assumption: the page follows the code (512). Test: the released checkpoint's tensor shapes."
+   },
+   {
+    "title": "Codebook size N is not stated in the paper",
+    "md": "Codebook size N is not stated in the paper. The config uses 512 codes of width 128 [Assumed, `config/train_vqvae.py:L102, L137–138`]. Test: count unique indices on extracted tokens."
+   },
+   {
+    "title": "What the DiT models",
+    "md": "What the DiT models. The paper speaks of discrete tokens; the code saves and diffuses the continuous vectors after `post_quant_conv`, scaled by 1/10, and decodes generated vectors without re-quantization [Assumed, `step02.py:L240–244`, `train_2.py:L318`, `vae_2d_resnet.py:L273–281`]. The page follows the code. Test: decode with and without snapping to the nearest code and compare FID."
+   },
+   {
+    "title": "Trajectory input",
+    "md": "Trajectory input. The paper conditions on ego (x, y) positions (`T_r ∈ R^{B×t×2}`, Fig. 7) [Stated, §3.3]; the DiT reads 64 numbers per clip from `gt_mode-2/`, a folder not produced by the released scripts; `step02.py` writes the per-frame `pose_mode` vector with its last column removed to `gt_mode/` [Assumed, `step02.py:L218–224`, `dataset/dataset.py:L75–83`]. If `gt_mode-2` is derived from that, the condition is a per-frame driving-mode code, not coordinates. The page follows the paper's description with the code's shape (32 × 2). Test: inspect the training arrays (one-hot rows vs continuous values)."
+   },
+   {
+    "title": "Where the condition enters",
+    "md": "Where the condition enters. The paper writes `δ(T_r), ν ∈ R^{B×c×(hwt)}` and says g is \"embedded into the input sequence\" [Stated, Eq. 3]; the code adds a per-sample vector to the timestep embedding and injects it through adaLN only [Assumed, `models.py:L466, L481–486`]. The page follows the code. Test: add g to every token as well and compare trajectory adherence."
+   },
+   {
+    "title": "Loss schedule",
+    "md": "Loss schedule. The paper trains first with L_simple and then with the full bound [Stated, §3.3]; the code optimizes L_simple + L_vb from the first step [Assumed, `gaussian_diffusion.py:L746–787`]."
+   },
+   {
+    "title": "Optimizer settings",
+    "md": "Optimizer settings. Paper: AdamW, lr 1e−5, weight decay 0.01 for \"training\" [Stated, §4.1]. Code: tokenizer lr 1e−3, wd 0.01, cosine schedule, 200 epochs (paper 150); DiT lr 1e−5, wd 0 [Assumed, `config/train_vqvae.py:L3, L17–23`, `train_2.py:L224`]. The page reports both."
+   },
+   {
+    "title": "Tokenizer batch and dropout",
+    "md": "Tokenizer batch and dropout. The paper uses batch 2 per GPU and mentions dropout after attention and feed-forward layers [Stated, §3.2, §4.1]; the config uses batch 1, the decoder only works for batch 1 (`squeeze(0)`), and the blocks contain no dropout [Assumed, `config/train_vqvae.py:L54–58`, `vae_2d_resnet.py:L233, L513–529`]."
+   },
+   {
+    "title": "Classifier-free guidance",
+    "md": "Classifier-free guidance. `sample.py` sets `cfg_scale = 4.0` but never builds a null condition and guides only 3 of 128 channels, so guidance has no effect [Assumed, `sample.py:L56–58`, `models.py:L500–516`]. Whether the paper's FID numbers used guidance is Not specified."
+   },
+   {
+    "title": "Debug substitution",
+    "md": "Debug substitution. `VAERes2D.forward` loads `/samples_array.npy` × 10 and decodes it instead of the encoded tokens [Assumed, `vae_2d_resnet.py:L273–278`]; the reconstruction numbers in Table 1 must come from a version without this line. The skeleton decodes its own tokens."
+   },
+   {
+    "title": "Table 3 rows with 12 frames use 64 or 32 token channels and 3 time slots; their exact layer changes (e.g",
+    "md": "Table 3 rows with 12 frames use 64 or 32 token channels and 3 time slots; their exact layer changes (e.g. T 12 → 3 needs a factor 4 in time) are Not specified."
+   }
+  ],
+  "checklist": [
+   "Run `skeleton.py`: a reduced clip `(1, 8, 40, 40, 16)` passes all asserts, tokens `(1, 128, 1, 5, 5)`, logits `(1, 8, 40, 40, 16, 18)`; the DiT returns `(2, 256, 1, 5, 5)` (done on CPU).",
+   "Parameter counts per module equal the official modules at `9f8d1f0` (tokenizer classes executed verbatim from `vae_2d_resnet.py:L513–778`, DiT imported from `models.py`): tokenizer 137,369,744, DiT 36,819,200 (done, exact match).",
+   "Load the official DiT weights (random init, adaLN randomized) into `OccDiT` with `strict=True` and compare outputs on `(2, 128, 4, 25, 25)`: max |Δ| = 0 (done).",
+   "Full-size tokenizer shapes: `(1, 128, 32, 200, 200)` → `(1, 512, 4, 25, 25)` → `(1, 128, 4, 25, 25)` → `(1, 128, 32, 200, 200)`.",
+   "Reconstruction on Occ3D-nuScenes val: IoU ≈ 37.0, mIoU ≈ 27.4 (Table 1).",
+   "Generation FID ≈ 8.35 with 1,000 steps; FID barely changes at 100 or 10 steps (Table 4).",
+   "Ablations: dropping the trajectory MLP (FID ≈ 17.5) or the timestep embedding (FID ≈ 87) (Table 3).",
+   "Trajectory control: go-straight, turn-right and motionless prompts from Fig. 7 give visibly different ego motion."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

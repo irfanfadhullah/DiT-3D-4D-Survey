@@ -1,0 +1,2991 @@
+{
+  "schema_version": 1,
+  "id": "lyra",
+  "source": {
+    "kind": "paper",
+    "converted_at": "2026-11-24",
+    "notes": [
+      "Completion added: symbol kinds/expressions (B, V, L, H, W, S inputs; T = (L−1)/τ + 1, latent and token grids, N = V·N_v, Gaussian counts derived), 4 helper symbols (C2, D_mi, h_p, w_p), main graph (16 nodes, reconstruction-block group × n_t), stage shapes/steps/attention/track/links, parameter expressions (all 7 rows match §4.4 and the official LatentRecon exactly: 32,753,996), Figure 1/3 anchors, Mermaid re-typing.",
+      "Built from the paper (arXiv 2509.19296v1, incl. appendix) and the official code nv-tlabs/lyra@9fffc9a (folder Lyra-1, linked from the project page; the paper's reproducibility statement announces the release). No checkpoints were downloaded; parameter parity was checked by instantiating the official LatentRecon on the meta device with stubbed mamba_ssm / flash_attn / gsplat / kiui / Cosmos tokenizer and a yaml dict in place of OmegaConf (work/lyra/official_check.py).",
+      "Paper vs code (page follows code): layer order 7 Mamba-2 then 1 Transformer per block vs 'one Transformer followed by seven Mamba-2'; no Plücker MLP (patchifier reads 2C = 32 channels) vs 'lightweight MLP 2C → C'; 12 raw channels with ray distance vs 14 channels with free position; opacity term mean(sigmoid(α)) vs L1; Plücker [o × d, d] vs [d, d × o]; dynamic 8k (+1k pruning) steps in configs vs 10k in Table 3. See §6.3.",
+      "No reported_params: the paper gives no decoder count. The frozen teacher (GEN3C-Cosmos-7B, 7,237,257,216 from the GEN3C page; identical config file in Lyra's repo) is mentioned in prose, not in the parameter table.",
+      "L is an input with step 8 so that (L−1)/8 stays an integer; H, W step 16 so that h/p and w/p stay integers. S defaults to 9 (static stages 5–6); the dynamic stage uses 12. N_keep = N_g/5 (ρ = 0.8).",
+      "Graph labels: Plücker → patchify and GEN3C → RGB decoder carry no label, time → patchify, cache → Plücker, cache → Gaussians (rays o, d; drawn from the camera source so the long skip edge does not cross the time node) and RGB decoder → loss a short label, all without shape (the viewer puts labels at the edge midpoint, so fan-in labels collided); their shapes are in stage cards 3.2–3.4 and 3.9. The edge MLP → head has no label and the group caption is just 'Block' (× n_t), because the viewer draws the caption across the edge leaving the group.",
+      "New modality tag 'video → 4D' (no existing modality covers monocular video → dynamic 3DGS); other tags reuse the catalog vocabulary."
+    ],
+    "paper_url": "https://arxiv.org/abs/2509.19296"
+  },
+  "meta": {
+    "title": "Lyra — Generative 3D Scene Reconstruction via Video Diffusion Model Self-Distillation",
+    "short_name": "Lyra",
+    "byline": "Bahmani et al., ICLR 2026 · Paper: https://arxiv.org/abs/2509.19296 · Code: https://github.com/nv-tlabs/lyra",
+    "links": {
+      "arxiv": "https://arxiv.org/abs/2509.19296",
+      "pdf": "https://arxiv.org/pdf/2509.19296",
+      "code": "https://github.com/nv-tlabs/lyra/tree/9fffc9adc37004091ecf26ef03abfb3abdf4d59a/Lyra-1",
+      "project": "https://research.nvidia.com/labs/toronto-ai/lyra/"
+    },
+    "authors": [
+      "Bahmani et al."
+    ],
+    "summary": "Lyra turns a single image (or a single video) into an explicit 3D Gaussian Splatting (3DGS) scene in one forward pass, without ever training on captured multi-view data [Stated, Abstract, §1]. The idea is self-distillation: a frozen camera-controlled video diffusion model (GEN3C on Cosmos) generates videos along several camera trajectories, its ordinary RGB decoder turns the latents into frames (the teacher), and a new 3DGS decoder reads the same latents and must produce Gaussians whose renderings match those frames (the student) [Stated, §3.2, Fig. 2]. What is new in the architecture is where the reconstruction network sits: it operates directly in the compressed video latent space (8× in time, 8× in space) instead of on pixels, so it can fuse 6 trajectories × 121 frames = 726 views at 704 × 1280 that pixel-space feed-forward reconstructors cannot fit in memory [Stated, §4.1, Table 2]. The decoder itself is small: a 1 × 2 × 2 patchifier, 16 Long-LRM-style layers (Mamba-2 and Transformer, width 512) and a transposed 3D convolution that emits one Gaussian per 8 × 8 pixel block of every frame [Stated, §4.1, App. B]. Adding encoded source and target times to the input turns the same decoder into a dynamic (4D) one [Stated, §5].",
+    "overview": [
+      {
+        "heading": "Problem and prior work",
+        "md": "The task is to produce an explicit 3D (or, for video input, 4D) scene from a single image or video that can be rendered from any viewpoint in real time, to serve games, film, VR/AR and robot simulation [Stated, §1].\n\nEarlier approaches and their limits:\n- **Per-scene reconstruction (NeRF, 3D Gaussian Splatting)** needs many accurately posed, high-quality photos, cannot extrapolate beyond what was seen, and dynamic scenes need synchronized multi-camera rigs [Stated, §1].\n- **Feed-forward reconstruction models (GS-LRM, pixelSplat-style)** are fast, but they are trained on scarce datasets such as RealEstate10K and generalize poorly out of distribution [Stated, §1, §2]. They read per-pixel tokens, so they handle few views: GS-LRM uses 2 to 4 images at 512 by 512 and AnySplat 24 images at 448 by 448 [Stated, §4.1].\n- **Generate-then-optimize methods (CAT3D)** produce multi-view images with an image diffusion model, then fit a 3D scene by an expensive optimization that is not amortized across scenes [Stated, §2].\n- **Bolt3D** trains a pointmap autoencoder so the scene comes out of a feed-forward Gaussian head, but still needs multi-view training data [Stated, §2].\n- **Wonderland** is closest: a feed-forward decoder on a camera-controlled video model, trained with real datasets and a larger 24-layer, 1,024-wide transformer [Stated, §2, App. B].\n- **Video diffusion models alone** generalize well and can hallucinate unseen content, but produce only 2D frames, which are not geometrically consistent or physically usable [Stated, §1].\n\nThe gap: get the broad knowledge of video models into an explicit 3D scene without needing real multi-view data and without the pixel-space memory cost.",
+        "added": true
+      },
+      {
+        "heading": "Key idea and main contributions",
+        "md": "Key idea: let a camera-controlled video model generate its own multi-view training data, and train a 3D decoder in the model's latent space to reproduce those videos, a self-distillation in which the RGB decoder is the teacher and the 3D Gaussian decoder is the student [Stated, §1, §3.2].\n\nContributions:\n1. **Self-distillation with a video model as teacher.** The 3D decoder learns from synthetic supervision only, removing the dependence on captured multi-view data that limits diversity [Stated, §1, §3.2].\n2. **A decoder that works in the video latent space,** so 6 trajectories of 121 frames at 704 by 1280 (726 views) are processed together, which pixel-space models cannot fit in memory [Stated, §4.1, §6.3].\n3. **Learned multi-view fusion plus depth and pruning,** which merges trajectories inside the network, avoids flat geometry and produces a compact scene [Stated, §4.2, §6.3].\n4. **A conservative disocclusion mask** for the teacher, so hidden parts of foreground objects are completed rather than filled with background [Stated, App. A].\n5. **A dynamic extension:** adding encoded input and target times (plus motion-reversed training videos) gives 4D scenes from a single video [Stated, §5].",
+        "added": true
+      },
+      {
+        "heading": "How the technique works",
+        "md": "**Step 1, ask the video model for several camera paths.** From the input image, depth is estimated and lifted into a coloured 3D point cloud (the cache of GEN3C, the teacher video model). For each of 6 camera paths with 121 poses the cloud is rendered, giving a picture sequence and a mask saying where nothing was seen and the model must invent [Stated, §3.1, §3.2]. Lyra makes this mask cautious: it treats the space behind visible surfaces as occupied, so hidden object parts are completed instead of showing background through them [Stated, App. A].\n\n**Step 2, let the video model imagine.** The frozen video model turns each path into a denoised latent, a compact code of the video in which each cell stands for 8 frames and an 8 by 8 pixel block and carries 16 numbers [Stated, §3.1]. The normal decoder would turn that latent into frames; those frames are only used to grade the student.\n\n**Step 3, describe the cameras in the same code.** Each pixel's viewing ray (Plücker embedding) is pushed through the same frozen video encoder, so camera information lines up with the video latent cell by cell [Stated, §4.1, App. B].\n\n**Step 4, read the latents with a small sequence network.** Latent and camera codes are cut into 2 by 2 patches and added, the six trajectories are laid end to end as one sequence, and 16 layers (Mamba-2 state-space layers with a few attention layers, width 512) mix information across the whole scene [Stated, §4.1, App. B]. Mamba layers are cheap on long sequences and attention layers let distant tokens, such as the same wall in two trajectories, talk directly.\n\n**Step 5, write down Gaussians.** A transposed 3D convolution expands each token into Gaussian parameters; only one Gaussian per 8 by 8 pixel block is made, and after training the faintest 80% are discarded by opacity [Stated, §4.1, §4.2, App. B]. A Gaussian is a soft, coloured ellipsoid; the scene is a cloud of them that can be drawn quickly.\n\n**Step 6, grade against the teacher.** The Gaussians are rendered along the training camera paths and compared with the teacher frames with a pixel loss, a perceptual loss (LPIPS), a depth loss from an off-the-shelf depth estimator and an opacity penalty [Stated, §4.2]. Training is done progressively, from small, short clips to the full 6 by 121 by 704 by 1280 setting [Stated, App. B].",
+        "added": true
+      },
+      {
+        "heading": "Effect: before vs after",
+        "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n|---|---|---|---|---|\n| Single image to 3D, RealEstate10K | PSNR / LPIPS | Wonderland 17.15 / 0.292; Bolt3D 21.54 / 0.234 | 21.79 / 0.219 | Table 1 |\n| Single image to 3D, DL3DV | PSNR | Wonderland 16.64 | 20.09 | Table 1 |\n| Single image to 3D, Tanks and Temples | PSNR | Wonderland 15.90 | 19.24 | Table 1 |\n| Image to 3D on the Lyra dataset | PSNR / LPIPS | BTimer (GEN3C) 16.32 / 0.427 | 24.92 / 0.183 | Table 4a |\n| Video to 4D on the Lyra dataset | PSNR / LPIPS | BTimer (GEN3C) 20.29 / 0.315 | 23.07 / 0.231 | Table 4b |\n| Ablation: training data | PSNR | real multi-view data only 19.08 | self-distillation 24.77 | Table 2 |\n| Ablation: real data added to self-distillation | PSNR | 24.74 | 24.77 | Table 2 |\n| Ablation: multi-view fusion | PSNR / LPIPS | Gaussians per trajectory, merged afterwards 17.73 / 0.446 | learned fusion 24.77 / 0.224 | Table 2 |\n| Ablation: LPIPS loss | PSNR / LPIPS | without 23.74 / 0.370 | with 24.77 / 0.224 | Table 2 |\n| Ablation: depth loss | PSNR | without 24.31 | with 24.77 | Table 2 |\n| Ablation: opacity pruning | PSNR / render time at 704 by 1280 | without 24.55 / 30 ms | with 24.77 / 18 ms | Table 2, §6.3 |\n| Ablation: Mamba-2 layers | PSNR / forward pass time | Transformer-only 24.58 / 20,922 ms | joint Mamba-2 and Transformer 24.77 / 3,213 ms | Table 2, §6.3 |\n| Ablation: latent space vs pixel space | Memory | pixel-space decoder out of memory (BTimer limited to 12 input frames) | latent decoder takes up to 726 frames | Table 2, §6.3 |\n\nThe numbers show a large gain over earlier single-image methods on all three benchmarks, a very large gain from learned multi-view fusion, and that real data adds nothing once self-distillation is used [Stated, §6.2, §6.3]. Note that the benchmark comparisons use numbers reported by the other papers, since their code was not available for the paper's own out-of-distribution test set [Stated, §6.1], and the ablations are run on the paper's own generated data (the Lyra dataset), which is itself made by the teacher [Stated, §6.3]. Costs and limits the paper admits: scale and consistency of scenes are bounded by the video model, so a stronger video model is needed for large scenes; and motion quality could improve if the network modelled motion explicitly [Stated, §7]. Training took 6 days on 8 A100 80 GB GPUs [Stated, App. B].",
+        "added": true
+      },
+      {
+        "md": "- Teacher. GEN3C renders a depth-unprojected 3D cache of the input along a camera trajectory and conditions a Cosmos video DiT on the renderings [Stated, §3.1]. Lyra uses the released GEN3C-Cosmos-7B unchanged except for a more conservative disocclusion mask (App. A, Eq. 2–3) [Stated, App. A]; its 7,237,257,216 weights are frozen (count from the GEN3C page, same configuration file at the pinned commit) [Assumed, `cosmos_predict1/diffusion/config/inference/cosmos-1-diffusion-gen3c.py`].\n- Student. The 3DGS decoder D_s takes the multi-view latents Z ∈ R^{V×L′×C×h×w} and Plücker ray embeddings encoded by the same frozen video encoder, and outputs 3D Gaussians G [Stated, §4.1]. Only D_s is trained; the video model and the autoencoder stay frozen [Stated, Fig. 4 caption].\n- At inference the RGB decoder is not needed: image → camera trajectories → video latents → 3DGS decoder → Gaussians that render in real time (18 ms per 704 × 1280 frame with pruning) [Stated, §3.2, §6.3].\n- The released decoder has 32,753,996 parameters (32,685,388 used by the static model; 68,608 belong to the zero-initialized time embeddings) [Derived, §4.4; checked against the official class]. The paper gives no count, only that it is \"significantly smaller\" than Long-LRM / Wonderland's 24 layers × 1024 [Stated, App. B]."
+      },
+      {
+        "md": "Results the architecture is meant to explain [Stated, Table 1, Table 2, Table 4]: single image → 3D PSNR 21.79 on RealEstate10K (Bolt3D 21.54), 20.09 on DL3DV and 19.24 on Tanks-and-Temples (Wonderland 16.64 / 15.90); on the Lyra dataset 24.77 PSNR for the full model, 17.73 without multi-view fusion, 19.08 when trained on real multi-view data only, and out-of-memory when the decoder runs in pixel space."
+      },
+      {
+        "md": "How this doc reads. Section 2 fixes notation; dimensions come from the paper where it gives them and from the official code (nv-tlabs/lyra at commit `9fffc9a`) otherwise. Section 3 has ten stages in execution order: camera trajectories and the 3D cache (3.1), the frozen teacher (3.2), Plücker (3.3) and time (3.4) conditioning, patchify and sum (3.5), the Mamba-2 layers (3.6), the Transformer layers (3.7), the output head (3.8), the Gaussian parameterization with merging and pruning (3.9), and rendering with the self-distillation loss (3.10). Section 4 separates training from inference and counts parameters; section 6 gives a skeleton that runs with a dummy batch and whose full-size count matches the official `LatentRecon` exactly, and lists every paper-vs-code disagreement."
+      }
+    ],
+    "catalog_no": "86",
+    "focus": "Video DiTs as 3D scene generators and world models",
+    "venue": "ICLR 2026",
+    "year": 2026,
+    "tags": {
+      "task": [
+        "3D scene generation",
+        "4D scene generation",
+        "image-to-3D generation"
+      ],
+      "family": [
+        "LRM",
+        "Mamba",
+        "transformer",
+        "latent diffusion",
+        "DiT"
+      ],
+      "modality": [
+        "image → 3D",
+        "video → 4D"
+      ],
+      "representation": [
+        "Gaussian splats",
+        "VAE latent",
+        "patch tokens",
+        "camera trajectory",
+        "depth"
+      ]
+    },
+    "takeaways": [
+      "**Self-distillation instead of multi-view data**: a frozen camera-controlled video model (GEN3C) generates six trajectories per image and its RGB-decoded frames supervise a 3DGS decoder that reads the same latents; trained only on its own synthetic data, it beats a decoder trained on RealEstate10K + DL3DV (24.77 vs 19.08 PSNR) [Stated, §3.2, Table 2].",
+      "**Reconstruction in latent space**: 726 views at 704 × 1280 become 337,920 tokens after the 8×8×8 VAE and a 2×2 patchify; the pixel-space variant runs out of memory [Stated, §4.1, Table 2; Derived].",
+      "**Small Long-LRM decoder**: 2 × (7 Mamba-2 + 1 Transformer) at width 512 plus a transposed 3D conv, 32.75 M parameters, one Gaussian per 8 × 8 block, 80% pruned to 2,044,416 Gaussians [Stated, §4.1, App. B; Derived, §4.4].",
+      "**4D by two extra inputs**: encoded source and target times (zero-initialized patchifiers) and motion-reversed supervision videos turn the static decoder into a bullet-time dynamic one [Stated, §5]."
+    ],
+    "bibtex": "@inproceedings{bahmani2026lyra,\n  title={Lyra: Generative 3D Scene Reconstruction via Video Diffusion Model Self-Distillation},\n  author={Bahmani, Sherwin and Shen, Tianchang and Ren, Jiawei and Huang, Jiahui and Jiang, Yifeng and Turki, Haithem and Tagliasacchi, Andrea and Lindell, David B. and Gojcic, Zan and Fidler, Sanja and Ling, Huan and Gao, Jun and Ren, Xuanchi},\n  booktitle={International Conference on Learning Representations (ICLR)},\n  year={2026}\n}",
+    "summary_plain": "Games, films and robot simulators need explicit 3D scenes, but learning to build them from a picture normally requires large collections of real multi-view photos, which are scarce and not very diverse. Earlier feed-forward reconstruction models trained on such data generalize poorly to new kinds of scenes, and the ones that read pixels cannot handle the hundreds of high-resolution views that a video model can produce [Stated, §1, §4.1]. Lyra instead uses a frozen camera-controlled video model as its own teacher: the video model imagines several videos of the scene along different camera paths, and a small new decoder is trained to turn the video model's internal code (its latent) into 3D Gaussians whose renderings match those videos [Stated, §1, §3.2]. No real multi-view data is needed, and one forward pass gives a scene that can be rendered in real time. On Tanks and Temples, a dataset unseen in training, the generated scenes reach 19.24 dB PSNR against 15.90 dB for Wonderland [Stated, Table 1]. Changing only the input lets the same decoder produce moving (4D) scenes from a video [Stated, §5]."
+  },
+  "figures": [
+    {
+      "id": "fig-1",
+      "kind": "svg",
+      "svg": "<svg viewBox=\"0 0 1200 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"lyar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Lyra: a frozen camera-controlled video model (teacher) supervises a 3DGS decoder (student) in the same latent space</text>\n  <text x=\"20\" y=\"50\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">TEACHER (frozen, pre-trained GEN3C-Cosmos-7B + Cosmos tokenizer)</text>\n  <g data-claude-anchor=\"input\">\n    <rect x=\"20\" y=\"64\" width=\"150\" height=\"78\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"95\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Input [3.1]</text>\n    <text x=\"95\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1 image (3D) or</text>\n    <text x=\"95\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1 video (4D)</text>\n  </g>\n  <g data-claude-anchor=\"cache\">\n    <rect x=\"215\" y=\"64\" width=\"200\" height=\"78\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"315\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">3D cache + 6 trajectories [3.1]</text>\n    <text x=\"315\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">render I, M per camera</text>\n    <text x=\"315\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">conservative mask (Eq. 2–3)</text>\n  </g>\n  <g data-claude-anchor=\"teacher\">\n    <rect x=\"460\" y=\"64\" width=\"215\" height=\"78\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"567\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Video DiT V (GEN3C) [3.2]</text>\n    <text x=\"567\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">one run per trajectory v</text>\n    <text x=\"567\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">35 EDM steps → z_v</text>\n  </g>\n  <g data-claude-anchor=\"rgbdec\">\n    <rect x=\"800\" y=\"64\" width=\"190\" height=\"78\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"895\" y=\"88\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">RGB decoder D_rgb [3.2]</text>\n    <text x=\"895\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">teacher frames I_Drgb</text>\n    <text x=\"895\" y=\"122\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ ViPE depth (train only)</text>\n  </g>\n  <line x1=\"170\" y1=\"103\" x2=\"213\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <line x1=\"415\" y1=\"103\" x2=\"458\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <text x=\"437\" y=\"95\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">6×</text>\n  <line x1=\"675\" y1=\"103\" x2=\"798\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\" marker-end=\"url(#lyar)\"/>\n  <text x=\"737\" y=\"95\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">train only</text>\n  <text x=\"1000\" y=\"160\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(6·121, 3, 704, 1280)</text>\n\n  <text x=\"20\" y=\"196\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">STUDENT: 3DGS decoder D_s (trained, 32.75 M parameters)</text>\n  <g data-claude-anchor=\"latents\">\n    <rect x=\"460\" y=\"208\" width=\"215\" height=\"58\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"567\" y=\"232\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Multi-view latents Z [3.2]</text>\n    <text x=\"567\" y=\"250\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(V, L′, C, h, w) = (6, 16, 16, 88, 160)</text>\n  </g>\n  <line x1=\"567\" y1=\"142\" x2=\"567\" y2=\"206\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <g data-claude-anchor=\"plucker\">\n    <rect x=\"20\" y=\"290\" width=\"200\" height=\"74\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"120\" y=\"313\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Plücker → encoder E [3.3]</text>\n    <text x=\"120\" y=\"330\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">d and o×d encoded separately</text>\n    <text x=\"120\" y=\"346\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">concat → 2C = 32 channels</text>\n  </g>\n  <g data-claude-anchor=\"time\">\n    <rect x=\"20\" y=\"384\" width=\"200\" height=\"74\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"120\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Time → encoder E [3.4]</text>\n    <text x=\"120\" y=\"424\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">[t, cos t, sin t], src + tgt</text>\n    <text x=\"120\" y=\"440\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">dynamic decoder D_d only</text>\n  </g>\n  <g data-claude-anchor=\"patch\">\n    <rect x=\"290\" y=\"300\" width=\"190\" height=\"130\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"385\" y=\"324\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Patchify 1×2×2 + sum [3.5]</text>\n    <text x=\"385\" y=\"342\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Conv3d → 512 + LN each</text>\n    <text x=\"385\" y=\"358\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Z + E (+ T_src + T_tgt)</text>\n    <text x=\"385\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">views joined along tokens</text>\n    <text x=\"385\" y=\"400\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">N = 6·16·44·80</text>\n    <text x=\"385\" y=\"416\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">= 337,920 tokens</text>\n  </g>\n  <line x1=\"220\" y1=\"327\" x2=\"288\" y2=\"340\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <line x1=\"220\" y1=\"421\" x2=\"288\" y2=\"395\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\" marker-end=\"url(#lyar)\"/>\n  <path d=\"M 520 266 L 520 285 L 400 285 L 400 298\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <rect x=\"525\" y=\"290\" width=\"330\" height=\"156\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"690\" y=\"306\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">reconstruction block × 2 (16 layers, D = 512)</text>\n  <g data-claude-anchor=\"mamba\">\n    <rect x=\"540\" y=\"318\" width=\"150\" height=\"112\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"615\" y=\"342\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Mamba-2 × 7 [3.6]</text>\n    <text x=\"615\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">bidirectional scan</text>\n    <text x=\"615\" y=\"376\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">state 256, 16 heads</text>\n    <text x=\"615\" y=\"392\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">linear in N</text>\n  </g>\n  <g data-claude-anchor=\"attn\">\n    <rect x=\"705\" y=\"318\" width=\"135\" height=\"112\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"772\" y=\"342\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Transformer [3.7]</text>\n    <text x=\"772\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">global self-attn</text>\n    <text x=\"772\" y=\"376\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">8 heads × 64</text>\n    <text x=\"772\" y=\"392\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">MLP 512→2048</text>\n  </g>\n  <line x1=\"480\" y1=\"365\" x2=\"538\" y2=\"365\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <line x1=\"690\" y1=\"374\" x2=\"703\" y2=\"374\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <text x=\"507\" y=\"458\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1, 337920, 512)</text>\n  <g data-claude-anchor=\"head\">\n    <rect x=\"900\" y=\"318\" width=\"170\" height=\"112\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"985\" y=\"342\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">LN + ConvT3d [3.8]</text>\n    <text x=\"985\" y=\"360\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">kernel 9×2×2</text>\n    <text x=\"985\" y=\"376\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">stride 8×2×2 → 12 ch</text>\n    <text x=\"985\" y=\"392\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">per view (121, 88, 160)</text>\n  </g>\n  <line x1=\"855\" y1=\"374\" x2=\"898\" y2=\"374\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <g data-claude-anchor=\"gauss\">\n    <rect x=\"900\" y=\"480\" width=\"170\" height=\"92\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"985\" y=\"504\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">3D Gaussians G [3.9]</text>\n    <text x=\"985\" y=\"522\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x = o + t·d, activations</text>\n    <text x=\"985\" y=\"538\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">merge 6 views, keep 20%</text>\n    <text x=\"985\" y=\"556\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(2,044,416, 14)</text>\n  </g>\n  <line x1=\"985\" y1=\"430\" x2=\"985\" y2=\"478\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <text x=\"992\" y=\"458\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(6, 12, 121, 88, 160)</text>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"560\" y=\"490\" width=\"260\" height=\"78\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-categorical-1)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"690\" y=\"514\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Render + distillation loss [3.10]</text>\n    <text x=\"690\" y=\"532\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">gsplat (3DGUT) at teacher cameras</text>\n    <text x=\"690\" y=\"548\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">MSE + 0.5 LPIPS + 0.05 depth + 0.1 opacity</text>\n  </g>\n  <line x1=\"900\" y1=\"528\" x2=\"822\" y2=\"528\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyar)\"/>\n  <path d=\"M 1050 142 L 1050 200 L 1140 200 L 1140 600 L 690 600 L 690 570\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\" marker-end=\"url(#lyar)\"/>\n  <text x=\"1135\" y=\"260\" text-anchor=\"end\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">teacher frames supervise</text>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"500\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"40\" y=\"509\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">attention / diffusion transformer</text>\n    <rect x=\"20\" y=\"518\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"527\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">conv / SSM / encoder–decoder</text>\n    <rect x=\"20\" y=\"536\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"40\" y=\"545\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">geometry / rendering (no weights)</text>\n    <line x1=\"20\" y1=\"560\" x2=\"34\" y2=\"560\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"6 4\" stroke-width=\"1.6\"/>\n    <text x=\"40\" y=\"564\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">training-only or dynamic-only path</text>\n  </g>\n</svg>",
+      "caption": "Figure 1. Lyra end to end (cf. paper Fig. 2 and Fig. 4). Top, frozen teacher: the input is lifted into a 3D cache and rendered along six camera trajectories (3.1); GEN3C turns each into a video latent z_v, and during training the RGB decoder produces the teacher frames (3.2). Bottom, trained student: the six latents, the encoded Plücker rays (3.3) and, for dynamic scenes, encoded times (3.4) are patchified and summed (3.5), processed by two blocks of seven Mamba-2 layers and one Transformer layer over all 337,920 tokens (3.6, 3.7), and decoded by a transposed 3D convolution (3.8) into pixel-aligned Gaussians that are merged across views and pruned (3.9). The dashed loop is the training-only rendering loss against the teacher frames (3.10).",
+      "number": "1",
+      "anchors": {
+        "input": "s3-1",
+        "cache": "s3-1",
+        "teacher": "s3-2",
+        "rgbdec": "s3-2",
+        "latents": "s3-2",
+        "plucker": "s3-3",
+        "time": "s3-4",
+        "patch": "s3-5",
+        "mamba": "s3-6",
+        "attn": "s3-7",
+        "head": "s3-8",
+        "gauss": "s3-9",
+        "loss": "s3-10"
+      },
+      "paper_ref": "cf. paper Fig. 2, Fig. 4"
+    },
+    {
+      "id": "fig-2",
+      "kind": "mermaid",
+      "mermaid": "flowchart LR\n  VID[\"input video, L frames\"] -->|\"GEN3C x 6 trajectories\"| OUT[\"6 outward multi-view videos\"]\n  VID -->|\"reverse frame order\"| REV[\"reversed video\"]\n  REV -->|\"GEN3C x 6 trajectories\"| RV6[\"6 videos, re-reversed: inward\"]\n  OUT --> SUP[\"12 supervision views per time step\"]\n  RV6 --> SUP\n  TT[\"target time t*\"] -->|\"[t, cos t, sin t] -> encoder\"| DD[\"dynamic decoder D_d\"]\n  SUP -->|\"frames at t* only\"| LOSS[\"render loss at t*\"]\n  DD -->|\"Gaussians G(t*)\"| LOSS\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class OUT,RV6 attn\n  class DD,TT conv\n  class REV,SUP,LOSS norm",
+      "graph": {
+        "direction": "LR",
+        "nodes": [
+          {
+            "id": "VID",
+            "label": "input video, L frames",
+            "type": "io"
+          },
+          {
+            "id": "OUT",
+            "label": "6 outward multi-view videos",
+            "type": "diffusion"
+          },
+          {
+            "id": "REV",
+            "label": "reversed video",
+            "type": "preprocess"
+          },
+          {
+            "id": "RV6",
+            "label": "6 videos, re-reversed: inward",
+            "type": "diffusion"
+          },
+          {
+            "id": "SUP",
+            "label": "12 supervision views per time step",
+            "type": "io"
+          },
+          {
+            "id": "TT",
+            "label": "target time t*",
+            "type": "embed"
+          },
+          {
+            "id": "DD",
+            "label": "dynamic decoder D_d",
+            "type": "head"
+          },
+          {
+            "id": "LOSS",
+            "label": "render loss at t*",
+            "type": "loss"
+          }
+        ],
+        "edges": [
+          {
+            "from": "VID",
+            "to": "OUT",
+            "kind": "main",
+            "label": "GEN3C x 6 trajectories"
+          },
+          {
+            "from": "VID",
+            "to": "REV",
+            "kind": "main",
+            "label": "reverse frame order"
+          },
+          {
+            "from": "REV",
+            "to": "RV6",
+            "kind": "main",
+            "label": "GEN3C x 6 trajectories"
+          },
+          {
+            "from": "OUT",
+            "to": "SUP",
+            "kind": "main"
+          },
+          {
+            "from": "RV6",
+            "to": "SUP",
+            "kind": "main"
+          },
+          {
+            "from": "TT",
+            "to": "DD",
+            "kind": "main",
+            "label": "[t, cos t, sin t] -> encoder"
+          },
+          {
+            "from": "SUP",
+            "to": "LOSS",
+            "kind": "main",
+            "label": "frames at t* only"
+          },
+          {
+            "from": "DD",
+            "to": "LOSS",
+            "kind": "main",
+            "label": "Gaussians G(t*)"
+          }
+        ]
+      },
+      "caption": "Figure 2. Dynamic data augmentation and time conditioning (cf. paper Fig. 5 and Fig. 9). Six outward trajectories plus six motion-reversed ones give 12 supervision views for every time step, so early time steps are also seen from far viewpoints; the reversed videos are used only in training.",
+      "number": "2",
+      "paper_ref": "cf. paper Fig. 5, Fig. 9"
+    },
+    {
+      "id": "fig-3",
+      "kind": "svg",
+      "svg": "<svg viewBox=\"0 0 1180 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"lyhar\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">From tokens to pixel-aligned 3D Gaussians (one view; one Gaussian per 8 × 8 pixel block)</text>\n  <g data-claude-anchor=\"tokens\">\n    <rect x=\"20\" y=\"60\" width=\"160\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"100\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Block output [3.7]</text>\n    <text x=\"100\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">view v's 56,320 tokens</text>\n    <text x=\"100\" y=\"118\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">after final LayerNorm</text>\n  </g>\n  <g data-claude-anchor=\"deconv\">\n    <rect x=\"250\" y=\"60\" width=\"210\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"355\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">ConvTranspose3d [3.8]</text>\n    <text x=\"355\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">k (9,2,2), s (8,2,2), pad (4,0,0)</text>\n    <text x=\"355\" y=\"118\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">T: 8·(16−1) − 8 + 9 = 121</text>\n  </g>\n  <g data-claude-anchor=\"split\">\n    <rect x=\"530\" y=\"60\" width=\"200\" height=\"80\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"630\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Split 12 channels [3.9]</text>\n    <text x=\"630\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">t̃ 1 | rgb 3 | s 3 | q 4 | α 1</text>\n    <text x=\"630\" y=\"118\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">per (frame, h, w) cell</text>\n  </g>\n  <line x1=\"180\" y1=\"100\" x2=\"248\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyhar)\"/>\n  <text x=\"214\" y=\"160\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(512, 16, 44, 80)</text>\n  <line x1=\"460\" y1=\"100\" x2=\"528\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyhar)\"/>\n  <text x=\"494\" y=\"160\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(12, 121, 88, 160)</text>\n  <g data-claude-anchor=\"acts\">\n    <rect x=\"530\" y=\"200\" width=\"380\" height=\"150\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"720\" y=\"224\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Activations [3.9]</text>\n    <text x=\"545\" y=\"248\" fill=\"var(--cds-text-secondary)\">depth t = 0.1 + (500 − 0.1)·σ(t̃ − 1.65);  x = o + t·d</text>\n    <text x=\"545\" y=\"268\" fill=\"var(--cds-text-secondary)\">opacity α = σ(α̃ − 2)</text>\n    <text x=\"545\" y=\"288\" fill=\"var(--cds-text-secondary)\">scale s = min(exp(s̃ − (1 − ln 0.3)), 0.3)</text>\n    <text x=\"545\" y=\"308\" fill=\"var(--cds-text-secondary)\">rotation q = q̃ / ‖q̃‖</text>\n    <text x=\"545\" y=\"328\" fill=\"var(--cds-text-secondary)\">colour c = 0.5·tanh(c̃) + 0.5</text>\n  </g>\n  <g data-claude-anchor=\"rays\">\n    <rect x=\"250\" y=\"220\" width=\"210\" height=\"80\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"355\" y=\"244\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Rays o, d [3.3]</text>\n    <text x=\"355\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">intrinsics ÷ 8 → 88 × 160</text>\n    <text x=\"355\" y=\"278\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">per frame of the trajectory</text>\n  </g>\n  <line x1=\"630\" y1=\"140\" x2=\"630\" y2=\"198\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyhar)\"/>\n  <line x1=\"460\" y1=\"260\" x2=\"528\" y2=\"260\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" stroke-dasharray=\"6 4\" marker-end=\"url(#lyhar)\"/>\n  <text x=\"355\" y=\"318\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(121, 3, 88, 160) × 2</text>\n  <g data-claude-anchor=\"prune\">\n    <rect x=\"970\" y=\"200\" width=\"190\" height=\"150\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1065\" y=\"224\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Merge + prune [3.9]</text>\n    <text x=\"1065\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">concat 6 views:</text>\n    <text x=\"1065\" y=\"264\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">10,222,080 Gaussians</text>\n    <text x=\"1065\" y=\"286\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">sort by α, keep 20%:</text>\n    <text x=\"1065\" y=\"304\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">2,044,416 × 14</text>\n    <text x=\"1065\" y=\"326\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[x, α, s, q, c]</text>\n  </g>\n  <line x1=\"910\" y1=\"275\" x2=\"968\" y2=\"275\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.6\" marker-end=\"url(#lyhar)\"/>\n  <text x=\"939\" y=\"190\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(1,703,680, 14)</text>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"320\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"329\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">learned / selection</text>\n    <rect x=\"20\" y=\"338\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"40\" y=\"347\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">fixed parameterization (no weights)</text>\n    <line x1=\"20\" y1=\"362\" x2=\"34\" y2=\"362\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"6 4\" stroke-width=\"1.6\"/>\n    <text x=\"40\" y=\"366\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">geometric side input</text>\n  </g>\n</svg>",
+      "caption": "Figure 3. Output head and Gaussian parameterization for one trajectory (cf. paper Fig. 4 right and App. B). The transposed 3D convolution restores 121 frames at latent resolution (3.8); the 12 raw channels are split and activated, the position is placed on the camera ray through the block centre (3.9), and the six trajectories are merged and pruned to the 20% most opaque Gaussians.",
+      "number": "3",
+      "anchors": {
+        "tokens": "s3-7",
+        "deconv": "s3-8",
+        "split": "s3-9",
+        "acts": "s3-9",
+        "rays": "s3-3",
+        "prune": "s3-9"
+      },
+      "paper_ref": "cf. paper Fig. 4 (right), App. B"
+    },
+    {
+      "id": "fig-4",
+      "kind": "mermaid",
+      "mermaid": "flowchart TB\n  IMG[\"image or video\"] -->|\"3D cache, 6 trajectories\"| GEN[\"GEN3C video DiT (frozen)\"]\n  GEN -->|\"Z (6,16,16,88,160)\"| PE[\"patchify + sum\"]\n  CAM[\"cameras\"] -->|\"Plücker -> encoder (6,16,32,88,160)\"| PE\n  PE -->|\"(1,337920,512)\"| BLK[\"2 x (7 Mamba-2 + Transformer)\"]\n  BLK --> HEAD[\"LN + transposed 3D conv\"]\n  HEAD -->|\"(6,12,121,88,160)\"| GS[\"Gaussians, merge, prune (2044416,14)\"]\n  GS -->|\"train\"| LOSS[\"render + loss vs teacher frames\"]\n  GEN -->|\"train: RGB decoder\"| LOSS\n  GS -->|\"infer\"| OUT[\"real-time 3DGS scene\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class GEN,BLK attn\n  class PE,HEAD conv\n  class GS,LOSS,OUT norm",
+      "graph": {
+        "direction": "TB",
+        "nodes": [
+          {
+            "id": "IMG",
+            "label": "image or video",
+            "type": "io"
+          },
+          {
+            "id": "GEN",
+            "label": "GEN3C video DiT (frozen)",
+            "type": "diffusion"
+          },
+          {
+            "id": "PE",
+            "label": "patchify + sum",
+            "type": "embed"
+          },
+          {
+            "id": "CAM",
+            "label": "cameras",
+            "type": "io"
+          },
+          {
+            "id": "BLK",
+            "label": "2 x (7 Mamba-2 + Transformer)",
+            "type": "attention"
+          },
+          {
+            "id": "HEAD",
+            "label": "LN + transposed 3D conv",
+            "type": "upsample"
+          },
+          {
+            "id": "GS",
+            "label": "Gaussians, merge, prune (2044416,14)",
+            "type": "repr"
+          },
+          {
+            "id": "LOSS",
+            "label": "render + loss vs teacher frames",
+            "type": "loss"
+          },
+          {
+            "id": "OUT",
+            "label": "real-time 3DGS scene",
+            "type": "io"
+          }
+        ],
+        "edges": [
+          {
+            "from": "IMG",
+            "to": "GEN",
+            "kind": "main",
+            "label": "3D cache, 6 trajectories"
+          },
+          {
+            "from": "GEN",
+            "to": "PE",
+            "kind": "main",
+            "label": "Z (6,16,16,88,160)"
+          },
+          {
+            "from": "CAM",
+            "to": "PE",
+            "kind": "main",
+            "label": "Plücker -> encoder (6,16,32,88,160)"
+          },
+          {
+            "from": "PE",
+            "to": "BLK",
+            "kind": "main",
+            "label": "(1,337920,512)"
+          },
+          {
+            "from": "BLK",
+            "to": "HEAD",
+            "kind": "main"
+          },
+          {
+            "from": "HEAD",
+            "to": "GS",
+            "kind": "main",
+            "label": "(6,12,121,88,160)"
+          },
+          {
+            "from": "GS",
+            "to": "LOSS",
+            "kind": "main",
+            "label": "train"
+          },
+          {
+            "from": "GEN",
+            "to": "LOSS",
+            "kind": "main",
+            "label": "train: RGB decoder"
+          },
+          {
+            "from": "GS",
+            "to": "OUT",
+            "kind": "main",
+            "label": "infer"
+          }
+        ]
+      },
+      "caption": "Figure 4. Information flow in training and inference (cf. paper Fig. 4). Only the patch embeddings, the 16 layers and the head are trained; the RGB-decoder edge and the loss exist only in training.",
+      "number": "4",
+      "paper_ref": "cf. paper Fig. 4"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "B",
+      "latex": "B",
+      "name": "scenes per batch (per GPU)",
+      "kind": "input",
+      "display": "1 (stages 4–7)",
+      "prov_text": "[Stated, Table 3]",
+      "value": 1,
+      "prov": {
+        "label": "stated",
+        "cite": "Table 3"
+      },
+      "min": 1,
+      "max": 4,
+      "step": 1
+    },
+    {
+      "id": "V",
+      "latex": "V",
+      "name": "camera trajectories (multi-view videos) per scene",
+      "kind": "input",
+      "display": "6",
+      "prov_text": "[Stated, §3.2, Fig. 3]",
+      "value": 6,
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, Fig. 3"
+      },
+      "min": 1,
+      "max": 6,
+      "step": 1
+    },
+    {
+      "id": "L",
+      "latex": "L",
+      "name": "frames per trajectory",
+      "kind": "input",
+      "display": "121",
+      "prov_text": "[Stated, §3.2]",
+      "value": 121,
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2"
+      },
+      "min": 17,
+      "max": 121,
+      "step": 8
+    },
+    {
+      "id": "H",
+      "latex": "H",
+      "name": "frame height",
+      "kind": "input",
+      "display": "704",
+      "prov_text": "[Stated, §4.1]",
+      "value": 704,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      },
+      "min": 176,
+      "max": 704,
+      "step": 16
+    },
+    {
+      "id": "W",
+      "latex": "W",
+      "name": "frame width",
+      "kind": "input",
+      "display": "1280",
+      "prov_text": "[Stated, §4.1]",
+      "value": 1280,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      },
+      "min": 320,
+      "max": 1280,
+      "step": 16
+    },
+    {
+      "id": "tau",
+      "latex": "\\tau",
+      "name": "temporal compression of the video VAE",
+      "kind": "const",
+      "display": "8",
+      "prov_text": "[Stated, §3.1]",
+      "value": 8,
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1"
+      }
+    },
+    {
+      "id": "sigma",
+      "latex": "\\sigma",
+      "name": "spatial compression of the video VAE",
+      "kind": "const",
+      "display": "8",
+      "prov_text": "[Stated, §3.1]",
+      "value": 8,
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1"
+      }
+    },
+    {
+      "id": "C",
+      "latex": "C",
+      "name": "latent channels",
+      "kind": "const",
+      "display": "16",
+      "prov_text": "[Stated, §3.1]",
+      "value": 16,
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1"
+      }
+    },
+    {
+      "id": "T",
+      "latex": "T",
+      "name": "latent frames per trajectory (the paper's L′)",
+      "kind": "derived",
+      "display": "16",
+      "prov_text": "[Derived] (121 − 1)/8 + 1 = 16, [Stated, §3.1] L′ = (L − 1)/τ + 1",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "(L - 1)/tau + 1"
+    },
+    {
+      "id": "h",
+      "latex": "h",
+      "name": "latent height",
+      "kind": "derived",
+      "display": "88",
+      "prov_text": "[Derived] 704/8",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "H/sigma"
+    },
+    {
+      "id": "w",
+      "latex": "w",
+      "name": "latent width",
+      "kind": "derived",
+      "display": "160",
+      "prov_text": "[Derived] 1280/8",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "W/sigma"
+    },
+    {
+      "id": "p",
+      "latex": "p",
+      "name": "spatial patch size of the decoder",
+      "kind": "const",
+      "display": "2",
+      "prov_text": "[Stated, §4.1] \"spatial 2 × 2 patchification\"",
+      "value": 2,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "id": "N_v",
+      "latex": "N_{\\text{v}}",
+      "name": "tokens per trajectory",
+      "kind": "derived",
+      "display": "56,320",
+      "prov_text": "[Derived] 16 · (88/2) · (160/2)",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "T*(h/p)*(w/p)"
+    },
+    {
+      "id": "N",
+      "latex": "N",
+      "name": "tokens in the reconstruction blocks (all views)",
+      "kind": "derived",
+      "display": "337,920",
+      "prov_text": "[Derived] 6 · 56,320",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "V*N_v"
+    },
+    {
+      "id": "D",
+      "latex": "D",
+      "name": "hidden width of the reconstruction blocks",
+      "kind": "const",
+      "display": "512",
+      "prov_text": "[Stated, §4.1]",
+      "value": 512,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "id": "n_l",
+      "latex": "n_{\\text{l}}",
+      "name": "layers (2 blocks × 8)",
+      "kind": "const",
+      "display": "16",
+      "prov_text": "[Stated, §4.1]",
+      "value": 16,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "id": "n_t",
+      "latex": "n_{\\text{t}}",
+      "name": "Transformer layers",
+      "kind": "const",
+      "display": "2",
+      "prov_text": "[Stated, §4.1] one per block",
+      "value": 2,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "id": "n_m",
+      "latex": "n_{\\text{m}}",
+      "name": "Mamba-2 layers",
+      "kind": "derived",
+      "display": "14",
+      "prov_text": "[Stated, §4.1] seven per block",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      },
+      "expr": "n_l - n_t"
+    },
+    {
+      "id": "n_h",
+      "latex": "n_{\\text{h}}",
+      "name": "attention heads",
+      "kind": "const",
+      "display": "8",
+      "prov_text": "[Assumed, `default.yaml:L31`]",
+      "value": 8,
+      "prov": {
+        "label": "assumed",
+        "cite": "`default.yaml:L31`"
+      }
+    },
+    {
+      "id": "d_h",
+      "latex": "d_{\\text{h}}",
+      "name": "head width",
+      "kind": "derived",
+      "display": "64",
+      "prov_text": "[Derived] 512/8",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "D/n_h"
+    },
+    {
+      "id": "D_ff",
+      "latex": "D_{\\text{ff}}",
+      "name": "Transformer MLP hidden width",
+      "kind": "derived",
+      "display": "2048",
+      "prov_text": "[Derived] 4 · 512, `mlp_ratio: 4` [Assumed, `default.yaml:L32`]",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "4*D"
+    },
+    {
+      "id": "E_x",
+      "latex": "E_{\\text{x}}",
+      "name": "Mamba-2 expansion factor",
+      "kind": "const",
+      "display": "2",
+      "prov_text": "[Assumed, `src/models/utils/mamba2.py:L261`]",
+      "value": 2,
+      "prov": {
+        "label": "assumed",
+        "cite": "`src/models/utils/mamba2.py:L261`"
+      }
+    },
+    {
+      "id": "d_in",
+      "latex": "d_{\\text{in}}",
+      "name": "Mamba-2 inner width",
+      "kind": "derived",
+      "display": "1024",
+      "prov_text": "[Derived] 2 · 512",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "E_x*D"
+    },
+    {
+      "id": "N_s",
+      "latex": "N_{\\text{s}}",
+      "name": "Mamba-2 state size",
+      "kind": "const",
+      "display": "256",
+      "prov_text": "[Assumed, `src/models/utils/mamba2.py:L258`]",
+      "value": 256,
+      "prov": {
+        "label": "assumed",
+        "cite": "`src/models/utils/mamba2.py:L258`"
+      }
+    },
+    {
+      "id": "P",
+      "latex": "P",
+      "name": "Mamba-2 head dimension",
+      "kind": "const",
+      "display": "64",
+      "prov_text": "[Assumed, `src/models/utils/mamba2.py:L262`]",
+      "value": 64,
+      "prov": {
+        "label": "assumed",
+        "cite": "`src/models/utils/mamba2.py:L262`"
+      }
+    },
+    {
+      "id": "n_s",
+      "latex": "n_{\\text{s}}",
+      "name": "Mamba-2 SSM heads",
+      "kind": "derived",
+      "display": "16",
+      "prov_text": "[Derived] 1024/64",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "d_in/P"
+    },
+    {
+      "id": "k_c",
+      "latex": "k_{\\text{c}}",
+      "name": "Mamba-2 depthwise conv width",
+      "kind": "const",
+      "display": "4",
+      "prov_text": "[Assumed, `src/models/utils/mamba2.py:L259`]",
+      "value": 4,
+      "prov": {
+        "label": "assumed",
+        "cite": "`src/models/utils/mamba2.py:L259`"
+      }
+    },
+    {
+      "id": "C_raw",
+      "latex": "C_{\\text{raw}}",
+      "name": "raw output channels of the head",
+      "kind": "const",
+      "display": "12",
+      "prov_text": "[Assumed, `default.yaml:L98`] 1 ray distance + 3 colour + 3 scale + 4 rotation + 1 opacity",
+      "value": 12,
+      "prov": {
+        "label": "assumed",
+        "cite": "`default.yaml:L98`"
+      }
+    },
+    {
+      "id": "C_G",
+      "latex": "C_{\\text{G}}",
+      "name": "Gaussian attributes after activation",
+      "kind": "const",
+      "display": "14",
+      "prov_text": "[Stated, §4.1] position 3, scale 3, quaternion 4, opacity 1, RGB 3",
+      "value": 14,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "id": "N_gv",
+      "latex": "N_{\\text{gv}}",
+      "name": "Gaussians per trajectory (one per 8 × 8 block per frame)",
+      "kind": "derived",
+      "display": "1,703,680",
+      "prov_text": "[Derived] 121 · 88 · 160",
+      "prov": {
+        "label": "derived"
+      },
+      "expr": "L*h*w"
+    },
+    {
+      "id": "N_g",
+      "latex": "N_{\\text{g}}",
+      "name": "Gaussians before pruning",
+      "kind": "derived",
+      "display": "10,222,080",
+      "prov_text": "[Stated, App. B] = 6 · 1,703,680",
+      "prov": {
+        "label": "stated",
+        "cite": "App. B"
+      },
+      "expr": "V*N_gv"
+    },
+    {
+      "id": "rho",
+      "latex": "\\rho",
+      "name": "pruned fraction (lowest opacity)",
+      "kind": "const",
+      "display": "0.8",
+      "prov_text": "[Stated, §4.2] \"lowest 80% opacity\"",
+      "value": 0.8,
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2"
+      }
+    },
+    {
+      "id": "N_keep",
+      "latex": "N_{\\text{keep}}",
+      "name": "Gaussians kept",
+      "kind": "derived",
+      "display": "2,044,416",
+      "prov_text": "[Stated, App. B] = 0.2 · 10,222,080",
+      "prov": {
+        "label": "derived",
+        "formula": "(1 − ρ) · N_g = N_g / 5 with ρ = 0.8"
+      },
+      "expr": "N_g/5"
+    },
+    {
+      "id": "S",
+      "latex": "S",
+      "name": "rendered supervision views per training step",
+      "kind": "input",
+      "display": "9 (static), 12 (dynamic)",
+      "prov_text": "[Stated, Table 3]",
+      "value": 9,
+      "prov": {
+        "label": "stated",
+        "cite": "Table 3"
+      },
+      "min": 1,
+      "max": 17,
+      "step": 1
+    },
+    {
+      "id": "C2",
+      "latex": "2C",
+      "name": "encoded Plücker channels (two encoder passes, concatenated)",
+      "kind": "derived",
+      "expr": "2*C",
+      "display": "32",
+      "prov": {
+        "label": "assumed",
+        "cite": "src/models/utils/model.py:L104–109"
+      }
+    },
+    {
+      "id": "D_mi",
+      "latex": "D_{in}",
+      "name": "Mamba-2 input-projection width (z, x, B, C, Δ)",
+      "kind": "derived",
+      "expr": "2*d_in + 2*N_s + n_s",
+      "display": "2576",
+      "prov": {
+        "label": "assumed",
+        "cite": "src/models/utils/mamba2.py:L190–192"
+      }
+    },
+    {
+      "id": "h_p",
+      "latex": "h_p",
+      "name": "token grid height",
+      "kind": "derived",
+      "expr": "h/p",
+      "display": "44",
+      "prov": {
+        "label": "derived",
+        "formula": "88 / 2"
+      }
+    },
+    {
+      "id": "w_p",
+      "latex": "w_p",
+      "name": "token grid width",
+      "kind": "derived",
+      "expr": "w/p",
+      "display": "80",
+      "prov": {
+        "label": "derived",
+        "formula": "160 / 2"
+      }
+    }
+  ],
+  "configs": [
+    {
+      "id": "main",
+      "name": "Lyra static decoder (released), V = 6 × 121 frames at 704 × 1280",
+      "values": {}
+    }
+  ],
+  "default_config": "main",
+  "graph": {
+    "direction": "TB",
+    "nodes": [
+      {
+        "id": "inp",
+        "label": "Input image / video",
+        "type": "io",
+        "stage": "s3-1",
+        "sublabel": "1 image (3D) or 1 video (4D)"
+      },
+      {
+        "id": "cache",
+        "label": "3D cache + 6 trajectories",
+        "type": "render",
+        "stage": "s3-1",
+        "sublabel": "render I, M; conservative mask"
+      },
+      {
+        "id": "gen3c",
+        "label": "GEN3C video DiT (frozen)",
+        "type": "diffusion",
+        "stage": "s3-2",
+        "sublabel": "one run per trajectory"
+      },
+      {
+        "id": "tim",
+        "label": "Time → encoder E",
+        "type": "vae",
+        "stage": "s3-4",
+        "sublabel": "dynamic decoder only"
+      },
+      {
+        "id": "plk",
+        "label": "Plücker → encoder E",
+        "type": "vae",
+        "stage": "s3-3",
+        "sublabel": "o × d and d encoded separately"
+      },
+      {
+        "id": "pe",
+        "label": "Patchify 1×2×2 + sum",
+        "type": "embed",
+        "stage": "s3-5",
+        "sublabel": "Conv3d → 512 + LN; views → sequence"
+      },
+      {
+        "id": "rgbdec",
+        "label": "RGB decoder D_rgb (frozen)",
+        "type": "vae",
+        "stage": "s3-2",
+        "sublabel": "teacher frames + ViPE depth",
+        "phase": "train"
+      },
+      {
+        "id": "mamba",
+        "label": "Mamba-2 × 7",
+        "type": "other",
+        "stage": "s3-6",
+        "sublabel": "bidirectional SSD, state 256"
+      },
+      {
+        "id": "attn",
+        "label": "Self-attention",
+        "type": "attention",
+        "stage": "s3-7",
+        "sublabel": "8 heads × 64, all views"
+      },
+      {
+        "id": "mlp",
+        "label": "MLP",
+        "type": "mlp",
+        "stage": "s3-7",
+        "sublabel": "512 → 2048 → 512"
+      },
+      {
+        "id": "head",
+        "label": "LN + ConvTranspose3d",
+        "type": "upsample",
+        "stage": "s3-8",
+        "sublabel": "k 9×2×2, s 8×2×2 → 12 ch"
+      },
+      {
+        "id": "gs",
+        "label": "Gaussian parameters",
+        "type": "repr",
+        "stage": "s3-9",
+        "sublabel": "x = o + t·d, activations"
+      },
+      {
+        "id": "prune",
+        "label": "Merge views + prune",
+        "type": "pool",
+        "stage": "s3-9",
+        "sublabel": "keep 20% most opaque"
+      },
+      {
+        "id": "render",
+        "label": "gsplat rendering",
+        "type": "render",
+        "stage": "s3-10",
+        "sublabel": "S teacher cameras",
+        "phase": "train"
+      },
+      {
+        "id": "loss",
+        "label": "Self-distillation loss",
+        "type": "loss",
+        "stage": "s3-10",
+        "sublabel": "MSE + 0.5 LPIPS + 0.05 depth + 0.1 opacity",
+        "phase": "train"
+      },
+      {
+        "id": "out",
+        "label": "3DGS scene",
+        "type": "io",
+        "stage": "s3-9",
+        "sublabel": "real-time rendering, .ply export",
+        "phase": "infer"
+      }
+    ],
+    "edges": [
+      {
+        "from": "inp",
+        "to": "cache",
+        "shape": [
+          "B",
+          "3",
+          "H",
+          "W"
+        ]
+      },
+      {
+        "from": "cache",
+        "to": "gen3c",
+        "shape": [
+          "V",
+          "L",
+          "3",
+          "H",
+          "W"
+        ]
+      },
+      {
+        "from": "cache",
+        "to": "plk",
+        "label": "cameras"
+      },
+      {
+        "from": "gen3c",
+        "to": "pe",
+        "shape": [
+          "V",
+          "T",
+          "C",
+          "h",
+          "w"
+        ]
+      },
+      {
+        "from": "plk",
+        "to": "pe",
+        "kind": "cross"
+      },
+      {
+        "from": "tim",
+        "to": "pe",
+        "kind": "cross",
+        "label": "times"
+      },
+      {
+        "from": "gen3c",
+        "to": "rgbdec",
+        "phase": "train"
+      },
+      {
+        "from": "pe",
+        "to": "mamba",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      {
+        "from": "mamba",
+        "to": "attn",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      {
+        "from": "attn",
+        "to": "mlp",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      {
+        "from": "mlp",
+        "to": "head"
+      },
+      {
+        "from": "head",
+        "to": "gs",
+        "shape": [
+          "V",
+          "C_raw",
+          "L",
+          "h",
+          "w"
+        ]
+      },
+      {
+        "from": "cache",
+        "to": "gs",
+        "kind": "skip",
+        "label": "rays o, d (K/8)"
+      },
+      {
+        "from": "gs",
+        "to": "prune",
+        "shape": [
+          "B",
+          "N_g",
+          "C_G"
+        ]
+      },
+      {
+        "from": "prune",
+        "to": "render",
+        "shape": [
+          "B",
+          "N_keep",
+          "C_G"
+        ],
+        "phase": "train"
+      },
+      {
+        "from": "render",
+        "to": "loss",
+        "shape": [
+          "B",
+          "S",
+          "3",
+          "H",
+          "W"
+        ],
+        "phase": "train"
+      },
+      {
+        "from": "rgbdec",
+        "to": "loss",
+        "kind": "skip",
+        "phase": "train",
+        "label": "teacher frames"
+      },
+      {
+        "from": "prune",
+        "to": "out",
+        "phase": "infer",
+        "label": "G"
+      }
+    ],
+    "groups": [
+      {
+        "id": "blocks",
+        "label": "Block",
+        "nodes": [
+          "mamba",
+          "attn",
+          "mlp"
+        ],
+        "repeat": "n_t"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "id": "s3-1",
+      "number": "3.1",
+      "title": "Camera trajectories and the 3D cache (teacher input)",
+      "purpose": "Turns one input image (or video) into the camera-control signal of the teacher: a spatiotemporal 3D cache {P_{t,v}} of coloured point clouds rendered along V = 6 sampled camera trajectories of L = 121 poses each [Stated, §3.1, §3.2]. Six trajectories are sampled to maximize view coverage of the input [Stated, Fig. 3]. This stage has no trainable weights.",
+      "input": {
+        "md": "One RGB image `(1, 3, H, W)` = `(1, 3, 704, 1280)` (static) or one video `(L, 3, H, W)` = `(121, 3, 704, 1280)` with camera poses (dynamic) [Stated, §3.2, §5].",
+        "shape": [
+          "B",
+          "3",
+          "H",
+          "W"
+        ]
+      },
+      "operations": "Estimate depth for the input (GEN3C), unproject every pixel into a coloured point cloud P_{t,v}, and render it with the rendering function R at each camera C_t of trajectory v, which gives an image I_{t,v} and a disocclusion mask M_{t,v} [Stated, §3.1]. Lyra replaces GEN3C's forward-warping mask by a conservative one: it builds a triangle mesh over the camera-space point grid (Eq. 2), intersects each target ray with the mesh, and marks a pixel as \"to be filled\" whenever the mesh surface is in front of the splatted point by more than ε (Eq. 3) [Stated, App. A]. In the code the mesh is built at 1/4 resolution, ε = 0.02, and both the mask and the warped image are cleared at such pixels [Assumed, `cosmos_predict1/diffusion/inference/forward_warp_utils_pytorch.py:L290–335`]. The six trajectories are left, right, up, zoom-out, zoom-in and clockwise orbit, each with its own random movement distance [Assumed, `cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py:L567–586`].",
+      "output": {
+        "md": "For each trajectory v: renderings I_v `(L, 3, H, W)` and masks M_v `(L, 1, H, W)` plus the camera poses {C_t^v} [Stated, §3.1]; for the whole scene `(6, 121, 3, 704, 1280)` and `(6, 121, 1, 704, 1280)`.",
+        "shape": [
+          "V",
+          "L",
+          "3",
+          "H",
+          "W"
+        ],
+        "extra": [
+          {
+            "name": "disocclusion masks M",
+            "shape": [
+              "V",
+              "L",
+              "1",
+              "H",
+              "W"
+            ]
+          }
+        ]
+      },
+      "connections": "Feeds the GEN3C video model (3.2). The same 6 × 121 cameras are reused by the student for its Plücker embedding (3.3) and for the rays along which it places Gaussians (3.9).",
+      "plain": "The input photo is turned into a cloud of 3D points and \"filmed\" along six different camera paths. Wherever the camera sees something the photo never showed, the mask says \"invent this\". Lyra's change is to be more pessimistic about what is visible: it treats the space behind foreground objects as solid, so the video model is asked to complete hidden object parts instead of showing background through them.",
+      "why": "The student is supervised only by the teacher's videos, so Lyra depends entirely on the teacher's 3D consistency; GEN3C's explicit cache gives precise camera control [Stated, §3.1]. Forward warping leaks background through occluded foreground (e.g. a lion's body seen from the side); the conservative mask fixes the guidance under large viewpoint changes [Stated, App. A, Fig. 8]. Multiple trajectories enlarge the viewpoint coverage of the reconstruction [Stated, §3.2].",
+      "example": "One 704 × 1280 image gives 901,120 points [Derived] 704 · 1280. Six trajectories × 121 cameras = 726 renderings and masks [Stated, §4.1]; 726 · 3 · 901,120 = 1,962,639,360 RGB values (3.9 GB in bf16) that only the teacher reads [Derived]. The mesh for Eq. 2 is built on a 176 × 320 grid, i.e. 2 · 175 · 319 = 111,650 triangles per frame [Derived] from the 1/4 resolution in the code.",
+      "pitfalls": [
+        "The cameras are expressed relative to the first camera of the scene (c2w of frame 0 becomes the identity) before they are used by the student [Assumed, `src/models/data/provider.py:L106–114`]; the teacher's trajectories must be in the same frame.",
+        "Monocular depth has no metric scale; trajectory distances (0.1–0.6) are relative to the scene scale the teacher assumes.",
+        "The conservative mask only affects the teacher's conditioning; it is not part of the student's input."
+      ],
+      "equations": [
+        {
+          "latex": "(I_{t,v}, M_{t,v}) = R(P_{t,v}, C_t),\\qquad \\mathcal{M} = \\bigcup_{(u,v)} \\{\\triangle(p_{u,v}, p_{u+1,v}, p_{u,v+1}),\\ \\triangle(p_{u+1,v}, p_{u+1,v+1}, p_{u,v+1})\\},\\qquad M_{t,v}(u,v) = \\begin{cases} 0 & D^{t,v}_{\\mathcal{M}}(u,v) < D^{t,v}(u,v) - \\epsilon \\\\ M^{t,v}_{orig}(u,v) & \\text{otherwise}\\end{cases}",
+          "where": "P_{t,v} is the point cloud of time t and view v, C_t the camera at frame t, R the point renderer; p_{u,v} is the camera-space 3D point at pixel (u, v); the mesh 𝓜 connects every 2 × 2 pixel neighbourhood with two triangles; D^{t,v} is the depth of the splatted points, D^{t,v}_𝓜 the depth of the ray–mesh intersection, M_orig the forward-warping mask and ε a small tolerance [Stated, §3.1, App. A, Eq. 2–3]."
+        }
+      ],
+      "code": "import torch\n\ndef conservative_mask(mask_orig, depth_points, depth_mesh, eps=0.02):\n    # mask_orig, depth_points, depth_mesh: (L, 1, H, W); depth_mesh = 0 where no mesh hit\n    assert mask_orig.shape == depth_points.shape == depth_mesh.shape\n    closer = (depth_mesh > 0) & (depth_mesh + eps < depth_points)      # Eq. 3: mesh in front of the splat\n    m = mask_orig * (~closer).float()\n    assert m.shape == mask_orig.shape\n    return m\n\nL, H, W = 121, 704 // 16, 1280 // 16\nm = conservative_mask(torch.ones(L, 1, H, W), torch.rand(L, 1, H, W) + 1, torch.rand(L, 1, H, W) * 2)\nassert m.shape == (121, 1, 44, 80)",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1, §3.2"
+      },
+      "nodes": [
+        "inp",
+        "cache"
+      ],
+      "links": {
+        "to": [
+          "s3-2",
+          "s3-3"
+        ]
+      },
+      "track": {
+        "length": "V*L*H*W",
+        "width": "3",
+        "length_label": "pixels"
+      },
+      "steps": [
+        {
+          "label": "input image",
+          "shape": [
+            "B",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "io"
+        },
+        {
+          "label": "depth → unproject → cache P(t,v)",
+          "shape": [
+            "H",
+            "W",
+            "3"
+          ],
+          "op": "GEN3C",
+          "type": "preprocess"
+        },
+        {
+          "label": "6 trajectories × L cameras",
+          "shape": [
+            "V",
+            "L",
+            "4",
+            "4"
+          ],
+          "op": "left, right, up, zoom-out, zoom-in, orbit",
+          "type": "other"
+        },
+        {
+          "label": "render R(P, C_t) → I, M",
+          "shape": [
+            "V",
+            "L",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "render"
+        },
+        {
+          "label": "conservative mask (Eq. 2–3)",
+          "shape": [
+            "V",
+            "L",
+            "1",
+            "H",
+            "W"
+          ],
+          "op": "mesh at H/4, ε = 0.02",
+          "type": "render"
+        }
+      ],
+      "plain_add": "This stage prepares the guidance that the video model receives. A single photo is turned into a coloured 3D point cloud using estimated depth, and the cloud is rendered along six different camera paths of 121 poses, which gives a picture sequence plus a mask marking pixels the cloud cannot explain [Stated, §3.1, §3.2]. The six paths exist only to widen how much of the scene is seen from different directions [Stated, §3.2]. The conservative mask is a plain-language rule: if a surface in front blocks the view, treat what lies behind it as unknown, never as background that can be shown.",
+      "why_add": "GEN3C's plain forward warping lets background pixels leak into regions that should be hidden behind a foreground object, so the video model does not know it has to complete that object; Lyra cites a lion's body seen from the side, where the leak yields incomplete foreground [Stated, App. A, Fig. 8]. The evidence is qualitative: the paper shows renderings with and without the new mask, and gives no table ablation for this choice [Stated, App. A, Fig. 8]. Because the student is graded only on the teacher's videos, any inconsistency here is baked into the supervision, which is why the paper stresses reliance on the teacher's 3D consistency [Stated, §3.1]. The cost is an extra mesh-based depth test per rendered frame and slightly more region marked as 'to invent'."
+    },
+    {
+      "id": "s3-2",
+      "number": "3.2",
+      "title": "Frozen teacher: GEN3C video latents and RGB frames",
+      "purpose": "The camera-controlled video diffusion model V (GEN3C on Cosmos) generates one denoised video latent z_v per trajectory; the pre-trained RGB decoder D_rgb turns it into teacher frames [Stated, §3.2]. The latents are the student's input, the frames its supervision.",
+      "input": {
+        "md": "The input image I, the renderings and masks of trajectory v and its cameras {C_t^v}_{t=1}^{L} (3.1).",
+        "shape": [
+          "V",
+          "L",
+          "3",
+          "H",
+          "W"
+        ]
+      },
+      "operations": "Run V once per trajectory: z_v = V(I, {C_t^v}) [Stated, §3.2]. Internally GEN3C encodes the renderings with the frozen Cosmos tokenizer, concatenates them with the noisy latent and denoises with a 28-block DiT; see the GEN3C page for that network (7,237,257,216 parameters, the same configuration file is shipped in Lyra's repo) [Assumed, `cosmos_predict1/diffusion/config/inference/cosmos-1-diffusion-gen3c.py`]. Sampling uses 35 steps with guidance 1 [Assumed, `cosmos_predict1/diffusion/inference/inference_utils.py:L117–118`]. Stack the six latents into Z. In training only, decode each z_v with D_rgb and estimate consistent video depth with ViPE [Stated, §3.2, §4.2]; the code stores latents, decoded frames and depth offline and loads them during training (`load_latents: true`) [Assumed, `default.yaml:L159`, `train.py:L531–533`].",
+      "output": {
+        "md": "Z `(V, T, C, h, w)` = `(6, 16, 16, 88, 160)`; teacher frames `(V·L, 3, H, W)` = `(726, 3, 704, 1280)` and depth `(726, 1, 704, 1280)` (training only).",
+        "shape": [
+          "V",
+          "T",
+          "C",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "teacher frames (train)",
+            "shape": [
+              "V*L",
+              "3",
+              "H",
+              "W"
+            ]
+          },
+          {
+            "name": "ViPE depth (train)",
+            "shape": [
+              "V*L",
+              "1",
+              "H",
+              "W"
+            ]
+          }
+        ]
+      },
+      "connections": "Z goes to the latent patchifier (3.5); the teacher frames and depths are the targets of the loss (3.10). The frozen encoder E of the same tokenizer is reused for cameras (3.3) and times (3.4).",
+      "plain": "The video model \"imagines\" six short videos of the scene, one per camera path. Instead of looking at those videos as pictures, the student reads the video model's compressed internal representation directly; the pictures are only used to grade the student during training.",
+      "why": "A pre-trained video model has seen internet-scale video with varied camera motion and therefore encodes 3D cues without multi-view training data [Stated, §1]. Working on latents makes 726 views tractable: a trajectory's latent has 484× fewer spatio-temporal positions than its frames [Derived] (121 · 704 · 1280)/(16 · 88 · 160); 8 · 8 · 8 = 512 apart from the causal first frame, and the self-distilled model beats one trained on real multi-view data on the Lyra test set (24.77 vs 19.08 PSNR); adding real data does not help (24.74) [Stated, Table 2].",
+      "example": "Per trajectory the latent is 16 · 16 · 88 · 160 = 3,604,480 values; for six trajectories 21,626,880 values = 43 MB in bf16, against 726 · 3 · 901,120 = 1,962,639,360 values in the decoded frames [Derived]. The teacher runs 6 × 35 = 210 denoiser passes (each over 56,320 tokens of width 4096) per scene; the student runs once.",
+      "pitfalls": [
+        "The student must read exactly the latents the teacher decoded; re-encoding the decoded frames would give slightly different latents (the code can do either; the released training uses stored latents).",
+        "GEN3C conditions the first latent frame on the input image, so frame 0 of every trajectory is (nearly) the input view.",
+        "Teacher frames are not perfectly multi-view consistent; the LPIPS term (3.10) and multi-view fusion (3.6–3.7) are what make the student robust to that [Stated, §6.3]."
+      ],
+      "equations": [
+        {
+          "latex": "z_v = \\mathcal{V}\\big(I, \\{C^v_t\\}_{t=1}^{L}\\big),\\qquad Z = [z_1,\\dots,z_V] \\in \\mathbb{R}^{V\\times L'\\times C\\times h\\times w},\\qquad I^{v}_{D_{rgb}} = D_{rgb}(z_v),\\qquad L' = \\tfrac{L-1}{\\tau}+1,\\ h = \\tfrac{H}{\\sigma},\\ w = \\tfrac{W}{\\sigma}",
+          "where": "z_v is the denoised latent of trajectory v, Z the stack over the V trajectories, I^v_{D_rgb} the teacher frames of trajectory v; C = 16, τ = σ = 8 are the latent channels and the temporal / spatial compression of the Cosmos tokenizer [Stated, §3.1, §3.2]."
+        }
+      ],
+      "code": "import torch\n\ndef stack_trajectories(latents, decode=None):\n    # latents: list of V tensors (T, C, h, w) from the frozen video model, one per camera trajectory\n    Z = torch.stack(latents, 0)\n    V, T, C, h, w = Z.shape\n    frames = None\n    if decode is not None:                                   # teacher frames, training only\n        frames = torch.cat([decode(z) for z in latents], 0)\n        assert frames.shape == (V * ((T - 1) * 8 + 1), 3, h * 8, w * 8)\n    return Z, frames\n\nZ, _ = stack_trajectories([torch.randn(16, 16, 88, 160) for _ in range(6)])\nassert Z.shape == (6, 16, 16, 88, 160)",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2"
+      },
+      "nodes": [
+        "gen3c",
+        "rgbdec"
+      ],
+      "links": {
+        "from": [
+          "s3-1"
+        ],
+        "to": [
+          "s3-5",
+          "s3-10"
+        ]
+      },
+      "track": {
+        "length": "V*T*h*w",
+        "width": "C",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "per trajectory: GEN3C, 35 steps",
+          "shape": [
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "op": "frozen 7.24 B DiT",
+          "type": "diffusion"
+        },
+        {
+          "label": "stack trajectories → Z",
+          "shape": [
+            "V",
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "type": "concat"
+        },
+        {
+          "label": "train: D_rgb(z_v) teacher frames",
+          "shape": [
+            "V*L",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "vae"
+        },
+        {
+          "label": "train: ViPE depth",
+          "shape": [
+            "V*L",
+            "1",
+            "H",
+            "W"
+          ],
+          "type": "preprocess"
+        }
+      ],
+      "plain_add": "This stage produces the thing that is read and the thing that is compared against. The frozen video model denoises a latent for each of the six trajectories; the latent is a compressed, per-cell code of the video with 16 numbers per cell, in which time is shrunk 8 times and each side 8 times [Stated, §3.1]. The same latent is decoded in two ways: the ordinary decoder produces frames (the teacher's pictures) and Lyra's new decoder will produce Gaussians (the student) [Stated, §3.2]. Neither the diffusion model nor the autoencoder is trained again [Stated, Fig. 4].",
+      "why_add": "The classic alternative is to train a reconstruction model on real multi-view datasets such as RealEstate10K and DL3DV; these have limited diversity and the paper says they limit generalization to out-of-distribution scenes [Stated, §1, §6.3]. Table 2 gives the evidence on the paper's own prompts: real data only reaches 19.08 PSNR, self-distillation alone 24.77, and mixing real data with self-distillation 24.74, so real data adds nothing [Stated, Table 2]. Operating on the latent also avoids reading pixels, which is what makes 726 views fit [Stated, §4.1]. The cost is that the student can be no better than the teacher: the conclusion says scale and consistency are bounded by the video model [Stated, §7]. Training data come from 59,031 generated images (3D) and 7,378 videos (4D), producing 354,186 and 44,268 teacher videos [Stated, §6.1]."
+    },
+    {
+      "id": "s3-3",
+      "number": "3.3",
+      "title": "Plücker ray embedding through the frozen encoder",
+      "purpose": "Encodes the camera of every frame of every trajectory as a per-pixel Plücker embedding and compresses it into the video latent space with the frozen RGB encoder E, so that cameras and video latents share one grid [Stated, §4.1, App. B].",
+      "input": {
+        "md": "Intrinsics and camera-to-world poses of the 6 × 121 frames.",
+        "shape": [
+          "V*L",
+          "6",
+          "H",
+          "W"
+        ]
+      },
+      "operations": "Compute a ray (origin o, unit direction d) through every pixel at full resolution, giving E_raw ∈ R^{V×L×6×H×W} [Stated, §4.1]. Because E expects 3 channels, encode the 3-channel direction d and the 3-channel moment (cross product of origin and direction) as two separate videos, then concatenate the two latents along channels, E_enc ∈ R^{V×L′×2C×h×w} [Stated, §4.1, App. B]. The paper then maps E_enc to C channels with a lightweight MLP [Stated, §4.1]; the released code has no such MLP and feeds the 2C = 32 channels straight into a zero-initialized patch embedding (3.5) [Assumed, `src/models/recon/model_latent_recon.py:L111–119`]. The code stores the Plücker vector as [o × d, d] [Assumed, `src/models/utils/data.py:L177–182`] and encodes each half per trajectory [Assumed, `src/models/utils/model.py:L104–109`]. A second, low-resolution ray set (intrinsics divided by 8, one ray per 8 × 8 block) is computed for placing the Gaussians in 3.9 [Assumed, `src/models/utils/render.py:L40–46`].",
+      "output": {
+        "md": "E_enc `(V, T, 2C, h, w)` = `(6, 16, 32, 88, 160)`; low-resolution rays o, d `(V, L, 3, h, w)` = `(6, 121, 3, 88, 160)` each.",
+        "shape": [
+          "V",
+          "T",
+          "C2",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "Gaussian rays o, d",
+            "shape": [
+              "V",
+              "L",
+              "3",
+              "h",
+              "w"
+            ]
+          }
+        ]
+      },
+      "connections": "From the cameras of 3.1. E_enc goes to the Plücker patchifier (3.5); the low-resolution rays go to the Gaussian parameterization (3.9).",
+      "plain": "Every pixel of every frame gets a description of the line of sight it belongs to. Instead of inventing a new camera encoder, Lyra pushes these \"ray images\" through the same compressor that compressed the video, so camera information arrives in exactly the same format and resolution as the video latents.",
+      "why": "Plücker rays are the standard dense camera encoding for feed-forward reconstruction [Stated, App. B]. Reusing the frozen encoder avoids a learned camera encoder and aligns cameras with latents in time and space (8 frames and 8 × 8 pixels per latent cell). Splitting into two 3-channel videos is forced by the encoder's 3-channel input [Stated, App. B].",
+      "example": "E_raw for the scene: 726 · 6 · 901,120 = 3,925,278,720 values, 7.9 GB in bf16, so the code encodes one 121-frame trajectory at a time [Derived]; [Assumed, `src/models/utils/model.py:L57–68`]. Each encoder pass maps `(1, 3, 121, 704, 1280)` to `(1, 16, 16, 88, 160)`; two passes per trajectory and six trajectories give `(6, 16, 32, 88, 160)` = 43,253,760 values [Derived].",
+      "pitfalls": [
+        "Plücker values are not images in [−1, 1]; the code feeds them to the encoder unscaled. The encoder's output for them is out of distribution but deterministic, and the patchifier learns to read it.",
+        "The code's moment is o × d; the paper writes \"cross product of ray directions and origins\" (d × o). The sign only matters when loading released weights.",
+        "The rays used for Gaussian placement must use the same pixel-centre convention as the renderer, otherwise every Gaussian is shifted by half a block."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathbf{d} = \\frac{R\\,K^{-1}[u, v, 1]^\\top}{\\lVert R\\,K^{-1}[u, v, 1]^\\top\\rVert},\\quad \\mathbf{o} = \\mathbf{t},\\qquad E_{raw} = [\\mathbf{o}\\times\\mathbf{d},\\ \\mathbf{d}] \\in \\mathbb{R}^{V\\times L\\times 6\\times H\\times W},\\qquad E_{enc} = \\big[\\,\\mathcal{E}(\\mathbf{o}\\times\\mathbf{d}),\\ \\mathcal{E}(\\mathbf{d})\\,\\big] \\in \\mathbb{R}^{V\\times L'\\times 2C\\times h\\times w}",
+          "where": "K is the 3 × 3 intrinsic matrix, R and t the rotation and translation of the camera-to-world pose, (u, v) a pixel centre, o and d the ray origin and direction, 𝓔 the frozen video encoder applied to a 3-channel, L-frame video; the bracket is concatenation along channels [Stated, §4.1, App. B]."
+        }
+      ],
+      "code": "import torch, torch.nn.functional as F\n\ndef plucker(K, c2w, H, W):\n    # K: (N, 4) fx, fy, cx, cy in pixels; c2w: (N, 4, 4) -> (N, 6, H, W) = [o x d, d]\n    N = K.shape[0]\n    j, i = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    dirs = torch.stack([(i - K[:, 2, None, None]) / K[:, 0, None, None], (j - K[:, 3, None, None]) / K[:, 1, None, None],\n                        torch.ones(N, H, W)], -1)\n    d = F.normalize(torch.einsum(\"nij,nhwj->nhwi\", c2w[:, :3, :3], dirs), dim=-1)\n    o = c2w[:, None, None, :3, 3].expand_as(d)\n    out = torch.cat([torch.cross(o, d, dim=-1), d], -1).permute(0, 3, 1, 2)\n    assert out.shape == (N, 6, H, W)\n    return out\n\npl = plucker(torch.tensor([[50.0, 50.0, 40.0, 22.0]]).repeat(9, 1), torch.eye(4).repeat(9, 1, 1), 44, 80)\n# encoder(pl[:, :3]) and encoder(pl[:, 3:]) are concatenated along channels -> (V, T, 2C, h, w)\nassert pl.shape == (9, 6, 44, 80)",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1, App. B"
+      },
+      "nodes": [
+        "plk"
+      ],
+      "links": {
+        "from": [
+          "s3-1"
+        ],
+        "to": [
+          "s3-5",
+          "s3-9"
+        ]
+      },
+      "track": {
+        "length": "V*T*h*w",
+        "width": "C2",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "rays per pixel, E_raw = [o × d, d]",
+          "shape": [
+            "V",
+            "L",
+            "6",
+            "H",
+            "W"
+          ],
+          "type": "preprocess"
+        },
+        {
+          "label": "E(o × d) per trajectory",
+          "shape": [
+            "V",
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "op": "frozen encoder",
+          "type": "vae"
+        },
+        {
+          "label": "E(d) per trajectory",
+          "shape": [
+            "V",
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "op": "frozen encoder",
+          "type": "vae"
+        },
+        {
+          "label": "concat channels → E_enc",
+          "shape": [
+            "V",
+            "T",
+            "C2",
+            "h",
+            "w"
+          ],
+          "op": "paper: + MLP 2C → C",
+          "type": "concat"
+        },
+        {
+          "label": "low-res rays (K / 8)",
+          "shape": [
+            "V",
+            "L",
+            "3",
+            "h",
+            "w"
+          ],
+          "op": "one per 8×8 block",
+          "type": "preprocess"
+        }
+      ],
+      "plain_add": "This stage tells the network where each part of each video was seen from. Every pixel gets a ray label (six numbers: where the line sits and which way it points), and instead of building a new camera network the labels are compressed with the same frozen video encoder, so that they share the video latent's resolution [Stated, §4.1, App. B]. Because that encoder accepts three channels, the six numbers are split into two three-channel videos, encoded separately and joined [Stated, §4.1, App. B]. A small mapping (an MLP in the paper) then reduces the doubled channel count back to the video latent's width.",
+      "why_add": "Earlier feed-forward models encode cameras with Plücker rays too, which Lyra follows [Stated, App. B]. The new part is reusing the video model's own encoder so cameras and pictures live in one aligned space. The paper gives no ablation for this choice. The page notes that the released code differs from the paper here (it has no MLP and uses a zero-initialized patch embedding on the doubled channels), so the paper's description and the code are two versions of the same idea [Stated, §4.1]. The costs are extra encoder passes over full-resolution ray images, and without the alignment the network would have to learn to match two differently formatted inputs."
+    },
+    {
+      "id": "s3-4",
+      "number": "3.4",
+      "title": "Time conditioning for dynamic scenes",
+      "purpose": "Turns the static decoder D_s into the dynamic decoder D_d by adding encoded source times (the time of every input frame) and a target time (the moment whose Gaussians should be produced) to the decoder input [Stated, §5]. Static models skip this stage.",
+      "input": {
+        "md": "Source times T_src,raw ∈ R^{V×L×1×H×W} and target time T_tgt,raw ∈ R^{V×1×1×H×W} [Stated, §5]; in the code, frame times normalized to [0, 1] over the clip [Assumed, `src/models/data/provider.py:L131–135`].",
+        "shape": [
+          "L"
+        ]
+      },
+      "operations": "Expand the scalar time to 3 channels by concatenating a 2-dimensional sinusoidal embedding to the raw value, repeat it over all pixels, and encode the resulting video with the frozen encoder E [Stated, §5, App. B]. The target time is encoded as a single frame and repeated along the latent time axis to L′ [Stated, §5]. In the code the embedding is [t, cos t, sin t] (one frequency), scaled to [−1, 1] before encoding [Assumed, `src/models/utils/model.py:L111–121, L163–189`], and the encoded times are shared by all six trajectories (the input video's times are the same for every trajectory) [Assumed, `src/models/recon/model_latent_recon.py:L353–370`]. Each gets its own zero-initialized patchifier and is added to the sum of Z and E [Stated, §5].",
+      "output": {
+        "md": "T_src and T_tgt, each `(T, C, h, w)` = `(16, 16, 88, 160)`, broadcast to the six trajectories.",
+        "shape": [
+          "T",
+          "C",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "T_tgt",
+            "shape": [
+              "T",
+              "C",
+              "h",
+              "w"
+            ]
+          }
+        ]
+      },
+      "connections": "From the input video's timestamps (3.1); to the time patchifiers in 3.5. During training a target time is sampled per step and supervised with frames of that time from 12 trajectories (3.10).",
+      "plain": "For a moving scene, the decoder is told two things: when each input frame was taken, and which instant it should freeze into Gaussians (\"bullet time\"). Both are written as constant images and compressed like a video so they line up with the latents.",
+      "why": "The bullet-time formulation (one set of Gaussians per requested time) follows BTimer [Stated, §5]; it needs no motion model. Reusing the encoder keeps every input on the same latent grid, and zero-initialized patchifiers make D_d identical to the trained D_s at the start of fine-tuning [Stated, §5].",
+      "example": "Source: `(1, 121, 3, 704, 1280)` → E → `(1, 16, 16, 88, 160)`. Target: `(1, 1, 3, 704, 1280)` → E → `(1, 1, 16, 88, 160)` → repeat → `(1, 16, 16, 88, 160)` [Derived]. After patchifying (3.5) each becomes `(1, 56320, 512)` and is repeated for the 6 trajectories.",
+      "pitfalls": [
+        "The time patchifiers must be zero-initialized, otherwise fine-tuning starts from a perturbed static model.",
+        "Only frames at the target time are valid supervision; frames at other times show a different scene state (3.10).",
+        "The released static checkpoint already contains the two (unused, zero) time patchifiers, 68,608 parameters, because the default config builds them [Assumed, `default.yaml:L146–149`]."
+      ],
+      "equations": [
+        {
+          "latex": "T_{src} = \\mathcal{E}\\big(\\mathrm{rep}_{H,W}[\\,t,\\ \\cos t,\\ \\sin t\\,]\\big) \\in \\mathbb{R}^{V\\times L'\\times C\\times h\\times w},\\qquad T_{tgt} = \\mathrm{rep}_{L'}\\,\\mathcal{E}\\big(\\mathrm{rep}_{H,W}[\\,t^{*},\\ \\cos t^{*},\\ \\sin t^{*}\\,]\\big),\\qquad G = D_d(Z, E, T_{src}, T_{tgt})",
+          "where": "t is the normalized time of each input frame, t* the target time, rep the repetition over the named axes and 𝓔 the frozen video encoder; D_d is the dynamic decoder, which outputs the Gaussians of the scene at time t* [Stated, §5]."
+        }
+      ],
+      "figures": [
+        "fig-2"
+      ],
+      "code": "import torch\n\ndef time_video(t, H, W):\n    # t: (L,) normalised times -> (1, L, 3, H, W) values in [-1, 1] ready for the frozen encoder\n    emb = torch.stack([t, torch.cos(t), torch.sin(t)], -1)\n    vid = emb[None, :, :, None, None].expand(1, t.shape[0], 3, H, W) * 2 - 1\n    assert vid.shape == (1, t.shape[0], 3, H, W)\n    return vid\n\nsrc = time_video(torch.linspace(0, 1, 121), 88, 160)\ntgt = time_video(torch.tensor([0.5]), 88, 160)              # encoded alone, then repeated to T latent frames\nassert src.shape == (1, 121, 3, 88, 160) and tgt.shape == (1, 1, 3, 88, 160)",
+      "prov": {
+        "label": "stated",
+        "cite": "§5"
+      },
+      "nodes": [
+        "tim"
+      ],
+      "links": {
+        "to": [
+          "s3-5"
+        ]
+      },
+      "track": {
+        "length": "T*h*w",
+        "width": "C",
+        "length_label": "latent cells"
+      },
+      "steps": [
+        {
+          "label": "times t ∈ [0, 1]",
+          "shape": [
+            "L"
+          ],
+          "type": "io"
+        },
+        {
+          "label": "[t, cos t, sin t]",
+          "shape": [
+            "L",
+            "3"
+          ],
+          "type": "embed"
+        },
+        {
+          "label": "repeat over pixels, ×2 − 1",
+          "shape": [
+            "L",
+            "3",
+            "H",
+            "W"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "encoder E → T_src",
+          "shape": [
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "type": "vae"
+        },
+        {
+          "label": "target t*: 1 frame → E → repeat",
+          "shape": [
+            "T",
+            "C",
+            "h",
+            "w"
+          ],
+          "type": "vae"
+        }
+      ],
+      "plain_add": "This stage exists only for moving scenes. For a dynamic video the decoder must know when each input frame was captured and which instant of the scene to freeze into Gaussians, a bullet-time snapshot. The raw time values, a single number, are widened to three channels with a two-dimensional sinusoidal embedding, repeated across the image and encoded with the same frozen video encoder; the target time is also repeated along the latent time axis [Stated, §5, App. B]. During training a target time is sampled at random and the Gaussians for that moment are supervised [Stated, §5].",
+      "why_add": "A static scene can use frames from any time for supervision; a dynamic scene changes, so only frames from the target time are valid, and the network could cheat by ignoring other frames [Stated, §5]. Early frames have viewpoints close to the input and late frames far ones, so the paper adds motion-reversed videos to get 12 supervision views per timestep (six outward plus six inward trajectories) [Stated, §5, Fig. 5, Fig. 9]. This fix is shown qualitatively; the paper gives no numeric ablation of the augmentation. The dynamic model is fine-tuned from the static one, with zero-initialized patch layers for the time inputs, in a final stage of 10k steps [Stated, §5, App. B, Table 3]. Table 4b is the headline evidence: 23.07 PSNR versus 20.29 for BTimer (GEN3C) [Stated, Table 4b]."
+    },
+    {
+      "id": "s3-5",
+      "number": "3.5",
+      "title": "Patchify, sum and join the views",
+      "purpose": "Maps every input into the hidden width of the reconstruction blocks with a spatial 2 × 2 patchification, sums the inputs, and joins all trajectories into one token sequence so that every token can attend to every other [Stated, §4.1, §6.3]. No visual encoder is needed [Stated, §4.1].",
+      "input": {
+        "md": "Z `(V, T, C, h, w)`; E_enc `(V, T, 2C, h, w)`; dynamic: T_src, T_tgt `(T, C, h, w)`.",
+        "shape": [
+          "V",
+          "T",
+          "C",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "E_enc",
+            "shape": [
+              "V",
+              "T",
+              "C2",
+              "h",
+              "w"
+            ]
+          },
+          {
+            "name": "T_src, T_tgt (dynamic)",
+            "shape": [
+              "T",
+              "C",
+              "h",
+              "w"
+            ]
+          }
+        ]
+      },
+      "operations": "Each input has its own patch embedding: a Conv3d with kernel and stride (1, 2, 2) to D = 512 channels, flattened to tokens in (t, h, w) order and followed by a LayerNorm [Assumed, `src/models/utils/attention.py:L469–496`]. The Plücker and time patchifiers are zero-initialized [Assumed, `src/models/recon/model_latent_recon.py:L119–124`]. Tokens are summed per trajectory, then the trajectory axis is folded into the sequence axis [Assumed, `src/models/recon/model_latent_recon.py:L198–224`]. No positional embedding is added [Assumed, `default.yaml:L36`].",
+      "output": {
+        "md": "X `(B, N, D)` = `(1, 337920, 512)`.",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "connections": "From 3.2, 3.3 and 3.4; to the first Mamba-2 layer (3.6).",
+      "plain": "The latent grid is cut into 2 × 2 tiles; each tile of the video latent, of the camera code and (for 4D) of the time codes is turned into a 512-number token, and the tokens of the same tile are added together. The six videos are then laid end to end, so the network sees one long sequence describing the whole scene.",
+      "why": "A per-pixel encoder would multiply the token count by 64 and run out of memory; the \"w/o latent 3DGS\" ablation is out of memory, and pixel-space BTimer is limited to 12 input frames [Stated, Table 2, §6.3]. Summation keeps the width fixed, and zero-initialized conditioning patchifiers let the model start from the video latents alone. Joining the views lets the network fuse trajectories; generating Gaussians per trajectory and merging afterwards drops PSNR from 24.77 to 17.73 [Stated, Table 2].",
+      "example": "Per trajectory: `(16, 16, 88, 160)` → Conv3d (1, 2, 2) → `(512, 16, 44, 80)` → `(56320, 512)`; Plücker `(16, 32, 88, 160)` → `(56320, 512)`; sum. Six trajectories: `(1, 337920, 512)` = 173,015,040 values = 346 MB in bf16 [Derived]. Weights: 16 · 4 · 512 + 512 + 1024 = 34,304 for Z and 32 · 4 · 512 + 512 + 1024 = 67,072 for Plücker [Derived].",
+      "pitfalls": [
+        "Keep the view order fixed between training and inference; the Mamba-2 scans (3.6) are order-dependent.",
+        "Patchify each trajectory separately (no patch crosses two trajectories), then fold views into the sequence.",
+        "Without a positional embedding the model relies on the Plücker tokens and the scan order to know where a token is."
+      ],
+      "equations": [
+        {
+          "latex": "x_v = \\mathrm{PE}_Z(z_v) + \\mathrm{PE}_E(E_{enc,v}) \\;\\big[+\\ \\mathrm{PE}_{src}(T_{src}) + \\mathrm{PE}_{tgt}(T_{tgt})\\big],\\qquad \\mathrm{PE}(u) = \\mathrm{LN}\\big(\\mathrm{Conv3d}_{1\\times2\\times2}(u)\\big),\\qquad X = [x_1; \\dots; x_V] \\in \\mathbb{R}^{N\\times D}",
+          "where": "PE_• is the patch embedding of one input stream, z_v and E_enc,v the latent and encoded Plücker embedding of trajectory v, x_v its N_v = T · (h/2) · (w/2) tokens, X the concatenation of all V trajectories along the sequence axis and N = V · N_v [Stated, §4.1, §5]; LN placement and per-stream norms [Assumed, code]."
+        }
+      ],
+      "code": "import torch, torch.nn as nn\n\nclass PatchEmbed3D(nn.Module):\n    def __init__(self, c_in, d=512, p=2, zero_init=False):\n        super().__init__(); self.proj = nn.Conv3d(c_in, d, (1, p, p), stride=(1, p, p)); self.norm = nn.LayerNorm(d)\n        if zero_init: nn.init.zeros_(self.proj.weight); nn.init.zeros_(self.proj.bias)\n    def forward(self, x):                        # (N, T, c, h, w) -> (N, T*h/2*w/2, d)\n        y = self.norm(self.proj(x.transpose(1, 2)).flatten(2).transpose(1, 2))\n        assert y.shape[1] == x.shape[1] * (x.shape[3] // 2) * (x.shape[4] // 2)\n        return y\n\nV, T, C, h, w = 6, 2, 16, 8, 16\npe_z, pe_e = PatchEmbed3D(C, 64), PatchEmbed3D(2 * C, 64, zero_init=True)\nx = pe_z(torch.randn(V, T, C, h, w)) + pe_e(torch.randn(V, T, 2 * C, h, w))\nX = x.reshape(1, V * x.shape[1], 64)             # all trajectories in one sequence\nassert X.shape == (1, V * T * (h // 2) * (w // 2), 64)",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1, §6.3"
+      },
+      "nodes": [
+        "pe"
+      ],
+      "links": {
+        "from": [
+          "s3-2",
+          "s3-3",
+          "s3-4"
+        ],
+        "to": [
+          "s3-6"
+        ]
+      },
+      "track": {
+        "length": "N",
+        "width": "D",
+        "length_label": "tokens"
+      },
+      "steps": [
+        {
+          "label": "Conv3d (1,2,2) on Z",
+          "shape": [
+            "V",
+            "D",
+            "T",
+            "h_p",
+            "w_p"
+          ],
+          "type": "embed"
+        },
+        {
+          "label": "flatten + LN",
+          "shape": [
+            "V",
+            "N_v",
+            "D"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "+ PE(E_enc) (zero-init)",
+          "shape": [
+            "V",
+            "N_v",
+            "D"
+          ],
+          "type": "add"
+        },
+        {
+          "label": "+ PE(T_src) + PE(T_tgt) (4D)",
+          "shape": [
+            "V",
+            "N_v",
+            "D"
+          ],
+          "type": "add"
+        },
+        {
+          "label": "views → one sequence",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "concat"
+        }
+      ],
+      "plain_add": "This stage converts the latent into a token sequence. The latent and camera codes (and time codes for 4D) are each cut into 2 by 2 spatial patches and turned into one vector per patch, and vectors for the same patch are added, so width stays fixed [Stated, §4.1]. The six trajectories are then concatenated into one long sequence, so every later layer can compare tokens across trajectories [Stated, §4.1, §6.3]. No extra image encoder is used, only this patchify layer [Stated, §4.1].",
+      "why_add": "Pixel-space models face a bottleneck the paper names directly: the memory and compute of attention over visual tokens grow with the number of pixels, which is why Lyra does not scale in pixel space [Stated, §4.1]. The ablation 'without latent 3DGS' runs out of memory, whereas BTimer in pixel space is restricted to 12 input frames while Lyra can take up to 726 [Stated, Table 2, §6.3]. Joining trajectories is what allows learned fusion: producing Gaussians per trajectory and merging afterwards drops PSNR from 24.77 to 17.73 [Stated, Table 2]. The cost is a very long sequence, which is why the next stage uses a linear-time layer for most of the work."
+    },
+    {
+      "id": "s3-6",
+      "number": "3.6",
+      "title": "Mamba-2 layers (seven per block)",
+      "purpose": "Fourteen Mamba-2 layers carry information along the 337,920-token sequence in time linear in N, which is what makes 726 views affordable [Stated, §4.1, App. B]. The block design (seven Mamba-2 layers and one Transformer layer, repeated) is taken from Long-LRM [Stated, §4.1].",
+      "input": {
+        "md": "X `(B, N, D)` = `(1, 337920, 512)`.",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "operations": "Pre-RMSNorm residual layer. A bias-free input projection maps 512 to 2 · 1024 + 2 · 256 + 16 = 2576 values, split into a gate z, the SSM input x, the input and output projections B and C of the state, and a step size Δ per head [Assumed, `src/models/utils/mamba2.py:L190–192`]. Two scan modules with their own depthwise causal conv (width 4, SiLU), Δ bias, A, D and gated RMSNorm run on the sequence and on its reverse; their outputs are summed and projected back to 512 without bias [Assumed, `src/models/utils/mamba2.py:L225–252`]. The scan is the state-space duality (SSD) recurrence of Mamba-2 with a scalar decay per head [Assumed, `src/models/utils/mamba2.py:L121–148`, fused kernel `mamba_split_conv1d_scan_combined`].",
+      "output": {
+        "md": "`(1, 337920, 512)`.",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "connections": "Layers 1–7 take X from 3.5; layer 8 is the Transformer layer (3.7); layers 9–15 follow it; layer 16 is the second Transformer layer. Every layer is a residual update of the same stream.",
+      "plain": "A Mamba layer reads the sequence like a person reading a very long scroll, keeping a compact summary (the state) that it updates token by token and decides at each step how much to forget. Reading the scroll in both directions lets every token hear about tokens before and after it. The cost grows linearly with the length, unlike attention.",
+      "why": "A forward pass with the joint Mamba-2/Transformer blocks takes 3213 ms versus 20,922 ms with Transformer-only blocks (6.5× faster) at slightly better quality within the same training budget (24.77 vs 24.58 PSNR) [Stated, Table 2, §6.3, App. B]. The width (16 layers × 512) is much smaller than Long-LRM / Wonderland (24 × 1024) [Stated, App. B].",
+      "example": "Input projection output `(1, 337920, 2576)` = 870 M values (1.7 GB in bf16) per layer [Derived]. State per head 64 × 256 = 16,384 values, 16 heads × 2 directions = 524,288 state values regardless of N [Derived]. Weights per layer: 512 (RMSNorm) + 512 · 2576 (in) + 2 · (1536 · 4 + 1536 + 3 · 16 + 1024) (two scans) + 1024 · 512 (out) = 1,861,216; fourteen layers 26,057,024 = 79.6% of the decoder [Derived].",
+      "pitfalls": [
+        "The released layers are bidirectional; a forward-only Mamba-2 would let early views never see later ones before the first Transformer layer.",
+        "Paper: each block is \"one Transformer layer followed by seven Mamba-2 layers\"; code: the Transformer is the 8th and 16th layer (`(i + 1) % 8 == 0`). Use the code order with the released weights.",
+        "The fused Triton kernel splits the sequence into chunks of 256; a reference loop (as in the skeleton) is only usable for tiny N."
+      ],
+      "equations": [
+        {
+          "latex": "h_t = e^{\\Delta_t A}\\, h_{t-1} + \\Delta_t\\, x_t B_t^{\\top},\\qquad y_t = h_t C_t + D\\, x_t,\\qquad \\Delta_t = \\mathrm{softplus}(\\tilde\\Delta_t + b_\\Delta),\\qquad X \\leftarrow X + W_{out}\\Big(\\mathrm{RMSNorm}\\big(y^{\\rightarrow}\\odot\\mathrm{SiLU}(z)\\big) + \\mathrm{flip}\\,\\mathrm{RMSNorm}\\big(y^{\\leftarrow}\\odot\\mathrm{SiLU}(z^{\\leftarrow})\\big)\\Big)",
+          "where": "Per head (n_s = 16 heads of P = 64 channels), h_t ∈ R^{P×N_s} is the state, x_t ∈ R^P the conv-filtered input, B_t, C_t ∈ R^{N_s} (N_s = 256, one group) the input and output projections of the state, A < 0 a learned scalar decay, Δ_t the input-dependent step, D a skip weight; y→ and y← are the forward and backward scans, z the gate from the input projection, W_out the output projection [Assumed, `src/models/utils/mamba2.py`]; the scan form is that of Mamba-2 (Dao & Gu, 2024) [Stated, §4.1]."
+        }
+      ],
+      "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\ndef ssd_scan(x, dt, A, Bm, Cm, D):\n    # x: (S, nh, P); dt: (S, nh); A, D: (nh,); Bm, Cm: (S, Ns) -> y: (S, nh, P)\n    S, nh, P = x.shape; h = x.new_zeros(nh, P, Bm.shape[-1]); ys = []\n    for t in range(S):\n        h = torch.exp(dt[t] * A)[:, None, None] * h + (dt[t, :, None] * x[t])[..., None] * Bm[t]\n        ys.append(h @ Cm[t] + D[:, None] * x[t])\n    y = torch.stack(ys)\n    assert y.shape == (S, nh, P)\n    return y\n\nS, nh, P, Ns = 12, 4, 8, 16\nx, dt, Bm, Cm = torch.randn(S, nh, P), F.softplus(torch.randn(S, nh)), torch.randn(S, Ns), torch.randn(S, Ns)\nfwd = ssd_scan(x, dt, -torch.rand(nh), Bm, Cm, torch.ones(nh))                   # scan module 1\nbwd = ssd_scan(x.flip(0), dt.flip(0), -torch.rand(nh), Bm.flip(0), Cm.flip(0), torch.ones(nh)).flip(0)  # module 2\ny_bi = fwd + bwd                                                                  # summed, then gated norm + out-proj\nassert y_bi.shape == (12, 4, 8)",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1, App. B"
+      },
+      "nodes": [
+        "mamba"
+      ],
+      "repeat": "n_m",
+      "links": {
+        "from": [
+          "s3-5",
+          "s3-7"
+        ],
+        "to": [
+          "s3-7"
+        ]
+      },
+      "track": {
+        "length": "N",
+        "width": "D",
+        "length_label": "tokens"
+      },
+      "steps": [
+        {
+          "label": "RMSNorm",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "in-proj → z, x, B, C, Δ",
+          "shape": [
+            "B",
+            "N",
+            "D_mi"
+          ],
+          "op": "no bias",
+          "type": "mlp"
+        },
+        {
+          "label": "conv1d k = 4 + SiLU (per direction)",
+          "shape": [
+            "B",
+            "N",
+            "d_in"
+          ],
+          "type": "conv"
+        },
+        {
+          "label": "SSD scan fwd + bwd",
+          "shape": [
+            "B",
+            "N",
+            "d_in"
+          ],
+          "op": "16 heads × 64, state 256",
+          "type": "other"
+        },
+        {
+          "label": "gate SiLU(z), RMSNorm, sum dirs",
+          "shape": [
+            "B",
+            "N",
+            "d_in"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "out-proj + residual",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "add"
+        }
+      ],
+      "plain_add": "This stage is the workhorse that mixes information along the long token sequence. A Mamba-2 layer processes tokens in order while updating a small summary state, deciding at each step what to keep and forget, so its cost grows linearly with length. The reconstruction block follows Long-LRM: one attention layer followed by seven Mamba-2 layers, repeated twice for 16 layers of width 512 [Stated, §4.1, App. B].",
+      "why_add": "Pure transformers are more expressive but their cost explodes with sequence length; Long-LRM-style hybrids keep global mixing at a fraction of the cost [Stated, App. B]. Ablation on the Lyra dataset: replacing the hybrid with transformer-only blocks gives 24.58 PSNR against 24.77 and one forward pass of 20,922 ms against 3,213 ms, which is 6.5 times slower [Stated, Table 2, §6.3]. The paper hypothesizes that transformer-only blocks would need many more training iterations to catch up because both versions had the same budget [Stated, App. B]. The network is much smaller than Long-LRM or Wonderland (24 layers of 1,024 width) [Stated, App. B]. The trade-off is that state-space layers carry information in a compressed summary, so exact long-range lookup relies on the attention layers."
+    },
+    {
+      "id": "s3-7",
+      "number": "3.7",
+      "title": "Transformer layers (one per block)",
+      "purpose": "Two standard pre-LN Transformer layers give every token direct access to every other token of all six trajectories, which is how the decoder fuses views (\"each token attends to the others\") [Stated, §4.1, §6.3].",
+      "input": {
+        "md": "`(1, 337920, 512)` from Mamba-2 layer 7 (or 15).",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "operations": "LayerNorm (eps 1e−6), fused qkv projection with bias, 8 heads of 64, softmax attention without mask or positional encoding (flash attention in the code), output projection; LayerNorm, MLP 512 → 2048 → 512 with GELU; both with residuals [Assumed, `src/models/utils/attention.py:L346–384`, `default.yaml:L31–32, L128`]. After layer 16 a final LayerNorm is applied [Assumed, `src/models/recon/model_latent_recon.py:L52, L231–233`].",
+      "output": {
+        "md": "`(1, 337920, 512)`; after layer 16 and the final LayerNorm it goes to the head (3.8).",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "connections": "Between Mamba-2 layers 7 and 9 and after layer 15 (3.6); the output of layer 16 feeds the transposed convolution (3.8).",
+      "plain": "Twice in the network, every token looks at all others at once and pulls in what is relevant, for example the same wall seen in a different trajectory. Mamba layers pass information along the sequence; these two layers connect any two places directly.",
+      "why": "Pure Transformers are more expressive but much slower; two attention layers among 16 keep global mixing at a fraction of the cost [Stated, App. B]. Learned multi-view fusion is the single most important architectural choice in the ablation (17.73 PSNR without it vs 24.77) [Stated, Table 2].",
+      "example": "Attention over N = 337,920 tokens: Q Kᵀ and the weighted sum need about 4 · N² · D = 2.3 × 10¹⁴ FLOP per layer [Derived]; the 337,920² = 1.14 × 10¹¹ scores per head are never stored (flash attention). Weights per layer: 2 · 1024 (LNs) + 512 · 1536 + 1536 + 512 · 512 + 512 + 512 · 2048 + 2048 + 2048 · 512 + 512 = 3,152,384 = 12 · 512² + 13 · 512 [Derived].",
+      "pitfalls": [
+        "Use a memory-efficient attention kernel; the dense score matrix of one head would need 228 GB in bf16.",
+        "There is no positional encoding: shuffling tokens changes the Mamba layers' output but not the attention itself.",
+        "Attention runs over all trajectories jointly; splitting it per trajectory removes the multi-view fusion that Table 2 measures."
+      ],
+      "equations": [
+        {
+          "latex": "X \\leftarrow X + W_o\\,\\mathrm{softmax}\\!\\Big(\\frac{Q K^\\top}{\\sqrt{d_h}}\\Big) V,\\quad [Q, K, V] = \\mathrm{LN}(X)\\, W_{qkv} + b_{qkv};\\qquad X \\leftarrow X + W_2\\,\\mathrm{GELU}\\big(W_1\\,\\mathrm{LN}(X) + b_1\\big) + b_2",
+          "where": "Q, K, V are split into n_h = 8 heads of d_h = 64; W_qkv ∈ R^{512×1536}, W_o ∈ R^{512×512}, W_1 ∈ R^{512×2048}, W_2 ∈ R^{2048×512} [Assumed, code]; the Transformer is that of Vaswani et al. [Stated, §4.1]."
+        }
+      ],
+      "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass TransformerLayer(nn.Module):\n    def __init__(self, d=512, n_h=8, r=4):\n        super().__init__(); self.n_h = n_h\n        self.n1, self.qkv, self.o = nn.LayerNorm(d, eps=1e-6), nn.Linear(d, 3 * d), nn.Linear(d, d)\n        self.n2, self.mlp = nn.LayerNorm(d, eps=1e-6), nn.Sequential(nn.Linear(d, r * d), nn.GELU(), nn.Linear(r * d, d))\n    def forward(self, x):\n        B, N, d = x.shape\n        q, k, v = self.qkv(self.n1(x)).view(B, N, 3, self.n_h, d // self.n_h).permute(2, 0, 3, 1, 4)\n        x = x + self.o(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, N, d))\n        x = x + self.mlp(self.n2(x))\n        assert x.shape == (B, N, d)\n        return x\n\nlayer = TransformerLayer()\nassert layer(torch.randn(1, 96, 512)).shape == (1, 96, 512)\nassert sum(p.numel() for p in layer.parameters()) == 3_152_384",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1, §6.3"
+      },
+      "nodes": [
+        "attn",
+        "mlp"
+      ],
+      "repeat": "n_t",
+      "links": {
+        "from": [
+          "s3-6"
+        ],
+        "to": [
+          "s3-6",
+          "s3-8"
+        ]
+      },
+      "track": {
+        "length": "N",
+        "width": "D",
+        "length_label": "tokens"
+      },
+      "attention": {
+        "heads": "n_h",
+        "queries": "N",
+        "keys": "N",
+        "toy_tokens": 9,
+        "note": "Global self-attention over the tokens of all V trajectories jointly (multi-view fusion), no mask and no positional encoding; flash attention in the code (illustrative heatmap)."
+      },
+      "steps": [
+        {
+          "label": "LN",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "qkv, 8 heads",
+          "shape": [
+            "B",
+            "n_h",
+            "N",
+            "d_h"
+          ],
+          "type": "attention"
+        },
+        {
+          "label": "softmax(QKᵀ/8)V + proj + residual",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "attention"
+        },
+        {
+          "label": "LN, MLP hidden (GELU)",
+          "shape": [
+            "B",
+            "N",
+            "D_ff"
+          ],
+          "type": "mlp"
+        },
+        {
+          "label": "MLP out + residual",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "add"
+        }
+      ],
+      "plain_add": "This stage contains the attention layers that let any token look directly at any other. Two such layers exist in the 16, one at the start of each block [Stated, §4.1, App. B]. They are what connects, for example, the same wall seen in different trajectories, while Mamba layers hand information along the sequence. This is where the six trajectories are reconciled into one scene.",
+      "why_add": "Simple alternatives are to predict a separate scene for each trajectory and merge the Gaussians afterwards, or to use attention everywhere. The first is shown to be much worse: learned multi-view fusion in the reconstruction blocks gives 24.77 PSNR, SSIM 0.837 and LPIPS 0.224, while per-trajectory generation with later merging gives 17.73, 0.632 and 0.446 [Stated, Table 2]. The paper explains that each token attends to the others in the fused design, handling long-term and multi-view inconsistencies of the generated videos [Stated, §3.2, §6.3]. The second is slower, so only two attention layers are kept [Stated, App. B]. The cost of attention is quadratic in the sequence length, which is kept manageable by the latent patching."
+    },
+    {
+      "id": "s3-8",
+      "number": "3.8",
+      "title": "Output head: transposed 3D convolution",
+      "purpose": "Maps the hidden tokens back to the frame and pixel grid with a transposed 3D convolution that outputs the Gaussian channels [Stated, §4.1]. It undoes the 2 × 2 patchification and the 8× temporal compression, but not the 8 × 8 spatial compression: one Gaussian is produced per 8 × 8 pixel block of every frame [Stated, App. B].",
+      "input": {
+        "md": "`(1, 337920, 512)` after the final LayerNorm.",
+        "shape": [
+          "B",
+          "N",
+          "D"
+        ]
+      },
+      "operations": "Unfold the views back into the batch, reshape each trajectory's tokens to `(D, T, h/2, w/2)` and apply ConvTranspose3d(512 → 12) with kernel (9, 2, 2), stride (8, 2, 2) and temporal padding 4 [Assumed, `src/models/recon/model_latent_recon.py:L86–104, L172–174, L239–246`]. The temporal kernel 9 = τ + 1 with padding τ/2 maps T latent frames to exactly (T − 1) · τ + 1 frames.",
+      "output": {
+        "md": "Raw Gaussian channels `(V, C_raw, L, h, w)` = `(6, 12, 121, 88, 160)`.",
+        "shape": [
+          "V",
+          "C_raw",
+          "L",
+          "h",
+          "w"
+        ]
+      },
+      "connections": "From the last Transformer layer (3.7); to the Gaussian parameterization (3.9).",
+      "plain": "Each token is \"unfolded\" into the frames and pixel blocks it summarizes; for every block of 8 × 8 pixels in every frame the head writes 12 numbers that describe one Gaussian.",
+      "why": "Per-pixel Gaussians for 726 frames at 704 × 1280 would be 654,213,120 Gaussians; one per 8 × 8 block reduces that by 64 to 10,222,080 [Stated, App. B]. Restoring the full frame rate keeps one Gaussian set per input frame, so the geometry can follow each camera.",
+      "example": "Per trajectory `(1, 512, 16, 44, 80)` → `(1, 12, 121, 88, 160)` = 20,444,160 values [Derived]; six trajectories 122,664,960 values. Weights: 512 · 12 · 9 · 2 · 2 + 12 = 221,196 [Derived].",
+      "pitfalls": [
+        "A kernel equal to the stride (8) without padding would give 128 frames, not 121; the (9, pad 4) choice aligns output frame k with latent frame (k + 4) / 8.",
+        "The head is shared by all trajectories and applied per trajectory; do not let the convolution run across the boundary of two trajectories.",
+        "The paper states the decoder output as G ∈ R^{V×L×H×W×14}; with the 8 × 8 subsampling of App. B the released head outputs `(V, L, H/8, W/8)` cells."
+      ],
+      "equations": [
+        {
+          "latex": "L_{out} = (T-1)\\,s_t - 2\\,p_t + k_t = (16-1)\\cdot 8 - 2\\cdot 4 + 9 = 121,\\qquad h_{out} = \\tfrac{h}{2}\\cdot 2 = 88,\\qquad w_{out} = \\tfrac{w}{2}\\cdot 2 = 160",
+          "where": "s_t, p_t, k_t are the temporal stride, padding and kernel of the transposed convolution; the spatial kernel equals the stride (2), so each token produces a 2 × 2 block of latent-resolution cells [Derived] from the code's sizes."
+        }
+      ],
+      "figures": [
+        "fig-3"
+      ],
+      "code": "import torch, torch.nn as nn\n\ndeconv = nn.ConvTranspose3d(512, 12, kernel_size=(9, 2, 2), stride=(8, 2, 2), padding=(4, 0, 0))\ntokens = torch.randn(1, 3 * 4 * 6, 512)                     # one view: T=3 latent frames, (h/2, w/2) = (4, 6)\nx = tokens.view(1, 3, 4, 6, 512).permute(0, 4, 1, 2, 3)     # (1, D, T, h/2, w/2)\nraw = deconv(x)\nassert raw.shape == (1, 12, (3 - 1) * 8 + 1, 8, 12)         # (1, C_raw, L, h, w)\nassert sum(p.numel() for p in deconv.parameters()) == 221_196",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      },
+      "nodes": [
+        "head"
+      ],
+      "links": {
+        "from": [
+          "s3-7"
+        ],
+        "to": [
+          "s3-9"
+        ]
+      },
+      "track": {
+        "length": "V*L*h*w",
+        "width": "C_raw",
+        "length_label": "Gaussian cells"
+      },
+      "steps": [
+        {
+          "label": "final LayerNorm",
+          "shape": [
+            "B",
+            "N",
+            "D"
+          ],
+          "type": "norm"
+        },
+        {
+          "label": "views → batch, tokens → grid",
+          "shape": [
+            "V",
+            "D",
+            "T",
+            "h_p",
+            "w_p"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "ConvTranspose3d k(9,2,2) s(8,2,2) p(4,0,0)",
+          "shape": [
+            "V",
+            "C_raw",
+            "L",
+            "h",
+            "w"
+          ],
+          "type": "upsample"
+        }
+      ],
+      "plain_add": "This stage turns each token back into the frames and pixel blocks it summarized and writes the numbers for one Gaussian per block. A transposed 3D convolution does the expansion, undoing the 8 times shrink in time and the 2 by 2 patching, so the output sits on the latent grid with one Gaussian per frame and per 8 by 8 block of pixels [Stated, §4.1, App. B]. In the paper's text the output has 14 channels (position, scale, rotation, opacity, colour); the released-code variant on this page predicts the position as a distance along a ray instead.",
+      "why_add": "Predicting a Gaussian for every pixel would be natural, but for 726 frames at 704 by 1280 that is 654,213,120 Gaussians; using one per 8 by 8 neighbourhood cuts this by a factor of 64 to 10,222,080 [Stated, App. B]. The paper gives no ablation of the block size. Restoring the full frame rate gives one Gaussian set per input frame, so each camera has its own geometry. The trade-off is density against memory and render time, because Gaussian count grows linearly with spatial and temporal resolution [Stated, App. B]; without the subsampling the output could not be held in GPU memory."
+    },
+    {
+      "id": "s3-9",
+      "number": "3.9",
+      "title": "Gaussian parameterization, multi-view merge and opacity pruning",
+      "purpose": "Turns the 12 raw channels into explicit 3D Gaussians — position, scale, rotation quaternion, opacity and RGB, 14 values each [Stated, §4.1] — merges the six trajectories into one scene and removes the 80% least opaque Gaussians [Stated, §4.2].",
+      "input": {
+        "md": "Raw channels `(V, 12, L, h, w)`; low-resolution rays o, d `(V, L, 3, h, w)` (3.3).",
+        "shape": [
+          "V",
+          "C_raw",
+          "L",
+          "h",
+          "w"
+        ],
+        "extra": [
+          {
+            "name": "rays o, d",
+            "shape": [
+              "V",
+              "L",
+              "3",
+              "h",
+              "w"
+            ]
+          }
+        ]
+      },
+      "operations": "Split the channels into a ray distance (1), colour (3), scale (3), rotation (4) and opacity (1) [Assumed, `src/models/recon/model_latent_recon.py:L332`]. The position is placed on the camera ray of the cell, x = o + t · d, with the distance t mapped into [0.1, 500] by a shifted sigmoid; opacity σ(α̃ − 2); scale exp(s̃ − (1 − ln 0.3)) capped at 0.3; quaternion normalized; colour 0.5 · tanh + 0.5 [Assumed, `src/models/recon/model_latent_recon.py:L186–194, L327–351`, `default.yaml:L96–100`]. Concatenate all trajectories (always at inference) [Assumed, `src/models/recon/model_latent_recon.py:L269–271`], rank by opacity and keep the top 20% [Stated, §4.2]; [Assumed, `src/models/recon/model_latent_recon.py:L372–392`, `prune.yaml:L13`].",
+      "output": {
+        "md": "G `(B, N_keep, 14)` = `(1, 2044416, 14)`.",
+        "shape": [
+          "B",
+          "N_keep",
+          "C_G"
+        ]
+      },
+      "connections": "From the head (3.8) and the rays (3.3); to the renderer (3.10) in training, or exported as the final 3DGS scene (e.g. a .ply file for Isaac Sim) at inference [Stated, App. D].",
+      "plain": "Each cell's 12 numbers become one fuzzy coloured ellipsoid. Its centre is not predicted freely: the network only says how far along the cell's line of sight it sits, which keeps every Gaussian consistent with the camera that \"saw\" it. The Gaussians of all six camera paths are then pooled, and the faintest 80% are thrown away.",
+      "why": "Pixel-aligned placement along rays is the standard feed-forward 3DGS parameterization (GS-LRM, Long-LRM) and turns geometry prediction into depth prediction, which the depth loss supervises [Stated, §4.2]. Pruning makes the scene compact and slightly better (24.77 vs 24.55 PSNR) and rendering 1.67× faster (18 ms vs 30 ms at 704 × 1280) [Stated, Table 2, §6.3].",
+      "example": "Per trajectory 121 · 88 · 160 = 1,703,680 Gaussians; six trajectories 10,222,080; after pruning int(0.2 · 10,222,080) = 2,044,416 Gaussians × 14 values = 28.6 M values (57 MB in bf16) [Derived]; the counts 10,222,080 and 2,044,416 are [Stated, App. B].",
+      "pitfalls": [
+        "Pruning is a hard top-k, not differentiable; the opacity regularizer (3.10) is what teaches the network to make unneeded Gaussians transparent.",
+        "Opacity is stored at index 3 of the 14-vector ([x, α, s, q, c]); renderers that expect a different order must be fed accordingly.",
+        "During training without `fuse_multi_views` the views would stay separate; the released config fuses them (`fuse_multi_views: true`) [Assumed, `default.yaml:L68`]."
+      ],
+      "equations": [
+        {
+          "latex": "t = t_n + (t_f - t_n)\\,\\mathrm{sigmoid}(\\tilde t - 1.65),\\quad \\mathbf{x} = \\mathbf{o} + t\\,\\mathbf{d},\\quad \\alpha = \\mathrm{sigmoid}(\\tilde\\alpha - 2),\\quad \\mathbf{s} = \\min\\!\\big(e^{\\tilde{\\mathbf{s}} - (1-\\ln s_{max})},\\ s_{max}\\big),\\quad \\mathbf{q} = \\tilde{\\mathbf{q}}/\\lVert\\tilde{\\mathbf{q}}\\rVert,\\quad \\mathbf{c} = \\tfrac12\\tanh\\tilde{\\mathbf{c}} + \\tfrac12",
+          "where": "Tilde quantities are raw head outputs; o, d the ray origin and unit direction of the cell's centre pixel; t_n = 0.1, t_f = 500 the depth range, s_max = 0.3 the scale cap [Assumed, `default.yaml:L96–100`]. The resulting Gaussian is G = [x, α, s, q, c] ∈ R^{14} [Stated, §4.1] (the paper lists the 14 attributes; the ray parameterization is the code's)."
+        }
+      ],
+      "code": "import math, torch, torch.nn.functional as F\n\ndef gaussians(raw, o, d, tn=0.1, tf=500.0, s_max=0.3, keep=0.2):\n    # raw: (G, 12); o, d: (G, 3) -> (int(keep*G), 14) = [x, alpha, scale, quat, rgb]\n    t_, rgb, s, q, a = raw.split([1, 3, 3, 4, 1], -1)\n    t = tn + (tf - tn) * torch.sigmoid(t_ - 1.65)\n    g = torch.cat([o + t * d, torch.sigmoid(a - 2), torch.clamp(torch.exp(s - (1 - math.log(s_max))), max=s_max),\n                   F.normalize(q, dim=-1), 0.5 * torch.tanh(rgb) + 0.5], -1)\n    idx = g[:, 3].argsort(descending=True)[: int(keep * g.shape[0])]\n    out = g[idx]\n    assert out.shape == (int(keep * raw.shape[0]), 14)\n    return out\n\nG = gaussians(torch.randn(1000, 12), torch.zeros(1000, 3), F.normalize(torch.randn(1000, 3), dim=-1))\nassert G.shape == (200, 14)",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      },
+      "nodes": [
+        "gs",
+        "prune",
+        "out"
+      ],
+      "links": {
+        "from": [
+          "s3-8",
+          "s3-3"
+        ],
+        "to": [
+          "s3-10"
+        ]
+      },
+      "track": {
+        "length": "N_keep",
+        "width": "C_G",
+        "length_label": "Gaussians"
+      },
+      "steps": [
+        {
+          "label": "split t̃ 1 | rgb 3 | s 3 | q 4 | α 1",
+          "shape": [
+            "V",
+            "N_gv",
+            "C_raw"
+          ],
+          "type": "other"
+        },
+        {
+          "label": "x = o + t·d, t ∈ [0.1, 500]",
+          "shape": [
+            "V",
+            "N_gv",
+            "3"
+          ],
+          "type": "repr"
+        },
+        {
+          "label": "activations → 14 attributes",
+          "shape": [
+            "V",
+            "N_gv",
+            "C_G"
+          ],
+          "type": "repr"
+        },
+        {
+          "label": "merge trajectories",
+          "shape": [
+            "B",
+            "N_g",
+            "C_G"
+          ],
+          "type": "concat"
+        },
+        {
+          "label": "keep top 20% by opacity",
+          "shape": [
+            "B",
+            "N_keep",
+            "C_G"
+          ],
+          "type": "pool"
+        }
+      ],
+      "plain_add": "This stage turns raw numbers into valid Gaussian parameters and merges the six trajectories into one scene. Each Gaussian is a soft coloured ellipsoid with a centre, three sizes, a rotation, an opacity and a colour [Stated, §4.1]. The page's version places the centre along the pixel's viewing ray, which keeps each Gaussian consistent with the camera that saw it. Gaussians of all trajectories are pooled and the faintest 80% by opacity are removed, leaving a compact scene [Stated, §4.2, App. B].",
+      "why_add": "The opacity pruning follows Long-LRM: an L1 penalty on opacity trains the network to make unneeded Gaussians nearly transparent, so they can be dropped [Stated, §4.2]. Ablation: without pruning, PSNR is 24.55 against 24.77 and rendering at 704 by 1280 takes 30 ms against 18 ms, a 1.67 times speed-up [Stated, Table 2, §6.3]. In numbers, the scene shrinks from 10,222,080 Gaussians to 2,044,416 [Stated, App. B]. The paper does not give the exact activation functions; those on this page come from the released code [Stated, §4.1]. The only cost is a sorting step and the risk of removing something useful, which the ablation does not show to matter."
+    },
+    {
+      "id": "s3-10",
+      "number": "3.10",
+      "title": "Rendering and the self-distillation loss",
+      "purpose": "Renders the student's Gaussians at the teacher's cameras and compares them with the teacher's RGB frames and ViPE depths; this is the only training signal [Stated, §3.2, §4.2].",
+      "input": {
+        "md": "G `(1, N_keep, 14)`; S sampled supervision cameras with teacher frames `(S, 3, H, W)` and depths `(S, 1, H, W)`; S = 9 for the static model, 12 for the dynamic model [Stated, Table 3].",
+        "shape": [
+          "B",
+          "N_keep",
+          "C_G"
+        ]
+      },
+      "operations": "Rasterize the Gaussians with gsplat at each supervision camera (white background), producing images and depth maps [Stated, App. B]; [Assumed, `src/models/recon/model_latent_recon.py:L298–313`]. Compute the loss of Eq. 1: MSE; LPIPS with VGG features; a scale-invariant depth loss (median-centred, mean-absolute-deviation-normalized depths compared with smooth L1); an L1 opacity regularizer [Stated, §4.2]; [Assumed, `src/models/utils/loss.py:L28–71, L113–144`]. For dynamic scenes, a target time is sampled per step and only frames of that time (from the 6 original and 6 motion-reversed trajectories) are used [Stated, §5].",
+      "output": {
+        "md": "A scalar loss; gradients flow only into the 3DGS decoder (3.5–3.9).",
+        "shape": [
+          "1"
+        ]
+      },
+      "connections": "From 3.9 (Gaussians) and 3.2 (teacher frames, depth). The cameras come from 3.1.",
+      "plain": "The student's 3D scene is photographed from some of the same camera positions as the teacher's videos, and the student is penalized for every difference in colour, perceived texture and depth, and for keeping Gaussians opaque that it does not need.",
+      "why": "RGB losses alone give flat geometry; the depth term fixes it and slightly improves image metrics (24.77 vs 24.31 PSNR) [Stated, §6.3, Table 2]. LPIPS makes the student robust to small inconsistencies between the teacher's videos and keeps high-frequency detail (LPIPS 0.224 vs 0.370 without it) [Stated, §6.3, Table 2]. The opacity term makes pruning possible [Stated, §4.2].",
+      "example": "Static stage 6: one scene per GPU, S = 9 renderings of 704 × 1280 from the 2,044,416 pruned Gaussians; LPIPS at 704 × 1280 (the code resizes only above 704 rows) [Assumed, `default.yaml:L133`, `src/models/utils/loss.py:L20–26`]. Training ran 6 days on 8 A100 80 GB for all seven stages [Stated, App. B].",
+      "pitfalls": [
+        "The code's opacity term is mean(sigmoid(α)) on the already activated opacity α ∈ (0, 1), not mean(α) [Assumed, `src/models/utils/loss.py:L142–144`]; both are monotone in α but the gradient differs by σ′(α).",
+        "In the default config λ_opacity = 0 and no pruning; both are switched on only in the `_prune` configs [Assumed, `default.yaml:L138–139`, `prune.yaml:L12–13`].",
+        "The depth loss masks invalid (non-positive or non-finite) target depth; the median is taken over all pixels after masking, as in the code."
+      ],
+      "equations": [
+        {
+          "latex": "\\mathcal{L} = \\lambda_{mse}\\,\\mathcal{L}_{mse} + \\lambda_{lpips}\\,\\mathcal{L}_{lpips} + \\lambda_{depth}\\,\\mathcal{L}_{depth} + \\lambda_{opacity}\\,\\mathcal{L}_{opacity},\\qquad I_{D_s} = \\mathrm{Render}\\big(G, \\{C_t\\}\\big)\\ \\text{vs.}\\ I_{D_{rgb}}",
+          "where": "L_mse and L_lpips compare rendered images I_{D_s} with teacher frames I_{D_rgb}; L_depth compares rendered depth with ViPE depth after removing scale and shift; L_opacity is the L1 norm of the opacities; λ_mse = 1.0, λ_lpips = 0.5, λ_depth = 0.05, λ_opacity = 0.1 [Stated, §4.2, Eq. 1]."
+        }
+      ],
+      "code": "import torch, torch.nn.functional as F\n\ndef depth_loss(pred, gt):\n    # pred, gt: (S, 1, H, W) -> scalar; median / mean-absolute-deviation normalisation, then smooth L1\n    valid = ((gt > 0) & torch.isfinite(gt)).float().flatten(1)\n    def norm(d):\n        d = d.flatten(1) * valid\n        c = (d - d.median(-1, keepdim=True).values) * valid\n        return c / (c.abs().sum(-1, keepdim=True) / valid.sum(-1, keepdim=True).clamp(min=1)).clamp(1e-3, 1e3)\n    return F.smooth_l1_loss(norm(pred) * valid, norm(gt) * valid)\n\ndef lyra_loss(img, gt, dep, gt_dep, opacity, lpips):\n    loss = F.mse_loss(img, gt) + 0.5 * lpips(img, gt) + 0.05 * depth_loss(dep, gt_dep) + 0.1 * opacity.mean()\n    assert loss.dim() == 0\n    return loss\n\nS, H, W = 9, 32, 48\nl = lyra_loss(torch.rand(S, 3, H, W), torch.rand(S, 3, H, W), torch.rand(S, 1, H, W) + 1, torch.rand(S, 1, H, W) + 1,\n              torch.rand(1000), lambda a, b: (a - b).abs().mean())\nassert l.shape == ()",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, §4.2"
+      },
+      "nodes": [
+        "render",
+        "loss"
+      ],
+      "phase": "train",
+      "links": {
+        "from": [
+          "s3-9",
+          "s3-2"
+        ]
+      },
+      "track": {
+        "length": "S*H*W",
+        "width": "3",
+        "length_label": "pixels"
+      },
+      "steps": [
+        {
+          "label": "rasterize at S teacher cameras",
+          "shape": [
+            "B",
+            "S",
+            "3",
+            "H",
+            "W"
+          ],
+          "op": "gsplat (3DGUT), white bg",
+          "type": "render"
+        },
+        {
+          "label": "rendered depth",
+          "shape": [
+            "B",
+            "S",
+            "1",
+            "H",
+            "W"
+          ],
+          "type": "render"
+        },
+        {
+          "label": "MSE + 0.5 LPIPS vs teacher frames",
+          "shape": [
+            "1"
+          ],
+          "type": "loss"
+        },
+        {
+          "label": "+ 0.05 depth (median/MAD, smooth L1)",
+          "shape": [
+            "1"
+          ],
+          "type": "loss"
+        },
+        {
+          "label": "+ 0.1 opacity L1",
+          "shape": [
+            "1"
+          ],
+          "type": "loss"
+        }
+      ],
+      "plain_add": "This stage is the teaching signal. The student's Gaussians are rendered from some of the same cameras as the teacher's frames; the loss adds pixel error (mean squared error), a perceptual loss (LPIPS with a VGG network), a depth loss and an L1 penalty on opacity, with weights 1.0, 0.5, 0.05 and 0.1 [Stated, §4.2, Eq. 1]. The depth target comes from an off-the-shelf estimator (ViPE) applied to the generated videos, with the scale-invariant depth loss from Long-LRM [Stated, §4.2].",
+      "why_add": "Using only the RGB losses was observed to give flattened geometry, so depth is added; the paper states it prevents flat geometry and even slightly helps image metrics, 24.77 PSNR against 24.31 without it [Stated, §4.2, §6.3, Table 2]. Without the LPIPS term the result is clearly worse: PSNR 23.74, SSIM 0.766 and LPIPS 0.370 against 24.77, 0.837 and 0.224, and the paper says LPIPS makes the student robust to small inconsistencies between teacher videos and keeps high-frequency detail [Stated, Table 2, §6.3]. The opacity term is what makes pruning possible. The cost is relying on a depth estimator and on the teacher videos, whose own errors are copied into the student."
+    }
+  ],
+  "hyperparams": [
+    {
+      "name": "video model",
+      "value": "GEN3C (Ren et al., 2025) on Cosmos, released checkpoint Gen3C-Cosmos-7B, frozen",
+      "group": "Teacher",
+      "prov_text": "[Stated, §3.1]; [Assumed, `cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py:L280`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1"
+      }
+    },
+    {
+      "name": "autoencoder",
+      "value": "Cosmos tokenizer, C = 16, τ = σ = 8 (Cosmos-Tokenize1-CV8x8x8-720p), frozen",
+      "group": "Teacher",
+      "prov_text": "[Stated, §3.1]; [Assumed, `default.yaml:L40–41`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.1"
+      }
+    },
+    {
+      "name": "trajectories",
+      "value": "V = 6: left, right, up, zoom-out, zoom-in, clockwise; movement distance drawn from [0.2, 0.3], [0.2, 0.3], [0.1, 0.2], [0.3, 0.4], [0.3, 0.4], [0.4, 0.6]",
+      "group": "Teacher",
+      "prov_text": "V = 6 [Stated, §3.2, Fig. 3]; types [Assumed, `cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py:L567–586`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, Fig. 3"
+      }
+    },
+    {
+      "name": "sampler",
+      "value": "35 diffusion steps, guidance 1",
+      "group": "Teacher",
+      "prov_text": "[Assumed, `cosmos_predict1/diffusion/inference/inference_utils.py:L117–118`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "`cosmos_predict1/diffusion/inference/inference_utils.py:L117–118`"
+      }
+    },
+    {
+      "name": "disocclusion mask",
+      "value": "conservative mask from a pixel-grid mesh (Eq. 2–3); mesh at 1/4 resolution, tolerance ε = 0.02",
+      "group": "Teacher",
+      "prov_text": "[Stated, App. A]; values [Assumed, `cosmos_predict1/diffusion/inference/forward_warp_utils_pytorch.py:L290, L331`]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. A"
+      }
+    },
+    {
+      "name": "static set",
+      "value": "59,031 images (FLUX from LLM prompts) × 6 trajectories = 354,186 videos",
+      "group": "Data",
+      "prov_text": "[Stated, §3.2, §6.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§3.2, §6.1"
+      }
+    },
+    {
+      "name": "dynamic set",
+      "value": "7,378 videos (Cosmos / Wan) × 6 = 44,268 videos; poses and depth by ViPE",
+      "group": "Data",
+      "prov_text": "[Stated, §5, §6.1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5, §6.1"
+      }
+    },
+    {
+      "name": "depth targets",
+      "value": "ViPE video depth",
+      "group": "Data",
+      "prov_text": "[Stated, §4.2]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2"
+      }
+    },
+    {
+      "name": "blocks",
+      "value": "2 × (7 Mamba-2 + 1 Transformer), D = 512",
+      "group": "Decoder",
+      "prov_text": "[Stated, §4.1]; order 7M then T [Assumed, `src/models/utils/model.py:L123–134`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "name": "Mamba-2",
+      "value": "bidirectional scan (two scan modules sharing in/out projections), RMSNorm pre-norm, chunk 256",
+      "group": "Decoder",
+      "prov_text": "[Assumed, `src/models/utils/mamba2.py:L254–297`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "`src/models/utils/mamba2.py:L254–297`"
+      }
+    },
+    {
+      "name": "positional encoding",
+      "value": "none (`use_pos_embedding: false`); Plücker rays carry position",
+      "group": "Decoder",
+      "prov_text": "[Assumed, `default.yaml:L36`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "`default.yaml:L36`"
+      }
+    },
+    {
+      "name": "head",
+      "value": "ConvTranspose3d kernel (9, 2, 2), stride (8, 2, 2), padding (4, 0, 0), 512 → 12",
+      "group": "Decoder",
+      "prov_text": "[Stated, §4.1] \"transposed 3D convolution\"; sizes [Assumed, `src/models/recon/model_latent_recon.py:L86–104, L172–174`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.1"
+      }
+    },
+    {
+      "name": "Gaussian ranges",
+      "value": "ray depth in [0.1, 500] with pre-sigmoid shift −1.65; scale cap 0.3; opacity σ(x − 2)",
+      "group": "Decoder",
+      "prov_text": "[Assumed, `default.yaml:L96–100`, `src/models/recon/model_latent_recon.py:L186–194, L327–351`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "`default.yaml:L96–100`, `src/models/recon/model_latent_recon.py:L186–194, L327–351`"
+      }
+    },
+    {
+      "name": "weights",
+      "value": "λ_mse = 1.0, λ_lpips = 0.5, λ_depth = 0.05, λ_opacity = 0.1",
+      "group": "Loss",
+      "prov_text": "[Stated, §4.2, Eq. 1]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2, Eq. 1"
+      }
+    },
+    {
+      "name": "LPIPS backbone",
+      "value": "VGG",
+      "group": "Loss",
+      "prov_text": "[Stated, §4.2]; [Assumed, `train.py:L303`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2"
+      }
+    },
+    {
+      "name": "opacity pruning",
+      "value": "remove the 80% least opaque Gaussians",
+      "group": "Loss",
+      "prov_text": "[Stated, §4.2]; [Assumed, `prune.yaml:L12–13`]",
+      "prov": {
+        "label": "stated",
+        "cite": "§4.2"
+      }
+    },
+    {
+      "name": "progressive schedule (H × W, L, V, S, B, steps)",
+      "value": "176×320, 17, 1, 17, 4, 10k → 176×320, 49, 1, 49, 4, 2.5k → 352×640, 49, 1, 49, 2, 2.5k → 704×1280, 49, 1, 49, 1, 2.5k → 704×1280, 121, 1, 9, 1, 57.5k → 704×1280, 121, 1–6, 9, 1, 7k; dynamic: 704×1280, 121, 6, 12, 1, 10k",
+      "group": "Training",
+      "prov_text": "[Stated, Table 3]",
+      "prov": {
+        "label": "stated",
+        "cite": "Table 3"
+      }
+    },
+    {
+      "name": "optimizer",
+      "value": "AdamW, lr 1e−4 constant after 100 warm-up steps, β = (0.9, 0.999), weight decay 0.01, grad clip 1.0, bf16",
+      "group": "Training",
+      "prov_text": "[Assumed, `default.yaml:L104–123`]",
+      "prov": {
+        "label": "assumed",
+        "cite": "`default.yaml:L104–123`"
+      }
+    },
+    {
+      "name": "compute",
+      "value": "6 days on 8 A100 80 GB (static + dynamic)",
+      "group": "Training",
+      "prov_text": "[Stated, App. B]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. B"
+      }
+    },
+    {
+      "name": "renderer",
+      "value": "gsplat; the released config enables its 3DGUT path (`with_ut`, `with_eval3d`)",
+      "group": "Training",
+      "prov_text": "[Stated, App. B]; [Assumed, `default.yaml:L93`, `src/rendering/gs_deferred.py:L116–121`]",
+      "prov": {
+        "label": "stated",
+        "cite": "App. B"
+      }
+    },
+    {
+      "name": "initialization",
+      "value": "D_d from the final static D_s; time patchifiers zero-initialized",
+      "group": "Dynamic",
+      "prov_text": "[Stated, §5, App. B]",
+      "prov": {
+        "label": "stated",
+        "cite": "§5, App. B"
+      }
+    },
+    {
+      "name": "speed",
+      "value": "decoder forward 3213 ms (V = 6, L = 121, 704 × 1280); rendering 18 ms per frame with pruning, 30 ms without",
+      "group": "Inference",
+      "prov_text": "[Stated, §6.3]",
+      "prov": {
+        "label": "stated",
+        "cite": "§6.3"
+      }
+    }
+  ],
+  "config_note": "Shapes in the code are `(B, frames, C, h, w)` per view, with views stacked along the frame axis (`b (v t) c h w`). The main configuration is the released 704 × 1280 model with V = 6 trajectories of L = 121 frames (Table 3 stages 6–7). Values found only in the code are [Assumed] with file and line at commit `9fffc9a` of nv-tlabs/lyra; paths are relative to `Lyra-1/`. \"`default.yaml`\" is `configs/training/default.yaml`; \"`prune.yaml`\" is `configs/training/3dgs_res_704_1280_views_121_multi_6_prune.yaml` (the config the released static checkpoint is loaded with, `configs/demo/lyra_static.yaml:L18`).",
+  "stages_intro": "Ten stages. Stages 3.1–3.2 are the frozen teacher (they produce the decoder's inputs and, in training, its targets); 3.3–3.9 are one forward pass of the 3DGS decoder; 3.10 exists only in training. Worked examples use the released static model: one scene, V = 6 trajectories of 121 frames at 704 × 1280, bf16 activations.",
+  "interactions": {
+    "intro": "Lyra is a two-model system with a one-way dependency. The teacher (GEN3C, frozen) decides what the scene looks like from six camera paths; the student (the 3DGS decoder, 32.75 M parameters) learns to turn the teacher's latent representation into one consistent explicit 3D scene. They share the latent space of one frozen video autoencoder, which also encodes cameras and times for the student. Training needs the teacher's RGB decoder for targets; inference does not.",
+    "roles": [
+      {
+        "component": "3D cache and trajectory sampler (no weights)",
+        "text": "define where the six camera paths go and what the teacher must fill in (3.1)."
+      },
+      {
+        "component": "GEN3C video DiT (frozen, 7.24 B)",
+        "text": "imagines consistent videos along each path; its latents are the student's input (3.2)."
+      },
+      {
+        "component": "Video encoder E (frozen)",
+        "text": "compresses Plücker rays and time codes onto the latent grid (3.3, 3.4)."
+      },
+      {
+        "component": "RGB decoder D_rgb (frozen, training only)",
+        "text": "turns teacher latents into the frames that supervise the student (3.2)."
+      },
+      {
+        "component": "ViPE (frozen, training only)",
+        "text": "provides consistent video depth for the depth loss (3.10)."
+      },
+      {
+        "component": "Patch embeddings",
+        "text": "bring latents, cameras and times to width 512 and join all views (3.5)."
+      },
+      {
+        "component": "Mamba-2 layers",
+        "text": "cheap long-range mixing along the 337,920-token sequence (3.6)."
+      },
+      {
+        "component": "Transformer layers",
+        "text": "global multi-view fusion (3.7)."
+      },
+      {
+        "component": "Transposed 3D conv head",
+        "text": "back to per-frame, per-8 × 8-block Gaussian channels (3.8)."
+      },
+      {
+        "component": "Gaussian parameterization and pruning",
+        "text": "explicit, compact 3DGS output (3.9)."
+      },
+      {
+        "component": "Renderer and loss",
+        "text": "the self-distillation signal (3.10)."
+      }
+    ],
+    "flows": [
+      {
+        "id": "s-4-2-training-flow-step-by-step",
+        "title": "Training flow, step by step",
+        "steps": [
+          {
+            "md": "Offline: generate 59,031 images from LLM prompts with FLUX; for each, sample six trajectories, build and render the 3D cache, run GEN3C and store latents, decoded frames and ViPE depth [Stated, §3.2, §6.1]."
+          },
+          {
+            "md": "Sample a scene and, from stage 6 on, 1–6 of its trajectories; sample S supervision frames [Stated, Table 3]."
+          },
+          {
+            "md": "Compute full-resolution Plücker embeddings and encode them with E (3.3); for the dynamic model also encode source and target times (3.4)."
+          },
+          {
+            "md": "Forward through the decoder (3.5–3.9) to get G."
+          },
+          {
+            "md": "Render G at the S cameras and compute Eq. 1 against teacher frames and depths (3.10); update D_s with AdamW (lr 1e−4) [Assumed, `default.yaml:L112`]."
+          },
+          {
+            "md": "Progressive schedule: 176 × 320 → 352 × 640 → 704 × 1280, 17 → 49 → 121 frames, 1 → 6 trajectories, then the dynamic model initialized from the final static one, with time patchifiers zero-initialized and 12 supervision trajectories per time step (6 original + 6 motion-reversed) [Stated, Table 3, §5, App. B]."
+          }
+        ]
+      },
+      {
+        "id": "s-4-3-inference-flow-step-by-step",
+        "title": "Inference flow, step by step",
+        "steps": [
+          {
+            "md": "Text → image (FLUX) or a user image; or an input video with ViPE poses for 4D [Stated, §3.2, §5]."
+          },
+          {
+            "md": "Build the 3D cache, render six trajectories and run GEN3C to get Z (3.1, 3.2); the RGB decoder is not used [Stated, Fig. 4 caption]."
+          },
+          {
+            "md": "Encode Plücker rays (and times for 4D, choosing the target time) and run the decoder once (3.3–3.9): 3213 ms for V = 6, L = 121, 704 × 1280 [Stated, §6.3]."
+          },
+          {
+            "md": "Render the 2,044,416 Gaussians from any viewpoint in real time (18 ms per 704 × 1280 frame) or export them (.ply → .usdz for Isaac Sim) [Stated, §6.3, App. D]."
+          }
+        ]
+      }
+    ],
+    "figures": [
+      "fig-4"
+    ]
+  },
+  "params": [
+    {
+      "name": "Latent patch embedding (Conv3d + LN)",
+      "value": 34304,
+      "how": "16 · 1 · 2 · 2 · 512 + 512 + 2 · 512",
+      "expr": "C*p*p*D + D + 2*D",
+      "nodes": [
+        "pe"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "16 · 1 · 2 · 2 · 512 + 512 + 2 · 512"
+      }
+    },
+    {
+      "name": "Plücker patch embedding (Conv3d + LN, zero-init)",
+      "value": 67072,
+      "how": "32 · 1 · 2 · 2 · 512 + 512 + 2 · 512",
+      "expr": "C2*p*p*D + D + 2*D",
+      "nodes": [
+        "pe"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "32 · 1 · 2 · 2 · 512 + 512 + 2 · 512"
+      }
+    },
+    {
+      "name": "Time patch embeddings, source + target (zero-init)",
+      "value": 68608,
+      "how": "2 · (16 · 2 · 2 · 512 + 512 + 2 · 512)",
+      "expr": "2*(C*p*p*D + D + 2*D)",
+      "nodes": [
+        "pe"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "2 · (16 · 2 · 2 · 512 + 512 + 2 · 512)"
+      }
+    },
+    {
+      "name": "Mamba-2 layers (14)",
+      "value": 26057024,
+      "how": "14 · (512 + 512 · 2576 + 2 · (1536 · 4 + 1536 + 3 · 16 + 1024) + 1024 · 512) = 14 · 1,861,216",
+      "expr": "n_m*(D + D*D_mi + 2*((d_in + 2*N_s)*(k_c + 1) + 3*n_s + d_in) + d_in*D)",
+      "nodes": [
+        "mamba"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "14 · (512 + 512 · 2576 + 2 · (1536 · 4 + 1536 + 3 · 16 + 1024) + 1024 · 512) = 14 · 1,861,216"
+      }
+    },
+    {
+      "name": "Transformer layers (2)",
+      "value": 6304768,
+      "how": "2 · (2 · 2 · 512 + 512 · 1536 + 1536 + 512 · 512 + 512 + 512 · 2048 + 2048 + 2048 · 512 + 512) = 2 · 3,152,384",
+      "expr": "n_t*(4*D + 3*D*D + 3*D + D*D + D + 2*D*D_ff + D_ff + D)",
+      "nodes": [
+        "attn",
+        "mlp"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "2 · (2 · 2 · 512 + 512 · 1536 + 1536 + 512 · 512 + 512 + 512 · 2048 + 2048 + 2048 · 512 + 512) = 2 · 3,152,384"
+      }
+    },
+    {
+      "name": "Final LayerNorm",
+      "value": 1024,
+      "how": "2 · 512",
+      "expr": "2*D",
+      "nodes": [
+        "head"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "2 · 512"
+      }
+    },
+    {
+      "name": "Transposed 3D conv head",
+      "value": 221196,
+      "how": "512 · 12 · 9 · 2 · 2 + 12",
+      "expr": "D*C_raw*(tau + 1)*p*p + C_raw",
+      "nodes": [
+        "head"
+      ],
+      "prov": {
+        "label": "derived",
+        "formula": "512 · 12 · 9 · 2 · 2 + 12"
+      }
+    }
+  ],
+  "params_note": "The paper reports no parameter count for the 3DGS decoder [Stated, App. B] (\"significantly smaller\" than 24 layers × 1024). Counts are [Derived] from the released configuration (`default.yaml` + `prune.yaml`) and were checked by instantiating both the §6.1 skeleton and the official `LatentRecon` on the meta device (identical, 32,753,996; `work/lyra/official_check.py`). The frozen teacher (GEN3C-Cosmos-7B, 7,237,257,216 [Derived] on the GEN3C page), the Cosmos tokenizer, LPIPS-VGG and ViPE are not counted.\n\nThe Mamba-2 layers hold 79.55% of the weights and the two Transformer layers 19.25% [Derived]; input and output layers together are under 1.2%. Total: ≈ 32.75 M; the static model uses 32,685,388 (the time patchifiers exist but are unused). Compute is the other way round: the two attention layers cost about 2.3 × 10¹⁴ FLOP each for 337,920 tokens (3.7), which is why a Transformer-only decoder is 6.5× slower [Stated, §6.3].",
+  "tables": [
+    {
+      "id": "s-4-5-reported-results-context-for-verification",
+      "title": "Reported results (context for verification)",
+      "columns": [
+        "Task (metric)",
+        "Lyra",
+        "Reference",
+        "Source"
+      ],
+      "rows": [
+        [
+          "Image → 3D, RealEstate10K (PSNR / SSIM / LPIPS)",
+          "21.79 / 0.752 / 0.219",
+          "Bolt3D 21.54 / 0.747 / 0.234",
+          "[Stated, Table 1]"
+        ],
+        [
+          "Image → 3D, DL3DV (PSNR / SSIM / LPIPS)",
+          "20.09 / 0.583 / 0.313",
+          "Wonderland 16.64 / 0.574 / 0.325",
+          "[Stated, Table 1]"
+        ],
+        [
+          "Image → 3D, Tanks-and-Temples (PSNR / SSIM / LPIPS)",
+          "19.24 / 0.570 / 0.336",
+          "Wonderland 15.90 / 0.510 / 0.344",
+          "[Stated, Table 1]"
+        ],
+        [
+          "Lyra dataset ablations (PSNR)",
+          "24.77",
+          "real data only 19.08; w/o multi-view fusion 17.73; w/o Mamba-2 24.58; w/o latent 3DGS OOM",
+          "[Stated, Table 2]"
+        ],
+        [
+          "Static Lyra set vs BTimer (GEN3C) (PSNR / SSIM / LPIPS)",
+          "24.92 / 0.834 / 0.183",
+          "16.32 / 0.580 / 0.427",
+          "[Stated, Table 4a]"
+        ],
+        [
+          "Dynamic Lyra set vs BTimer (GEN3C), 512 × 512 crops",
+          "23.07 / 0.779 / 0.231",
+          "20.29 / 0.687 / 0.315",
+          "[Stated, Table 4b]"
+        ]
+      ]
+    }
+  ],
+  "summary": {
+    "rows": [
+      {
+        "number": "3.1",
+        "module": "Trajectories + 3D cache",
+        "input": "image `(1, 3, 704, 1280)`",
+        "ops": "depth, unproject, render along 6 × 121 cameras, conservative mask",
+        "output": "I `(6, 121, 3, 704, 1280)`, M `(6, 121, 1, 704, 1280)`",
+        "prov": "[Stated, §3.1, App. A]; trajectories [Assumed, code]",
+        "stage": "s3-1"
+      },
+      {
+        "number": "3.2",
+        "module": "Frozen GEN3C teacher",
+        "input": "renderings, masks, image",
+        "ops": "6 × (35-step sampling), stack; train: D_rgb, ViPE",
+        "output": "Z `(6, 16, 16, 88, 160)`; frames `(726, 3, 704, 1280)`",
+        "prov": "[Stated, §3.1–3.2]",
+        "stage": "s3-2"
+      },
+      {
+        "number": "3.3",
+        "module": "Plücker through encoder",
+        "input": "cameras",
+        "ops": "rays at 704 × 1280, encode o × d and d separately, concat; low-res rays",
+        "output": "`(6, 16, 32, 88, 160)`; rays `(6, 121, 3, 88, 160)`",
+        "prov": "[Stated, §4.1, App. B]; no MLP [Assumed, code]",
+        "stage": "s3-3"
+      },
+      {
+        "number": "3.4",
+        "module": "Time encoding (4D)",
+        "input": "times `(121,)`, t*",
+        "ops": "[t, cos t, sin t], repeat, encode, repeat target",
+        "output": "T_src, T_tgt `(16, 16, 88, 160)`",
+        "prov": "[Stated, §5, App. B]",
+        "stage": "s3-4"
+      },
+      {
+        "number": "3.5",
+        "module": "Patchify + sum + join",
+        "input": "Z, E_enc (+ T_src, T_tgt)",
+        "ops": "Conv3d 1 × 2 × 2 → 512 + LN per stream, sum, views into sequence",
+        "output": "`(1, 337920, 512)`",
+        "prov": "[Stated, §4.1]; norms [Assumed, code]",
+        "stage": "s3-5"
+      },
+      {
+        "number": "3.6",
+        "module": "Mamba-2 × 14",
+        "input": "`(1, 337920, 512)`",
+        "ops": "RMSNorm, in-proj 2576, bidirectional SSD scan (state 256, 16 heads), gated RMSNorm, out-proj, residual",
+        "output": "`(1, 337920, 512)`",
+        "prov": "[Stated, §4.1]; sizes [Assumed, code]",
+        "stage": "s3-6"
+      },
+      {
+        "number": "3.7",
+        "module": "Transformer × 2",
+        "input": "`(1, 337920, 512)`",
+        "ops": "LN, 8-head global attention, LN, GELU MLP 2048, residuals; final LN",
+        "output": "`(1, 337920, 512)`",
+        "prov": "[Stated, §4.1]; sizes [Assumed, code]",
+        "stage": "s3-7"
+      },
+      {
+        "number": "3.8",
+        "module": "Transposed 3D conv head",
+        "input": "`(6, 512, 16, 44, 80)`",
+        "ops": "ConvT3d k (9, 2, 2), s (8, 2, 2), pad (4, 0, 0)",
+        "output": "`(6, 12, 121, 88, 160)`",
+        "prov": "[Stated, §4.1, App. B]; sizes [Assumed, code]",
+        "stage": "s3-8"
+      },
+      {
+        "number": "3.9",
+        "module": "Gaussians, merge, prune",
+        "input": "raw channels + rays",
+        "ops": "ray depth, activations, concat views, keep top 20% opacity",
+        "output": "`(1, 2044416, 14)`",
+        "prov": "[Stated, §4.1–4.2, App. B]; activations [Assumed, code]",
+        "stage": "s3-9"
+      },
+      {
+        "number": "3.10",
+        "module": "Render + loss",
+        "input": "G, S = 9 cameras, teacher frames + depth",
+        "ops": "gsplat, MSE + 0.5 LPIPS + 0.05 depth + 0.1 opacity",
+        "output": "scalar",
+        "prov": "[Stated, §4.2, Eq. 1]",
+        "stage": "s3-10"
+      }
+    ],
+    "intro": "Shapes for the released static model, one scene, V = 6 trajectories of 121 frames at 704 × 1280."
+  },
+  "impl": {
+    "intro": "The official repository (nv-tlabs/lyra, commit `9fffc9a`, folder `Lyra-1/`) contains the 3DGS decoder (`src/models/recon/model_latent_recon.py`), training and sampling scripts, all progressive configs, and a copy of GEN3C / Cosmos-Predict1 with the conservative-mask renderer and the multi-trajectory data generator. The skeleton below reproduces the decoder with a pure-PyTorch reference Mamba-2 scan, plus stand-ins for the frozen encoder, the renderer and LPIPS. It runs end to end on CPU with tiny widths (asserts pass), and at full width its parameter count, built on the meta device, is 32,753,996, identical per module to the official `LatentRecon` built from `default.yaml` + `prune.yaml` with stubbed CUDA-only packages (`work/lyra/official_check.py`).",
+    "full_code": "import math, torch, torch.nn as nn, torch.nn.functional as F\n\n# ---------------------------------------------------------------- frozen teacher parts (stand-ins)\nclass CausalVAEStandIn(nn.Module):\n    \"\"\"Shape stand-in for the frozen Cosmos CV8x8x8 tokenizer encoder E (3 -> C, 8x in time after frame 0, 8x in space).\n    The real encoder is a pretrained causal 3D CNN; it is never trained in Lyra.\"\"\"\n    def __init__(self, c=16, tau=8, sigma=8):\n        super().__init__(); self.tau, self.sigma, self.c = tau, sigma, c\n        self.first = nn.Conv3d(3, c, (1, sigma, sigma), stride=(1, sigma, sigma))\n        self.rest = nn.Conv3d(3, c, (tau, sigma, sigma), stride=(tau, sigma, sigma))\n        self.requires_grad_(False)\n    def forward(self, x):                                   # (N, L, 3, H, W) -> (N, T, C, h, w)\n        N, L, _, H, W = x.shape\n        assert (L - 1) % self.tau == 0 and H % self.sigma == 0 and W % self.sigma == 0\n        v = x.transpose(1, 2)\n        z = torch.cat([self.first(v[:, :, :1]), self.rest(v[:, :, 1:])], 2) if L > 1 else self.first(v)\n        z = z.transpose(1, 2)\n        assert z.shape == (N, (L - 1) // self.tau + 1, self.c, H // self.sigma, W // self.sigma)\n        return z\n\n\ndef plucker_rays(K, c2w, H, W):\n    \"\"\"K: (N, 4) = fx, fy, cx, cy in pixels; c2w: (N, 4, 4). Returns o, d: (N, 3, H, W) and Plücker (N, 6, H, W) = [o x d, d].\"\"\"\n    N = K.shape[0]\n    j, i = torch.meshgrid(torch.arange(H, dtype=K.dtype) + 0.5, torch.arange(W, dtype=K.dtype) + 0.5, indexing=\"ij\")\n    dirs = torch.stack([(i[None] - K[:, 2, None, None]) / K[:, 0, None, None],\n                        (j[None] - K[:, 3, None, None]) / K[:, 1, None, None], torch.ones(N, H, W)], -1)\n    d = F.normalize(torch.einsum(\"nij,nhwj->nhwi\", c2w[:, :3, :3], dirs), dim=-1)\n    o = c2w[:, None, None, :3, 3].expand_as(d)\n    pl = torch.cat([torch.cross(o, d, dim=-1), d], -1)\n    out = [t.permute(0, 3, 1, 2) for t in (o, d, pl)]\n    assert out[2].shape == (N, 6, H, W)\n    return out\n\n\ndef time_embedding(t):\n    \"\"\"t: (N,) normalised to [0, 1] -> (N, 3) = [t, cos t, sin t] (2-d sinusoid at frequency 1 plus the raw value).\"\"\"\n    return torch.stack([t, torch.cos(t), torch.sin(t)], -1)\n\n\n# ---------------------------------------------------------------- 3DGS decoder D_s / D_d\nclass PatchEmbed3D(nn.Module):\n    def __init__(self, c_in, d, p=2, zero_init=False):\n        super().__init__()\n        self.proj = nn.Conv3d(c_in, d, (1, p, p), stride=(1, p, p)); self.norm = nn.LayerNorm(d)\n        if zero_init:\n            nn.init.zeros_(self.proj.weight); nn.init.zeros_(self.proj.bias)\n    def forward(self, x):                                   # (N, T, c_in, h, w) -> (N, T*h/p*w/p, d)\n        N, T, _, h, w = x.shape\n        y = self.proj(x.transpose(1, 2)).flatten(2).transpose(1, 2)\n        y = self.norm(y)\n        assert y.shape == (N, T * (h // self.proj.kernel_size[1]) * (w // self.proj.kernel_size[2]), self.proj.out_channels)\n        return y\n\n\nclass RMSNorm(nn.Module):\n    def __init__(self, d, eps=1e-5):\n        super().__init__(); self.weight = nn.Parameter(torch.ones(d)); self.eps = eps\n    def forward(self, x):\n        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight\n\n\nclass SSDScan(nn.Module):\n    \"\"\"One scan direction of Mamba-2 (conv1d + selective state-space scan + gated RMSNorm). Reference loop, not the fused kernel.\"\"\"\n    def __init__(self, d_inner, n_state, n_heads, headdim, d_conv=4, ngroups=1):\n        super().__init__()\n        self.di, self.ns, self.nh, self.P, self.g = d_inner, n_state, n_heads, headdim, ngroups\n        conv_dim = d_inner + 2 * ngroups * n_state\n        self.conv1d = nn.Conv1d(conv_dim, conv_dim, d_conv, groups=conv_dim, padding=d_conv - 1)\n        dt = torch.exp(torch.rand(n_heads) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(min=1e-4)\n        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))          # inverse softplus\n        self.A_log = nn.Parameter(torch.log(torch.empty(n_heads).uniform_(1, 16)))\n        self.D = nn.Parameter(torch.ones(n_heads))\n        self.norm = RMSNorm(d_inner)\n    def forward(self, zxbcdt):                              # (N, S, 2*di + 2*g*ns + nh) -> (N, S, di)\n        N, S, _ = zxbcdt.shape\n        z, xBC, dt = torch.split(zxbcdt, [self.di, self.di + 2 * self.g * self.ns, self.nh], -1)\n        xBC = F.silu(self.conv1d(xBC.transpose(1, 2))[..., :S].transpose(1, 2))\n        x, Bm, Cm = torch.split(xBC, [self.di, self.ns, self.ns], -1)\n        dt = F.softplus(dt + self.dt_bias)                  # (N, S, nh)\n        A = -torch.exp(self.A_log)                          # (nh,)\n        x = x.view(N, S, self.nh, self.P)\n        h = x.new_zeros(N, self.nh, self.P, self.ns); ys = []\n        for t in range(S):\n            h = torch.exp(dt[:, t] * A)[..., None, None] * h + (dt[:, t, :, None] * x[:, t])[..., None] * Bm[:, t, None, None, :]\n            ys.append(torch.einsum(\"nhps,ns->nhp\", h, Cm[:, t]) + self.D[:, None] * x[:, t])\n        y = torch.stack(ys, 1).reshape(N, S, self.di)\n        y = self.norm(y * F.silu(z))                        # gate, then RMSNorm (norm_before_gate=False)\n        assert y.shape == (N, S, self.di)\n        return y\n\n\nclass Mamba2Layer(nn.Module):\n    \"\"\"Pre-RMSNorm residual Mamba-2 layer with a bidirectional scan (Long-LRM variant).\"\"\"\n    def __init__(self, d, n_state=256, expand=2, headdim=64, d_conv=4):\n        super().__init__()\n        di = expand * d; nh = di // headdim\n        self.norm = RMSNorm(d, eps=1e-5)\n        self.in_proj = nn.Linear(d, 2 * di + 2 * n_state + nh, bias=False)\n        self.scans = nn.ModuleList([SSDScan(di, n_state, nh, headdim, d_conv) for _ in range(2)])\n        self.out_proj = nn.Linear(di, d, bias=False)\n    def forward(self, x):                                   # (N, S, d) -> (N, S, d)\n        u = self.in_proj(self.norm(x))\n        y = self.scans[0](u) + self.scans[1](u.flip(1)).flip(1)\n        out = x + self.out_proj(y)\n        assert out.shape == x.shape\n        return out\n\n\nclass TransformerLayer(nn.Module):\n    \"\"\"Pre-LN ViT block: global self-attention over all tokens of all views, then a GELU MLP.\"\"\"\n    def __init__(self, d, n_heads=8, mlp_ratio=4):\n        super().__init__()\n        self.n_heads = n_heads\n        self.norm1 = nn.LayerNorm(d, eps=1e-6); self.qkv = nn.Linear(d, 3 * d); self.proj = nn.Linear(d, d)\n        self.norm2 = nn.LayerNorm(d, eps=1e-6)\n        self.mlp = nn.Sequential(nn.Linear(d, mlp_ratio * d), nn.GELU(), nn.Linear(mlp_ratio * d, d))\n    def forward(self, x):                                   # (N, S, d) -> (N, S, d)\n        N, S, d = x.shape\n        q, k, v = self.qkv(self.norm1(x)).view(N, S, 3, self.n_heads, d // self.n_heads).permute(2, 0, 3, 1, 4)\n        a = F.scaled_dot_product_attention(q, k, v)         # no mask, no positional encoding\n        assert a.shape == (N, self.n_heads, S, d // self.n_heads)\n        x = x + self.proj(a.transpose(1, 2).reshape(N, S, d))\n        x = x + self.mlp(self.norm2(x))\n        assert x.shape == (N, S, d)\n        return x\n\n\nclass LyraDecoder(nn.Module):\n    \"\"\"3DGS decoder D_s (static) / D_d (dynamic, with time embeddings). Released configuration in the defaults.\"\"\"\n    def __init__(self, c=16, d=512, n_heads=8, depth=16, tf_every=8, p=2, tau=8, n_state=256, headdim=64,\n                 c_out=12, prune_ratio=0.8, dnear=0.1, dfar=500.0, scale_cap=0.3, dist_shift=-1.65):\n        super().__init__()\n        self.c, self.d, self.p, self.tau, self.c_out, self.prune_ratio = c, d, p, tau, c_out, prune_ratio\n        self.dnear, self.dfar, self.scale_cap, self.dist_shift = dnear, dfar, scale_cap, dist_shift\n        self.patch_embed = PatchEmbed3D(c, d, p)                            # video latents Z\n        self.patch_plucker = PatchEmbed3D(2 * c, d, p, zero_init=True)      # encoded Plücker E_enc (2C channels)\n        self.patch_time = PatchEmbed3D(c, d, p, zero_init=True)             # encoded source time T_src\n        self.patch_time_tgt = PatchEmbed3D(c, d, p, zero_init=True)         # encoded target time T_tgt\n        self.blocks = nn.ModuleList([TransformerLayer(d, n_heads) if (i + 1) % tf_every == 0\n                                     else Mamba2Layer(d, n_state, 2, headdim) for i in range(depth)])\n        self.norm = nn.LayerNorm(d, eps=1e-6)\n        self.deconv = nn.ConvTranspose3d(d, c_out, (tau + 1, p, p), stride=(tau, p, p), padding=(tau // 2, 0, 0))\n\n    def gaussians_from_raw(self, x, rays_o, rays_d):        # (N, G, 12) -> (N, G, 14)\n        dist, rgb, scale, rot, opa = x.split([1, 3, 3, 4, 1], -1)\n        w = torch.sigmoid(dist + self.dist_shift)\n        depth = self.dnear * (1 - w) + self.dfar * w\n        pos = rays_o + rays_d * depth\n        scale = torch.minimum(torch.exp(scale - (1 - math.log(self.scale_cap))), torch.tensor(self.scale_cap))\n        g = torch.cat([pos, torch.sigmoid(opa - 2.0), scale, F.normalize(rot, dim=-1), 0.5 * torch.tanh(rgb) + 0.5], -1)\n        assert g.shape == x.shape[:-1] + (14,)\n        return g\n\n    def forward(self, Z, E_enc, rays_o, rays_d, T_src=None, T_tgt=None):\n        # Z: (B, V, T, C, h, w); E_enc: (B, V, T, 2C, h, w); rays_o/d: (B, V, L, 3, h, w) at one ray per 8x8 pixels\n        # T_src: (B, T, C, h, w), T_tgt: (B, 1, C, h, w) (dynamic decoder only, shared by all views)\n        B, V, T, C, h, w = Z.shape\n        L = (T - 1) * self.tau + 1\n        assert E_enc.shape == (B, V, T, 2 * C, h, w) and rays_o.shape == (B, V, L, 3, h, w)\n        x = self.patch_embed(Z.flatten(0, 1))                                # (B*V, T*h/p*w/p, d)\n        if T_src is not None:\n            ts = self.patch_time(T_src) + self.patch_time_tgt(T_tgt.expand(-1, T, -1, -1, -1))\n            x = x + ts.repeat_interleave(V, 0)\n        x = x + self.patch_plucker(E_enc.flatten(0, 1))\n        n_v = T * (h // self.p) * (w // self.p)\n        assert x.shape == (B * V, n_v, self.d)\n        x = x.view(B, V * n_v, self.d)                                       # all views in one sequence\n        for blk in self.blocks:\n            x = blk(x)\n        x = self.norm(x)\n        x = x.view(B * V, T, h // self.p, w // self.p, self.d).permute(0, 4, 1, 2, 3)\n        raw = self.deconv(x)                                                 # (B*V, 12, L, h, w)\n        assert raw.shape == (B * V, self.c_out, L, h, w)\n        raw = raw.view(B, V, self.c_out, L * h * w).permute(0, 1, 3, 2).reshape(B, V * L * h * w, self.c_out)\n        ro = rays_o.permute(0, 1, 2, 4, 5, 3).reshape(B, V * L * h * w, 3)\n        rd = rays_d.permute(0, 1, 2, 4, 5, 3).reshape(B, V * L * h * w, 3)\n        g = self.gaussians_from_raw(raw, ro, rd)                             # (B, N_g, 14)\n        if self.prune_ratio > 0:                                             # keep the 20% most opaque\n            n_keep = int(g.shape[1] * (1 - self.prune_ratio))\n            idx = g[..., 3].argsort(1, descending=True)[:, :n_keep]\n            g = g.gather(1, idx[..., None].expand(-1, -1, 14))\n        assert g.shape == (B, int(V * L * h * w * (1 - self.prune_ratio)) if self.prune_ratio > 0 else V * L * h * w, 14)\n        return g\n\n\n# ---------------------------------------------------------------- differentiable rendering stand-in + losses\ndef render_stand_in(g, K, w2c, H, W, radius=1.5):\n    \"\"\"Tiny soft point splat used only to exercise shapes and gradients (Lyra uses gsplat / 3DGUT rasterization).\n    g: (B, G, 14); K: (B, S, 4); w2c: (B, S, 4, 4) -> rgb (B, S, 3, H, W), depth (B, S, 1, H, W).\"\"\"\n    B, S = K.shape[:2]\n    pos, opa, rgb = g[..., :3], g[..., 3], g[..., 11:14]\n    pc = torch.einsum(\"bsij,bgj->bsgi\", w2c[..., :3, :3], pos) + w2c[..., None, :3, 3]\n    z = pc[..., 2].clamp(min=1e-3)\n    u = K[..., 0, None] * pc[..., 0] / z + K[..., 2, None]; v = K[..., 1, None] * pc[..., 1] / z + K[..., 3, None]\n    jj, ii = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    d2 = (ii.reshape(1, 1, 1, -1) - u[..., None]) ** 2 + (jj.reshape(1, 1, 1, -1) - v[..., None]) ** 2\n    wgt = opa[:, None, :, None] * torch.exp(-d2 / (2 * radius ** 2)) / z[..., None]     # (B, S, G, H*W)\n    den = wgt.sum(2) + 1e-6\n    img = torch.einsum(\"bsgp,bgc->bscp\", wgt, rgb) / den[:, :, None] + (1 - den.clamp(max=1))[:, :, None]  # white bg\n    dep = (wgt * z[..., None]).sum(2) / den\n    return img.view(B, S, 3, H, W), dep.view(B, S, 1, H, W)\n\n\ndef depth_loss(pred, gt):\n    \"\"\"Scale-invariant depth loss (Long-LRM style): median / mean-abs-deviation normalisation, then smooth L1.\"\"\"\n    valid = (gt > 0).float()\n    def norm(dd):\n        dd = dd.flatten(2) * valid.flatten(2)\n        med = dd.median(-1, keepdim=True).values\n        c = (dd - med) * valid.flatten(2)\n        return c / (c.abs().sum(-1, keepdim=True) / valid.flatten(2).sum(-1, keepdim=True).clamp(min=1)).clamp(1e-3, 1e3)\n    return F.smooth_l1_loss(norm(pred) * valid.flatten(2), norm(gt) * valid.flatten(2))\n\n\nclass LPIPSStandIn(nn.Module):\n    \"\"\"Frozen-feature perceptual distance placeholder for LPIPS-VGG (the real loss uses pretrained VGG features).\"\"\"\n    def __init__(self):\n        super().__init__(); self.f = nn.Conv2d(3, 8, 3, padding=1); self.requires_grad_(False)\n    def forward(self, a, b):\n        return (F.normalize(self.f(a * 2 - 1), dim=1) - F.normalize(self.f(b * 2 - 1), dim=1)).pow(2).sum(1).mean()\n\n\ndef lyra_loss(pred_rgb, pred_depth, gt_rgb, gt_depth, opacity, lpips, l_mse=1.0, l_lpips=0.5, l_depth=0.05, l_opa=0.1):\n    B, S, _, H, W = pred_rgb.shape\n    loss = l_mse * F.mse_loss(pred_rgb, gt_rgb)\n    loss = loss + l_lpips * lpips(pred_rgb.reshape(B * S, 3, H, W), gt_rgb.reshape(B * S, 3, H, W))\n    loss = loss + l_depth * depth_loss(pred_depth, gt_depth)\n    loss = loss + l_opa * opacity.mean()                    # L1 on (non-negative) opacity\n    assert loss.dim() == 0\n    return loss\n\n\n# ---------------------------------------------------------------- dummy run (tiny widths) + full-size count\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    B, V, L, H, W, C, S = 1, 2, 17, 64, 64, 16, 3\n    T, h, w = (L - 1) // 8 + 1, H // 8, W // 8\n    vae = CausalVAEStandIn(C)\n    # 3.2 teacher output: multi-view latents Z (random stand-in for GEN3C samples) and teacher frames D_rgb(Z)\n    Z = torch.randn(B, V, T, C, h, w)\n    gt_rgb, gt_depth = torch.rand(B, S, 3, H, W), torch.rand(B, S, 1, H, W) + 1\n    # 3.3 Plücker at full resolution -> two encoder passes -> concat (2C)\n    K = torch.tensor([[60.0, 60.0, 32.0, 32.0]]).repeat(V * L, 1)\n    c2w = torch.eye(4).repeat(V * L, 1, 1); c2w[:, 0, 3] = torch.linspace(0, 0.5, V * L)\n    o, d, pl = plucker_rays(K, c2w, H, W)\n    pl = pl.view(B * V, L, 6, H, W)\n    E_enc = torch.cat([vae(pl[:, :, :3]), vae(pl[:, :, 3:])], 2).view(B, V, T, 2 * C, h, w)\n    Kg = K.clone(); Kg[:, :] /= 8                                       # one ray per 8x8 pixel block\n    og, dg, _ = plucker_rays(Kg, c2w, h, w)\n    rays_o, rays_d = og.view(B, V, L, 3, h, w), dg.view(B, V, L, 3, h, w)\n    # 3.4 time (dynamic): t in [0,1] -> [t, cos t, sin t] -> spatial repeat -> encoder\n    t = torch.linspace(0, 1, L)\n    te = time_embedding(t)[None, :, :, None, None].expand(B, L, 3, H, W)\n    T_src = vae(te * 2 - 1); T_tgt = vae(te[:, -1:] * 2 - 1)\n    assert T_src.shape == (B, T, C, h, w) and T_tgt.shape == (B, 1, C, h, w)\n    # 3.5-3.9 decoder (tiny widths)\n    dec = LyraDecoder(c=C, d=32, n_heads=4, depth=16, tf_every=8, n_state=8, headdim=16)\n    g = dec(Z, E_enc, rays_o, rays_d, T_src, T_tgt)\n    assert g.shape == (B, int(V * L * h * w * 0.2), 14)\n    # 3.10 render S supervision views and compute the self-distillation loss\n    Ks = torch.tensor([[60.0, 60.0, 32.0, 32.0]]).repeat(B, S, 1); w2c = torch.eye(4).repeat(B, S, 1, 1); w2c[..., 2, 3] = 2.0\n    img, dep = render_stand_in(g, Ks, w2c, H, W)\n    loss = lyra_loss(img, dep, gt_rgb, gt_depth, g[..., 3], LPIPSStandIn())\n    loss.backward()\n    assert dec.blocks[0].in_proj.weight.grad is not None\n    print(\"dummy run ok: gaussians\", tuple(g.shape), \"loss\", round(loss.item(), 4))\n\n    # full-size parameter count (released configuration), built on the meta device\n    with torch.device(\"meta\"):\n        full = LyraDecoder()\n    cnt = lambda m: sum(q.numel() for q in m.parameters())\n    rows = {\n        \"latent patch embed\": cnt(full.patch_embed), \"Plücker patch embed\": cnt(full.patch_plucker),\n        \"time patch embeds (src + tgt)\": cnt(full.patch_time) + cnt(full.patch_time_tgt),\n        \"Mamba-2 layers (14)\": sum(cnt(b) for b in full.blocks if isinstance(b, Mamba2Layer)),\n        \"Transformer layers (2)\": sum(cnt(b) for b in full.blocks if isinstance(b, TransformerLayer)),\n        \"final LayerNorm\": cnt(full.norm), \"transposed 3D conv\": cnt(full.deconv)}\n    for k_, v_ in rows.items():\n        print(f\"{k_:32s} {v_:>12,d}\")\n    print(\"one Mamba-2 layer\", f\"{cnt(full.blocks[0]):,}\", \"| one Transformer layer\", f\"{cnt(full.blocks[7]):,}\")\n    print(\"total\", f\"{cnt(full):,}\", \"| static (without time embeds)\", f\"{cnt(full) - rows['time patch embeds (src + tgt)']:,}\")",
+    "notes": [
+      "Initialization: Linear layers truncated normal (std 0.02) with zero bias, LayerNorm (1, 0), Conv3d patch embeddings N(0, √(2/fan_out)) [Assumed, `src/models/recon/model_latent_recon.py:L176–178, L404–412`, `src/models/utils/attention.py:L469–510`]. Plücker and time patchifiers are zero-initialized [Stated, §5] for time; [Assumed, `src/models/recon/model_latent_recon.py:L119–124`] for both. Mamba-2: Δ bias = softplus⁻¹ of log-uniform values in [0.001, 0.1], A ∈ U[1, 16] (stored as log), D = 1 [Assumed, `src/models/utils/mamba2.py:L92–115`]. The dynamic decoder starts from the final static checkpoint [Stated, App. B].",
+      "Normalization: LayerNorm after every patch embedding; RMSNorm (eps 1e−5) before every Mamba-2 layer and a gated RMSNorm inside each scan; pre-LN (eps 1e−6) Transformer layers; a final LayerNorm before the head [Assumed, `src/models/utils/attention.py:L469–496`, `src/models/utils/mamba2.py:L117–119, L282–296`, `src/models/recon/model_latent_recon.py:L40, L52`].",
+      "Positional encoding: none. Position information comes from the Plücker tokens (every token knows its ray) and from the scan order of the Mamba-2 layers [Assumed, `default.yaml:L36`].",
+      "Precision: bf16 mixed precision for the network; Plücker rays computed in bf16; rendering in fp32 [Assumed, `default.yaml:L59–60, L108`, `train.py:L517–519`]."
+    ],
+    "ambiguities": [
+      {
+        "title": "Paper vs code, layer order",
+        "md": "Paper vs code, layer order. Paper §4.1 / App. B: \"one block consists of one Transformer layer followed by seven Mamba-2 layers\". Code: the Transformer is the last layer of each block (`(i + 1) % 8 == 0`, order MMMMMMMT × 2), as in Long-LRM's \"7M1T\" [Assumed, `src/models/utils/model.py:L123–134`]. Consequence: with the paper's order the first layer would mix all views globally before any scan. The page follows the code (needed to load the weights). Test: print the module types of `enc_blocks` (done in `official_check.py`: `MMMMMMMTMMMMMMMT`)."
+      },
+      {
+        "title": "Paper vs code, Plücker MLP",
+        "md": "Paper vs code, Plücker MLP. Paper §4.1: a lightweight MLP maps E_enc (2C channels) to C before patchification. Code: no MLP; the Plücker patch embedding reads 2C = 32 channels directly [Assumed, `src/models/recon/model_latent_recon.py:L111–119`]. Consequence: the code's linear patchifier is the composition of a linear 2C → C map and a C-channel patchifier only if the MLP has no non-linearity; the MLP's width and activation are Not specified. The page follows the code (32 · 4 · 512 weights). Test: train both variants at stage 1 (176 × 320, 17 frames) and compare PSNR."
+      },
+      {
+        "title": "Paper vs code, output channels",
+        "md": "Paper vs code, output channels. Paper §4.1: the head maps to 14 Gaussian channels including a free 3D position, G ∈ R^{V×L×H×W×14}. Code: 12 channels with a scalar ray distance; position = o + t · d; one Gaussian per 8 × 8 block (as App. B says) [Assumed, `default.yaml:L98`, `src/models/recon/model_latent_recon.py:L327–351`]. Optional free offsets exist but are off (`gaussians_predict_offset: false`). The page follows the code. Test: enable the offset channels and compare depth quality."
+      },
+      {
+        "title": "Paper vs code, opacity regularizer",
+        "md": "Paper vs code, opacity regularizer. Paper: L1 on opacity. Code: mean of sigmoid of the activated opacity [Assumed, `src/models/utils/loss.py:L142–144`]. Consequence: gradient scaled by σ′(α) ∈ [0.235, 0.25]; nearly a constant factor. The page states both."
+      },
+      {
+        "title": "Paper vs code, Plücker sign and order",
+        "md": "Paper vs code, Plücker sign and order. Paper: [d, d × o]; code: [o × d, d] [Assumed, `src/models/utils/data.py:L181–182`]. Equivalent up to sign and channel order; matters only for weight loading."
+      },
+      {
+        "title": "Paper vs code, training steps",
+        "md": "Paper vs code, training steps. Table 3: dynamic stage 10k steps, no separate pruning stage. Configs: cumulative `max_train_steps` 82k (static, 6 views), 83k (static + pruning), 90k (dynamic), 91k (dynamic + pruning), i.e. pruning is a separate ~1k-step fine-tune and the dynamic stage has 8k (+1k) steps [Assumed, `configs/training/3dgs_res_704_1280_views_121_multi_6*.yaml`]. The static stages 1–6 match Table 3 exactly (10k, 12.5k, 15k, 17.5k, 75k, 82k cumulative). The page reports Table 3."
+      },
+      {
+        "title": "Not specified in either source",
+        "md": "Not specified in either source: the LLM prompts and FLUX sampling settings for the training images; ViPE settings; how the target time is chosen at inference for a full 4D rendering (the dynamic demo takes a user list of target time indices between 0 and 120) [Assumed, `configs/demo/lyra_dynamic.yaml:L17–23`]; whether GEN3C was fine-tuned for the dynamic teacher (the code ships a separate `gen3c_dynamic_sdg.py` that uses the same Gen3C-Cosmos-7B)."
+      },
+      {
+        "title": "Bidirectional Mamba-2 and the absence of positional embeddings are not mentioned in the paper; they come from the Long-LRM code base [Assumed, `src/models/utils",
+        "md": "Bidirectional Mamba-2 and the absence of positional embeddings are not mentioned in the paper; they come from the Long-LRM code base [Assumed, `src/models/utils/mamba2.py:L16`, `default.yaml:L36`]. A forward-only scan would halve the scan parameters (17,504 → 8,752 per layer) and change the receptive field."
+      },
+      {
+        "title": "Renderer",
+        "md": "Renderer: the paper names gsplat; the released config uses its 3DGUT path (unscented-transform projection, 3D evaluation) [Assumed, `default.yaml:L93`, `src/rendering/gs_deferred.py:L116–121`]. Results with the classic EWA rasterizer may differ slightly. Test: switch `use_3dgut` off at inference and compare PSNR on the Lyra test scenes."
+      },
+      {
+        "title": "Teacher sampler",
+        "md": "Teacher sampler: 35 steps and guidance 1 are the code's CLI defaults for GEN3C; the paper does not state the settings used to build the Lyra dataset."
+      }
+    ],
+    "checklist": [
+      "Dummy forward of the §6.1 skeleton with tiny widths (V = 2, L = 17, 64 × 64, D = 32): encoder stand-in → decoder → Gaussians `(1, 435, 14)` → render stand-in → loss → backward; all asserts pass (checked, CPU).",
+      "Full-width parameter count on the meta device: 32,753,996; per module as in §4.4 (Mamba-2 1,861,216 and Transformer 3,152,384 per layer).",
+      "Official parity: `python3 -I work/lyra/official_check.py` instantiates `LatentRecon` and prints the same per-module counts and layer order `MMMMMMMTMMMMMMMT` (checked: identical).",
+      "Shapes: Z `(6, 16, 16, 88, 160)`; tokens `(1, 337920, 512)`; head output `(6, 12, 121, 88, 160)`; Gaussians 10,222,080 before and 2,044,416 after pruning, matching App. B.",
+      "Head arithmetic: (16 − 1) · 8 − 2 · 4 + 9 = 121 output frames.",
+      "Ray placement: with t̃ → −∞ every Gaussian sits at distance 0.1 on its ray; rendering from the source camera reproduces the cell grid.",
+      "Zero-init: with fresh time patchifiers, D_d(Z, E, T_src, T_tgt) equals D_s(Z, E).",
+      "Reported targets: RealEstate10K PSNR 21.79 / LPIPS 0.219 (Table 1); Lyra set 24.77 PSNR (Table 2); decoder forward 3213 ms and rendering 18 ms at 704 × 1280 (§6.3)."
+    ]
+  },
+  "overview_figure": "fig-1"
+}

@@ -1,0 +1,2240 @@
+{
+ "schema_version": 1,
+ "id": "metaquery",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-27",
+  "notes": [
+   "Built from the paper (arXiv 2504.06256 v1, the only version, 8 Apr 2025; 19 pages including the appendix with the data-curation prompt and the training-objective study; text read in full, no conference version found) plus the official repository `facebookresearch/metaquery`, pinned commit a44e6e2 (read only, nothing run). doc.md is generated from parts/*.md + gen_figs.py + sk/*.py by assemble.sh.",
+   "Parameter check: skeleton.py (clean-room, meta device) builds the 24-layer Enc-Proj connector and reproduces its closed form 24(16d^2+7d)+projection head; at d = 896 it gives 315,811,584 (paper Table 3: 316M), and the Proj-Enc rows 517.08M / 2046.20M match Table 3. The Sana-1.6B decoder (1,604,462,752) reuses the reviewed sana.json formulas; the Base trainable total is 1,920,505,504. Frozen MLLM, VAE and (for SD v1.5) UNet are not counted: the paper gives no exact sizes and no checkpoint was read.",
+   "Paper vs code (released code at a44e6e20, dated October 2025, six months after v1): epochs, warm-up and per-device batch (§4 vs configs); instruction writer Qwen2.5-VL 3B (§4) vs Qwen2-VL-7B-Instruct (App. A and code, so also inconsistent inside the paper); similarity threshold 0.5 vs 50 on SigLIP logits (cosine cut (50-b)/e^a, not a plain rescale); target = minimum average similarity vs minimum of row minima of image similarities; N = 256 and a fine-tuned decoder for all models (§4) vs 77 queries and a frozen UNet in the SD v1.5 configs; connector extras (QK-norm, rotary, Linear-GELU-Linear head, RMSNorm gain); the embedding table is flagged trainable with a gradient hook on the old rows (weight decay on those rows is an open question). Proj-Enc at 6 layers, DreamBench CLIP-T, CommonsenseT2I vs DALL-E 3, Janus-Pro rewriting and the duplicate 6.28 are treated as caveats, not contradictions. Review pass (Opus): per-device batch for L corrected to 32. See §6.3.",
+   "Unstated in the paper and taken from code: system prompt, caption cut at 256 tokens, caption dropout 10%, optimiser, steps 30, guidance scales, connector QK-norm/rotary/MHA details, RMSNorm gain sqrt(5.5). Figure 2 plots are described, not tabulated; Tables 1-10 are quoted as printed.",
+   "Tags: reuse the catalog vocabulary except 'learnable queries' (new, representation)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2504.06256"
+ },
+ "meta": {
+  "title": "MetaQuery — Transfer between Modalities with MetaQueries",
+  "short_name": "MetaQuery",
+  "byline": "Pan et al., 2025 · Paper: https://arxiv.org/abs/2504.06256 · Code: https://github.com/facebookresearch/metaquery/tree/a44e6e20edf25469a8160a244411950f5e4dcd25",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2504.06256",
+   "pdf": "https://arxiv.org/pdf/2504.06256",
+   "code": "https://github.com/facebookresearch/metaquery/tree/a44e6e20edf25469a8160a244411950f5e4dcd25"
+  },
+  "year": 2025,
+  "authors": [
+   "Pan et al."
+  ],
+  "summary": "Models that both understand pictures (answer in text) and draw them (answer in pixels) are usually built by fine-tuning one large language model for both jobs, which forces complicated architectures, careful balancing of the two kinds of data and loss terms, and several training stages, and can still hurt the understanding skill that made the model worth using. Simply using a frozen language model as a text encoder for an image generator avoids that, but it cannot do in-context learning or produce interleaved output. MetaQuery keeps the multimodal language model completely frozen and appends a small set of learnable query vectors to its input. The model's outputs at those query positions are passed through a trainable connector and handed to a diffusion model as its condition, so the diffusion model draws from the language model's knowledge instead of from a plain text embedding. Only the queries, the connector and (in the main models) the diffusion decoder are trained, with the ordinary denoising objective on image-caption pairs. Because the language model is untouched, its understanding scores are preserved by construction. On image generation the largest model reaches an FID of 6.02 on MJHQ-30K against 13.48 for Janus-Pro-7B tested under the same setting, and on the WISE world-knowledge benchmark it scores 0.55 against 0.35 for Janus-Pro-7B. The same recipe, fine-tuned on 2.4M web image pairs with generated instructions, also performs zero-shot subject-driven generation.",
+  "overview": [
+   {
+    "md": "The task is a single system that understands images and text (output: text) and also generates images (output: pixels), so that understanding can inform generation and the reverse. The paper's central difficulty is how to transfer the latent world knowledge, reasoning and in-context learning of an autoregressive multimodal language model (MLLM) to an image generator [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The earlier approaches, and the limitation the paper states for each:\n- Models that train the language model itself to generate pixels: SEED-X, Emu and MetaMorph learn to regress image features; LaVIT, LWM, Chameleon, Show-o, EMU3 and Janus predict visual tokens autoregressively; DreamLLM and Transfusion use diffusion objectives. The paper's complaint is common to all: they must tune the LLM to generate both modalities, which means complex architectural design, data and loss balancing, multiple training stages and other complex recipes, and \"without these, optimizing one capability could compromise the other\" [Stated, §1, §2]. It adds that this tuning can even downgrade understanding performance [Stated, §3.2].\n- LMFusion freezes the language model and trains image-generation expert feed-forward and attention modules in parallel with it. The paper calls this inflexible: it shares the architecture of one specific LLM backbone, needs a separate set of generative modules for every backbone, adds compute, and cannot reuse powerful pre-trained generators [Stated, §2].\n- GILL feeds learnable tokens into a frozen MLLM but trains with a contrastive plus regression loss rather than the denoising objective, is restricted to contextual image generation, and does not study systematically how frozen MLLMs and learnable queries interact [Stated, §2].\n- Frozen LLMs as text encoders (Lumina-Next, Sana, Kosmos-G use the last-layer embedding of the input tokens): fine for text-to-image, but \"not compatible with many desired tasks in unified modeling, such as in-context learning or producing multimodal, interleaved output\" [Stated, §1, §3.2].\n- Earlier learnable-query designs fixed the number of queries to the decoder's input length (77 for the CLIP text encoder of Stable Diffusion v1.5) or picked an arbitrary 64 without investigation [Stated, §3.3].\n- Instruction-tuning data for editing or subject-driven generation: current methods ask expert models to create the target image from a source image and an instruction (SEED-X, OmniGen and others). The paper says this is limited in scalability and may introduce bias, because the available expert models cover only a narrow range of image transformations [Stated, §4]."
+   },
+   {
+    "md": "The gap: a simple interface that lets a frozen, state-of-the-art MLLM drive any conditional diffusion model, trained with only the denoising objective, studied systematically (queries, token count, connector, what to freeze), and extendable to instruction-driven tasks with scalable data."
+   },
+   {
+    "md": "The core insight is the paper's motto, \"render unto diffusion what is generative, and unto LLMs what is understanding\": keep the MLLM frozen so it does what it does best, give it a set of learnable queries that read out what the diffusion model needs, and let the diffusion model draw [Stated, §1]. Even with the MLLM frozen and its attention left causal, the paper finds that the LLM acts as a powerful feature resampler [Stated, §1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. MetaQueries as an interface (fixes the \"tune the LLM for both jobs\" problem): N learnable queries appended to a frozen MLLM, a trainable connector, and any conditional diffusion model; training needs only paired image-caption data and the standard denoising objective. Evidence: Table 2 shows a frozen MLLM with a trained decoder reaches FID 6.06 and GenEval 0.61, against 6.28 and 0.61 for tuning everything [Stated, Abstract, §3.1, Table 2]."
+   },
+   {
+    "md": "2. A controlled design study (fixes the missing systematic exploration): learnable queries match using all last-layer hidden states and beat random queries (Table 1); more queries consistently improve prompt alignment and reconstruction (Figure 2); the Enc-Proj connector is far smaller than Proj-Enc and, at 24 layers, better on GenEval and DPG-Bench (Table 3) [Stated, §3.2, §3.3]."
+   },
+   {
+    "md": "3. State-of-the-art understanding kept, competitive generation gained (fixes understanding degradation): three sizes, MetaQuery-B, -L and -XL, on LLaVA-OneVision 0.5B, Qwen2.5-VL 3B and 7B backbones, with MJHQ-30K FID 6.28, 6.35 and 6.02 [Stated, §4, Table 4]."
+   },
+   {
+    "md": "4. Knowledge- and reasoning-augmented generation (fixes the text-encoder limitation): WISE overall 0.55 for MetaQuery-L and -XL, above all unified models in the table, and CommonsenseT2I with a negative prompt 57.67 for MetaQuery-L against 43.33 for Sana-1.6B [Stated, §5.5, Tables 6, 7]."
+   },
+   {
+    "md": "5. A scalable instruction-data pipeline (fixes expert-model data): 2.4M image pairs mined from mmc4 web documents, with an MLLM writing the instruction for each pair; instruction-tuned MetaQuery-B reaches DINO 0.737 on DreamBench zero-shot and shows visual association and logo design [Stated, §4, §5.4, Table 5]."
+   },
+   {
+    "md": "Think of the frozen MLLM as a very knowledgeable colleague, the queries as a questionnaire you hand them, and the diffusion model as an illustrator who only reads the filled-in questionnaire.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "1. The prompt (a caption, or a caption plus source images for editing tasks) is wrapped in the MLLM's chat template, and then a block of special tokens is appended at the end: a begin-of-image marker, N query tokens, and an end-of-image marker [Assumed, `models/model.py:L269-L276`]. The N query tokens are the MetaQueries; N is 64 in the early ablations and 256 for the released model sizes [Stated, §3.2, §4]."
+   },
+   {
+    "md": "2. Each query token is an ordinary row of the MLLM's input embedding table, but a new row, randomly initialised and trained [Stated, §3.1; Assumed, `models/model.py:L82-L98`]. The paper says the queries are the same width as the MLLM hidden size."
+   },
+   {
+    "md": "3. The MLLM runs once over this sequence with its normal causal attention. A query can therefore read the whole prompt (and any images) and the queries before it, but the prompt cannot see the queries. The weights of the MLLM are never updated [Stated, §3.1, §3.2]."
+   },
+   {
+    "md": "4. The MLLM's final hidden states at the N query positions are the \"conditions\". They are a fixed number of vectors regardless of the prompt length, and they have had the whole language model to gather, combine and reason over the prompt."
+   },
+   {
+    "md": "5. A trainable connector, a 24-layer transformer encoder with bidirectional attention, aligns these N vectors with what the diffusion model expects, first in the MLLM's own width and then by linear layers into the decoder's condition width [Stated, §3.3; Assumed, `models/model.py:L203-L222`]."
+   },
+   {
+    "md": "6. The diffusion decoder (Sana, or Stable Diffusion v1.5) uses these vectors where it normally uses its text-encoder output; its own cross-attention does the rest [Stated, §3.1]."
+   },
+   {
+    "md": "7. Training is the standard recipe for that decoder: encode a real image to a latent, mix it with noise, and learn to predict the noise (or velocity) given the condition built from the image's caption. Gradients flow through the frozen MLLM into the queries, but the MLLM's own weights stay fixed [Stated, §3.1]."
+   },
+   {
+    "md": "8. Sampling starts from noise, runs the decoder with the condition and an empty-prompt condition for classifier-free guidance, and decodes the final latent to pixels [Assumed, `models/metaquery.py:L276-L435`]."
+   },
+   {
+    "md": "9. Extending to images as input is free: the MLLM can read a source image, so reconstruction, editing and subject-driven generation only need different training data. For subject-driven generation, the paper mines pairs of related web images (the sources) and a target, and uses an MLLM to write the instruction that links them [Stated, §4]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n|---|---|---|---|---|\n| Condition type (frozen LLaVA-OV-0.5B, Sana-0.6B, 25M pairs) | MJHQ-30K FID, GenEval, DPG-Bench | LLM last-layer embedding of input tokens: 7.49, 0.55, 78.41 | 64 learnable queries: 7.43, 0.56, 75.35; 512 queries: 7.34, 0.56, 78.43 | Table 1 |\n| Random vs learnable queries (64 tokens) | MJHQ-30K FID, GenEval, DPG-Bench | random queries: 8.59, 0.35, 54.81 | learnable queries: 7.43, 0.56, 75.35 | Table 1 |\n| Freeze or tune (DiT frozen) | MJHQ-30K FID, GenEval, DPG-Bench | MLLM tuning: 7.75, 0.58, 78.97 | frozen MLLM: 7.43, 0.56, 75.35 | Table 2 |\n| Freeze or tune (DiT trained) | MJHQ-30K FID, GenEval, DPG-Bench | end-to-end tuning: 6.28, 0.61, 79.39 | frozen MLLM + trained DiT: 6.06, 0.61, 76.66 | Table 2 |\n| Connector design, 24 layers | Parameters, FID, GenEval, DPG-Bench | Proj-Enc: 2046M, 7.41, 0.51, 73.75 | Enc-Proj: 316M, 7.43, 0.56, 75.35 | Table 3 |\n| Connector design, 6 layers | Parameters, FID, GenEval, DPG-Bench | Proj-Enc: 517M, 7.80, 0.53, 73.37 | Enc-Proj: 84M, 7.73, 0.49, 71.39 | Table 3 |\n| Training objective | MJHQ-30K FID, GenEval, DPG-Bench | image reconstruction only: 27.42, 0.32, 68.36 | text-to-image only: 7.43, 0.56, 75.35; mix: 8.27, 0.54, 76.53 | Table 10 |\n| Image generation, large models | MJHQ-30K FID | Janus-Pro-7B: 13.48 (tested by the authors) | MetaQuery-XL: 6.02 | Table 4 |\n| Image generation, SD v1.5 decoder | COCO FID | MetaMorph: 11.8, Emu: 11.66 | MetaQuery-XL: 8.69 | Table 4 |\n| Prompt alignment | GenEval, DPG-Bench | Janus-Pro-7B: 0.80, 84.19 | MetaQuery-XL: 0.80 (rewritten prompts), 82.05 | Table 4 |\n| Understanding, MMMU | score | Janus-Pro-7B: 41.0 | MetaQuery-XL: 58.6 (L: 53.1, B: 31.4) | Table 4 |\n| World knowledge | WISE overall | Janus-Pro-7B: 0.35; FLUX.1-dev: 0.50 | MetaQuery-L: 0.55, XL: 0.55, B: 0.46 | Table 6 |\n| Commonsense, no negative prompt / with negative prompt | CommonsenseT2I | Sana-1.6B: 25.17 / 43.33 | MetaQuery-B: 27.33 / 51.50; L: 28.83 / 57.67 | Table 7 |\n| Queries vs last-layer embedding (Ours-L) | WiScore, CommonsenseT2I | last-layer embedding: 0.48, 52.83 | MetaQueries: 0.55, 57.67 | Table 9 |\n| Subject-driven generation, DreamBench | DINO, CLIP-I, CLIP-T | Kosmos-G: 0.694, 0.847, 0.287 | MetaQuery-B-Instruct: 0.737, 0.852, 0.301 | Table 5 |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "The ablations show where each piece pays off. Learnable queries match the last-layer embedding on FID and GenEval and need only 64 tokens, but at 64 tokens they trail it on DPG-Bench (75.35 against 78.41) until the number of queries grows to 512 (78.43); random queries destroy prompt alignment (GenEval 0.35). Freezing the MLLM costs a little prompt alignment (GenEval 0.56 against 0.58 with DiT frozen; DPG-Bench 76.66 against 79.39 with DiT trained) and slightly improves visual quality (FID 6.06 against 6.28), as the paper puts it [Stated, §3.2]. The connector comparison is mixed in detail: at 24 layers Enc-Proj is better on GenEval and DPG-Bench and a hair worse on FID (7.43 against 7.41) while being far smaller, but at equal depth of 6 layers Proj-Enc is better on GenEval and DPG-Bench (0.53, 73.37 against 0.49, 71.39). The paper's summary, better performance with fewer parameters, holds when the budgets are compared: the 24-layer Enc-Proj (316M) beats the 6-layer Proj-Enc (517M) on all three metrics. On the main benchmarks, MetaQuery-XL has the best FID but is behind Janus-Pro-7B on DPG-Bench (82.05 against 84.19); the authors suggest this reflects different failure modes of diffusion and autoregressive models rather than a flaw in the interface [Stated, §5.1]. Costs and limitations the paper admits: training on image reconstruction alone ruins text-to-image (FID 27.42) and costs about 2.79x the wall time, the mixed objective about 2.61x (Table 10); a 24-layer connector on the 0.5B backbone is 316M trained parameters (Table 3), and the same design is larger on the bigger backbones (about 4.9 billion at the 7B width by this page's own count, §4.4); the gap to leading proprietary systems is hypothesised to need more data [Stated, §6]. By construction, the understanding scores are the backbone's own, and the paper does not report an experiment that checks this by re-running the benchmarks."
+   }
+  ],
+  "catalog_no": "249",
+  "focus": "Part 10 — DiT survey: Text-to-image and unified multimodal models II",
+  "venue": "arXiv 2025",
+  "tags": {
+   "task": [
+    "text-to-image",
+    "image-to-image translation"
+   ],
+   "family": [
+    "latent diffusion",
+    "flow matching",
+    "DiT",
+    "transformer"
+   ],
+   "modality": [
+    "text → image",
+    "image + text → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "learnable queries"
+   ]
+  },
+  "takeaways": [
+   "**Learnable queries on a frozen MLLM**: N = 256 query tokens are appended to a frozen LLaVA-OV 0.5B or Qwen2.5-VL 3B/7B; their output states, through a 24-layer bidirectional connector, replace the text condition of Sana or SD v1.5, so understanding is kept by construction [Stated, §3.1, §4].",
+   "**Ablations**: learnable queries match last-layer embeddings (FID 7.43 vs 7.49, GenEval 0.56 vs 0.55) while random queries fail (0.35); a frozen MLLM with a trained DiT reaches FID 6.06 vs 6.28 for end-to-end tuning; Enc-Proj is 316M vs 2046M for Proj-Enc at 24 layers [Stated, Tables 1-3].",
+   "**Results**: MetaQuery-XL has MJHQ-30K FID 6.02 (Janus-Pro-7B 13.48 as tested by the authors) and WISE 0.55 (Janus-Pro-7B 0.35) but DPG-Bench 82.05 vs 84.19; counted trainable parameters for the Base model are 1,920,505,504 [Stated, Tables 4, 6; Derived, §4.4].",
+   "**Instruction data**: 2.4M web image pairs with MLLM-written instructions give zero-shot DreamBench DINO 0.737 for MetaQuery-B-Instruct; the paper's Qwen2.5-VL 3B differs from the Qwen2-VL-7B in Appendix A and the code [Stated, §4, Table 5, App. A]."
+  ],
+  "bibtex": "@article{pan2025metaquery,\n  title={Transfer between Modalities with MetaQueries},\n  author={Pan, Xichen and Shukla, Satya Narayan and Singh, Aashu and Zhao, Zhuokai and Mishra, Shlok Kumar and Wang, Jialiang and Xu, Zhiyang and Chen, Jiuhai and Li, Kunpeng and Juefei-Xu, Felix and Hou, Ji and Xie, Saining},\n  journal={arXiv preprint arXiv:2504.06256},\n  year={2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 560\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">MetaQuery: learnable queries read a FROZEN MLLM; a trained connector feeds a diffusion decoder</text>\n  <g data-claude-anchor=\"prompt\">\n    <rect x=\"20\" y=\"50\" width=\"190\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"78.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Prompt / images [3.1]</text>\n    <text x=\"115.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">caption + optional source images</text>\n  </g>\n  <g data-claude-anchor=\"queries\">\n    <rect x=\"20\" y=\"150\" width=\"190\" height=\"64\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"115.0\" y=\"178.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">N MetaQueries [3.1]</text>\n    <text x=\"115.0\" y=\"193.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">learnable rows, N = 256</text>\n  </g>\n  <g data-claude-anchor=\"mllm\">\n    <rect x=\"250\" y=\"70\" width=\"190\" height=\"140\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"345.0\" y=\"121.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen MLLM [3.2]</text>\n    <text x=\"345.0\" y=\"136.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">LLaVA-OV 0.5B / Qwen2.5-VL 3B, 7B</text>\n    <text x=\"345.0\" y=\"151.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">causal attention</text>\n    <text x=\"345.0\" y=\"166.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">weights not updated</text>\n  </g>\n  <g data-claude-anchor=\"connector\">\n    <rect x=\"510\" y=\"70\" width=\"170\" height=\"140\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"595.0\" y=\"114.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Connector [3.3]</text>\n    <text x=\"595.0\" y=\"129.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">24-layer bidirectional</text>\n    <text x=\"595.0\" y=\"144.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">encoder at MLLM width</text>\n    <text x=\"595.0\" y=\"159.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Linear-GELU-</text>\n    <text x=\"595.0\" y=\"174.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Linear-RMSNorm</text>\n  </g>\n  <g data-claude-anchor=\"decoder\">\n    <rect x=\"720\" y=\"50\" width=\"200\" height=\"100\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"820.0\" y=\"89.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Diffusion decoder [3.4]</text>\n    <text x=\"820.0\" y=\"104.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">Sana-1.6B or SD v1.5</text>\n    <text x=\"820.0\" y=\"119.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">cross-attention to N vectors</text>\n  </g>\n  <g data-claude-anchor=\"noisy\">\n    <rect x=\"720\" y=\"190\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"820.0\" y=\"221.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noisy latent [3.5]</text>\n    <text x=\"820.0\" y=\"236.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t = (1-s) x0 + s noise</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"490\" y=\"300\" width=\"190\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"585.0\" y=\"331.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Denoising loss [3.5]</text>\n    <text x=\"585.0\" y=\"346.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">velocity MSE</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"250\" y=\"300\" width=\"200\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"350.0\" y=\"331.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Sampler [3.6]</text>\n    <text x=\"350.0\" y=\"346.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">30 steps, text / image+text guidance</text>\n  </g>\n  <g data-claude-anchor=\"image\">\n    <rect x=\"20\" y=\"300\" width=\"190\" height=\"70\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115.0\" y=\"331.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image [3.6]</text>\n    <text x=\"115.0\" y=\"346.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">VAE decode (DC-AE / SD VAE)</text>\n  </g>\n  <g data-claude-anchor=\"imgpath\">\n    <rect x=\"20\" y=\"420\" width=\"280\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"160.0\" y=\"442.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Source image path [3.7]</text>\n    <text x=\"160.0\" y=\"457.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same frozen MLLM reads a source image</text>\n    <text x=\"160.0\" y=\"472.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(reconstruction, editing)</text>\n  </g>\n  <g data-claude-anchor=\"instdata\">\n    <rect x=\"330\" y=\"420\" width=\"280\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"470.0\" y=\"449.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Instruction data [3.8, 3.9]</text>\n    <text x=\"470.0\" y=\"464.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">2.4M mined web image pairs + instruction</text>\n  </g>\n  <g data-claude-anchor=\"knowledge\">\n    <rect x=\"640\" y=\"420\" width=\"280\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"780.0\" y=\"449.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Knowledge transfer [3.10]</text>\n    <text x=\"780.0\" y=\"464.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">WISE, CommonsenseT2I vs last-layer embedding</text>\n  </g>\n  <line x1=\"210\" y1=\"82\" x2=\"250\" y2=\"110\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"214\" y=\"90\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">tokens</text>\n  <line x1=\"210\" y1=\"182\" x2=\"250\" y2=\"175\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"212\" y=\"196\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">N slots</text>\n  <line x1=\"440\" y1=\"140\" x2=\"510\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"448\" y=\"132\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B, N, d)</text>\n  <line x1=\"680\" y1=\"110\" x2=\"720\" y2=\"100\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"600\" y=\"62\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B, N, 2304)</text>\n  <line x1=\"820\" y1=\"190\" x2=\"820\" y2=\"150\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"826\" y=\"174\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_t</text>\n  <line x1=\"725\" y1=\"150\" x2=\"668\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#mk)\"/>\n  <text x=\"640\" y=\"240\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">prediction</text>\n  <line x1=\"560\" y1=\"210\" x2=\"560\" y2=\"300\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"400\" y=\"262\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">condition (training)</text>\n  <line x1=\"490\" y1=\"335\" x2=\"450\" y2=\"335\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"456\" y=\"326\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">train: loss</text>\n  <line x1=\"250\" y1=\"335\" x2=\"210\" y2=\"335\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"216\" y=\"326\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">decode</text>\n  <rect x=\"20\" y=\"510\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"521\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">trained</text>\n  <rect x=\"210\" y=\"510\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"521\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen MLLM</text>\n  <rect x=\"400\" y=\"510\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420\" y=\"521\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">decoder (trained in main models)</text>\n  <rect x=\"590\" y=\"510\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"610\" y=\"521\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">extensions</text>\n  <text x=\"20\" y=\"548\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Understanding is untouched: the MLLM keeps producing text exactly as before, because its weights never change.</text>\n</svg>",
+   "caption": "Figure 1. End-to-end MetaQuery: a caption (and optionally source images) plus N learnable queries enter a frozen MLLM; the N query states pass through a trainable connector into a diffusion decoder; training uses only the denoising loss against the real image's latent (cf. paper Fig. 1, Fig. 4).",
+   "number": "1",
+   "anchors": {
+    "prompt": "s3-1",
+    "queries": "s3-1",
+    "mllm": "s3-2",
+    "connector": "s3-3",
+    "decoder": "s3-4",
+    "noisy": "s3-5",
+    "loss": "s3-5",
+    "sampler": "s3-6",
+    "image": "s3-6",
+    "imgpath": "s3-7",
+    "instdata": "s3-8",
+    "knowledge": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 1"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 370\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">One sequence through the frozen MLLM (cf. paper Fig. 1)</text>\n  <g data-claude-anchor=\"seq-sys\">\n    <rect x=\"20\" y=\"50\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"95.0\" y=\"74.5\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">system prompt</text>\n    <text x=\"95.0\" y=\"89.5\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[3.1]</text>\n  </g>\n  <g data-claude-anchor=\"seq-cap\">\n    <rect x=\"180\" y=\"50\" width=\"150\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"255.0\" y=\"74.5\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">caption (&lt;=256 tokens)</text>\n    <text x=\"255.0\" y=\"89.5\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[3.1]</text>\n  </g>\n  <g data-claude-anchor=\"seq-boi\">\n    <rect x=\"350\" y=\"50\" width=\"70\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"385.0\" y=\"74.5\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">&lt;begin_of_img&gt;</text>\n    <text x=\"385.0\" y=\"89.5\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[3.1]</text>\n  </g>\n  <g data-claude-anchor=\"seq-queries\">\n    <rect x=\"440\" y=\"50\" width=\"250\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"565.0\" y=\"74.5\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">N query slots &lt;img0&gt; ... &lt;img255&gt;</text>\n    <text x=\"565.0\" y=\"89.5\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[3.1]</text>\n  </g>\n  <g data-claude-anchor=\"seq-eoi\">\n    <rect x=\"710\" y=\"50\" width=\"90\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"755.0\" y=\"74.5\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">&lt;end_of_img&gt;</text>\n    <text x=\"755.0\" y=\"89.5\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">[3.1]</text>\n  </g>\n  <g data-claude-anchor=\"lm-stack\">\n    <rect x=\"20\" y=\"150\" width=\"690\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"365.0\" y=\"174.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen causal decoder stack [3.2]</text>\n    <text x=\"365.0\" y=\"189.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">each query sees the prompt and earlier queries; prompt tokens never see queries</text>\n  </g>\n  <g data-claude-anchor=\"q-out\">\n    <rect x=\"440\" y=\"250\" width=\"250\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"565.0\" y=\"274.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Keep only the N query states [3.2]</text>\n    <text x=\"565.0\" y=\"289.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">positions strictly between the two image tokens</text>\n  </g>\n  <line x1=\"570\" y1=\"106\" x2=\"570\" y2=\"150\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"576\" y=\"130\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">embed</text>\n  <line x1=\"570\" y1=\"206\" x2=\"570\" y2=\"250\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"576\" y=\"232\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">(B, N, d)</text>\n  <g data-claude-anchor=\"no-logits\">\n    <rect x=\"730\" y=\"150\" width=\"190\" height=\"56\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"825.0\" y=\"174.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Text logits unused [3.2]</text>\n    <text x=\"825.0\" y=\"189.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">lm_head -&gt; identity</text>\n  </g>\n  <rect x=\"20\" y=\"336\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"347\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">new / learnable tokens</text>\n  <rect x=\"210\" y=\"336\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"347\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen model</text>\n  <rect x=\"400\" y=\"336\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-reference-tint)\"/>\n  <text x=\"420\" y=\"347\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">text tokens</text>\n</svg>",
+   "caption": "Figure 2. The sequence the MLLM reads: system prompt and caption, then begin marker, N query slots and end marker; the frozen causal stack runs once and only the query states are kept (cf. paper Fig. 1).",
+   "number": "2",
+   "anchors": {
+    "seq-sys": "s3-1",
+    "seq-cap": "s3-1",
+    "seq-boi": "s3-1",
+    "seq-queries": "s3-1",
+    "seq-eoi": "s3-1",
+    "lm-stack": "s3-2",
+    "q-out": "s3-2",
+    "no-logits": "s3-2"
+   },
+   "paper_ref": "cf. paper Fig. 1"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 360\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Connector designs compared in paper Table 3 (24 layers shown for the parameter counts)</text>\n  <text x=\"20\" y=\"56\" font-size=\"12.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Enc-Proj (used)</text>\n  <g data-claude-anchor=\"cn-in\">\n    <rect x=\"20\" y=\"70\" width=\"150\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"95.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Query states</text>\n    <text x=\"95.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, N, d)</text>\n  </g>\n  <g data-claude-anchor=\"enc-proj\">\n    <rect x=\"210\" y=\"70\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"315.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Bidirectional encoder [3.3]</text>\n    <text x=\"315.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">L layers at width d</text>\n  </g>\n  <g data-claude-anchor=\"enc-proj-head\">\n    <rect x=\"460\" y=\"70\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"565.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Linear-GELU-Linear [3.3]</text>\n    <text x=\"565.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d -&gt; 2304 -&gt; 2304</text>\n  </g>\n  <g data-claude-anchor=\"enc-proj-norm\">\n    <rect x=\"710\" y=\"70\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-reference-tint)\"/>\n    <text x=\"815.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">RMSNorm gain sqrt(5.5) [3.3]</text>\n    <text x=\"815.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, N, 2304) to decoder</text>\n  </g>\n  <line x1=\"170\" y1=\"97\" x2=\"210\" y2=\"97\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"420\" y1=\"97\" x2=\"460\" y2=\"97\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"670\" y1=\"97\" x2=\"710\" y2=\"97\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"20\" y=\"170\" font-size=\"12.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Proj-Enc (compared, not in the released code)</text>\n  <rect x=\"20\" y=\"184\" width=\"150\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n  <text x=\"95.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Query states</text>\n  <text x=\"95.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, N, d)</text>\n  <g data-claude-anchor=\"proj-enc-head\">\n    <rect x=\"210\" y=\"184\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"315.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Project first [3.3]</text>\n    <text x=\"315.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">d -&gt; 2304</text>\n  </g>\n  <g data-claude-anchor=\"proj-enc\">\n    <rect x=\"460\" y=\"184\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"565.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Encoder at width 2304 [3.3]</text>\n    <text x=\"565.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">L layers</text>\n  </g>\n  <rect x=\"710\" y=\"184\" width=\"210\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-reference-tint)\"/>\n  <text x=\"815.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Output (B, N, 2304)</text>\n  <text x=\"815.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same interface</text>\n  <line x1=\"170\" y1=\"211\" x2=\"210\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"420\" y1=\"211\" x2=\"460\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"670\" y1=\"211\" x2=\"710\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"20\" y=\"278\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Table 3: Enc-Proj 6 layers 84M, 24 layers 316M (FID 7.43, GenEval 0.56, DPG 75.35); Proj-Enc 6 layers 517M, 24 layers 2046M (7.41, 0.51, 73.75).</text>\n  <text x=\"20\" y=\"298\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">The encoder runs at the width of the MLLM (896 here), so each layer costs about 16 d^2 parameters; at 24 layers it is also the better design.</text>\n  <rect x=\"20\" y=\"326\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"337\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">transformer encoder</text>\n  <rect x=\"210\" y=\"326\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"230\" y=\"337\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">projection</text>\n  <rect x=\"400\" y=\"326\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-reference-tint)\"/>\n  <text x=\"420\" y=\"337\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">norm / io</text>\n</svg>",
+   "caption": "Figure 3. Enc-Proj (used) and Proj-Enc (compared) connectors, with the Table 3 numbers (cf. paper §3.3, Table 3).",
+   "number": "3",
+   "anchors": {
+    "cn-in": "s3-2",
+    "enc-proj": "s3-3",
+    "enc-proj-head": "s3-3",
+    "enc-proj-norm": "s3-3",
+    "proj-enc-head": "s3-3",
+    "proj-enc": "s3-3"
+   },
+   "paper_ref": "cf. paper §3.3, Table 3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">One training step: only the queries, connector and decoder receive gradients (cf. paper Fig. 1)</text>\n  <g data-claude-anchor=\"t-cap\">\n    <rect x=\"20\" y=\"50\" width=\"170\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"76.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Caption (10% emptied)</text>\n    <text x=\"105.0\" y=\"91.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">paired image-caption data</text>\n  </g>\n  <g data-claude-anchor=\"t-img\">\n    <rect x=\"20\" y=\"150\" width=\"170\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"105.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Target image 512 px</text>\n    <text x=\"105.0\" y=\"191.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">centre-crop, [-1, 1]</text>\n  </g>\n  <g data-claude-anchor=\"t-cond\">\n    <rect x=\"230\" y=\"50\" width=\"190\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"325.0\" y=\"76.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen MLLM + queries [3.2]</text>\n    <text x=\"325.0\" y=\"91.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">-&gt; connector [3.3]</text>\n  </g>\n  <g data-claude-anchor=\"t-vae\">\n    <rect x=\"230\" y=\"150\" width=\"190\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"325.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Frozen VAE encoder [3.5]</text>\n    <text x=\"325.0\" y=\"191.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B, 32, 16, 16) for Sana</text>\n  </g>\n  <g data-claude-anchor=\"t-noise\">\n    <rect x=\"450\" y=\"150\" width=\"200\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"550.0\" y=\"176.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Mix with noise [3.5]</text>\n    <text x=\"550.0\" y=\"191.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">x_t = (1-s) x0 + s eps</text>\n  </g>\n  <g data-claude-anchor=\"t-c\">\n    <rect x=\"450\" y=\"50\" width=\"200\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"550.0\" y=\"76.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition (B, 256, 2304)</text>\n    <text x=\"550.0\" y=\"91.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">[3.4]</text>\n  </g>\n  <g data-claude-anchor=\"t-dec\">\n    <rect x=\"690\" y=\"90\" width=\"220\" height=\"80\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"800.0\" y=\"126.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Decoder [3.4]</text>\n    <text x=\"800.0\" y=\"141.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">predicts velocity eps - x0</text>\n  </g>\n  <g data-claude-anchor=\"t-loss\">\n    <rect x=\"690\" y=\"220\" width=\"220\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"800.0\" y=\"246.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Mean squared error [3.5]</text>\n    <text x=\"800.0\" y=\"261.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">to target eps - x0</text>\n  </g>\n  <line x1=\"190\" y1=\"80\" x2=\"230\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"190\" y1=\"180\" x2=\"230\" y2=\"180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"420\" y1=\"80\" x2=\"450\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"420\" y1=\"180\" x2=\"450\" y2=\"180\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"428\" y=\"172\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x0</text>\n  <line x1=\"650\" y1=\"80\" x2=\"690\" y2=\"115\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"650\" y1=\"180\" x2=\"690\" y2=\"145\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"664\" y=\"176\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">x_t</text>\n  <line x1=\"800\" y1=\"170\" x2=\"800\" y2=\"220\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"806\" y=\"200\" font-size=\"10.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">pred</text>\n  <line x1=\"690\" y1=\"270\" x2=\"322\" y2=\"330\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\" marker-end=\"url(#mk)\"/>\n  <text x=\"330\" y=\"300\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">gradients reach decoder, connector, queries</text>\n  <g data-claude-anchor=\"t-nograd\">\n    <rect x=\"20\" y=\"300\" width=\"300\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\" stroke-dasharray=\"5 3\"/>\n    <text x=\"170.0\" y=\"326.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">No gradient into MLLM weights [3.2]</text>\n    <text x=\"170.0\" y=\"341.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">the original embedding rows are masked too</text>\n  </g>\n  <rect x=\"20\" y=\"376\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"387\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">trained</text>\n  <rect x=\"210\" y=\"376\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"387\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen</text>\n  <rect x=\"400\" y=\"376\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420\" y=\"387\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">decoder</text>\n  <rect x=\"590\" y=\"376\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-3)\"/>\n  <text x=\"610\" y=\"387\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">noise mix</text>\n</svg>",
+   "caption": "Figure 4. One training step: caption through the frozen MLLM, queries and connector into the condition; the target image through a frozen VAE and noise mixing; the decoder predicts the velocity and only queries, connector and decoder receive gradients (cf. paper Fig. 1).",
+   "number": "4",
+   "anchors": {
+    "t-cap": "s3-1",
+    "t-img": "s3-5",
+    "t-cond": "s3-2",
+    "t-vae": "s3-5",
+    "t-noise": "s3-5",
+    "t-c": "s3-4",
+    "t-dec": "s3-4",
+    "t-loss": "s3-5",
+    "t-nograd": "s3-2"
+   },
+   "paper_ref": "cf. paper Fig. 1"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Mining 2.4M instruction pairs from web documents (cf. paper Fig. 4)</text>\n  <g data-claude-anchor=\"d-src\">\n    <rect x=\"20\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"90.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">mmc4 documents [3.8]</text>\n    <text x=\"90.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">core fewer-faces subset</text>\n  </g>\n  <g data-claude-anchor=\"d-filter\">\n    <rect x=\"173\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"243.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Download + size filter [3.8]</text>\n    <text x=\"243.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">min side 256 px (code)</text>\n  </g>\n  <line x1=\"160\" y1=\"89\" x2=\"173\" y2=\"89\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-cap\">\n    <rect x=\"326\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"396.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Caption similarity [3.8]</text>\n    <text x=\"396.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SigLIP text, threshold</text>\n  </g>\n  <line x1=\"313\" y1=\"89\" x2=\"326\" y2=\"89\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-clique\">\n    <rect x=\"479\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"549.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Cliques, cap 6 [3.8]</text>\n    <text x=\"549.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">groups of 2 to 6 images</text>\n  </g>\n  <line x1=\"466\" y1=\"89\" x2=\"479\" y2=\"89\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-target\">\n    <rect x=\"632\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"702.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Pick target [3.8]</text>\n    <text x=\"702.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">least image-similar one</text>\n  </g>\n  <line x1=\"619\" y1=\"89\" x2=\"632\" y2=\"89\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-inst\">\n    <rect x=\"785\" y=\"56\" width=\"140\" height=\"66\" rx=\"7\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"855.0\" y=\"85.5\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Write instruction [3.8]</text>\n    <text x=\"855.0\" y=\"100.5\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">MLLM sees sources + target</text>\n  </g>\n  <line x1=\"772\" y1=\"89\" x2=\"785\" y2=\"89\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-triple\">\n    <rect x=\"20\" y=\"170\" width=\"420\" height=\"84\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"230.0\" y=\"201.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Training triple [3.9]</text>\n    <text x=\"230.0\" y=\"216.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">source images + instruction text  -&gt;  target image</text>\n    <text x=\"230.0\" y=\"231.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">20% of samples: sources blacked out; 20%: text emptied (10%: both)</text>\n  </g>\n  <g data-claude-anchor=\"d-tuned\">\n    <rect x=\"480\" y=\"170\" width=\"440\" height=\"84\" rx=\"7\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"700.0\" y=\"201.0\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Instruction-tuned MetaQuery [3.9]</text>\n    <text x=\"700.0\" y=\"216.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">same frozen MLLM, connector and decoder keep training</text>\n    <text x=\"700.0\" y=\"231.0\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">subject-driven generation, visual association, logo design</text>\n  </g>\n  <line x1=\"440\" y1=\"212\" x2=\"480\" y2=\"212\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <g data-claude-anchor=\"d-why\">\n    <rect x=\"20\" y=\"290\" width=\"900\" height=\"60\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"470.0\" y=\"316.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Why web pairs [3.8]</text>\n    <text x=\"470.0\" y=\"331.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">natural supervision: related images occur together in documents, so no expert editing model or synthetic target is needed</text>\n  </g>\n  <rect x=\"20\" y=\"380\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-4)\"/>\n  <text x=\"40\" y=\"391\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">pair construction</text>\n  <rect x=\"210\" y=\"380\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"230\" y=\"391\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">training sample</text>\n  <rect x=\"400\" y=\"380\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n  <text x=\"420\" y=\"391\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">result</text>\n</svg>",
+   "caption": "Figure 5. The data pipeline: web documents, caption clustering, target selection and an MLLM-written instruction, giving source images + instruction -> target triples (cf. paper Fig. 4).",
+   "number": "5",
+   "anchors": {
+    "d-src": "s3-8",
+    "d-filter": "s3-8",
+    "d-cap": "s3-8",
+    "d-clique": "s3-8",
+    "d-target": "s3-8",
+    "d-inst": "s3-8",
+    "d-triple": "s3-9",
+    "d-tuned": "s3-9",
+    "d-why": "s3-8"
+   },
+   "paper_ref": "cf. paper Fig. 4"
+  },
+  {
+   "id": "fig-6",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 940 340\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs><marker id=\"mk\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n  <text x=\"20\" y=\"24\" font-size=\"13\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Two ways to read a decoder-only LLM (paper Table 1, Table 9, Fig. 9)</text>\n  <text x=\"20\" y=\"56\" font-size=\"12.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Last-layer embedding of the input tokens (baseline)</text>\n  <g data-claude-anchor=\"ll-in\">\n    <rect x=\"20\" y=\"70\" width=\"230\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"135.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Prompt tokens only [3.10]</text>\n    <text x=\"135.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">length grows with the prompt</text>\n  </g>\n  <g data-claude-anchor=\"ll-enc\">\n    <rect x=\"290\" y=\"70\" width=\"230\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"405.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">LLM as a text encoder [3.10]</text>\n    <text x=\"405.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">last states of the input tokens</text>\n  </g>\n  <g data-claude-anchor=\"ll-cond\">\n    <rect x=\"560\" y=\"70\" width=\"360\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"740.0\" y=\"93.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition = states of the question tokens [3.10]</text>\n    <text x=\"740.0\" y=\"108.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">the question is encoded, not answered</text>\n  </g>\n  <line x1=\"250\" y1=\"97\" x2=\"290\" y2=\"97\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"520\" y1=\"97\" x2=\"560\" y2=\"97\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"20\" y=\"170\" font-size=\"12.5\" text-anchor=\"start\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">MetaQueries (used)</text>\n  <g data-claude-anchor=\"mq-in\">\n    <rect x=\"20\" y=\"184\" width=\"230\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"135.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Prompt + N query slots [3.10]</text>\n    <text x=\"135.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">fixed length N</text>\n  </g>\n  <g data-claude-anchor=\"mq-enc\">\n    <rect x=\"290\" y=\"184\" width=\"230\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"405.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Same frozen LLM [3.10]</text>\n    <text x=\"405.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">queries attend to the prompt</text>\n  </g>\n  <g data-claude-anchor=\"mq-cond\">\n    <rect x=\"560\" y=\"184\" width=\"360\" height=\"54\" rx=\"7\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"740.0\" y=\"207.5\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Condition = states of the query slots [3.10]</text>\n    <text x=\"740.0\" y=\"222.5\" text-anchor=\"middle\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">room for in-context reasoning before drawing</text>\n  </g>\n  <line x1=\"250\" y1=\"211\" x2=\"290\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <line x1=\"520\" y1=\"211\" x2=\"560\" y2=\"211\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" marker-end=\"url(#mk)\"/>\n  <text x=\"20\" y=\"278\" font-size=\"11.5\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">Ours-L (Qwen2.5-VL 3B): FID 6.41 vs 6.35, GenEval 0.78 vs 0.78, DPG 81.23 vs 81.10, WiScore 0.48 vs 0.55, CommonsenseT2I 52.83 vs 57.67 (baseline vs MetaQueries).</text>\n  <rect x=\"20\" y=\"304\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n  <text x=\"40\" y=\"315\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">learnable queries</text>\n  <rect x=\"210\" y=\"304\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n  <text x=\"230\" y=\"315\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">frozen LLM</text>\n  <rect x=\"400\" y=\"304\" width=\"14\" height=\"14\" rx=\"3\" fill=\"var(--cds-chart-reference-tint)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-reference-tint)\"/>\n  <text x=\"420\" y=\"315\" font-size=\"11\" text-anchor=\"start\" fill=\"var(--cds-text-secondary)\">text tokens</text>\n</svg>",
+   "caption": "Figure 6. The two conditions compared in Table 1 and Table 9: input-token states of the LLM (baseline) against learnable-query states (MetaQuery) (cf. paper Fig. 9, Tables 1, 9).",
+   "number": "6",
+   "anchors": {
+    "ll-in": "s3-10",
+    "ll-enc": "s3-10",
+    "ll-cond": "s3-10",
+    "mq-in": "s3-10",
+    "mq-enc": "s3-10",
+    "mq-cond": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 9, Tables 1, 9"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  P[\"Prompt + N queries\"] -->|\"(B,L,d)\"| L[\"Frozen MLLM\"]\n  L -->|\"(B,N,d)\"| C[\"Connector (24 layers)\"]\n  C -->|\"(B,N,d_o)\"| D[\"Diffusion decoder\"]\n  Z[\"Noisy latent\"] -->|\"(B,C,g,g)\"| D\n  D -->|\"(B,C,g,g)\"| X[\"Loss / sampler\"]\n  V[\"Frozen VAE (training)\"] -->|\"x0 (B,C,g,g)\"| Z\n  classDef attn fill:#dbeafe,stroke:#2563eb\n  classDef mlp fill:#dcfce7,stroke:#16a34a\n  class L,C attn\n  class D mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "P",
+      "label": "Prompt + N queries",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "L",
+      "label": "Frozen MLLM",
+      "type": "attention",
+      "stage": "s3-2"
+     },
+     {
+      "id": "C",
+      "label": "Connector (24 layers)",
+      "type": "attention",
+      "stage": "s3-3"
+     },
+     {
+      "id": "D",
+      "label": "Diffusion decoder",
+      "type": "mlp",
+      "stage": "s3-4"
+     },
+     {
+      "id": "Z",
+      "label": "Noisy latent",
+      "type": "sample",
+      "stage": "s3-5"
+     },
+     {
+      "id": "X",
+      "label": "Loss / sampler",
+      "type": "loss",
+      "stage": "s3-5"
+     },
+     {
+      "id": "V",
+      "label": "Frozen VAE (training)",
+      "type": "vae",
+      "stage": "s3-5"
+     }
+    ],
+    "edges": [
+     {
+      "from": "P",
+      "to": "L",
+      "kind": "main",
+      "label": "(B,L,d)"
+     },
+     {
+      "from": "L",
+      "to": "C",
+      "kind": "main",
+      "label": "(B,N,d)"
+     },
+     {
+      "from": "C",
+      "to": "D",
+      "kind": "main",
+      "label": "(B,N,d_o)"
+     },
+     {
+      "from": "Z",
+      "to": "D",
+      "kind": "main",
+      "label": "(B,C,g,g)"
+     },
+     {
+      "from": "D",
+      "to": "X",
+      "kind": "main",
+      "label": "(B,C,g,g)"
+     },
+     {
+      "from": "V",
+      "to": "Z",
+      "kind": "main",
+      "label": "x0 (B,C,g,g)"
+     }
+    ]
+   },
+   "caption": "Figure 7. Information flow: query states condition the decoder through the connector; the VAE target is used in training only (cf. paper Fig. 1).",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 1"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size",
+   "kind": "input",
+   "display": "symbolic (example 2)",
+   "prov_text": "Not specified in the paper; the released configs (commit a44e6e20) use 64 per device for B, 32 for L and 8 for XL; the global batch then depends on the GPU count, which the configs do not fix [Assumed, `configs/llavaov0p5_sana.yaml:L10`, `configs/qwen2p5vl3b_sana.yaml:L10`, `configs/qwen2p5vl7b_sana.yaml:L10`]",
+   "prov": {
+    "label": "unspecified"
+   },
+   "value": 2,
+   "min": 1,
+   "max": 16,
+   "step": 1
+  },
+  {
+   "id": "L_p",
+   "latex": "L_{\\text{p}}",
+   "name": "prompt tokens (system prompt + chat template + caption)",
+   "kind": "input",
+   "display": "variable",
+   "prov_text": "the caption is cut to 256 tokens [Assumed, `models/model.py:L38`, `L278-L285`]; the paper does not state the cut",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/model.py:L38`, `L278-L285`"
+   },
+   "value": 64,
+   "min": 8,
+   "max": 300,
+   "step": 1
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "number of MetaQueries",
+   "kind": "input",
+   "display": "256 for all released sizes (64 in the ablations)",
+   "prov_text": "[Stated, §3.2, §4]; [Assumed, `configs/llavaov0p5_sana.yaml:L20`]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4"
+   },
+   "min": 1,
+   "max": 1024,
+   "step": 1
+  },
+  {
+   "id": "d",
+   "latex": "d",
+   "name": "MLLM hidden width = query width = connector encoder width",
+   "kind": "config",
+   "display": "896 (B), 2048 (L), 3584 (XL)",
+   "prov_text": "[Stated, §3.1] queries have the MLLM hidden dimension; widths are [Assumed, `models/model.py:L105`, `L140-L141`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "d_o",
+   "latex": "d_{\\text{o}}",
+   "name": "decoder condition width",
+   "kind": "const",
+   "display": "2304 (Sana), 768 (SD v1.5)",
+   "prov_text": "[Assumed, `models/model.py:L192-L197`, `L180`, `L187`] read from the decoder config",
+   "value": 2304,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/model.py:L192-L197`, `L180`, `L187`"
+   }
+  },
+  {
+   "id": "L_c",
+   "latex": "L_{\\text{c}}",
+   "name": "connector encoder layers",
+   "kind": "const",
+   "display": "24",
+   "prov_text": "[Stated, §3.2, §4]; [Assumed, `configs/llavaov0p5_sana.yaml:L28`]",
+   "value": 24,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "connector attention heads",
+   "kind": "derived",
+   "display": "d/64",
+   "prov_text": "[Derived] head width 64; [Assumed, `models/model.py:L207-L208`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "d/64"
+  },
+  {
+   "id": "d_ff",
+   "latex": "d_{\\text{ff}}",
+   "name": "connector feed-forward width",
+   "kind": "derived",
+   "display": "4d",
+   "prov_text": "[Assumed, `models/model.py:L206`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/model.py:L206`"
+   },
+   "expr": "4*d"
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "decoder latent channels",
+   "kind": "const",
+   "display": "32 (Sana DC-AE), 4 (SD v1.5)",
+   "prov_text": "[Assumed, `configs/llavaov0p5_sana.yaml:L8`, `configs/qwen2p5vl3b_sd.yaml:L8`]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/llavaov0p5_sana.yaml:L8`, `configs/qwen2p5vl3b_sd.yaml:L8`"
+   }
+  },
+  {
+   "id": "F",
+   "latex": "F",
+   "name": "VAE down-sampling factor",
+   "kind": "const",
+   "display": "32 (Sana), 8 (SD v1.5)",
+   "prov_text": "[Assumed, `configs/llavaov0p5_sana.yaml:L7`]",
+   "value": 32,
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/llavaov0p5_sana.yaml:L7`"
+   }
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "target image side in pixels",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, §3.2] \"512 resolution\"; [Assumed, `configs/llavaov0p5_sana.yaml:L8`]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "id": "g",
+   "latex": "g",
+   "name": "latent grid side",
+   "kind": "derived",
+   "display": "H/F = 16 (Sana)",
+   "prov_text": "[Derived] 512/32 = 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/F"
+  },
+  {
+   "id": "T_s",
+   "latex": "T_{\\text{s}}",
+   "name": "sampling steps (code default)",
+   "kind": "const",
+   "display": "30",
+   "prov_text": "[Assumed, `models/metaquery.py:L283`]; not in the paper",
+   "value": 30,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L283`"
+   }
+  },
+  {
+   "id": "w_t",
+   "latex": "w_{\\text{t}}",
+   "name": "text guidance scale",
+   "kind": "const",
+   "display": "3.0 in `sample_images`, 7.5 in the pipeline class",
+   "prov_text": "[Assumed, `models/metaquery.py:L280`, `pipeline_metaquery.py:L37`]; not in the paper",
+   "value": 3.0,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L280`, `pipeline_metaquery.py:L37`"
+   }
+  },
+  {
+   "id": "w_i",
+   "latex": "w_{\\text{i}}",
+   "name": "image guidance scale",
+   "kind": "const",
+   "display": "1.5",
+   "prov_text": "[Assumed, `models/metaquery.py:L281`]; not in the paper",
+   "value": 1.5,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L281`"
+   }
+  },
+  {
+   "id": "s",
+   "latex": "s",
+   "name": "noise fraction in flow matching (1 = pure noise)",
+   "kind": "input",
+   "display": "in (0, 1]",
+   "prov_text": "[Assumed, `models/metaquery.py:L187-L190`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L187-L190`"
+   },
+   "value": 0.5,
+   "min": 0,
+   "max": 1,
+   "step": 0.05
+  },
+  {
+   "id": "L_seq",
+   "latex": "L",
+   "name": "MLLM sequence length = prompt + begin + N queries + end",
+   "kind": "derived",
+   "expr": "L_p+N+2",
+   "display": "L_p + N + 2",
+   "prov": {
+    "label": "derived",
+    "formula": "L_p + N + 2"
+   },
+   "prov_text": "[Derived] L_p + 1 + N + 1; markers [Assumed, `models/model.py:L269-L276`]"
+  }
+ ],
+ "configs": [
+  {
+   "id": "b",
+   "name": "MetaQuery-B: LLaVA-OneVision 0.5B (frozen) + Sana-1.6B",
+   "values": {
+    "d": {
+     "value": 896,
+     "prov": {
+      "label": "assumed",
+      "cite": "`models/model.py:L105`"
+     }
+    }
+   }
+  },
+  {
+   "id": "l",
+   "name": "MetaQuery-L: Qwen2.5-VL 3B (frozen) + Sana-1.6B",
+   "values": {
+    "d": {
+     "value": 2048,
+     "prov": {
+      "label": "assumed",
+      "cite": "`models/model.py:L140`"
+     }
+    }
+   }
+  },
+  {
+   "id": "xl",
+   "name": "MetaQuery-XL: Qwen2.5-VL 7B (frozen) + Sana-1.6B",
+   "values": {
+    "d": {
+     "value": 3584,
+     "prov": {
+      "label": "assumed",
+      "cite": "`models/model.py:L141`"
+     }
+    }
+   }
+  }
+ ],
+ "default_config": "b",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "prompt",
+    "label": "Prompt + N queries",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "template, markers, query rows"
+   },
+   {
+    "id": "mllm",
+    "label": "Frozen MLLM",
+    "type": "attention",
+    "stage": "s3-2",
+    "sublabel": "causal, keep query states"
+   },
+   {
+    "id": "conn_enc",
+    "label": "Connector encoder",
+    "type": "attention",
+    "stage": "s3-3",
+    "sublabel": "bidirectional, x24"
+   },
+   {
+    "id": "conn_head",
+    "label": "Connector head",
+    "type": "mlp",
+    "stage": "s3-3",
+    "sublabel": "Linear-GELU-Linear-RMSNorm"
+   },
+   {
+    "id": "img",
+    "label": "Target image",
+    "type": "io",
+    "stage": "s3-5",
+    "phase": "train"
+   },
+   {
+    "id": "vae",
+    "label": "Frozen VAE encoder",
+    "type": "vae",
+    "stage": "s3-5",
+    "sublabel": "512 px -> latent",
+    "phase": "train"
+   },
+   {
+    "id": "noise",
+    "label": "Noise mix",
+    "type": "sample",
+    "stage": "s3-5",
+    "sublabel": "x_t, velocity target",
+    "phase": "train"
+   },
+   {
+    "id": "dec",
+    "label": "Diffusion decoder",
+    "type": "mlp",
+    "stage": "s3-4",
+    "sublabel": "Sana-1.6B / SD v1.5"
+   },
+   {
+    "id": "loss",
+    "label": "Denoising loss",
+    "type": "loss",
+    "stage": "s3-5",
+    "sublabel": "MSE",
+    "phase": "train"
+   },
+   {
+    "id": "samp",
+    "label": "Guided sampler",
+    "type": "sample",
+    "stage": "s3-6",
+    "sublabel": "30 steps",
+    "phase": "infer"
+   },
+   {
+    "id": "vdec",
+    "label": "VAE decode",
+    "type": "vae",
+    "stage": "s3-6",
+    "phase": "infer"
+   },
+   {
+    "id": "out",
+    "label": "Image",
+    "type": "io",
+    "stage": "s3-6",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "prompt",
+    "to": "mllm",
+    "shape": [
+     "B",
+     "L_seq",
+     "d"
+    ]
+   },
+   {
+    "from": "mllm",
+    "to": "conn_enc",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   {
+    "from": "conn_enc",
+    "to": "conn_head"
+   },
+   {
+    "from": "conn_head",
+    "to": "dec",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "N",
+     "d_o"
+    ]
+   },
+   {
+    "from": "img",
+    "to": "vae",
+    "phase": "train"
+   },
+   {
+    "from": "vae",
+    "to": "noise",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "noise",
+    "to": "dec",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "dec",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "dec",
+    "to": "samp",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "samp",
+    "to": "vdec",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "vdec",
+    "to": "out",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "conn",
+    "label": "Connector layers",
+    "nodes": [
+     "conn_enc"
+    ],
+    "repeat": "L_c"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Prompt formatting and the MetaQuery slots",
+   "purpose": "Build the token sequence the frozen MLLM will read: the chat-templated prompt followed by N learnable query tokens between two marker tokens. The N queries are randomly initialised learnable vectors Q of the MLLM's hidden width [Stated, §3.1]; in the code each one is a new row of the MLLM's input embedding table [Assumed, `models/model.py:L82-L98`, `L153-L170`].",
+   "input": {
+    "md": "A caption string (`L_p` tokens after templating, cut to 256 caption tokens), optionally source images; the query rows `(N, d) = (256, 896)` for the Base model.",
+    "shape": [
+     "B",
+     "L_p"
+    ],
+    "extra": [
+     {
+      "name": "queries",
+      "shape": [
+       "N",
+       "d"
+      ]
+     }
+    ]
+   },
+   "operations": "The caption is truncated to 256 tokens [Assumed, `models/model.py:L278-L285`], wrapped as system prompt plus user turn with the MLLM's chat template, and then the string `\\n<begin_of_img><img0>...<img255><end_of_img><|im_end|>` is appended [Assumed, `models/model.py:L269-L276`, `L345-L352`]. The system prompt is \"You will be given an image or its caption. Please describe the content of the image in detail in your own words.\" [Assumed, `models/model.py:L40`]; the paper does not state it. The embedding table is resized by N + 2 rows (N queries, begin and end markers) and a gradient hook zeroes the gradient of every original row [Assumed, `models/model.py:L82-L98`]. Padding is on the left, so the query slots always end the sequence [Assumed, `models/model.py:L103`, `L138`]. For T2I training 10% of captions are replaced by the empty string [Assumed, `dataset.py:L86-L91`].",
+   "plain": "This stage writes down the question that the frozen MLLM will answer. The first part is what a user would type, dressed in the chat format the MLLM was trained on. The second part is a block of N empty slots at the very end. The slots start with no meaning; during training the embedding stored in each slot is adjusted until the language model's response at that slot is exactly the information the diffusion model needs. Because every slot is a vector the language model processes like any other token, no change to the language model is needed, and the number of slots is simply a knob: more slots give the decoder more vectors to read.",
+   "why": "Earlier systems either fixed the number of queries to the decoder's input length (77 for the CLIP text encoder of Stable Diffusion v1.5) or used an arbitrary 64 [Stated, §3.3]. Because Sana and Lumina-Next accept variable-length conditions, the paper studies N directly. Table 1 shows that learnable queries (64 tokens) reach FID 7.43, GenEval 0.56, DPG-Bench 75.35, while random, untrained queries only reach 8.59, 0.35, 54.81, so the learning matters; 512 learnable queries reach 7.34, 0.56, 78.43 [Table 1]. Figure 2 shows visual quality converging after 64 tokens while prompt alignment keeps improving, most clearly for long rewritten captions, and image reconstruction improving at every step up to 1024 [Fig. 2, §3.3]. The paper picks N = 256 for all models as a balance between performance and efficiency [Stated, §3.3]; no table gives the numbers at 256. The trade-off is sequence length: each query is an extra token the MLLM must process and an extra vector the decoder attends to.",
+   "example": "Base model, caption of 40 tokens and a system prompt of about 30 tokens (the exact length is not specified): the sequence is 40 + 30 + template tokens + 1 + 256 + 1 positions, about 330 tokens for a batch of one. The new embedding rows are `(258, 896) = 231,168` values, of which `256 × 896 = 229,376` are the queries the paper counts and `2 × 896 = 1,792` belong to the two markers [Derived].",
+   "pitfalls": [
+    "The query rows must be appended after the original vocabulary and must be the only rows that receive gradient; zero the old rows' gradient (or exclude them from the optimiser) or the \"frozen\" model's input embeddings drift [Assumed, `models/model.py:L92-L98`].",
+    "Use left padding so the N slots are the last N non-pad positions of every sample; the extraction in 3.2 finds them between the two markers [Assumed, `models/model.py:L103`, `L389-L404`].",
+    "Truncate the caption before templating, not after, or the template tokens and slots can be cut [Assumed, `models/model.py:L278-L285`]."
+   ],
+   "equations": [
+    {
+     "latex": "X \\;=\\; \\big[\\,\\text{system};\\ \\text{caption}\\ (L_p);\\ \\langle\\text{boi}\\rangle;\\ q_1,\\dots,q_N;\\ \\langle\\text{eoi}\\rangle\\,\\big],\\qquad Q=[q_1,\\dots,q_N]\\in\\mathbb{R}^{N\\times d}",
+     "where": "Here the caption part is ordinary text, `<boi>` and `<eoi>` are the begin and end markers, and the N vectors q_i are the learnable queries with the same width d as the MLLM's hidden states [Stated, §3.1]. The equation just says: the model input is the prompt followed by N extra slots whose embeddings are learned instead of looked up from a fixed vocabulary.\n4. Output. Token ids of shape `(B, L)` with `L = L_p + 1 + N + 1` plus the attention mask; after embedding, `(B, L, d)`.\n5. Connections. Feeds the frozen MLLM (3.2). For image-conditioned tasks the same template also carries source images (3.7, 3.9)."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\nfrom torch import nn\n\n\ndef build_prompt(caption: str, n_q: int, system: str = \"You will be given an image or its caption. Please describe the content of the image in detail in your own words.\") -> str:\n    \"\"\"Chat-template string ending in the MetaQuery slots (the real code uses the MLLM's own chat template).\"\"\"\n    slots = \"\".join(f\"<img{i}>\" for i in range(n_q))\n    return f\"<|im_start|>system\\n{system}<|im_end|>\\n<|im_start|>user\\n{caption}<|im_end|>\\n<|im_start|>assistant\\n\" + f\"\\n<begin_of_img>{slots}<end_of_img><|im_end|>\"\n\n\nclass QueryEmbedding(nn.Module):\n    \"\"\"Input embedding table extended by n_q + 2 rows (queries, <begin_of_img>, <end_of_img>); only the new rows learn.\"\"\"\n    def __init__(self, vocab: int, d: int, n_q: int):\n        super().__init__()\n        self.vocab, self.n_q = vocab, n_q\n        self.emb = nn.Embedding(vocab + n_q + 2, d)\n        # the whole table is flagged trainable, but gradients of the original rows are zeroed by a hook\n        self.emb.weight.register_hook(lambda g: torch.cat([torch.zeros_like(g[:vocab]), g[vocab:]]))\n\n    def forward(self, ids: torch.Tensor) -> torch.Tensor:\n        B, L = ids.shape\n        x = self.emb(ids)\n        assert x.shape == (B, L, self.emb.embedding_dim)\n        return x\n\n\nif __name__ == \"__main__\":\n    V, d, n_q, B = 100, 16, 8, 2\n    s = build_prompt(\"a red cube\", n_q)\n    assert s.count(\"<img\") == n_q\n    qe = QueryEmbedding(V, d, n_q)\n    boi, eoi = V + n_q, V + n_q + 1\n    ids = torch.cat([torch.randint(0, V, (B, 5)), torch.full((B, 1), boi), torch.arange(V, V + n_q).expand(B, n_q), torch.full((B, 1), eoi)], 1)\n    x = qe(ids)\n    assert x.shape == (B, 5 + 1 + n_q + 1, d)\n    x.sum().backward()\n    g = qe.emb.weight.grad\n    assert g[:V].abs().sum() == 0 and g[V:].abs().sum() > 0   # only the n_q + 2 new rows receive gradient\n    print(\"sk_1 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "prompt"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "L_seq",
+     "d"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "L_seq",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "template + caption (cut to 256)",
+     "shape": [
+      "B",
+      "L_p"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "append begin, N query slots, end",
+     "shape": [
+      "B",
+      "L_seq"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "embed (new rows are the queries)",
+     "shape": [
+      "B",
+      "L_seq",
+      "d"
+     ],
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Frozen MLLM and the query states",
+   "purpose": "Run the multimodal LLM with all weights frozen and read out its final hidden states at the N query positions. These are the \"conditions\" C for generation [Stated, §3.1]. Backbones: LLaVA-OneVision 0.5B (Base), Qwen2.5-VL 3B (Large), Qwen2.5-VL 7B (X-Large) [Stated, §4].",
+   "input": {
+    "md": "Embedded sequence `(B, L, d)` plus attention mask; pixel values for images when present.",
+    "shape": [
+     "B",
+     "L_seq",
+     "d"
+    ]
+   },
+   "operations": "The paper keeps the MLLM's architecture and parameters intact and, for simplicity and compatibility, uses causal masking over the whole sequence rather than enabling full attention for the queries [Stated, §3, §3.1]. In the code the language-model head is replaced by an identity, so the \"logits\" returned by the backbone are its final hidden states, and the states strictly between the begin and end markers are selected with a boolean mask and reshaped to `(B, N, d)` [Assumed, `models/model.py:L100`, `L131`, `L389-L404`]. The backbone is frozen with `requires_grad_(False)`, except that the input embedding table is re-enabled so the new rows can learn; the old rows are masked by the gradient hook of 3.1 [Assumed, `configs/llavaov0p5_sana.yaml:L21-L26`, `models/metaquery.py:L98-L124`]. Gradients still flow through the frozen layers back to the query rows.",
+   "plain": "This is the stage where the knowledge is used. The language model reads the whole prompt, and each query slot, which comes after the prompt, can look at everything before it. The model's internal representation at those slots is therefore a short, fixed-length summary of the prompt that has passed through every layer of a model that understands language and images. Nothing in the language model changes: it is treated as a fixed, very good feature extractor, a \"resampler\" in the sense of Flamingo, and only the questions put to it (the queries) and the translator afterwards (the connector) are trained.",
+   "why": "The choice is to freeze. Existing unified models train the MLLM to model text and pixels jointly, which complicates training and can degrade understanding [Stated, §3.2]. MetaQuery keeps the architecture and parameters so that \"state-of-the-art understanding capabilities\" are preserved [Stated, §3.2]. The concern the paper tests is whether so few tunable parameters would lose generation quality; Table 2 answers on the ablation setting: with the DiT frozen, tuning the MLLM gives FID 7.75, GenEval 0.58, DPG-Bench 78.97 against 7.43, 0.56, 75.35 for the frozen MLLM; with the DiT also tuned, end-to-end tuning gives 6.28, 0.61, 79.39 against 6.06, 0.61, 76.66 for the frozen MLLM [Table 2]. The paper reads this as slightly lower prompt alignment, slightly better visual quality, and a simpler training recipe [Stated, §3.2]. Table 8 adds that a base LLM, an instruction-tuned LLM and an instruction-tuned MLLM (all 3B) reach similar generation scores (GenEval 0.79, 0.79, 0.78), so generation quality is mostly orthogonal to multimodal understanding quality [Stated, §5.6]. Understanding scores in Table 4 (for example MMMU 31.4, 53.1, 58.6 for B, L, XL) are those of the frozen backbones by construction; the paper does not say whether they were re-measured or copied from the backbones' reports [Derived from §3]. The cost is that all the transfer has to be achieved by the queries and connector, which is why the connector is large (3.3).",
+   "example": "Large model, N = 256: the frozen Qwen2.5-VL-3B produces `(B, 256, 2048)`, i.e. 256 × 2048 = 524,288 values per sample; in bf16 that is 1,048,576 bytes (1 MiB) per sample [Derived]. The MLLM's own size is not stated in the paper beyond the nominal 0.5B, 3B and 7B in the backbone names.",
+   "pitfalls": [
+    "Take the states after the model's final normalisation (the output the language-model head would have consumed), not an intermediate layer; the code does this by swapping the head for an identity [Assumed, `models/model.py:L100`, `L131`].",
+    "With gradient checkpointing on a frozen backbone, make sure the input embeddings require grad, otherwise nothing reaches the query rows [Assumed, `models/model.py:L224-L229`, `models/metaquery.py:L112-L124`].",
+    "Do not drop the mask: positions are selected by marker ids, so the markers must be single tokens that never occur in the caption [Assumed, `models/model.py:L153-L170`, `L389-L404`]."
+   ],
+   "equations": [
+    {
+     "latex": "H = f_{\\mathrm{MLLM}}(X;\\ \\theta_{\\text{frozen}}),\\qquad C_0 = H_{[\\,p_{\\mathrm{boi}}+1\\ :\\ p_{\\mathrm{eoi}}\\,]}\\in\\mathbb{R}^{N\\times d},\\qquad \\frac{\\partial\\mathcal L}{\\partial \\theta_{\\text{MLLM}}}\\;\\text{not applied},\\ \\ \\frac{\\partial\\mathcal L}{\\partial Q}\\;\\text{applied}",
+     "where": "H is the matrix of final hidden states for all L positions, p_boi and p_eoi are the positions of the two markers, and C_0 keeps only the positions between them. The right-hand terms say that the loss gradient is computed with respect to the queries but never used to update the MLLM weights.\n4. Output. `(B, N, d) = (B, 256, 896)` for Base, `(B, 256, 2048)` for Large, `(B, 256, 3584)` for X-Large [Assumed, `models/model.py:L105`, `L140-L141`].\n5. Connections. Input from 3.1; output to the connector (3.3). The paper treats the backbone as unchanged, so text answers still come from the original frozen MLLM; in this repository's module the language-model head is replaced by an identity, so the module itself is only the generation interface."
+    }
+   ],
+   "code": "import torch\nfrom torch import nn\n\n\nclass FrozenCausalLM(nn.Module):\n    \"\"\"Tiny stand-in for the frozen MLLM: causal transformer, returns final hidden states (lm_head replaced by identity).\"\"\"\n    def __init__(self, d=16, layers=2, heads=2):\n        super().__init__()\n        self.blocks = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, heads, 4 * d, batch_first=True, norm_first=True, dropout=0.0), layers)\n        self.final_norm = nn.LayerNorm(d)\n        for p in self.parameters():\n            p.requires_grad_(False)          # the MLLM is frozen\n\n    def forward(self, x, pad_mask=None):\n        B, L, d = x.shape\n        causal = nn.Transformer.generate_square_subsequent_mask(L)\n        h = self.final_norm(self.blocks(x, mask=causal, src_key_padding_mask=pad_mask))\n        assert h.shape == (B, L, d)\n        return h\n\n\ndef take_query_states(h, ids, boi, eoi):\n    \"\"\"Keep only the positions strictly between <begin_of_img> and <end_of_img> (the n_q query slots).\"\"\"\n    B, L, d = h.shape\n    boi_pos = (ids == boi).float().argmax(1)\n    eoi_pos = (ids == eoi).float().argmax(1)\n    idx = torch.arange(L)[None].expand(B, L)\n    mask = (idx > boi_pos[:, None]) & (idx < eoi_pos[:, None])\n    out = h[mask].view(B, -1, d)\n    return out\n\n\nif __name__ == \"__main__\":\n    B, L_p, n_q, d = 2, 5, 8, 16\n    lm = FrozenCausalLM(d)\n    x = torch.randn(B, L_p + 1 + n_q + 1, d, requires_grad=True)       # stands in for the embedded sequence\n    ids = torch.zeros(B, L_p + 1 + n_q + 1, dtype=torch.long); ids[:, L_p] = 90; ids[:, -1] = 91\n    q = take_query_states(lm(x), ids, 90, 91)\n    assert q.shape == (B, n_q, d)\n    q.sum().backward()\n    assert x.grad is not None and x.grad.abs().sum() > 0                 # gradients pass THROUGH the frozen model to the input rows\n    assert all(not p.requires_grad for p in lm.parameters())\n    print(\"sk_2 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "mllm"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d",
+    "length_label": "queries"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "L_seq",
+    "keys": "L_seq",
+    "toy_tokens": 8,
+    "masked": true,
+    "note": "Frozen causal decoder; each query sees the prompt and earlier queries. Illustrative toy pattern (the head count shown is the connector's; the MLLM's is not specified)."
+   },
+   "steps": [
+    {
+     "label": "causal pass, weights frozen",
+     "shape": [
+      "B",
+      "L_seq",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "identity head: final hidden states",
+     "shape": [
+      "B",
+      "L_seq",
+      "d"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "keep positions between begin and end",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Connector: aligning the query states with the decoder",
+   "purpose": "A trainable connector turns the N query states into the condition space of the diffusion decoder [Stated, §3.1]. It has the architecture of the Qwen2.5 LLM but with bi-directional attention, 24 layers [Stated, §3.3, §4].",
+   "input": {
+    "md": "`(B, N, d) = (B, 256, 896)` for Base.",
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "operations": "Enc-Proj order: a transformer encoder at width d (pre-norm, attention with query, key and value biases, QK-normalisation gains, SwiGLU feed-forward of width 4d, no causal mask, rotary position embedding), then Linear(d, d_o), tanh-GELU, Linear(d_o, d_o) and an RMSNorm whose gain starts at sqrt(5.5) for Sana and 1 for Stable Diffusion v1.5 [Assumed, `models/model.py:L179-L222`, `models/transformer_encoder.py:L35-L179`]. Heads have width 64, so d/64 heads, with as many key-value heads as query heads [Assumed, `models/model.py:L206-L210`]. The paper describes the encoder as \"the same architecture as the Qwen2.5 LLM\" with bi-directional attention and compares two orders (Proj-Enc, Enc-Proj) [Stated, §3.3]; the released code only builds Enc-Proj.",
+   "plain": "The N vectors from the frozen language model are in the language model's own coordinate system, which the diffusion model has never seen. The connector is a small transformer that first lets the N vectors talk to each other in both directions (the language model's causal attention only lets a query see earlier queries) and so organise themselves, and then a short stack of linear layers translates them to the width and scale the decoder expects. It is the only large trained component between the two pre-trained models.",
+   "why": "A plain linear map would be the minimal adapter, but the paper treats the connector as a design question and compares where the projection goes. Table 3 (ablation setting: Sana-0.6B, d = 896): Proj-Enc with 6 layers has 517M parameters and scores FID 7.80, GenEval 0.53, DPG-Bench 73.37; Proj-Enc 24 layers, 2046M, 7.41, 0.51, 73.75; Enc-Proj 6 layers, 84M, 7.73, 0.49, 71.39; Enc-Proj 24 layers, 316M, 7.43, 0.56, 75.35 [Table 3]. The paper concludes that aligning first in the MLLM's dimension (Enc-Proj) is more effective and parameter-efficient [Stated, §3.3]. At equal depth the picture is mixed: at 24 layers Enc-Proj is ahead on GenEval and DPG-Bench (FID is a tie, 7.43 against 7.41), while at 6 layers Proj-Enc is ahead on GenEval and DPG-Bench and Enc-Proj only on FID. The \"fewer parameters\" half of the claim is what makes it hold: the 24-layer Enc-Proj (316M) beats the 6-layer Proj-Enc (517M) on all three metrics. The reason Enc-Proj is cheaper is arithmetic: the encoder runs at width 896 rather than 2304 and its cost is about 16d² per layer. Relative wall time is 1x to 1.23x across the four designs [Table 3]. No ablation separates the bidirectional mask, QK-norm or the RMSNorm gain from the rest.",
+   "example": "Base, 24 layers: 24 × (16 × 896² + 7 × 896) = 308,431,872 for the encoder; the projection head `896×2304+2304 + 2304²+2304 + 2304 = 7,379,712`; total 315,811,584, matching the paper's 316M for Table 3's Enc-Proj 24 [Derived, §4.4]. For X-Large (d = 3584) the same design is 4,946,676,480 parameters, about 4.9 billion [Derived].",
+   "pitfalls": [
+    "Use bidirectional attention (no causal mask): the first query otherwise cannot use information from the later ones [Assumed, `models/transformer_encoder.py:L35-L90`].",
+    "Initialise linear layers with std 0.014 and set the final RMSNorm gain to the decoder-specific constant, or the condition has the wrong scale at the start of training [Assumed, `models/model.py:L179-L201`, `L210`].",
+    "The projection widths come from the decoder config (`caption_channels` for Sana, `cross_attention_dim` for SD v1.5), not from the paper [Assumed, `models/model.py:L192-L197`]."
+   ],
+   "equations": [
+    {
+     "latex": "C \\;=\\; \\mathrm{RMSNorm}\\Big(W_2\\,\\mathrm{GELU}\\big(W_1\\,\\mathrm{Enc}_{L_c}(C_0)\\big)\\Big)\\in\\mathbb{R}^{N\\times d_o},\\qquad \\text{params per layer}=16d^2+7d",
+     "where": "Enc is the stack of L_c = 24 bidirectional layers acting at width d on the N query states C_0; W_1 maps d to d_o and W_2 maps d_o to d_o; the RMSNorm sets the scale of the final vectors. The per-layer count follows from four d×d attention projections (three with bias), a 4d-wide gated feed-forward (3 × d × 4d), two norm gains and two QK-norm gains [Derived]; see §4.4.\n4. Output. `(B, N, d_o) = (B, 256, 2304)` for Sana, `(B, 256, 768)` for Stable Diffusion v1.5.\n5. Connections. Input from 3.2; output is the condition `encoder_hidden_states` of the decoder (3.4) and receives all gradients (3.5)."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\nfrom torch import nn\nimport torch.nn.functional as F\n\n\nclass RMSGain(nn.Module):\n    def __init__(self, d, init):\n        super().__init__()\n        self.w = nn.Parameter(torch.full((d,), float(init)))\n    def forward(self, x):\n        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * self.w\n\n\nclass EncLayer(nn.Module):\n    \"\"\"Pre-norm BIDIRECTIONAL layer (no causal mask), QK-norm, SwiGLU of width 4d (Qwen2-style).\"\"\"\n    def __init__(self, d, head=4):\n        super().__init__()\n        self.h = d // head\n        self.qkv = nn.Linear(d, 3 * d); self.o = nn.Linear(d, d, bias=False)\n        self.gate = nn.Linear(d, 4 * d, bias=False); self.up = nn.Linear(d, 4 * d, bias=False); self.down = nn.Linear(4 * d, d, bias=False)\n        self.n1, self.n2 = RMSGain(d, 1), RMSGain(d, 1)\n        self.head = head\n\n    def forward(self, x):\n        B, N, d = x.shape\n        q, k, v = self.qkv(self.n1(x)).view(B, N, 3, self.h, self.head).permute(2, 0, 3, 1, 4)\n        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)            # QK-norm (gain omitted in the sketch)\n        a = F.scaled_dot_product_attention(q * self.head ** 0.5, k, v, is_causal=False)   # bidirectional\n        x = x + self.o(a.transpose(1, 2).reshape(B, N, d))\n        y = self.n2(x)\n        return x + self.down(F.silu(self.gate(y)) * self.up(y))\n\n\nclass Connector(nn.Module):\n    \"\"\"Enc-Proj: align in the MLLM width d first, then project to the decoder's condition width d_out.\"\"\"\n    def __init__(self, d, d_out, layers=2):\n        super().__init__()\n        self.enc = nn.Sequential(*[EncLayer(d) for _ in range(layers)])\n        self.proj = nn.Sequential(nn.Linear(d, d_out), nn.GELU(approximate=\"tanh\"), nn.Linear(d_out, d_out), RMSGain(d_out, 5.5 ** 0.5))\n\n    def forward(self, q):\n        B, N, d = q.shape\n        out = self.proj(self.enc(q))\n        assert out.shape == (B, N, self.proj[0].out_features)\n        return out\n\n\nif __name__ == \"__main__\":\n    c = Connector(16, 24)\n    y = c(torch.randn(2, 8, 16))\n    assert y.shape == (2, 8, 24)\n    # bidirectional: changing the LAST query changes the FIRST output position\n    q = torch.randn(1, 8, 16); q2 = q.clone(); q2[:, -1] += 1\n    assert (c(q)[:, 0] - c(q2)[:, 0]).abs().max() > 0\n    print(\"sk_3 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "conn_enc",
+    "conn_head"
+   ],
+   "repeat": "L_c",
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "d_o"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d_o",
+    "length_label": "queries"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 8,
+    "note": "Bidirectional self-attention over the N query states at width d (no mask). Illustrative."
+   },
+   "steps": [
+    {
+     "label": "24 bidirectional layers at width d",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "Linear d -> d_o",
+     "shape": [
+      "B",
+      "N",
+      "d_o"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "tanh-GELU, Linear d_o -> d_o",
+     "shape": [
+      "B",
+      "N",
+      "d_o"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "RMSNorm with gain sqrt(5.5)",
+     "shape": [
+      "B",
+      "N",
+      "d_o"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Conditioning the diffusion decoder",
+   "purpose": "Feed the N connector vectors to a text-to-image diffusion model in place of its normal text condition. The paper says the diffusion model can be arbitrary as long as it has a conditional input interface, and \"we simply replace its original condition with our C\" [Stated, §3.1]. The decoders are Sana-1.6B (main) or Stable Diffusion v1.5, and Sana-0.6B in the ablations [Stated, §3.2, §4].",
+   "input": {
+    "md": "Noisy latent `(B, C, g, g) = (B, 32, 16, 16)` for Sana at 512 px, timestep or noise level, condition `(B, N, d_o) = (B, 256, 2304)`, and an attention mask `(B, N)`.",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "extra": [
+     {
+      "name": "condition",
+      "shape": [
+       "B",
+       "N",
+       "d_o"
+      ]
+     }
+    ]
+   },
+   "operations": "For Sana the code calls `SanaTransformer2DModel(hidden_states, timestep, encoder_hidden_states=C, encoder_attention_mask=mask)`; for SD v1.5 it calls `UNet2DConditionModel(sample, timestep, encoder_hidden_states=C)` [Assumed, `models/model.py:L407-L426`]. The mask is the tokenizer mask restricted to the query positions, so all N slots are valid [Assumed, `models/model.py:L401-L405`]. In the Sana configs the decoder is trained with the connector and queries; in the SD v1.5 config its weights are frozen (`model.transformer` in the freeze list) [Assumed, `configs/llavaov0p5_sana.yaml:L21-L26`, `configs/qwen2p5vl3b_sd.yaml:L21-L24`].",
+   "plain": "From the decoder's point of view nothing unusual happens: it still receives \"a prompt embedding\" of some length and attends to it. What has changed is where the embedding comes from. Instead of a text encoder that turns words into vectors word by word, the vectors now come from a language model that has read the prompt (and any images) and written its conclusion into N slots. The decoder learns to read this new language during training; the connector learns to write it in a way the decoder can read.",
+   "why": "The alternative is to build generation into the MLLM itself or to bolt a new set of generative modules on (LMFusion). The paper's point is the opposite: reuse any strong pre-trained diffusion model unchanged in architecture, which \"naturally\" allows connecting an arbitrary number of diffusion models to one frozen MLLM [Stated, §2, §5.1]. Whether to also train the decoder is an ablation (Table 2): with the MLLM frozen, training the DiT improves FID 7.43 to 6.06, GenEval 0.56 to 0.61 and DPG-Bench 75.35 to 76.66 [Table 2]. Table 4 uses Sana for most metrics and Stable Diffusion v1.5 for COCO FID, where the paper reports 8.69 for MetaQuery-XL against 11.8 for MetaMorph and 11.66 for Emu [Table 4, §5.1]. Sana-1.6B was already tuned on aesthetic data, which is the paper's reason for using SD v1.5 for COCO [Stated, §5.1]. The cost is trained parameters: the 1.6B Sana decoder dominates the Base model's trainable size (§4.4).",
+   "example": "Sana at 512 px: the latent is 16 × 16 = 256 tokens (patch size 1) and the condition has 256 vectors, so each cross-attention map is 256 × 256 per head [Derived]. The condition tensor is `256 × 2304 = 589,824` values, 1,179,648 bytes in bf16 per sample.",
+   "pitfalls": [
+    "Pass the attention mask as the code does, even though it is all ones here: with left padding the query slots are never padding, so the mask only matters if you change the padding side [Assumed, `models/model.py:L401-L415`].",
+    "The Sana configs train the decoder, the SD config freezes it; copying the wrong freeze list changes what \"MetaQuery\" means [Assumed, `configs/qwen2p5vl3b_sd.yaml:L21-L24`].",
+    "The released SD configs use `num_metaqueries: 77`, the paper says N = 256 for all models [Assumed, `configs/qwen2p5vl3b_sd.yaml:L20`; Stated, §4]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{CrossAttn}(h_{\\text{img}},C)=\\mathrm{softmax}\\!\\Big(\\tfrac{(h_{\\text{img}}W_Q)(C W_K)^{\\top}}{\\sqrt{d_k}}\\Big)\\,(C W_V)",
+     "where": "h_img are the decoder's latent-image tokens, C the N condition vectors, and W_Q, W_K, W_V the decoder's existing attention projections (Sana additionally applies its caption projection from 2304 to its own width first [Assumed, reviewed `sana.json` caption projection]). The equation is the standard cross-attention: every image token decides how much of each of the N vectors to read.\n4. Output. A prediction of the same shape as the latent, `(B, 32, 16, 16)`: velocity for Sana, noise for SD v1.5 (3.5).\n5. Connections. Input from 3.3 and from the noisy latent of 3.5; output to the loss (3.5) in training and to the sampler (3.6) in inference."
+    }
+   ],
+   "code": "import torch\nfrom torch import nn\nimport torch.nn.functional as F\n\n\nclass CondCrossAttention(nn.Module):\n    \"\"\"Cross-attention of latent image tokens to the N condition vectors (what replaces the text-encoder output).\"\"\"\n    def __init__(self, d_img, d_cond, heads=2):\n        super().__init__()\n        self.heads = heads\n        self.q = nn.Linear(d_img, d_img); self.kv = nn.Linear(d_cond, 2 * d_img); self.o = nn.Linear(d_img, d_img)\n\n    def forward(self, x, cond, cond_mask):\n        B, T, d = x.shape\n        N = cond.shape[1]\n        assert cond.shape == (B, N, self.kv.in_features) and cond_mask.shape == (B, N)\n        q = self.q(x).view(B, T, self.heads, -1).transpose(1, 2)\n        k, v = self.kv(cond).view(B, N, 2, self.heads, -1).permute(2, 0, 3, 1, 4)\n        a = F.scaled_dot_product_attention(q, k, v, attn_mask=cond_mask[:, None, None, :].bool())\n        out = self.o(a.transpose(1, 2).reshape(B, T, d))\n        assert out.shape == x.shape\n        return out\n\n\nif __name__ == \"__main__\":\n    B, T, d_img, N, d_cond = 2, 16, 12, 8, 24          # 16 latent tokens = 4 x 4 grid\n    layer = CondCrossAttention(d_img, d_cond)\n    x = torch.randn(B, T, d_img); cond = torch.randn(B, N, d_cond)\n    mask = torch.ones(B, N)                              # all N query outputs are valid, so no padding is masked\n    y = layer(x, cond, mask)\n    assert y.shape == (B, T, d_img)\n    # changing one condition vector changes the output: the decoder is conditioned on every query slot\n    cond2 = cond.clone(); cond2[:, 3] += 1\n    assert (layer(x, cond2, mask) - y).abs().max() > 0\n    print(\"sk_4 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "dec"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-5"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "g*g",
+    "width": "C",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "patch embed latent tokens",
+     "shape": [
+      "B",
+      "g*g",
+      "C"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "cross-attend to the N condition vectors",
+     "shape": [
+      "B",
+      "g*g",
+      "N"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "velocity / noise prediction",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Training objective and recipe",
+   "purpose": "Train the queries, connector and decoder with the decoder's own generation objective on paired data, with the MLLM frozen. \"The whole model is trained with the original generation objective on paired data\" [Stated, §3.1]; in the paper's words only paired image-caption data and standard diffusion objectives are needed [Stated, Abstract].",
+   "input": {
+    "md": "Target image `(B, 3, 512, 512)` scaled to [-1, 1] (resize, centre-crop), caption (10% emptied) and the condition `(B, N, d_o)` from 3.3.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "condition",
+      "shape": [
+       "B",
+       "N",
+       "d_o"
+      ]
+     }
+    ]
+   },
+   "operations": "A frozen VAE encodes the image to a latent x_0: DC-AE with 32 channels at 32x compression for Sana (`(B, 32, 16, 16)`), the SD VAE with 4 channels at 8x for SD v1.5 (`(B, 4, 64, 64)`), then the latent is shifted if the VAE has a shift factor and multiplied by its scaling factor [Assumed, `models/metaquery.py:L146-L160`, `train.py:L142`]. For Sana the loss is flow matching: draw u uniformly, map it to a scheduler timestep and noise fraction s, form x_t = (1 - s) x_0 + s eps, and regress the velocity eps - x_0 with a uniform weighting [Assumed, `models/metaquery.py:L173-L215`]. For SD v1.5 the loss is the ordinary diffusion loss with a random timestep, regressing noise (or velocity if the scheduler says so) [Assumed, `models/metaquery.py:L217-L250`]. The condition is computed inside the same forward pass without `no_grad`, so gradients reach the connector and the query rows through the frozen MLLM [Assumed, `models/metaquery.py:L191-L203`].",
+   "plain": "This is ordinary diffusion training, with one difference in what the decoder listens to: the training pairs an image with its caption, the caption goes through the frozen MLLM and queries to make the condition, and the decoder has to denoise the image given that condition. The shortcut is that the loss never mentions understanding: no text-prediction loss, no data-ratio to tune, no second objective. The only thing the training has to decide is what the queries and connector should write so that the decoder can recover the picture.",
+   "why": "Earlier unified models mix several losses (token prediction, regression, diffusion) and have to balance them [Stated, §1]. Here a single standard objective is enough because the MLLM is frozen and its training objective is already satisfied. Pre-training uses 25M public image-caption pairs for 8 epochs at learning rate 1e-4, global batch 4096, cosine decay to 1e-5 after 4,000 warm-up steps [Stated, §4]; the ablations use 4 epochs on the same 25M pairs [Stated, §3.2]. Appendix C compares objectives on the Table 1 setting: text-to-image training gives FID 7.43, GenEval 0.56, DPG-Bench 75.35 at 1.0x wall time, image-reconstruction training alone gives 27.42, 0.32, 68.36 at 2.79x, and a mix gives 8.27, 0.54, 76.53 at 2.61x [Table 10]. So text-to-image is the better single objective, and reconstruction can be mixed in without hurting T2I much. The cost of a trainable decoder is memory and optimiser state for 1.6B parameters (§4.4); Table 2 shows the benefit (FID 7.43 to 6.06).",
+   "example": "Sana at 512 px: target `(B, 3, 512, 512)` becomes `(B, 32, 16, 16)` (512/32 = 16), 8,192 latent values per sample, a 96× reduction from 786,432 pixel values [Derived]. With batch 4096 and 8 epochs over 25M pairs the paper's recipe is about 25,000,000 × 8 / 4096 ≈ 48,828 optimiser steps; the paper does not state the step count, so this is a [Derived] estimate. The code's configs use 10 epochs and a 5,000-step warm-up [Assumed, `configs/llavaov0p5_sana.yaml:L14-L15`].",
+   "pitfalls": [
+    "Use the same sign convention end to end: noise fraction s = 1 is pure noise and the target is eps - x_0 in the code [Assumed, `models/metaquery.py:L190`, `L205`]; mixing it with a data-to-noise convention flips the velocity.",
+    "The condition must be computed with gradients enabled but the MLLM parameters not in the optimiser's trainable set; the code freezes by name, then re-enables only the embedding table [Assumed, `models/metaquery.py:L98-L124`].",
+    "The default optimiser applies weight decay 0.1 to all trainable tensors, including the re-enabled embedding table; check whether the \"frozen\" embedding rows are excluded or decayed [Assumed, `train.py:L91`].",
+    "Emptying the caption 10% of the time is what makes classifier-free guidance possible at inference [Assumed, `dataset.py:L86-L91`]; the paper does not state it."
+   ],
+   "equations": [
+    {
+     "latex": "x_t=(1-s)\\,x_0+s\\,\\epsilon,\\qquad \\mathcal L_{\\text{flow}}=\\mathbb{E}\\,\\big\\lVert v_\\theta(x_t,s,C)-(\\epsilon-x_0)\\big\\rVert^2,\\qquad \\mathcal L_{\\text{diff}}=\\mathbb{E}\\,\\big\\lVert \\epsilon_\\theta(x_t,t,C)-\\epsilon\\big\\rVert^2",
+     "where": "x_0 is the clean latent, eps standard Gaussian noise, s the noise fraction (1 is pure noise), C the condition, and theta stands for the decoder, the connector and the queries (the MLLM is outside the trainable set). The first equation builds a point on the straight line between data and noise; the loss teaches the decoder the velocity along that line; the third is the usual noise-prediction loss for SD v1.5. The paper itself only says \"the original generation objective\" [Stated, §3.1]; the equations are from the code.\n4. Output. A scalar loss; gradients on the decoder (Sana configs only), connector, and the N + 2 new embedding rows.\n5. Connections. Takes the condition from 3.3/3.4 and the target latent from a frozen VAE; the same weights are used for inference in 3.6."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\n\n\ndef flow_matching_loss(model, x0, cond, sigma):\n    \"\"\"Rectified-flow loss as in the code: x_t = (1 - sigma) x0 + sigma eps, target = eps - x0, uniform weighting.\"\"\"\n    B = x0.shape[0]\n    eps = torch.randn_like(x0)\n    s = sigma.view(B, 1, 1, 1)\n    xt = (1 - s) * x0 + s * eps\n    pred = model(xt, sigma, cond)\n    target = eps - x0\n    assert pred.shape == target.shape == x0.shape\n    return ((pred - target) ** 2).reshape(B, -1).mean(1).mean()\n\n\ndef diffusion_loss(model, x0, cond, alphas_cumprod, t):\n    \"\"\"Epsilon-prediction loss used for the Stable Diffusion v1.5 decoder (loss_type 'diff').\"\"\"\n    eps = torch.randn_like(x0)\n    a = alphas_cumprod[t].view(-1, 1, 1, 1)\n    xt = a.sqrt() * x0 + (1 - a).sqrt() * eps\n    pred = model(xt, t, cond)\n    assert pred.shape == eps.shape\n    return ((pred - eps) ** 2).mean()\n\n\nif __name__ == \"__main__\":\n    B, C, H = 4, 32, 16                                  # Sana latent at 512 px: 32 channels, 16 x 16\n    x0 = torch.randn(B, C, H, H)\n    class Dummy(torch.nn.Module):\n        def forward(self, xt, t, cond): return torch.zeros_like(xt)\n    m = Dummy()\n    l = flow_matching_loss(m, x0, None, torch.rand(B))\n    assert l.item() > 0\n    # an ideal velocity model reaches zero loss: it must output eps - x0 given xt and sigma (checked here by construction)\n    ac = torch.linspace(0.999, 0.01, 1000)\n    l2 = diffusion_loss(m, x0, None, ac, torch.randint(0, 1000, (B,)))\n    assert l2.item() > 0\n    print(\"sk_5 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "img",
+    "vae",
+    "noise",
+    "loss"
+   ],
+   "phase": "train",
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "g*g",
+    "width": "C",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "frozen VAE encode, scale",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "noise fraction s, x_t = (1-s) x0 + s eps",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "decoder predicts velocity",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "target = eps - x0, mean squared error",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Sampling with guidance",
+   "purpose": "Generate an image from a prompt (and optional images) by running the decoder from noise with classifier-free guidance, then decoding the latent. The paper does not describe the sampler; everything here is from the code and the paper's evaluation settings.",
+   "input": {
+    "md": "Caption (and optional source images), negative prompt (default empty string), noise `(B, C, g, g)`.",
+    "shape": [
+     "B",
+     "C",
+     "g",
+     "g"
+    ],
+    "extra": [
+     {
+      "name": "condition",
+      "shape": [
+       "B",
+       "N",
+       "d_o"
+      ]
+     }
+    ]
+   },
+   "operations": "Build the unconditional prompt (empty caption) and the conditional prompt, run the MLLM and connector on both once, then loop over the scheduler's timesteps: duplicate the latent, run the decoder on [unconditional, conditional], combine, and take a scheduler step [Assumed, `models/metaquery.py:L276-L435`]. The default is 30 steps with a DPM-Solver multistep scheduler loaded from the decoder repository [Assumed, `models/metaquery.py:L94-L96`, `L283`]. Without input images the guidance is the usual two-way form; with input images it is three-way (null images with empty text, real images with empty text, real images with the caption) [Assumed, `models/metaquery.py:L309-L331`, `L411-L426`]. The final latent is un-scaled and decoded by the VAE [Assumed, `models/metaquery.py:L255-L274`]. The evaluation scripts use guidance 3.0 for MJHQ and COCO FID, and 7.5 for GenEval, CommonsenseT2I and WISE, with 30 steps [Assumed, `eval/sample_mjhq.py:L66-L68`, `eval/sample_geneval.py:L76-L77`].",
+   "plain": "Sampling runs the decoder backwards from random noise, each step nudged toward images that match the condition. To make the image follow the prompt more strongly, the decoder is run twice per step, once with the real condition and once with an empty one, and the difference between the two predictions is amplified. With image inputs, a second knob controls how strongly the output should follow the source images versus the text instruction.",
+   "why": "This is the standard guided-diffusion recipe, kept so that any conditional diffusion model works as the decoder, which is the point of the interface [Stated, §3.1]. Dropping the caption in 10% of training samples gives the decoder an unconditional mode, and dropping images in instruction tuning gives the image-only mode (3.9). The paper reports no sampler or guidance ablation; the numbers in the tables use the evaluation scripts' settings, which the paper does not list (no ablation in the paper for steps or scales). The cost is two decoder passes per step (three with images) and two MLLM passes before the loop.",
+   "example": "Sana, 512 px, batch of one prompt, 30 steps: 30 × 2 = 60 decoder forward passes on `(2, 32, 16, 16)` latents plus 2 MLLM and connector passes (conditional and empty); with images, 30 × 3 = 90 decoder passes [Derived].",
+   "pitfalls": [
+    "Two defaults differ: `sample_images` defaults to guidance 3.0 while the pipeline class defaults to 7.5; the evaluation scripts choose per benchmark, so state the scale with every number [Assumed, `models/metaquery.py:L280`, `pipeline_metaquery.py:L37`, `eval/sample_geneval.py:L76`].",
+    "With images, the unconditional branch uses black images of the same size, not no images, so the token counts stay aligned in a batch [Assumed, `models/metaquery.py:L311-L323`].",
+    "The sampler type is whatever the decoder repository's scheduler folder declares; for Sana the flow branch of the code only triggers if that scheduler is a flow-match one [Assumed, `models/metaquery.py:L353-L357`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat v = v_u + w_t\\,(v_c - v_u),\\qquad \\hat v = v_\\emptyset + w_i\\,(v_{i} - v_\\emptyset) + w_t\\,(v_{ic} - v_{i})",
+     "where": "v_u and v_c are the decoder outputs with the empty and the real caption; in the image case v_empty uses black images and empty text, v_i the real images and empty text, v_ic the real images and the caption; w_t and w_i are the text and image guidance scales. Each term pushes the output further in the direction the added information moves it. The three-way form is the InstructPix2Pix-style guidance used for editing and subject-driven prompts.\n4. Output. An image `(B, 3, 512, 512)` after VAE decoding (values clamped to [0, 1]).\n5. Connections. Uses the same trained weights as 3.5; the image-conditioned branch uses 3.7 and 3.9."
+    }
+   ],
+   "code": "import torch\n\n\ndef cfg_text(pred_uncond, pred_cond, w):\n    \"\"\"Text-only guidance (the 2-way case): u + w (c - u).\"\"\"\n    assert pred_uncond.shape == pred_cond.shape\n    return pred_uncond + w * (pred_cond - pred_uncond)\n\n\ndef cfg_image_text(p_null, p_img, p_full, w_img, w_txt):\n    \"\"\"Three-way guidance when input images are given: null, image only (empty text), image + text.\"\"\"\n    assert p_null.shape == p_img.shape == p_full.shape\n    return p_null + w_img * (p_img - p_null) + w_txt * (p_full - p_img)\n\n\ndef sample(denoiser, cond_batch, shape, steps, w_img=None, w_txt=3.0):\n    \"\"\"Euler sampler on a flow-matching model: x <- x - dt * v, from sigma = 1 (noise) to 0 (data).\"\"\"\n    x = torch.randn(shape)\n    sig = torch.linspace(1, 0, steps + 1)\n    for i in range(steps):\n        n = 3 if w_img is not None else 2\n        v = denoiser(torch.cat([x] * n), sig[i], cond_batch)\n        v = v.chunk(n)\n        v = cfg_image_text(*v, w_img, w_txt) if n == 3 else cfg_text(*v, w_txt)\n        assert v.shape == x.shape\n        x = x + (sig[i + 1] - sig[i]) * v                 # moves from noise towards data\n    return x\n\n\nif __name__ == \"__main__\":\n    den = lambda x, s, c: x * 0 + 0.1\n    out = sample(den, None, (1, 4, 8, 8), 5)\n    out3 = sample(den, None, (1, 4, 8, 8), 5, w_img=1.5)\n    assert out.shape == out3.shape == (1, 4, 8, 8)\n    print(\"sk_6 ok\")",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L276-L435`"
+   },
+   "nodes": [
+    "samp",
+    "vdec",
+    "out"
+   ],
+   "phase": "infer",
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "H*H",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "noise",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "batch [empty, caption]",
+     "shape": [
+      "2*B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "v = v_u + w (v_c - v_u), 30 steps",
+     "shape": [
+      "B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "VAE decode",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "H"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Image inputs: reconstruction and editing",
+   "purpose": "Show that the same machine can take a picture as input. The MLLM sees the source image (through its own vision tower) together with the instruction; the queries still read out the condition. The paper tests two tasks: image reconstruction (the output should reproduce the input) and image editing (the output is the edited input) [Stated, §5.2, §5.3].",
+   "input": {
+    "md": "Source image(s), an instruction caption (empty for reconstruction), target image.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "Reconstruction uses the image itself as the MLLM input with an empty caption and as the target; 10% of the time the input image is replaced by a black image of the same size [Assumed, `dataset.py:L24-L55`]. Editing uses source image, the last prompt of the edit-prompt list as the caption, and the edited image as target, with the same 10% black-image dropout [Assumed, `dataset.py:L141-L181`]. The paper fine-tunes the pre-trained Base model with the MLLM frozen, for 1,000 steps on public editing data [Stated, §5.3]; the released config trains the Base model for 5 epochs on OmniEdit-Filtered-1.2M [Assumed, `configs/llavaov0p5_sana_edit.yaml:L15`, `dataset.py:L302-L331`]. Appendix C mixes the reconstruction objective with text-to-image training [Stated, App. C].",
+   "plain": "Reconstruction asks whether the N query vectors carry enough detail to rebuild an image the MLLM has looked at, not just its meaning. The paper finds they do: with more queries the reconstruction improves, and the fine-tuned Base model matches the best open-source comparison model, Emu2, and is comparable to GPT-4o in the paper's qualitative figure. Editing is then a small step: the model already knows how to pass visual detail through the queries, so a short fine-tune on edit data teaches it to apply the instruction.",
+   "why": "Earlier unified models decode images from predicted visual features with a diffusion autoencoder, and those unified models are not explicitly fine-tuned for reconstruction, so their results are directly decoded from the vision encoder's output [Stated, §5.2]. MetaQuery is trained under a more constrained setup, a frozen MLLM and a learned connector, yet \"can still achieve competitive performance\" [Stated, §5.2]. Figure 2b shows that rFID, SSIM, PSNR and LPIPS improve consistently as the number of tokens rises (values are plotted, not tabulated) [Fig. 2b]; Table 10 shows the objective's side effect: reconstruction alone gives FID 27.42 and GenEval 0.32 on text-to-image, so it cannot replace the T2I objective, and the mix keeps T2I quality at 8.27 and 0.54 while adding reconstruction [Table 10]. The paper gives only qualitative editing results (Figure 7) and no editing benchmark, so there is no numeric ablation for the editing recipe. The trade-off is the extra wall time of image-conditioned training: 2.79x for reconstruction and 2.61x for the mix [Table 10].",
+   "example": "A 512 px source image through Qwen2.5-VL-3B with the code's pixel limits (256 × 28 × 28 to 1280 × 28 × 28 pixels) becomes between 256 and 1280 visual patches of 28 × 28 pixels [Assumed, `models/model.py:L133-L137`; arithmetic Derived]; the LLaVA-OV path resizes to 384 [Assumed, `models/model.py:L104`]. The exact token counts after the vision tower's merge are not read from the library here.",
+   "pitfalls": [
+    "Use the empty string as the caption for reconstruction; otherwise the model can use text to solve the task and never uses the queries for detail [Assumed, `dataset.py:L24-L55`].",
+    "The black-image dropout should keep the original image size so batching and token counts stay valid [Assumed, `dataset.py:L43-L50`].",
+    "The reconstruction eval script uses image guidance 3.0 while the pipeline default is 1.5 [Assumed, `eval/sample_reconstruction.py:L82`, `models/metaquery.py:L281`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{\\text{recon}}:\\ \\ \\text{MLLM input}=(\\varnothing,\\ I),\\ \\ \\text{target}=I;\\qquad \\mathcal L_{\\text{edit}}:\\ \\ \\text{MLLM input}=(p,\\ I_{\\text{src}}),\\ \\ \\text{target}=I_{\\text{edit}}",
+     "where": "I is an image, the empty set marks an empty caption, p the edit instruction, I_src the source and I_edit the edited target. The same loss as 3.5 is used with a different condition.\n4. Output. A reconstructed or edited image `(B, 3, 512, 512)`.\n5. Connections. Uses 3.1 to 3.6 unchanged; the data module (3.8, 3.9) generalises the idea to arbitrary image pairs."
+    }
+   ],
+   "code": "import torch\n\n\ndef make_batch_for_image_task(src_tokens, null_prob=0.1):\n    \"\"\"Image-to-image tasks (reconstruction / editing): the MLLM sees the SOURCE image; the target is the image to denoise.\n    With probability null_prob the source image is replaced by an all-black image (an 'unconditional' sample).\"\"\"\n    B = src_tokens.shape[0]\n    null = torch.rand(B) <= null_prob\n    out = torch.where(null[:, None, None], torch.zeros_like(src_tokens), src_tokens)\n    assert out.shape == src_tokens.shape\n    return out, null\n\n\ndef mixed_objective(batch_kind):\n    \"\"\"Table 10: text-to-image alone, reconstruction alone, or a mix. Reconstruction uses an EMPTY caption.\"\"\"\n    return {\"t2i\": \"caption -> image\", \"recon\": \"'' + source image -> same image\", \"mix\": \"alternate both\"}[batch_kind]\n\n\nif __name__ == \"__main__\":\n    src = torch.randn(1000, 4, 8)\n    out, null = make_batch_for_image_task(src)\n    assert abs(null.float().mean().item() - 0.1) < 0.05 and (out[null].abs().sum() == 0)\n    assert mixed_objective(\"recon\").startswith(\"''\")\n    print(\"sk_7 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.2, §5.3"
+   },
+   "nodes": [
+    "prompt",
+    "mllm"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "L_seq",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "source image through the MLLM vision path",
+     "shape": [
+      "B",
+      "L_seq",
+      "d"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "empty or edit caption + N slots",
+     "shape": [
+      "B",
+      "L_seq"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "same condition path and loss",
+     "shape": [
+      "B",
+      "N",
+      "d_o"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Mining instruction data from web image pairs",
+   "purpose": "Build 2.4M (source images, instruction, target image) triples from naturally occurring image pairs in web documents, instead of asking expert models to synthesise targets [Stated, §4]. This is the data for subject-driven generation and related tasks.",
+   "input": {
+    "md": "mmc4 documents (the core fewer-faces subset), each with images and their matched captions [Stated, §4]. The code reads each document's image URLs and matched text from a jsonl shard [Assumed, `curate_dataset.py:L36-L61`].",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "(a) Download each image and skip those with a side under 256 pixels or any failure; skip documents with fewer than two usable images [Assumed, `curate_dataset.py:L44-L63`]. (b) Embed all captions with SigLIP (the paper cites SigLIP; the code uses `google/siglip-large-patch16-256`), form a similarity matrix, threshold it, and take repeated largest cliques as groups, keeping groups of two or more [Stated, §4; Assumed, `curate_dataset.py:L66-L118`, `L393-L398`]. (c) Cap group size at 6, splitting larger groups into chunks of 6; when the group size modulo 6 is 0 or 1, the last two images are first split off as a pair so no chunk is a single image [Assumed, `curate_dataset.py:L120-L130`]. (d) In each group choose the target as the image least similar to the others in SigLIP image space; the rest are sources [Assumed, `curate_dataset.py:L144-L160`]. (e) Ask an MLLM to write an instruction describing how to turn the sources into the target, with a few-shot prompt of three demonstrations and a \"Think:\" step before the bracketed prompt; keep only outputs containing brackets [Assumed, `curate_dataset.py:L161-L324`, `L354-L357`]. The result is released as `MetaQuery_Instruct_2.4M_512res` [Assumed, `dataset.py:L284-L300`].",
+   "plain": "Web pages that talk about one thing often show several pictures of it: a jersey in close-up and the complete front view, a recipe dish and the cooking steps, the same axe on a white background and outdoors. These pictures are linked by meaning, not by an editing tool. The pipeline finds such sets by comparing their captions, picks the most different picture as the thing to generate, and asks a vision-language model to write a short instruction such as \"the complete front view of the same jersey top\" that, together with the other pictures, would let someone recreate the target.",
+   "why": "The paper's complaint about earlier instruction data is that expert models create the targets, so the data is limited by what those experts can do and may carry their biases [Stated, §4]. Natural pairs cover \"direct visual similarities\" to \"more subtle semantic connections\" [Stated, §4]. The instruction prompt asks for one general similarity with the sources and every difference only the target has, and it forbids details that would allow generating the target without the sources, so that the sources must be used [Stated, App. A]. The paper offers no ablation of the data pipeline (no ablation of the group cap, thresholds or prompt); its evidence is the downstream result in Table 5 and the qualitative abilities in Figure 8, which include visual association and logo design. A discrepancy to note: the paper's §4 names Qwen2.5-VL 3B as the instruction writer while Appendix A and the code use Qwen2-VL-7B-Instruct. Costs: every image must be downloaded and scored, and an MLLM runs once per group, so the pipeline is far more expensive per sample than text-to-image data.",
+   "example": "A document with 9 usable images whose captions form one clique of 9: 9 > 6 and 9 mod 6 = 3 which is not below 2, so it splits into 6 + 3 images; the first group gets 1 target and 5 sources, the second 1 target and 2 sources [Derived from `curate_dataset.py:L120-L130`]. A document with 13 images in one clique: 13 mod 6 = 1, so the last two form a pair and the other 11 split 6 + 5; a group of 12 (remainder 0) is also cut as 2 + 6 + 4 by the same rule [Derived from the code's `< 2` test].",
+   "pitfalls": [
+    "The similarity threshold is applied to SigLIP's logits e^a·cos + b, not to the cosine; because of the bias b, 50 on the logits is not simply 0.5 times 100, so compute the cosine cut (50 - b)/e^a from the checkpoint before porting the paper's 0.5 [Assumed, `curate_dataset.py:L83-L92`].",
+    "Keep the output only if the generated text contains a bracketed prompt, otherwise discard the group [Assumed, `curate_dataset.py:L354-L357`].",
+    "Wrap the whole group in try/except: broken URLs, tiny images and CUDA issues otherwise stop a shard [Assumed, `curate_dataset.py:L44-L51`, `L362-L363`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{sim}_{ij}=\\big(\\hat t_i^{\\top}\\hat t_j\\big)\\,e^{a}+b,\\quad \\text{edge } (i,j)\\iff \\mathrm{sim}_{ij}>\\tau;\\qquad \\text{target}=\\arg\\min_i\\ \\min_{j}\\ \\mathrm{sim}^{\\text{img}}_{ij}",
+     "where": "Here the hats are L2-normalised SigLIP text embeddings, a and b are SigLIP's learned logit scale and bias, and tau is the threshold; the second part selects the image whose weakest agreement with the others is lowest. The paper states a similarity threshold of 0.5 and a target with minimum average similarity [Stated, §4]; the code uses a threshold of 50 on the scaled scores, i.e. it keeps an edge when the cosine exceeds (50 - b)/e^a, and a minimum-of-minimums over image embeddings; the two match the paper only for particular values of a and b (§6.3).\n4. Output. A dataset of triples: 2.4M pairs in total [Stated, §4].\n5. Connections. Feeds the instruction tuning of 3.9."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import itertools\nimport numpy as np\n\n\ndef cliques(sim, thr):\n    \"\"\"Greedy largest-clique grouping on the caption-similarity graph (small groups, brute force).\"\"\"\n    n = len(sim)\n    adj = (sim > thr)\n    left, groups = set(range(n)), []\n    while left:\n        best = [next(iter(left))]\n        for r in range(len(left), 1, -1):\n            for c in itertools.combinations(sorted(left), r):\n                if all(adj[i, j] for i, j in itertools.combinations(c, 2)):\n                    best = list(c); break\n            else:\n                continue\n            break\n        groups.append(best); left -= set(best)\n    return [g for g in groups if len(g) > 1]\n\n\ndef split_groups(group, size=6):\n    \"\"\"Groups longer than 6 are cut into chunks of 6; a remainder of one image becomes a pair with the last two.\"\"\"\n    if len(group) <= size:\n        return [group]\n    out = []\n    if len(group) % size < 2:\n        out.append(group[-2:]); group = group[:-2]\n    out += [group[i:i + size] for i in range(0, len(group), size)]\n    return out\n\n\ndef pick_target(img_sim):\n    \"\"\"Target = the image whose weakest similarity to the others is lowest; the rest are the source images.\"\"\"\n    t = int(np.argmin(img_sim.min(1)))\n    return t, [i for i in range(len(img_sim)) if i != t]\n\n\nif __name__ == \"__main__\":\n    rng = np.random.default_rng(0)\n    caps = rng.random((7, 7)); caps = (caps + caps.T) / 2 * 100\n    g = cliques(caps, 50)\n    assert all(len(x) > 1 for x in g)\n    assert [len(x) for x in split_groups(list(range(13)))] == [2, 6, 5]   # 13 % 6 = 1 < 2: the last two form a pair, the rest split 6 + 5\n    assert sum(len(x) for x in split_groups(list(range(13)))) == 13\n    s = np.array([[9, 5, 8], [5, 9, 4], [8, 4, 9.]])\n    t, src = pick_target(s)\n    assert t == 1 and src == [0, 2]   # image 1 has the lowest worst-case similarity (4)\n    print(\"sk_8 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   },
+   "nodes": [
+    "prompt"
+   ],
+   "output": {
+    "shape": [
+     "1"
+    ]
+   },
+   "links": {
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "1",
+    "length_label": "pairs"
+   },
+   "steps": [
+    {
+     "label": "download, filter, SigLIP captions",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "cliques, cap 6, pick target",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "MLLM writes the instruction",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Instruction tuning and subject-driven generation",
+   "purpose": "Continue training the Base model on the mined triples so that it follows an instruction over source images, the capability behind zero-shot subject-driven generation, visual association and logo design [Stated, §4, §5.4].",
+   "input": {
+    "md": "Source images (up to 5), instruction text, target image; the MLLM reads the sources and the instruction, the target is encoded to a latent as in 3.5.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "The MLLM stays frozen; the queries, connector and diffusion decoder continue to train [Stated, §4]. The paper trains the Base model on the 2.4M dataset for 3 epochs, batch 2048, with the pre-training learning-rate schedule [Stated, §4]. In the code each sample draws one uniform number r: the instruction is replaced by the empty string if r < 0.2 and the source images are replaced by black images if 0.1 <= r < 0.3, so the bands overlap on [0.1, 0.2) [Assumed, `dataset.py:L104-L130`]; the released config trains for 10 epochs at 16 per device with learning rate 5e-5 and a 2,000-step warm-up [Assumed, `configs/llavaov0p5_sana_inst.yaml:L10-L15`, `L14`]. Sampling uses the three-way guidance of 3.6.",
+   "plain": "After pre-training, the model can turn a caption into a picture and can pass through the details of an image it has seen. Instruction tuning teaches it the missing step: given a few images and an instruction like \"the same robot in Minecraft\" or \"a logo for the same teapot\", produce a new image that keeps what the images share and changes what the instruction says. Because the training pairs come from the web, the relationship between sources and target is sometimes a precise subject match, sometimes an association (the model identifies a car model, then draws its front view), and the model learns both.",
+   "why": "Because the MLLM already understands images and instructions, no special subject encoder is needed; the paper contrasts this with Kosmos-G, which is explicitly trained on constructed substitution tasks for subject-driven generation [Stated, §5.4]. Table 5 (DreamBench, zero-shot, no test-time tuning): MetaQuery-B-Instruct has DINO 0.737, CLIP-I 0.852, CLIP-T 0.301, against Kosmos-G 0.694, 0.847, 0.287; BLIP-Diffusion (zero-shot) 0.594, 0.779, 0.300; Re-Imagen 0.600, 0.740, 0.270; and fine-tuning methods DreamBooth 0.668, 0.803, 0.305, Textual Inversion 0.569, 0.780, 0.255, BLIP-Diffusion (fine-tuned) 0.670, 0.805, 0.302; real images give 0.774 and 0.885 [Table 5]. MetaQuery-B-Instruct leads the DINO and CLIP-I columns among the listed methods, but its CLIP-T of 0.301 is below DreamBooth's 0.305 and the fine-tuned BLIP-Diffusion's 0.302, so \"SOTA\" in the paper's wording holds for DINO and CLIP-I and for zero-shot methods on CLIP-T. No ablation isolates the effect of the data size or the dropout bands. The cost: the instruction-tuned model is the Base size only in the paper; the paper does not report instruction-tuned L or XL models.",
+   "example": "2.4M pairs at batch 2048 for 3 epochs: 2,400,000 × 3 / 2048 ≈ 3,516 steps [Derived]. Per sample with 3 source images and a 40-token instruction the MLLM sees three images plus text plus the 256 query slots; only the query states leave the MLLM, so the decoder's condition stays `(256, d_o)` however many images are in the prompt [Derived from 3.2].",
+   "pitfalls": [
+    "The two dropout bands overlap on [0.1, 0.2), so about 10% of samples lose both images and instruction (an unconditional sample), 10% only the instruction and 10% only the images [Assumed, `dataset.py:L107-L124`].",
+    "Build the black replacement images with the same size as each source image [Assumed, `dataset.py:L116-L120`].",
+    "The released instruction-tuning config differs from the paper's schedule (10 epochs, 16 per device against 3 epochs, batch 2048) [Assumed, `configs/llavaov0p5_sana_inst.yaml:L10-L15`; Stated, §4]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{\\text{inst}}=\\mathbb{E}\\,\\big\\lVert v_\\theta(x_t,s,C(\\text{src},\\,p))-(\\epsilon-x_0)\\big\\rVert^2,\\qquad p\\leftarrow\\varnothing\\ \\text{if}\\ r<0.2,\\quad \\text{src}\\leftarrow\\text{black}\\ \\text{if}\\ 0.1\\le r<0.3",
+     "where": "The loss is that of 3.5 with the condition built from the source images src and the instruction p; the two replacements create the unconditional, image-only and text-only cases that the three-way guidance needs.\n4. Output. An instruction-tuned decoder condition path; at inference an image `(B, 3, 512, 512)`.\n5. Connections. Starts from the pre-trained model (3.5), uses data from 3.8, sampling from 3.6."
+    }
+   ],
+   "code": "import torch\n\n\ndef instruction_dropout(B, p_cap=0.2, p_img=0.2):\n    \"\"\"Instruction tuning (code): one uniform draw r per sample; caption is emptied if r < 0.2, source images are\n    replaced by black images if 0.1 <= r < 0.3 (the two bands overlap on [0.1, 0.2)).\"\"\"\n    r = torch.rand(B, 1)\n    null_cap = r < p_cap\n    null_img = (r >= 0.1) & (r < 0.1 + p_img)\n    assert null_cap.shape == null_img.shape == (B, 1)\n    return null_cap.squeeze(1), null_img.squeeze(1)\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    c, i = instruction_dropout(20000)\n    assert abs(c.float().mean() - 0.2) < 0.02 and abs(i.float().mean() - 0.2) < 0.02\n    both = (c & i).float().mean()\n    assert abs(both - 0.1) < 0.02            # overlap band [0.1, 0.2): both dropped at once\n    only_cap = (c & ~i).float().mean(); only_img = (i & ~c).float().mean()\n    assert abs(only_cap - 0.1) < 0.02 and abs(only_img - 0.1) < 0.02\n    print(\"sk_9 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§4, §5.4"
+   },
+   "nodes": [
+    "prompt",
+    "dec"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "H"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-5"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "L_seq",
+    "width": "d",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "sources + instruction through the MLLM",
+     "shape": [
+      "B",
+      "L_seq",
+      "d"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "dropout bands (text 20%, images 20%)",
+     "shape": [
+      "B",
+      "L_seq"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "3-way guidance at inference",
+     "shape": [
+      "3*B",
+      "C",
+      "g",
+      "g"
+     ],
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Knowledge and reasoning transfer: queries against last-layer embeddings",
+   "purpose": "Test whether routing the condition through learnable queries on a frozen MLLM transfers more than the MLLM's text encoding: world knowledge, commonsense and reasoning [Stated, §5.5, §5.6]. This stage is the evidence stage; it adds no new module, only the comparison with the baseline that reads the last-layer states of the input tokens.",
+   "input": {
+    "md": "Prompts such as \"The national flag of the country where Yellowstone National Park is located\" (Figure 9), WISE prompts and CommonsenseT2I prompts.",
+    "shape": [
+     "B",
+     "L_seq",
+     "d"
+    ]
+   },
+   "operations": "Baseline (Ours-L with \"last layer embed\"): use the LLM's last-layer embedding of the input tokens as the condition, as Lumina-Next, Sana and Kosmos-G do; MetaQuery: use the N query states [Stated, §3.2, Table 9]. Both are trained identically on Qwen2.5-VL 3B and evaluated on MJHQ-30K, GenEval, DPG-Bench, WISE (WiScore) and CommonsenseT2I; WISE and CommonsenseT2I are the knowledge tests [Stated, §5.5, §5.6]. CommonsenseT2I uses CLIP as the evaluator, following its original implementation [Stated, §5.5].",
+   "plain": "Some prompts are not descriptions but questions: \"the animal associated with having (2+7) lives\" requires working out \"cat\" before drawing. A text encoder only represents the words; it does not answer. With queries, the language model reads the question, and the slots at the end of the sequence are the place where it can hold its answer, because the slots are processed with the whole question already in view. The decoder then draws what the slots encode. The paper shows examples where the baseline condition fails and the query condition draws the right flag or animal (Figure 9).",
+   "why": "On generation quality the two are comparable: Table 1 (Sana-0.6B, LLaVA-OV 0.5B): last-layer embedding FID 7.49, GenEval 0.55, DPG-Bench 78.41 against 64 queries 7.43, 0.56, 75.35 and 512 queries 7.34, 0.56, 78.43 [Table 1]; Table 9 (Ours-L): FID 6.41 against 6.35, GenEval 0.78 against 0.78, DPG-Bench 81.23 against 81.10 [Table 9]. The difference is on knowledge: WiScore 0.48 against 0.55 and CommonsenseT2I 52.83 against 57.67 [Table 9]. WISE (Table 6), overall: MetaQuery-B 0.46, MetaQuery-L 0.55, MetaQuery-XL 0.55, against Janus-Pro-7B 0.35, FLUX.1-dev 0.50, SD-3.5-large 0.46, SD-v1-5 0.32; the paper says this is the first unified model to exceed state-of-the-art text-to-image models in this way, noting GPT-4o scores 0.89 on a 200-prompt subset evaluated by others [Table 6, §5.5]. CommonsenseT2I (Table 7), without / with negative prompt: Sana-1.6B 25.17 / 43.33, SD-XL 26.00 / 44.83, SD-3-medium 26.17 / 47.17, FLUX.1-dev 24.50 / 22.50, DALL-E 3 with rewriting 40.17 / not applicable, MetaQuery-B 27.33 / 51.50, MetaQuery-L 28.83 / 57.67 [Table 7]. Table 8 adds that, with the Qwen2.5-3B family, base LLM, instruct LLM and instruct MLLM give MJHQ-30K FID 6.20, 6.36, 6.35 and CommonsenseT2I 56.00, 54.33, 57.67, so image generation is mostly orthogonal to multimodal understanding [Table 8]. Limits: DALL-E 3 with rewriting beats every MetaQuery number in the no-negative-prompt CommonsenseT2I column, so the paper's SOTA wording applies to the setting with a negative prompt; the paper offers no further causal ablation of why the queries help.",
+   "example": "Large model, prompt of 30 tokens: C_LL has 30 vectors, C_MQ has 256. Both are `d = 2048` wide; the decoder's cross-attention reads 30 or 256 vectors; with 256 vectors the cost of cross-attention at 512 px grows 256/30 ≈ 8.5 times [Derived].",
+   "pitfalls": [
+    "To reproduce the baseline, take states of the input tokens only and pass their (variable) length and mask to the decoder; do not append the query block [Stated, §5.6, Table 9 footnote].",
+    "Evaluate WISE and CommonsenseT2I with the same guidance scale for both conditions; the evaluation scripts use 7.5 for these benchmarks [Assumed, `eval/sample_wise.py:L79`, `eval/sample_commonsenset2i.py:L108`].",
+    "WISE prompts may be rewritten with the script's `--rewrite` option; the paper does not say whether Table 6 used it [Assumed, `eval/sample_wise.py:L82`]."
+   ],
+   "equations": [
+    {
+     "latex": "C_{\\text{LL}}=H_{[\\,1:L_p\\,]}\\in\\mathbb{R}^{L_p\\times d},\\qquad C_{\\text{MQ}}=H_{[\\,L_p+2:\\ L_p+N+1\\,]}\\in\\mathbb{R}^{N\\times d}",
+     "where": "C_LL takes the states of the L_p prompt tokens (its length grows with the prompt); C_MQ takes the N query slots after the prompt (fixed length). In causal attention a prompt token never sees later tokens, so among the L_p prompt states only the last one has the whole question in view, whereas every one of the N query states does [Derived from causal masking; the paper's own wording is that last-layer embedding \"essentially treats the decoder-only LLM as a text encoder\" (§5.6)].\n4. Output. Generated images and the benchmark scores in Tables 6, 7, 8 and 9.\n5. Connections. Uses 3.1 to 3.6; informs the choice of queries in 3.1."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\n\ndef last_layer_embedding(h, attn_mask):\n    \"\"\"Baseline: use the LLM's last-layer states of the INPUT text tokens as condition (variable length, padded).\"\"\"\n    B, L, d = h.shape\n    assert attn_mask.shape == (B, L)\n    return h, attn_mask\n\n\ndef metaquery_condition(h, n_q):\n    \"\"\"MetaQuery: use only the last n_q positions (the query slots) -> fixed length, independent of the prompt length.\"\"\"\n    B, L, d = h.shape\n    out = h[:, -n_q:]\n    assert out.shape == (B, n_q, d)\n    return out\n\n\ndef causal_visibility(L_p, n_q):\n    \"\"\"Which positions can each token see? Prompt tokens never see queries; each query sees the prompt and earlier queries.\"\"\"\n    L = L_p + n_q\n    m = torch.tril(torch.ones(L, L, dtype=torch.bool))\n    assert not m[:L_p, L_p:].any() and m[L_p:, :L_p].all()\n    return m\n\n\nif __name__ == \"__main__\":\n    h = torch.randn(2, 30 + 8, 16)\n    assert metaquery_condition(h, 8).shape == (2, 8, 16)\n    assert last_layer_embedding(h, torch.ones(2, 38))[0].shape[1] == 38   # length grows with the prompt\n    causal_visibility(30, 8)\n    print(\"sk_10 ok\")",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.5, §5.6"
+   },
+   "nodes": [
+    "mllm",
+    "conn_head"
+   ],
+   "output": {
+    "shape": [
+     "B",
+     "N",
+     "d"
+    ]
+   },
+   "links": {
+    "from": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "d",
+    "length_label": "queries"
+   },
+   "steps": [
+    {
+     "label": "baseline: last states of input tokens",
+     "shape": [
+      "B",
+      "L_p",
+      "d"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "MetaQuery: states of the N query slots",
+     "shape": [
+      "B",
+      "N",
+      "d"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "compare WiScore, CommonsenseT2I",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "Base: LLaVA-OneVision 0.5B; Large: Qwen2.5-VL 3B; X-Large: Qwen2.5-VL 7B",
+   "value": "frozen",
+   "group": "MLLM (frozen)",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "Stable Diffusion v1.5 or Sana-1.6B for the main models; Sana-0.6B in the ablations, 512 px",
+   "value": "trained in the main models",
+   "group": "Decoder",
+   "prov_text": "[Stated, §3.2, §4]; the paper says the diffusion models \"can be either frozen or further instruction-tuned\" (Figure 1)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4"
+   }
+  },
+  {
+   "name": "N = 256 learnable queries, hidden width of the MLLM, causal masking over the whole sequence",
+   "value": "learned",
+   "group": "Queries",
+   "prov_text": "[Stated, §3.1, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §4"
+   }
+  },
+  {
+   "name": "24-layer transformer encoder in the Qwen2.5 architecture with bidirectional attention, Enc-Proj order",
+   "value": "trained",
+   "group": "Connector",
+   "prov_text": "[Stated, §3.3, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §4"
+   }
+  },
+  {
+   "name": "25M publicly available image-caption pairs; the paper does not list the sources",
+   "value": "",
+   "group": "Pre-training data",
+   "prov_text": "[Stated, §1, §3.2]; the released code only supports CC12M [Assumed, `README.md`, `dataset.py:L253-L282`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§1, §3.2"
+   }
+  },
+  {
+   "name": "8 epochs, learning rate 1e-4, global batch 4096, cosine to 1e-5 after 4,000 warm-up steps",
+   "value": "",
+   "group": "Pre-training",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "4 epochs on the 25M pairs, Sana-0.6B, LLaVA-OV-0.5B, N = 64, 24-layer connector",
+   "value": "",
+   "group": "Ablation training",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "AdamW, weight decay 0.1, betas (0.9, 0.95), gradient clip 0.5, bf16",
+   "value": "script values",
+   "group": "Optimiser",
+   "prov_text": "[Assumed, `train.py:L89-L105`]; not in the paper",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train.py:L89-L105`"
+   }
+  },
+  {
+   "name": "10 epochs, warm-up 5,000 steps (B: lr 1e-4, 64 per device; L: lr 1e-4, 32 per device; XL: lr 5e-5 decaying to 1e-6, 8 per device)",
+   "value": "released-code values",
+   "group": "Code config epochs",
+   "prov_text": "[Assumed, `configs/llavaov0p5_sana.yaml:L10-L18`, `configs/qwen2p5vl3b_sana.yaml:L10-L18`, `configs/qwen2p5vl7b_sana.yaml:L10-L18`]; differs from §4 (the repository commit is from October 2025, six months after the paper)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`configs/llavaov0p5_sana.yaml:L10-L18`, `configs/qwen2p5vl3b_sana.yaml:L10-L18`, `configs/qwen2p5vl7b_sana.yaml:L10-L18`"
+   }
+  },
+  {
+   "name": "flow-matching velocity (Sana) or epsilon-prediction (SD v1.5), uniform weighting",
+   "value": "",
+   "group": "Objective",
+   "prov_text": "[Assumed, `models/metaquery.py:L173-L252`]; the paper says only \"the original generation objective\" (§3.1)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L173-L252`"
+   }
+  },
+  {
+   "name": "10% of captions emptied for text-to-image",
+   "value": "",
+   "group": "Caption dropout",
+   "prov_text": "[Assumed, `dataset.py:L86-L91`]; not in the paper",
+   "prov": {
+    "label": "assumed",
+    "cite": "`dataset.py:L86-L91`"
+   }
+  },
+  {
+   "name": "2.4M pairs, 3 epochs, batch 2048, same schedule as pre-training, Base model",
+   "value": "",
+   "group": "Instruction tuning",
+   "prov_text": "[Stated, §4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "1,000 steps on public editing data from the pre-trained Base model",
+   "value": "",
+   "group": "Editing",
+   "prov_text": "[Stated, §5.3]; the config trains 5 epochs on OmniEdit [Assumed, `configs/llavaov0p5_sana_edit.yaml:L15`, `L32`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5.3"
+   }
+  },
+  {
+   "name": "up to 6 images per group, caption-similarity threshold 0.5 (SigLIP), mmc4 core fewer-faces subset",
+   "value": "",
+   "group": "Data mining",
+   "prov_text": "[Stated, §4]; the code instead cuts SigLIP logits at 50 (§6.3) [Assumed, `curate_dataset.py:L83-L92`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4"
+   }
+  },
+  {
+   "name": "30 steps, DPM-Solver scheduler, classifier-free guidance with an empty prompt",
+   "value": "",
+   "group": "Sampling",
+   "prov_text": "[Assumed, `models/metaquery.py:L94-L96`, `L283`, `L411-L426`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models/metaquery.py:L94-L96`, `L283`, `L411-L426`"
+   }
+  }
+ ],
+ "stages_intro": "MetaQuery has one trained path and one frozen path. Stages 3.1 and 3.2 build the sequence and run the frozen MLLM; 3.3 and 3.4 turn the query outputs into a condition for the decoder; 3.5 and 3.6 are training and inference; 3.7 to 3.9 extend the same machine to image inputs and instruction data; 3.10 collects the evidence for why queries on a frozen MLLM carry knowledge that a plain text encoder does not. Tags: [Stated] means the paper says it; [Assumed, file:line] means only the released code at the pinned commit a44e6e20 shows it. That commit is dated October 2025, six months after the paper's v1 (April 2025), so code details describe the release, not necessarily the runs behind the paper's tables.",
+ "interactions": {
+  "intro": "MetaQuery is a frozen MLLM in the middle of a trained pipeline: learnable query rows go in with the prompt, a connector and a diffusion decoder come after, and a frozen VAE supplies the training target. Understanding is not touched; generation is added around it.",
+  "roles": [
+   {
+    "component": "Frozen MLLM (LLaVA-OneVision 0.5B, Qwen2.5-VL 3B or 7B)",
+    "text": "reads the prompt and the queries and keeps all its understanding behaviour (3.2) [Stated, §4]."
+   },
+   {
+    "component": "MetaQueries (trained)",
+    "text": "N = 256 extra embedding rows that are the only part of the MLLM's input that learns (3.1) [Stated, §3.1; Assumed, `models/model.py:L82-L98`]."
+   },
+   {
+    "component": "Connector (trained)",
+    "text": "24-layer bidirectional encoder plus projection head from the MLLM width to the decoder's condition width (3.3) [Stated, §3.3]."
+   },
+   {
+    "component": "Diffusion decoder (Sana-1.6B or SD v1.5)",
+    "text": "turns the condition and noise into a latent; trained in the Sana configs, frozen in the SD config (3.4) [Assumed, `configs/qwen2p5vl3b_sd.yaml:L21-L24`]."
+   },
+   {
+    "component": "Frozen VAE (DC-AE or SD VAE)",
+    "text": "encodes the target and decodes the result (3.5, 3.6) [Assumed, `models/metaquery.py:L75-L81`]."
+   },
+   {
+    "component": "Objective and sampler",
+    "text": "denoising loss (3.5) and guided sampling (3.6)."
+   },
+   {
+    "component": "Image-input tasks and data (3.7 to 3.9)",
+    "text": "reconstruction, editing and instruction tuning use the same stack with different data."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Take a caption (10% emptied), template it and append the N query slots (3.1)."
+     },
+     {
+      "md": "Run the frozen MLLM and keep the N query states (3.2)."
+     },
+     {
+      "md": "Pass them through the connector to get the condition `(B, N, d_o)` (3.3)."
+     },
+     {
+      "md": "Encode the target image with the frozen VAE, draw a noise fraction and noise and form the noisy latent (3.5)."
+     },
+     {
+      "md": "Run the decoder with the noisy latent and the condition to predict the velocity (3.4)."
+     },
+     {
+      "md": "Minimise the squared error to eps - x_0; the optimiser updates the decoder (Sana configs), connector and the N + 2 new embedding rows (3.5).",
+      "equations": [
+       {
+        "latex": "\\min_{\\phi,\\,Q}\\ \\mathbb{E}_{x_0,\\,c,\\,s,\\,\\epsilon}\\ \\big\\lVert v_\\phi\\big(x_t,\\ s,\\ \\mathrm{Conn}(f_{\\mathrm{MLLM}}([c;Q]))\\big)-(\\epsilon-x_0)\\big\\rVert^2",
+        "where": "Here phi collects the decoder and connector parameters, Q the queries, f_MLLM is frozen and c is the caption."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Build the conditional and the empty prompts with N query slots; add black images for the unconditional branch if images are given (3.1, 3.6)."
+     },
+     {
+      "md": "Run the MLLM and connector once for each prompt (3.2, 3.3)."
+     },
+     {
+      "md": "Start from Gaussian noise `(B, C, g, g)` and run 30 guided steps of the decoder (3.4, 3.6)."
+     },
+     {
+      "md": "Decode the final latent with the VAE to pixels (3.6)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-7"
+  ]
+ },
+ "params": [
+  {
+   "name": "MetaQueries and two markers (3.1)",
+   "value": 231168,
+   "how": "(256 + 2)·896",
+   "expr": "(N+2)*d",
+   "nodes": [
+    "prompt"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(256 + 2)·896"
+   }
+  },
+  {
+   "name": "Connector encoder, 24 layers (3.3)",
+   "value": 308431872,
+   "how": "24·(16·896² + 7·896)",
+   "expr": "L_c*(16*d^2+7*d)",
+   "nodes": [
+    "conn_enc"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "24·(16·896² + 7·896)"
+   }
+  },
+  {
+   "name": "Connector projection head (3.3)",
+   "value": 7379712,
+   "how": "896·2304 + 2304 + 2304² + 2304 + 2304",
+   "expr": "d*d_o + d_o + d_o^2 + d_o + d_o",
+   "nodes": [
+    "conn_head"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "896·2304 + 2304 + 2304² + 2304 + 2304"
+   }
+  },
+  {
+   "name": "Sana-1.6B decoder (3.4)",
+   "value": 1604462752,
+   "how": "reviewed Sana page formulas at D = 2240, depth 20, D_h = 5600, C_txt = 2304",
+   "nodes": [
+    "dec"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "reviewed site/papers/sana.json formulas at D = 2240, depth 20, D_h = 5600, C_txt = 2304 (1,604,462,752); the diffusers class is assumed equal to the NVlabs model those formulas were checked against"
+   }
+  }
+ ],
+ "params_note": "The trainable total for the Base configuration is 1,920,505,504 parameters, counted by `skeleton.py` (clean-room, meta device) for: LLaVA-OneVision 0.5B backbone, Sana-1.6B decoder, N = 256, 24-layer Enc-Proj connector. The connector layer is 16d² + 7d: four d×d attention projections (the query, key, value ones with bias), a gated feed-forward 3 × d × 4d, two RMSNorm gains and two QK-norm gains [Derived]; the connector alone reproduces the paper's Table 3 sizes: Enc-Proj 6 layers 84.49M (paper 84M), Enc-Proj 24 layers 315.81M (paper 316M), Proj-Enc 6 layers 517.08M (paper 517M), Proj-Enc 24 layers 2046.20M (paper 2046M), assuming Proj-Enc keeps the same projection head. The Sana row reuses the reviewed Sana page's counts, 1,604,462,752 for 1.6B and 591,747,872 for 0.6B, and assumes the diffusers `SanaTransformer2DModel` has the same parameters as the NVlabs model those formulas were checked against [Assumed].\n\nOther configurations, same method [Derived]: Large (d = 2048): connector 1,620,990,720, queries 528,384, trainable total with Sana-1.6B 3,225,981,856; X-Large (d = 3584): connector 4,946,676,480, queries 924,672, total 6,552,063,904. With Stable Diffusion v1.5 (condition width 768, UNet frozen in the code config), only the connector and queries train: Large with the config's N = 77 is 1,613,121,792 + 79·2048 = 1,613,283,584. The paper counts the queries as N·d (229,376 for Base) and the code adds two marker rows (231,168). Not counted: the frozen MLLM (nominally 0.5B, 3B, 7B from the backbone names; exact counts are not given in the paper and were not read from the checkpoints), the frozen VAE, and, for Stable Diffusion v1.5, the frozen UNet. At X-Large width the 24-layer connector (about 4.9 billion) is larger than the Sana-1.6B decoder (1.6 billion) and comparable to the 7B backbone it serves; the paper reports no parameter count for the XL connector.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Prompt + MetaQuery slots",
+    "input": "caption, `(N, d)` query rows",
+    "ops": "chat template, begin/end markers, N slots, 10% caption dropout",
+    "output": "`(B, L, d)` embeddings",
+    "prov": "[Stated, §3.1]; [Assumed, `models/model.py:L269-L285`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Frozen MLLM",
+    "input": "`(B, L, d)`",
+    "ops": "causal pass, identity head, keep query positions",
+    "output": "`(B, N, d)`",
+    "prov": "[Stated, §3.1, §4]; [Assumed, `models/model.py:L389-L404`]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Connector (Enc-Proj)",
+    "input": "`(B, N, d)`",
+    "ops": "24 bidirectional layers at width d, Linear-GELU-Linear, RMSNorm",
+    "output": "`(B, N, d_o)`",
+    "prov": "[Stated, §3.3]; [Assumed, `models/model.py:L203-L222`]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Decoder conditioning",
+    "input": "latent `(B, C, g, g)`, `(B, N, d_o)`",
+    "ops": "cross-attention to the N vectors (Sana or SD v1.5)",
+    "output": "`(B, C, g, g)`",
+    "prov": "[Stated, §3.1]; [Assumed, `models/model.py:L407-L426`]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Training objective",
+    "input": "image, caption",
+    "ops": "VAE latent, noise mix, velocity or noise MSE",
+    "output": "scalar loss",
+    "prov": "[Stated, §3.1, §4]; [Assumed, `models/metaquery.py:L143-L252`]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Guided sampling",
+    "input": "noise `(B, C, g, g)`, two conditions",
+    "ops": "30 DPM-Solver steps, 2-way or 3-way guidance, VAE decode",
+    "output": "image `(B, 3, 512, 512)`",
+    "prov": "[Assumed, `models/metaquery.py:L276-L435`]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Reconstruction / editing",
+    "input": "source image, caption",
+    "ops": "image through the MLLM, empty or edit caption, 10% black image",
+    "output": "image `(B, 3, 512, 512)`",
+    "prov": "[Stated, §5.2, §5.3, App. C]; [Assumed, `dataset.py:L24-L181`]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Instruction-data mining",
+    "input": "mmc4 documents",
+    "ops": "SigLIP caption cliques, cap 6, target pick, MLLM instruction",
+    "output": "2.4M triples",
+    "prov": "[Stated, §4, App. A]; [Assumed, `curate_dataset.py:L36-L363`]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Instruction tuning",
+    "input": "sources + instruction, target",
+    "ops": "MLLM frozen, dropout bands, 3-way guidance",
+    "output": "tuned model, image",
+    "prov": "[Stated, §4, §5.4]; [Assumed, `dataset.py:L104-L130`]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Knowledge transfer evidence",
+    "input": "prompts",
+    "ops": "query states vs last-layer embedding, WISE, CommonsenseT2I",
+    "output": "scores",
+    "prov": "[Stated, §5.5, §5.6, Tables 6-9]",
+    "stage": "s3-10"
+   }
+  ]
+ },
+ "impl": {
+  "full_code": "\"\"\"Tiny end-to-end MetaQuery sketch (training step + sampling). All real sizes are replaced by small numbers;\nthe structure is: frozen causal LM -> query slots -> bidirectional connector -> cross-attention decoder -> flow-matching loss.\"\"\"\nimport torch\nfrom torch import nn\nimport torch.nn.functional as F\n\n\nclass RMSGain(nn.Module):\n    def __init__(self, d, init=1.0):\n        super().__init__(); self.w = nn.Parameter(torch.full((d,), float(init)))\n    def forward(self, x):\n        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * self.w\n\n\nclass MetaQueryTiny(nn.Module):\n    def __init__(self, vocab=100, d=16, n_q=8, d_out=24, d_img=12, C=4, G=4, conn_layers=2):\n        super().__init__()\n        self.vocab, self.n_q, self.G, self.C = vocab, n_q, G, C\n        # (3.1) embedding table with n_q + 2 extra rows: n_q queries, <begin_of_img>, <end_of_img>\n        self.embed = nn.Embedding(vocab + n_q + 2, d)\n        self.embed.weight.register_hook(lambda g: torch.cat([torch.zeros_like(g[:vocab]), g[vocab:]]))\n        # (3.2) frozen causal LM stand-in\n        self.lm = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 2, 4 * d, batch_first=True, norm_first=True, dropout=0.0), 2, enable_nested_tensor=False)\n        self.lm_norm = nn.LayerNorm(d)\n        for p in list(self.lm.parameters()) + list(self.lm_norm.parameters()):\n            p.requires_grad_(False)\n        # (3.3) connector, Enc-Proj: bidirectional encoder at width d, then Linear-GELU-Linear-RMSNorm to d_out\n        self.conn_enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 2, 4 * d, batch_first=True, norm_first=True, dropout=0.0), conn_layers, enable_nested_tensor=False)\n        self.conn_proj = nn.Sequential(nn.Linear(d, d_out), nn.GELU(approximate=\"tanh\"), nn.Linear(d_out, d_out), RMSGain(d_out, 5.5 ** 0.5))\n        # (3.4) decoder stand-in: latent tokens cross-attend to the n_q condition vectors; time enters additively\n        self.lat_in = nn.Linear(C, d_img); self.t_emb = nn.Linear(1, d_img)\n        self.q_proj = nn.Linear(d_img, d_img); self.kv_proj = nn.Linear(d_out, 2 * d_img); self.lat_out = nn.Linear(d_img, C)\n\n    def condition(self, ids):\n        B, L = ids.shape\n        x = self.embed(ids)\n        h = self.lm_norm(self.lm(x, mask=nn.Transformer.generate_square_subsequent_mask(L)))       # causal, frozen\n        boi, eoi = self.vocab + self.n_q, self.vocab + self.n_q + 1\n        pos = torch.arange(L)[None]\n        m = (pos > (ids == boi).float().argmax(1)[:, None]) & (pos < (ids == eoi).float().argmax(1)[:, None])\n        q = h[m].view(B, self.n_q, -1)                                                              # (B, n_q, d)\n        c = self.conn_proj(self.conn_enc(q))                                                        # (B, n_q, d_out)\n        assert c.shape == (B, self.n_q, self.conn_proj[0].out_features)\n        return c\n\n    def denoise(self, xt, t, c):\n        B, C, G, _ = xt.shape\n        tok = self.lat_in(xt.flatten(2).transpose(1, 2)) + self.t_emb(t.view(B, 1, 1))              # (B, G*G, d_img)\n        k, v = self.kv_proj(c).chunk(2, -1)\n        a = F.scaled_dot_product_attention(self.q_proj(tok)[:, None], k[:, None], v[:, None])[:, 0]\n        out = self.lat_out(tok + a).transpose(1, 2).reshape(B, C, G, G)\n        return out\n\n    def loss(self, ids, x0):\n        c = self.condition(ids)\n        sigma = torch.rand(x0.shape[0])\n        eps = torch.randn_like(x0)\n        xt = (1 - sigma.view(-1, 1, 1, 1)) * x0 + sigma.view(-1, 1, 1, 1) * eps                      # noisy latent\n        pred = self.denoise(xt, sigma, c)\n        return ((pred - (eps - x0)) ** 2).mean()                                                    # velocity target eps - x0\n\n    @torch.no_grad()\n    def sample(self, ids_cond, ids_null, steps=4, w=3.0):\n        B = ids_cond.shape[0]\n        c = torch.cat([self.condition(ids_null), self.condition(ids_cond)])\n        x = torch.randn(B, self.C, self.G, self.G)\n        s = torch.linspace(1, 0, steps + 1)\n        for i in range(steps):\n            vu, vc = self.denoise(torch.cat([x, x]), s[i].expand(2 * B), c).chunk(2)\n            x = x + (s[i + 1] - s[i]) * (vu + w * (vc - vu))\n        return x\n\n\nif __name__ == \"__main__\":\n    m = MetaQueryTiny()\n    V, n_q, B = m.vocab, m.n_q, 2\n    ids = torch.cat([torch.randint(0, V, (B, 5)), torch.full((B, 1), V + n_q), torch.arange(V, V + n_q).expand(B, n_q), torch.full((B, 1), V + n_q + 1)], 1)\n    x0 = torch.randn(B, 4, 4, 4)\n    l = m.loss(ids, x0); l.backward()\n    assert m.embed.weight.grad[:V].abs().sum() == 0 and m.embed.weight.grad[V:].abs().sum() > 0   # only the new rows learn\n    assert all(p.grad is None for p in m.lm.parameters())                                            # the LM is frozen\n    assert all(p.grad is not None for p in m.conn_enc.parameters())                                  # the connector trains\n    out = m.sample(ids, ids)\n    assert out.shape == (B, 4, 4, 4)\n    print(\"sketch ok\", l.item())",
+  "notes": [
+   "Query rows: appended to the MLLM's embedding table; the paper says they are randomly initialised [Stated, §3.1]. The code calls the library's `resize_token_embeddings`, whose default initialisation of new rows (sampling around the old embeddings' statistics in recent library versions) was not read here; a fallback without that behaviour exists [Assumed, `models/model.py:L82-L90`].",
+   "Gradients: the whole embedding table is flagged trainable and a hook zeros the gradient of the original rows [Assumed, `models/model.py:L92-L98`, `configs/llavaov0p5_sana.yaml:L25-L26`].",
+   "Connector: linear layers initialised normal with std 0.014, biases zero; QK-norm gains start at 1; rotary positions over the N query positions [Assumed, `models/transformer_encoder.py:L148-L153`, `models/model.py:L210-L214`].",
+   "Condition scale: final RMSNorm gain sqrt(5.5) for Sana, 1 for SD v1.5 [Assumed, `models/model.py:L179-L186`, `L199-L201`].",
+   "Precision and optimiser: bf16, AdamW, weight decay 0.1, betas (0.9, 0.95), gradient clip 0.5, ZeRO stage 1, gradient checkpointing on the MLLM, connector and decoder [Assumed, `train.py:L89-L105`, `configs/zero1.json`, `models/model.py:L224-L235`].",
+   "Frozen parts: the whole MLLM backbone and the VAE by name, then the embedding table re-enabled [Assumed, `configs/llavaov0p5_sana.yaml:L21-L26`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Paper vs code (released code at a44e6e20, October 2025), epochs, warm-up and batch",
+    "md": "Paper vs code (released code at a44e6e20, October 2025), epochs, warm-up and batch: §4 states 8 epochs, global batch 4096 and 4,000 warm-up steps for pre-training (4 epochs for the §3.2 ablations); the configs say 10 epochs, 5,000 warm-up steps and per-device batches of 64 (B), 32 (L) or 8 (XL), with learning rate 5e-5 decaying to 1e-6 for XL [Stated, §3.2, §4; Assumed, `configs/llavaov0p5_sana.yaml:L10-L18`, `configs/qwen2p5vl3b_sana.yaml:L10`, `configs/qwen2p5vl7b_sana.yaml:L10-L18`]. The global batch in the code depends on the number of GPUs, which no config fixes, so 4096 cannot be checked. The page follows the paper for the recipe and the code for implementation. Test: train with each and compare FID."
+   },
+   {
+    "title": "Instruction writer, inconsistent inside the paper and then in the code",
+    "md": "Instruction writer, inconsistent inside the paper and then in the code: §4 says Qwen2.5-VL 3B writes the instructions, while Appendix A of the same paper names Qwen/Qwen2-VL-7B-Instruct; the released `curate_dataset.py` loads Qwen2-VL-7B-Instruct, agreeing with Appendix A [Stated, §4, App. A; Assumed, `curate_dataset.py:L400-L411`]. The page follows Appendix A and the code. Test: regenerate a sample with both and compare."
+   },
+   {
+    "title": "Paper vs code, similarity threshold",
+    "md": "Paper vs code, similarity threshold: §4 states a caption-similarity threshold of 0.5; the code thresholds SigLIP logits, e^a·cos + b, at 50 [Stated, §4; Assumed, `curate_dataset.py:L83-L92`]. That is a cosine cut of (50 - b)/e^a, which equals 0.5 only if e^a/2 + b = 50; because of the bias b it is not the paper's 0.5 rescaled by 100. With the logit scale on the order of 100 and a negative bias of order 10, typical of released SigLIP checkpoints, the cut lands near a cosine of 0.5 to 0.6, close to but not provably the same as the paper's value; the scale and bias of `google/siglip-large-patch16-256` were not read here (no checkpoint download) [Assumed]. Test: print `logit_scale.exp()` and `logit_bias` and compute the cut."
+   },
+   {
+    "title": "Paper vs code, target selection",
+    "md": "Paper vs code, target selection: the paper says the image with minimum average similarity to the others is the target; the code takes the minimum of each row of the SigLIP image-similarity matrix and picks the image whose minimum is smallest (the diagonal self-similarity is a row's largest entry, so it does not affect the minimum) [Stated, §4; Assumed, `curate_dataset.py:L144-L152`]. Minimum of minima and minimum of means can pick different images; the paper also does not say that image, not caption, embeddings decide the target while caption embeddings decide the groups. Test: compare picks on a sample."
+   },
+   {
+    "title": "Paper vs code, Stable Diffusion v1.5 head",
+    "md": "Paper vs code, Stable Diffusion v1.5 head: the paper sets N = 256 for all models and says both training stages fine-tune the diffusion model [Stated, §4]; the SD v1.5 configs set 77 queries (the CLIP length the paper calls an arbitrary earlier choice in §3.3) and freeze the UNet [Assumed, `configs/qwen2p5vl3b_sd.yaml:L20-L24`, `configs/llavaov0p5_sd.yaml:L20-L24`]. Table 4's COCO FID is stated for SD v1.5 but its N and whether the UNet was trained are not given. Test: train both."
+   },
+   {
+    "title": "Open question, is the MLLM really unchanged? The embedding table of the MLLM is re-enabled for training and the old rows' gradients are zeroed by a hook; AdamW'",
+    "md": "Open question, is the MLLM really unchanged? The embedding table of the MLLM is re-enabled for training and the old rows' gradients are zeroed by a hook; AdamW's decoupled weight decay (0.1 in `train.py`) acts on the parameter, not the gradient, so it could still shrink rows whose gradient is zero if the embedding table is in the decayed group [Assumed, `models/model.py:L92-L98`, `train.py:L91`]. Whether the trainer puts the table in that group, and whether the released checkpoints keep the original rows exactly, is unverified here; the paper's claim that understanding is preserved relies on it. Test: diff the old rows against the original checkpoint."
+   },
+   {
+    "title": "Understanding numbers",
+    "md": "Understanding numbers: Table 4 lists understanding scores for the MetaQuery models, and the MLLM is frozen, so they should equal the backbones' own; the paper does not say whether they were re-measured or copied from the backbone reports [Derived from §3]. Test: run the benchmarks on the original backbones."
+   },
+   {
+    "title": "Paper vs code, connector extras",
+    "md": "Paper vs code, connector extras: the paper describes the connector as the Qwen2.5 architecture with bidirectional attention followed by a projection [Stated, §3.3]; the released code adds QK-normalisation, rotary positions, as many key-value heads as query heads, a Linear-GELU-Linear head and a final RMSNorm with a decoder-specific gain [Assumed, `models/model.py:L199-L222`, `models/transformer_encoder.py:L35-L90`]. The two-layer head is consistent with Table 3: with it the closed form gives 315.81M for Enc-Proj 24 (paper 316M), with a single linear projection it would give 310.50M [Derived, §4.4]. Caveat on the paper's wording, not a contradiction: \"Enc-Proj achieves better performance than Proj-Enc while having fewer parameters\" holds at 24 layers and across budgets (Enc-Proj 24, 316M, beats Proj-Enc 6, 517M, on all three metrics), but at equal depth of 6 layers Proj-Enc scores higher on GenEval (0.53 vs 0.49) and DPG-Bench (73.37 vs 71.39) [Table 3]. The Proj-Enc code is not in the repository."
+   },
+   {
+    "title": "Fixed decoder-specific scale",
+    "md": "Fixed decoder-specific scale: the RMSNorm gain sqrt(5.5) for Sana and the 2304/2240 comment (`# 2304 --> 2240`) are unexplained in the paper [Assumed, `models/model.py:L179-L181`, `L199-L201`]. The decoder-side caption width is read from the decoder config; the page assumes 2304 for Sana per the reviewed Sana page. Test: print the decoder config."
+   },
+   {
+    "title": "Evaluation-protocol caveat",
+    "md": "Evaluation-protocol caveat: Table 4's GenEval for MetaQuery is marked as using rewritten prompts (†, as are Emu3 and TokenFlow-XL) while Janus-Pro is not, so the 0.80 tie between MetaQuery-XL and Janus-Pro-7B is not under one protocol; the ablation tables state GenEval and DPG-Bench without rewriting [Stated, Table 4, §3.2]. The paper itself acknowledges a prompt-alignment gap to Janus-Pro (§5.1). WISE rewriting in the evaluation script is optional and the paper does not say whether Table 6 used it [Assumed, `eval/sample_wise.py:L82`]."
+   },
+   {
+    "title": "Scope of two SOTA claims (caveats, not contradictions)",
+    "md": "Scope of two SOTA claims (caveats, not contradictions): on DreamBench MetaQuery-B-Instruct leads all three columns among the zero-shot methods (CLIP-T 0.301 against 0.300 for zero-shot BLIP-Diffusion) and leads DINO and CLIP-I overall, but its CLIP-T is below the fine-tuned DreamBooth (0.305) and BLIP-Diffusion (0.302) [Table 5]. On CommonsenseT2I the SOTA statement holds in the with-negative-prompt column, where DALL-E 3 has no entry; without a negative prompt DALL-E 3 with prompt rewriting (40.17) is above every MetaQuery number, under a different protocol [Table 7, §5.5]."
+   },
+   {
+    "title": "The data count",
+    "md": "The data count: 25M pre-training pairs are not itemised in the paper and the repository only supports CC12M, which the README says cannot guarantee the same performance [Stated, §3.2; Assumed, `README.md`, `dataset.py:L253-L282`]. Number-of-queries results (Figure 2) are plots without printed values; N = 256 has no table row."
+   },
+   {
+    "title": "Printed numbers that coincide, not a contradiction",
+    "md": "Printed numbers that coincide, not a contradiction: MetaQuery-B's MJHQ-30K FID 6.28 in Table 4 equals the E2E-tuning row of Table 2, but the settings differ completely (Table 2: Sana-0.6B, N = 64, 4 epochs, MLLM tuned; Table 4: Sana-1.6B, N = 256, 8 epochs, MLLM frozen) [Stated, §3.2, §4]; quoted as printed."
+   },
+   {
+    "title": "Sampler",
+    "md": "Sampler: the code builds a DPM-Solver multistep scheduler from the decoder repository's scheduler folder; for a flow-matching Sana model the actual time parametrisation depends on that folder's config, which was not read [Assumed, `models/metaquery.py:L94-L96`, `L353-L357`]. Also training samples the noise fraction through the training scheduler (time shift unknown)."
+   }
+  ],
+  "checklist": [
+   "The dummy forward, backward and sampling of §6.1 run with all shape asserts (done: `model_sketch_doc.py`).",
+   "The clean-room connector counts equal the closed-form formula and Table 3's sizes (done: `skeleton.py`).",
+   "After one backward pass only the new embedding rows, the connector and the decoder have gradients; every MLLM weight has none (checked on the tiny sketch).",
+   "With the two dropout bands of 3.9, about 10% of samples are fully unconditional.",
+   "Reproduce Table 1's \"last-layer embedding\" baseline by using only input-token states.",
+   "Compare the decoder's real `caption_channels` / `cross_attention_dim` with 2304 and 768 before trusting the head sizes.",
+   "Check the released embedding rows against the original MLLM's rows (open question 6)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

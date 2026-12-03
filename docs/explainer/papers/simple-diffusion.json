@@ -1,0 +1,3640 @@
+{
+ "schema_version": 1,
+ "id": "simple-diffusion",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper only (arXiv v2, 12 Dec 2023; ICML 2023): no official code exists. The App. A and App. B.2.1 pseudo-code (schedules, loss, sampler, U-ViT modules) is the code-level source; completion added symbol kinds/expressions, three configurations (U-ViT at 128 / 256 / 512, differing only in H and the wavelet factor P), the main graph, stage shapes/steps/attention/track/links, parameter expressions and anchors for Figures 1–3.",
+   "Parameter check: the per-module formulas reproduce this page's PyTorch skeleton exactly (2,454,726,156 at 256; 2,454,705,411 at 128; 2,454,809,136 at 512; meta-device instantiation, skeleton_run.out). The paper gives no count; reported_params is the model name 'U-ViT 2B' with the default 2% tolerance, so the check shows the 23% gap on purpose (doc §6.3 item 2: the 36 MLP scale/shift layers account for 604.6M).",
+   "Unstated layer types are [Assumed] (norm types, 1×1 resampling convs, 3×3 input/output convs, embedding MLP widths, null-class row); they hold 0.15% of the parameters. T_s (sampling steps) is Not specified and left symbolic.",
+   "Paper-internal disagreements (no code to compare): Eq. 6 vs App. A order of the interpolated schedule (page follows App. A); ε-loss (§2, App. A) vs v_mse for the U-ViT (App. B.2); pseudo-code typos in the loss (v_t) and sampler (missing log, alpha_st). See doc §6.3.",
+   "The U-Net baseline used in Tables 2–6 is described in the text of stages 3.5, 3.7 and 3.9 (App. B.1 settings), not as a configuration, because its layer layout differs per resolution.",
+   "Edge labels: in the embedding fan-out only the first edge carries 'emb' and a shape; the sampler loop edge carries a short label and no shape; the schedule-to-noising edge is unlabelled; the noise target edge 3.2 → 3.11 is kept in the stage links but not drawn, because it crossed the transformer group; the transformer group holds only the MLP and attention nodes.",
+   "Tags reuse the catalog vocabulary ('wavelet coefficients' and 'pixels' already exist); no new tags. Name clash: this paper's 'U-ViT' is not the U-ViT of Bao et al. (site page uvit)."
+  ],
+  "paper_url": "https://arxiv.org/abs/2301.11093"
+ },
+ "meta": {
+  "title": "#313 Simple Diffusion — End-to-end Diffusion for High Resolution Images",
+  "catalog_no": "313",
+  "short_name": "Simple Diffusion",
+  "byline": "Hoogeboom et al., ICML 2023 · Paper: https://arxiv.org/abs/2301.11093 · Code: none (no official repository; the paper's App. A and B.2.1 give pseudo-code)",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2301.11093",
+   "pdf": "https://arxiv.org/pdf/2301.11093"
+  },
+  "authors": [
+   "Hoogeboom et al."
+  ],
+  "summary": "Diffusion models make an image by starting from random noise and removing it step by step, with one neural network that has learned how to undo a little noise at a time. Working directly on the pixels of large images (256 × 256 or 512 × 512) was considered too hard, so the best systems either compressed the image first with a separately trained autoencoder and ran diffusion on the compressed code (latent diffusion), or chained several models that each enlarge the previous model's output (cascades); both add extra models, extra training stages and extra tuning. This paper keeps one ordinary pixel-space diffusion model, trained end to end, and makes four simple changes: it adds more noise for larger images so that the overall layout is still destroyed and has to be learned, it puts almost all of the network's capacity at a small 16 × 16 internal resolution (as a large transformer), it applies dropout only at those low resolutions, and it shrinks the input with a cheap, lossless wavelet transform before the first layer. Without guidance tricks, the single model reaches FID 2.77 on ImageNet 256 × 256 against 4.88 for a three-stage cascade and 10.56 for latent diffusion, and FID 3.54 at 512 × 512 against 12.03 for DiT-XL/2.",
+  "overview": [
+   {
+    "md": "The task is class-conditional image generation on ImageNet at 128 × 128, 256 × 256 and 512 × 512 pixels, and, as a proof of concept, text-to-image generation [Stated, §1, §3.6, §5]. The question the paper asks is whether a standard denoising diffusion model, trained in pixel space as one network, can match the multi-stage systems that dominated high-resolution generation [Stated, Abstract].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limits:"
+   },
+   {
+    "md": "- Standard pixel diffusion (DDPM, Ho et al., 2020; IDDPM, Nichol & Dhariwal, 2021; ADM, Dhariwal & Nichol, 2021) works well at 32 × 32 and 64 × 64, where its noise schedule (the α-cosine schedule) was designed and tested [Stated, §3.1]. Used unchanged at high resolution, it does not add enough noise: neighbouring pixels are strongly correlated, so averaging them cancels much of the noise and the global layout of the image remains visible for most of the diffusion time (paper Fig. 3) [Stated, §3.1]. ADM also needs very large high-resolution feature maps. Without guidance ADM reaches FID 10.94 at 256 × 256 and 23.24 at 512 × 512 [Stated, Table 7].\n- Cascaded diffusion (CDM, Ho et al., 2022) splits generation into a low-resolution model and one or more super-resolution models (32 → 64 → 256) [Stated, §1, §4]. It reaches FID 4.88 at 256 × 256 [Stated, Table 7], but needs several models, each trained and tuned separately, with conditioning augmentation, and cannot be trained end to end [Stated, §1, §3.4].\n- Mixtures of denoising experts (eDiff-I, Balaji et al., 2022; ERNIE-ViLG 2.0, Feng et al., 2022) train several denoisers for different noise ranges [Stated, §1, §4]; again several models to train and keep track of.\n- Latent diffusion (LDM, Rombach et al., 2022) runs diffusion in the lower-dimensional latent space of a pretrained autoencoder [Stated, §1, §4]. It is efficient, but the autoencoder is a second model trained separately, and without guidance LDM-4 reaches only FID 10.56 at 256 × 256 [Stated, Table 7]. DiT-XL/2 (Peebles & Xie, 2022), a transformer on the same kind of latents, reaches 9.62 at 256 × 256 and 12.03 at 512 × 512 without guidance [Stated, Table 7].\n- f-DM (Gu et al., 2022) adapts noise to resolution through a multi-stage signal transformation; the paper finds it more complicated and of lower sample quality [Stated, §4].\n- Concurrent work (Chen, 2023, \"On the importance of noise scheduling\") also adjusts noise schedules for higher resolutions [Stated, §3.1]. A later follow-up by the same group, VDM++ (Kingma & Gao, 2023), is not part of this paper and its numbers are not used on this page."
+   },
+   {
+    "md": "The gap the paper sets out to close: train a single, standard diffusion model end to end on high-resolution pixels, without a learned autoencoder, super-resolution stages or expert mixtures, and still reach or beat the sample quality of those systems [Stated, §1, §4]."
+   },
+   {
+    "md": "Core insight: most of what goes wrong at high resolution has simple, predictable causes. Noise that is right for 64 × 64 is too weak for 512 × 512 by an exactly computable factor, and high-resolution feature maps are where memory goes but not where quality comes from. So shift the noise schedule by that factor, and move the network's capacity, its regularization and even its input to low resolution [Stated, §1, §3].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Shifted noise schedule (§3.1, Eqs. 4–5). Average pooling an image by a factor s raises its signal-to-noise ratio by s², so the schedule is defined at a reference resolution (64 × 64) and the signal-to-noise ratio at the full d × d resolution is multiplied by (64/d)², a constant shift of 2·log(64/d) in log space [Stated, §3.1]. This fixes the \"not enough noise\" problem of standard pixel diffusion. At 256 × 256 it improves train FID from 7.65 to 3.76 [Stated, Table 2]."
+   },
+   {
+    "md": "2. Interpolated schedule (§3.1, Eq. 6). For text-to-image and guided sampling, the log signal-to-noise ratio is interpolated between two shifts (e.g. shift 32 and shift 256 at 512 × 512) so that high-frequency details get more diffusion time [Stated, §3.1]; shifted schedules tolerate only little guidance [Stated, §3.1, Table 9]."
+   },
+   {
+    "md": "3. Multiscale training loss (§3.2, Eq. 7). The loss is also evaluated on downsampled versions of the noise and its prediction, with higher weights for lower resolutions, because the plain loss at high resolution is dominated by high-frequency detail [Stated, §3.2]. At 512 × 512 it improves train FID from 4.85 to 4.30 [Stated, Table 6]. This addresses slow convergence at resolutions above 256 [Stated, §3.2]."
+   },
+   {
+    "md": "4. Scale the architecture at 16 × 16 (§3.3), up to a U-ViT (§3.5). Adding blocks at the 16 × 16 level is cheap in memory and keeps accelerators busy (Table 1); the U-ViT replaces that level with a 36-block transformer between a small convolutional encoder and decoder [Stated, §3.3, §3.5, App. B.2]. This addresses the memory and utilization problems of large high-resolution feature maps in ADM-style U-Nets."
+   },
+   {
+    "md": "5. Dropout only at low resolution (§3.4). Regularization is applied only to blocks at or below 16 × 16 [Stated, §3.4, Table 3], instead of a global dropout rate (too strong) or none (overfitting), which is how high-resolution models such as CDM's super-resolution stages were trained."
+   },
+   {
+    "md": "6. Downsample the input first (§3.3). A two-level 5/3 wavelet transform (as in JPEG2000), or a strided convolution (\"patching\"), turns a 512 × 512 image into 128 × 128 feature maps before the first block; it is faster (146% steps/s) and also better (FID 5.60 → 4.85) [Stated, §3.3, Table 5]. This removes the largest feature maps entirely."
+   },
+   {
+    "md": "7. Results. Single-stage models reach FID 1.94 (128), 2.77 (256) and 3.54 (512) on ImageNet without guidance, and FID@30K 8.30 on zero-shot COCO for text-to-image, with one model trained end to end except for the frozen T5-XXL text encoder [Stated, Tables 7–8, Fig. 1]."
+   },
+   {
+    "md": "The diffusion process. A training image `x` (pixel values in [−1, 1]) is mixed with Gaussian noise `ε`: the noisy image is `z_t = α_t·x + σ_t·ε`, where the time `t` runs from 0 (clean) to 1 (pure noise), `α_t` is how much of the image is kept and `σ_t` how much noise is added (Eq. 1). The process is variance preserving, so `α_t² + σ_t² = 1` [Stated, §2]. Everything about the schedule can therefore be expressed with one number per time: the signal-to-noise ratio `SNR(t) = α_t² / σ_t²`, usually handled in log space as `log SNR(t)`. Given `log SNR`, `α_t² = sigmoid(log SNR)` and `σ_t² = sigmoid(−log SNR)` [Stated, §3.1].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Why big images need more noise. Look at a 2 × 2 block of pixels in a noisy 128 × 128 image. Each pixel has its own independent noise, but the image content of the four pixels is almost the same. If you average the four pixels (which is what the network's downsampling layers do), the image content stays, while the noise standard deviation halves, because independent noises partly cancel. So the averaged 64 × 64 image is effectively four times \"cleaner\" in signal-to-noise ratio (Eq. 4) [Stated, §3.1]. At 512 × 512 the effect compounds: when the network looks at the image at 64 × 64, where the overall composition is decided, the image is 64 times cleaner than the nominal schedule says, so the composition is visible for most of the diffusion time and the model gets very little time to learn to create it (paper Fig. 3) [Stated, §3.1]. The fix is to choose a reference resolution, 64 × 64, keep the well-tested cosine schedule there, and divide the signal-to-noise ratio at d × d by (d/64)² (Eq. 5). In log space this just subtracts the constant 2·log(d/64): 4.16 at 512 × 512, 2.77 at 256 × 256 [Derived]."
+   },
+   {
+    "md": "Interpolating schedules. Shifting the whole schedule also delays the fine details, which now only appear at the very end. The paper argues that fine details are only weakly correlated once the coarse structure is fixed, so they can be generated in few steps; alternatively one can interpolate in log space between a strong shift (for the coarse structure) and a weak shift (for details) along the diffusion time (Eq. 6) [Stated, §3.1]. This interpolated schedule is recommended whenever guidance is used, for example in text-to-image [Stated, §3.1]."
+   },
+   {
+    "md": "What the network predicts. The network receives the noisy image `z_t`, the noise level (as `log SNR(t)`) and the class label, and outputs `v̂`, a mixture of noise and image, `v = α_t·ε − σ_t·x` (\"v-prediction\", Salimans & Ho, 2022). From `v̂` the image guess is `x̂ = α_t·z_t − σ_t·v̂` and the noise guess `ε̂ = σ_t·z_t + α_t·v̂` [Stated, §2]. v-prediction trained more reliably than predicting the noise directly, especially at high resolution, because predicting noise is unstable near pure noise [Stated, §2]."
+   },
+   {
+    "md": "The network (U-ViT). The model is a U-shaped network with a transformer in the middle [Stated, §3.5, App. B.2]:"
+   },
+   {
+    "md": "1. Wavelet downsampling. The 256 × 256 RGB image is first split by a 5/3 wavelet into four half-size \"frequency\" images (a smooth average and three detail images), stacked along the channel axis: 12 channels at 128 × 128, nothing lost, fully invertible. At 512 × 512 the wavelet is applied twice, giving 48 channels at 128 × 128 [Stated, §3.3, Fig. 6, App. B.2]. Think of it as a smarter version of cutting the image into 2 × 2 or 4 × 4 patches."
+   },
+   {
+    "md": "2. A small convolutional encoder (two residual blocks each at 128 × 128, 64 × 64 and 32 × 32, with 128, 256 and 512 channels) reduces the resolution to 16 × 16 [Stated, App. B.2]."
+   },
+   {
+    "md": "3. The 16 × 16 map with 2,048 channels becomes 256 tokens. A positional embedding is added and 36 transformer blocks process them; each block has an MLP (which also receives the noise level and class) and a self-attention layer [Stated, App. B.2.1]. This is where nearly all the parameters are (98.5%, see §4.4), and the only place with dropout (0.2) [Stated, App. B.2; Derived]."
+   },
+   {
+    "md": "4. A mirrored convolutional decoder brings the resolution back to 128 × 128, adding the encoder's features at each step (\"skip connections\"), and an output layer plus the inverse wavelet produce `v̂` at 256 × 256 [Stated, App. B.2.1]."
+   },
+   {
+    "md": "Training. Draw a random time per image, compute the shifted `log SNR`, make `z_t`, predict `v̂`, convert it to `ε̂`, and minimize the squared error to the true noise (App. A) [Stated, §2, App. A]. Optionally the error is also measured after averaging the noise and its prediction down to 32 × 32, 64 × 64, …, with larger weights at low resolution (the multiscale loss, Eq. 7) [Stated, §3.2]. The class label is dropped 10% of the time so that classifier-free guidance can be used later [Stated, App. A]."
+   },
+   {
+    "md": "Sampling. Start from pure noise at 256 × 256 and apply the standard DDPM ancestral sampler: at each step predict `v̂`, form and clip the image guess to [−1, 1], and draw the slightly less noisy image (App. A) [Stated, App. A]. All ImageNet numbers in Table 7 use no guidance [Stated, §5.2]. With distillation, one 512 × 512 text-to-image sample takes 0.42 s on a TPUv4 [Stated, App. A, Fig. 9]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| ImageNet 128 × 128, no guidance | FID (train) / IS | ADM 5.91; CDM (32, 64, 128) 3.52 / 128.8; RIN 2.75 / 144.1 | U-Net 2.26 / 137.3; U-ViT 2B 1.94 / 171.9 | [Stated, Table 7] |\n| ImageNet 256 × 256, no guidance | FID (train) / IS | ADM 10.94; CDM (32, 64, 256) 4.88 / 158.71; LDM-4 10.56 / 103.49; DiT-XL/2 9.62 / 121.5; RIN 4.51 / 161.0 | U-Net 3.76 / 171.6; U-ViT 2B 2.77 / 211.8 | [Stated, Table 7] |\n| ImageNet 256 × 256, no guidance | FID (eval split) | CDM 4.63 | U-Net 3.71; U-ViT 2B 3.75 | [Stated, Table 7] |\n| ImageNet 512 × 512, no guidance | FID (train) / IS | ADM 23.24; DiT-XL/2 12.03 / 105.3 | U-Net 4.30 / 171.0; U-ViT 2B 3.54 / 205.3 | [Stated, Table 7] |\n| Noise schedule, U-Net at 128 × 128 | FID train / eval | cosine at 128: 2.96 / 3.38 | shifted to 64: 2.41 / 3.03; shifted to 32: 2.26 / 2.88 | [Stated, Table 2] |\n| Noise schedule, U-Net at 256 × 256 | FID train / eval | cosine at 256: 7.65 / 6.87 | shift 128: 5.05 / 4.74; shift 64: 3.94 / 3.89; shift 32: 3.76 / 3.71 | [Stated, Table 2] |\n| Dropout placement, U-Net at 128 × 128 | FID train / eval | no dropout (700K iters): 3.74 / 3.91; dropout from 128 (everywhere): 3.19 / 3.85 | from 64: 2.27 / 2.85; from 32: 2.31 / 2.87; from 16: 2.41 / 3.03 | [Stated, Table 3] |\n| Blocks at 16 × 16, U-Net at 128 × 128 | FID train / eval / speed | 2 + 3 blocks: 3.42 / 3.59 / 114% | 4 + 5: 2.98 / 3.29 / 100%; 8 + 9: 2.46 / 3.00 / 76%; 12 + 13: 2.41 / 3.03 / 62% | [Stated, Table 4] |\n| Input downsampling, U-Net at 512 × 512 | FID train / eval / speed | none: 5.60 / 5.23 / 100% | DWT-1: 5.42 / 4.97 / 139%; DWT-2: 4.85 / 4.58 / 146%; Conv 2 × 2: 5.99 / 5.33 / 137%; Conv 4 × 4: 5.04 / 4.80 / 146% | [Stated, Table 5] |\n| Multiscale loss, U-Net at 512 × 512 | FID train / eval / IS | standard loss: 4.85 / 4.58 / 156.1 | + multiscale (32): 4.30 / 4.28 / 171.0 | [Stated, Table 6] |\n| Multiscale loss, U-Net at 256 × 256 | FID train / eval / IS | standard loss: 3.76 / 3.71 / 171.6 | + multiscale (32): 4.00 / 3.89 / 171.0 (slightly worse) | [Stated, Table 6] |\n| Multiscale loss, U-Net at 1024 × 1024 | FID train | without: 8.10 | with: 6.06 | [Stated, App. C] |\n| Memory per conv layer (B = 1024, 16-bit) | feature map / kernel | 256² × 128 channels: 16 GB / 2.8 MB | 16² × 1024 channels: 0.5 GB / 180 MB (≈ 23 layers fit per one at 256²) | [Stated, Table 1, §3.3] |\n| Guidance, U-ViT at 256 × 256 | FID train / IS | guidance 1.0: 2.77 / 211.8 | 1.10: 2.44 / 256.3; 1.40: 4.69 / 342.2 (FID rises quickly) | [Stated, Table 9] |\n| Zero-shot COCO text-to-image, 256 × 256 | FID@30K | GLIDE 12.24; DALL·E 2 10.39; Imagen 7.27; Muse 7.88; Parti 7.23; eDiff-I 6.95 | U-ViT 2B 8.30 (9.57 at 512 × 512) | [Stated, Table 8, §5.1] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. The schedule shift is the largest single effect, and it grows with resolution: at 128 × 128 it improves train FID by 0.7, at 256 × 256 by 3.9 (7.65 → 3.76) [Stated, Table 2]. Moving computation to low resolution helps twice: downsampling the input with the wavelet makes a 512 × 512 model 46% faster and better (FID 5.60 → 4.85), and adding blocks at 16 × 16 improves FID until about 8 blocks [Stated, Tables 4–5]. Dropout must be restricted to low-resolution layers: everywhere is almost as bad as none [Stated, Table 3]. The multiscale loss only pays off at 512 × 512 and above [Stated, Table 6, App. C]. Put together, one end-to-end model beats every guidance-free diffusion baseline at all three resolutions, including the cascade (CDM) and latent models (LDM-4, DiT-XL/2), and the U-ViT 2B reaches the best train FID and IS [Stated, Table 7]. The paper's U-ViT ImageNet 256 result (FID 2.77, IS 211.8) is the one later surveys list for \"simple diffusion\"; with batch 2,048 for 500K steps it corresponds to about 800 passes over ImageNet's 1.28M training images [Stated, App. B.2; Derived 2,048 × 500,000 / 1,281,167 ≈ 799; the ImageNet size is Assumed, standard ILSVRC-2012 train split]."
+   },
+   {
+    "md": "Costs and limitations the paper admits. The large U-ViT models are better on train FID and IS but not on eval FID (3.75 vs 3.71 for the U-Net at 256 × 256, 4.53 vs 4.28 at 512 × 512), which the paper reads as a sign that bigger models need stronger regularization [Stated, §5.2, Table 4]. Shifted schedules tolerate little guidance; guided sampling needs the interpolated schedule [Stated, §3.1, Table 9]. The multiscale loss slightly hurts at 256 × 256 [Stated, Table 6]. Text-to-image quality is below Imagen (8.30 vs 7.27 FID@30K) [Stated, Table 8]. Training is expensive: the U-ViT models use 128 TPUv4 chips for 500K steps at 1.5 steps per second, about 3.9 days [Stated, App. B.2; Derived 500,000 / 1.5 / 86,400]; at 1024 × 1024 even 4 × 4 patching leaves 256 × 256 feature maps [Stated, App. C]. Wavelet downsampling needs a careful implementation; the strided-convolution alternative is simpler but slightly worse [Stated, §3.3, Table 5]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation and hyperparameters. Section 3 follows one training step and one sampling step through 12 stages: the shifted schedule (3.1), noising and the v target (3.2), wavelet input downsampling (3.3), the conditioning embedding (3.4), the convolutional down path (3.5), tokens at 16 × 16 (3.6), the transformer's MLP block (3.7) and self-attention (3.8), the convolutional up path (3.9), the output and inverse wavelet (3.10), the loss with its multiscale variant (3.11) and the sampler with guidance and distillation (3.12). The U-Net used in most ablations is described inside 3.5, 3.7 and 3.9. No official code exists: every size not printed in App. B is marked [Assumed] and the parameter count (§4.4) comes from this page's skeleton (2.45B parameters for \"U-ViT 2B\"). Note on names: this paper's \"U-ViT\" (a U-Net whose 16 × 16 level is a transformer) is a different model from the U-ViT of Bao et al. (2023) on this site, which is a plain ViT with long skip connections between transformer blocks."
+   }
+  ],
+  "venue": "ICML 2023",
+  "year": 2023,
+  "focus": "Latent diffusion timeline",
+  "tags": {
+   "task": [
+    "class-conditional image generation",
+    "text-to-image"
+   ],
+   "family": [
+    "diffusion",
+    "U-Net",
+    "transformer"
+   ],
+   "modality": [
+    "class label → image",
+    "text → image"
+   ],
+   "representation": [
+    "pixels",
+    "wavelet coefficients"
+   ]
+  },
+  "takeaways": [
+   "**Shift the noise schedule with resolution**: log SNR + 2·log(64/d) keeps the 64 × 64 cosine schedule's noise at the scale where layout is decided; ImageNet 256 U-Net train FID 7.65 → 3.76 (shift 32) / 3.94 (shift 64) [Stated, §3.1, Table 2].",
+   "**Scale at 16 × 16, downsample first**: a two-level 5/3 wavelet makes a 512 × 512 U-Net 46% faster and better (FID 5.60 → 4.85); the U-ViT puts 98.5% of its 2.45B skeleton parameters in 36 transformer blocks on 256 tokens [Stated, Table 5; Derived, §4.4].",
+   "**Dropout only at low resolution, multiscale loss at ≥ 512**: dropout from 64/32/16 beats none (3.74) and everywhere (3.19); multiscale loss 4.85 → 4.30 at 512 [Stated, Tables 3, 6].",
+   "**One end-to-end pixel model, no guidance**: U-ViT 2B FID 1.94 / 2.77 / 3.54 at 128 / 256 / 512 vs CDM 4.88, LDM-4 10.56, DiT-XL/2 9.62 at 256 [Stated, Table 7]."
+  ],
+  "bibtex": "@inproceedings{hoogeboom2023simple,\n  title={simple diffusion: End-to-end diffusion for high resolution images},\n  author={Hoogeboom, Emiel and Heek, Jonathan and Salimans, Tim},\n  booktitle={International Conference on Machine Learning},\n  pages={13213--13232},\n  year={2023},\n  organization={PMLR}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 600\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"sdA\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">simple diffusion (U-ViT, ImageNet 256 × 256): one pixel-space model, end to end</text>\n  <g data-claude-anchor=\"data\">\n    <rect x=\"20\" y=\"50\" width=\"190\" height=\"50\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115\" y=\"72\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Image x (pixels in [−1, 1])</text>\n    <text x=\"115\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"schedule\">\n    <rect x=\"20\" y=\"130\" width=\"190\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115\" y=\"152\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Shifted log-SNR schedule [3.1]</text>\n    <text x=\"115\" y=\"170\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">cosine + 2 log(64/256)</text>\n  </g>\n  <g data-claude-anchor=\"noising\">\n    <rect x=\"20\" y=\"216\" width=\"190\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"115\" y=\"238\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Noising z_t = α x + σ ε [3.2]</text>\n    <text x=\"115\" y=\"256\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"cond\">\n    <rect x=\"20\" y=\"440\" width=\"190\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"115\" y=\"462\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">log-SNR + class emb [3.4]</text>\n    <text x=\"115\" y=\"480\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">emb (B, 1024)</text>\n  </g>\n  <g data-claude-anchor=\"dwt\">\n    <rect x=\"260\" y=\"50\" width=\"200\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"360\" y=\"72\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">5/3 DWT + input conv [3.3]</text>\n    <text x=\"360\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B,12,128,128) → (B,128,128,128)</text>\n  </g>\n  <g data-claude-anchor=\"down\">\n    <rect x=\"260\" y=\"140\" width=\"200\" height=\"230\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"360\" y=\"162\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Conv down path [3.5]</text>\n    <text x=\"360\" y=\"195\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks, 128² × 128</text>\n    <text x=\"360\" y=\"245\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks, 64² × 256</text>\n    <text x=\"360\" y=\"295\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks, 32² × 512</text>\n    <text x=\"360\" y=\"345\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">avg-pool → (B, 2048, 16, 16)</text>\n  </g>\n  <g data-claude-anchor=\"tokens\">\n    <rect x=\"420\" y=\"410\" width=\"160\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"500\" y=\"432\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Tokens + pos emb [3.6]</text>\n    <text x=\"500\" y=\"450\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 256, 2048)</text>\n  </g>\n  <g data-claude-anchor=\"mlp\">\n    <rect x=\"610\" y=\"400\" width=\"150\" height=\"76\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"685\" y=\"425\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">MLP block [3.7]</text>\n    <text x=\"685\" y=\"443\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2048→8192→2048</text>\n    <text x=\"685\" y=\"460\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">emb scale/shift, drop 0.2</text>\n  </g>\n  <g data-claude-anchor=\"attn\">\n    <rect x=\"780\" y=\"400\" width=\"150\" height=\"76\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"855\" y=\"425\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Self-attention [3.8]</text>\n    <text x=\"855\" y=\"443\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">4 heads × 512, QK-norm</text>\n    <text x=\"855\" y=\"460\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">256 tokens</text>\n  </g>\n  <rect x=\"600\" y=\"390\" width=\"340\" height=\"96\" rx=\"8\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n  <text x=\"770\" y=\"506\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">× 36 transformer blocks (no convolutions, residual only)</text>\n  <g data-claude-anchor=\"up\">\n    <rect x=\"740\" y=\"140\" width=\"200\" height=\"230\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"840\" y=\"162\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Conv up path [3.9]</text>\n    <text x=\"840\" y=\"195\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks + skip, 128² × 128</text>\n    <text x=\"840\" y=\"245\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks + skip, 64² × 256</text>\n    <text x=\"840\" y=\"295\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">2 ResBlocks + skip, 32² × 512</text>\n    <text x=\"840\" y=\"345\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">upsample ← (B, 2048, 16, 16)</text>\n  </g>\n  <g data-claude-anchor=\"output\">\n    <rect x=\"740\" y=\"50\" width=\"200\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"840\" y=\"72\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Output conv + inverse DWT [3.10]</text>\n    <text x=\"840\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">v̂ (B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"990\" y=\"50\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1085\" y=\"72\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Loss [3.11] (train)</text>\n    <text x=\"1085\" y=\"90\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">ε̂ = σ z + α v̂; ‖ε − ε̂‖²</text>\n    <text x=\"1085\" y=\"106\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">+ multiscale (Eq. 7)</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"990\" y=\"160\" width=\"190\" height=\"70\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"1085\" y=\"182\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DDPM sampler [3.12] (infer)</text>\n    <text x=\"1085\" y=\"200\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">x̂ = α z − σ v̂, clip,</text>\n    <text x=\"1085\" y=\"216\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">step t → s, repeat</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#sdA)\">\n    <path d=\"M20,75 L10,75 L10,244 L18,244\"/>\n    <path d=\"M115,186 L115,214\"/>\n    <path d=\"M210,244 L235,244 L235,78 L258,78\"/>\n    <path d=\"M360,106 L360,138\"/>\n    <path d=\"M360,370 L360,438 L418,438\"/>\n    <path d=\"M580,438 L608,438\"/>\n    <path d=\"M760,438 L778,438\"/>\n    <path d=\"M930,438 L965,438 L965,380 L840,380 L840,372\"/>\n    <path d=\"M840,140 L840,108\"/>\n    <path d=\"M940,78 L988,78\"/>\n    <path d=\"M940,90 L965,90 L965,195 L988,195\"/>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" fill=\"none\" stroke-dasharray=\"5 4\" marker-end=\"url(#sdA)\">\n    <path d=\"M460,190 L738,190\"/>\n    <path d=\"M460,240 L738,240\"/>\n    <path d=\"M460,290 L738,290\"/>\n  </g>\n  <g stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.3\" fill=\"none\" stroke-dasharray=\"2 3\" marker-end=\"url(#sdA)\">\n    <path d=\"M210,468 L240,468 L240,320 L258,320\"/>\n    <path d=\"M210,490 L685,490 L685,478\"/>\n    <path d=\"M210,476 L245,476 L245,560 L1000,560 L1000,330 L942,330\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"565\" y=\"185\" text-anchor=\"middle\">skip (B,128,128,128)</text>\n    <text x=\"565\" y=\"235\" text-anchor=\"middle\">skip (B,256,64,64)</text>\n    <text x=\"565\" y=\"285\" text-anchor=\"middle\">skip (B,512,32,32)</text>\n    <text x=\"366\" y=\"400\">(B,2048,16,16)</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <rect x=\"20\" y=\"526\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"40\" y=\"535\" fill=\"var(--cds-text-secondary)\">conv / MLP</text>\n    <rect x=\"120\" y=\"526\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"140\" y=\"535\" fill=\"var(--cds-text-secondary)\">attention / conditioning</text>\n    <rect x=\"290\" y=\"526\" width=\"14\" height=\"10\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"310\" y=\"535\" fill=\"var(--cds-text-secondary)\">fixed maths / data</text>\n    <line x1=\"420\" y1=\"531\" x2=\"450\" y2=\"531\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 4\"/>\n    <text x=\"456\" y=\"535\" fill=\"var(--cds-text-secondary)\">skip (additive)</text>\n    <line x1=\"560\" y1=\"531\" x2=\"590\" y2=\"531\" stroke=\"var(--cds-chart-categorical-1)\" stroke-dasharray=\"2 3\"/>\n    <text x=\"596\" y=\"535\" fill=\"var(--cds-text-secondary)\">emb to every ResBlock and MLP block</text>\n    <text x=\"20\" y=\"590\" fill=\"var(--cds-text-secondary)\" font-size=\"10.5\">Shapes for B images at 256 × 256 (dwt_1). At 512 × 512 the DWT has two levels (48 channels); at 128 × 128 it is skipped (3 channels). Everything after the DWT is identical.</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end view of simple diffusion with the U-ViT backbone at 256 × 256: the shifted schedule and noising (training), a one-level 5/3 wavelet that halves the resolution losslessly, a small convolutional encoder down to 16 × 16, a 36-block transformer on 256 tokens, a mirrored decoder with additive skips, the inverse wavelet, and the ε-loss (training) or the DDPM sampler (inference) (cf. paper Fig. 7 and App. B.2.1).",
+   "number": "1",
+   "anchors": {
+    "data": "s3-2",
+    "schedule": "s3-1",
+    "noising": "s3-2",
+    "cond": "s3-4",
+    "dwt": "s3-3",
+    "down": "s3-5",
+    "tokens": "s3-6",
+    "mlp": "s3-7",
+    "attn": "s3-8",
+    "up": "s3-9",
+    "output": "s3-10",
+    "loss": "s3-11",
+    "sampler": "s3-12"
+   },
+   "paper_ref": "cf. paper Fig. 7, App. B.2.1"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 620 380\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">log SNR(t) at 512 × 512: cosine, shifted and interpolated [3.1]</text>\n  <g data-claude-anchor=\"axes\" stroke=\"var(--cds-chart-axis)\" fill=\"none\">\n    <path d=\"M70,40 L70,330 L560,330\"/>\n    <path d=\"M70,164.3 L560,164.3\" stroke-dasharray=\"2 3\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"62\" y=\"44\" text-anchor=\"end\">15</text>\n    <text x=\"62\" y=\"126\" text-anchor=\"end\">5</text>\n    <text x=\"62\" y=\"168\" text-anchor=\"end\">0</text>\n    <text x=\"62\" y=\"210\" text-anchor=\"end\">−5</text>\n    <text x=\"62\" y=\"251\" text-anchor=\"end\">−10</text>\n    <text x=\"62\" y=\"292\" text-anchor=\"end\">−15</text>\n    <text x=\"62\" y=\"334\" text-anchor=\"end\">−20</text>\n    <text x=\"70\" y=\"346\" text-anchor=\"middle\">0</text>\n    <text x=\"192\" y=\"346\" text-anchor=\"middle\">0.25</text>\n    <text x=\"315\" y=\"346\" text-anchor=\"middle\">0.5</text>\n    <text x=\"437\" y=\"346\" text-anchor=\"middle\">0.75</text>\n    <text x=\"560\" y=\"346\" text-anchor=\"middle\">1</text>\n    <text x=\"315\" y=\"362\" text-anchor=\"middle\">diffusion time t</text>\n    <text x=\"22\" y=\"185\" transform=\"rotate(-90 22 185)\" text-anchor=\"middle\">log SNR</text>\n  </g>\n  <g data-claude-anchor=\"cosine\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"2\" points=\"70.0,40.0 79.8,107.2 89.6,118.6 99.4,125.3 109.2,130.1 119.0,133.8 128.8,136.9 138.6,139.5 148.4,141.8 158.2,143.8 168.0,145.7 177.8,147.4 187.6,148.9 197.4,150.4 207.2,151.8 217.0,153.1 226.8,154.4 236.6,155.6 246.4,156.8 256.2,157.9 266.0,159.0 275.8,160.1 285.6,161.1 295.4,162.2 305.2,163.2 315.0,164.3 324.8,165.3 334.6,166.4 344.4,167.4 354.2,168.5 364.0,169.6 373.8,170.7 383.6,171.8 393.4,173.0 403.2,174.2 413.0,175.5 422.8,176.8 432.6,178.2 442.4,179.6 452.2,181.2 462.0,182.9 471.8,184.7 481.6,186.8 491.4,189.1 501.2,191.7 511.0,194.8 520.8,198.5 530.6,203.3 540.4,210.0 550.2,221.3 560.0,288.6\"/>\n    <text x=\"330\" y=\"156\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">cosine (original at 512)</text>\n  </g>\n  <g data-claude-anchor=\"shift64\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\" points=\"70.0,74.5 79.8,141.7 89.6,153.0 99.4,159.7 109.2,164.5 119.0,168.3 128.8,171.3 138.6,173.9 148.4,176.2 158.2,178.3 168.0,180.1 177.8,181.8 187.6,183.4 197.4,184.9 207.2,186.3 217.0,187.6 226.8,188.8 236.6,190.0 246.4,191.2 256.2,192.3 266.0,193.5 275.8,194.5 285.6,195.6 295.4,196.7 305.2,197.7 315.0,198.7 324.8,199.8 334.6,200.8 344.4,201.9 354.2,203.0 364.0,204.0 373.8,205.1 383.6,206.3 393.4,207.4 403.2,208.7 413.0,209.9 422.8,211.2 432.6,212.6 442.4,214.1 452.2,215.7 462.0,217.4 471.8,219.2 481.6,221.3 491.4,223.5 501.2,226.2 511.0,229.2 520.8,233.0 530.6,237.7 540.4,244.4 550.2,255.8 560.0,323.0\"/>\n    <text x=\"200\" y=\"208\" fill=\"var(--cds-text-primary)\" font-size=\"11\">shift 64: − 4.16 everywhere</text>\n  </g>\n  <g data-claude-anchor=\"interp\">\n    <polyline fill=\"none\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\" points=\"70.0,51.5 79.8,119.4 89.6,131.4 99.4,138.8 109.2,144.3 119.0,148.7 128.8,152.5 138.6,155.8 148.4,158.8 158.2,161.5 168.0,164.1 177.8,166.4 187.6,168.7 197.4,170.9 207.2,172.9 217.0,174.9 226.8,176.9 236.6,178.8 246.4,180.6 256.2,182.5 266.0,184.3 275.8,186.0 285.6,187.8 295.4,189.5 305.2,191.3 315.0,193.0 324.8,194.7 334.6,196.5 344.4,198.2 354.2,200.0 364.0,201.7 373.8,203.5 383.6,205.4 393.4,207.2 403.2,209.1 413.0,211.1 422.8,213.1 432.6,215.1 442.4,217.3 452.2,219.6 462.0,222.0 471.8,224.5 481.6,227.2 491.4,230.2 501.2,233.5 511.0,237.3 520.8,241.7 530.6,247.2 540.4,254.6 550.2,266.6 560.0,330.0\"/>\n    <text x=\"420\" y=\"248\" fill=\"var(--cds-text-primary)\" font-size=\"11\">interpolated 32 → 256</text>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"11\">\n    <line x1=\"80\" y1=\"58\" x2=\"110\" y2=\"58\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"2\"/>\n    <text x=\"116\" y=\"62\" fill=\"var(--cds-text-secondary)\">cosine</text>\n    <line x1=\"170\" y1=\"58\" x2=\"200\" y2=\"58\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"2.2\"/>\n    <text x=\"206\" y=\"62\" fill=\"var(--cds-text-secondary)\">shifted (Eq. 5)</text>\n    <line x1=\"300\" y1=\"58\" x2=\"330\" y2=\"58\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.2\" stroke-dasharray=\"6 4\"/>\n    <text x=\"336\" y=\"62\" fill=\"var(--cds-text-secondary)\">interpolated (Eq. 6, App. A order)</text>\n  </g>\n</svg>",
+   "caption": "Figure 2. The log signal-to-noise ratio over diffusion time at 512 × 512, computed with the App. A functions: the cosine schedule (clipped to ±15), the same curve shifted by 2·log(64/512) = −4.16, and the interpolation between shift 32 and shift 256 (cf. paper Fig. 5).",
+   "number": "2",
+   "anchors": {
+    "cosine": "s3-1",
+    "shift64": "s3-1",
+    "interp": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 5"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 760 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"sdB\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">5/3 wavelet input downsampling [3.3]</text>\n  <g data-claude-anchor=\"image\">\n    <rect x=\"20\" y=\"60\" width=\"150\" height=\"150\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"95\" y=\"140\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">z_t</text>\n    <text x=\"95\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"dwt\">\n    <rect x=\"230\" y=\"60\" width=\"72\" height=\"72\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\" stroke=\"var(--cds-chart-status-good)\"/>\n    <rect x=\"306\" y=\"60\" width=\"72\" height=\"72\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <rect x=\"230\" y=\"136\" width=\"72\" height=\"72\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <rect x=\"306\" y=\"136\" width=\"72\" height=\"72\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"266\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">LL</text>\n    <text x=\"342\" y=\"100\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">LH</text>\n    <text x=\"266\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">HL</text>\n    <text x=\"342\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">HH</text>\n    <text x=\"304\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">DWT level 1: 4 bands, each (B, 3, 128, 128)</text>\n  </g>\n  <g data-claude-anchor=\"stack\">\n    <rect x=\"440\" y=\"80\" width=\"110\" height=\"110\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"446\" y=\"74\" width=\"110\" height=\"110\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <rect x=\"452\" y=\"68\" width=\"110\" height=\"110\" fill=\"none\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"500\" y=\"140\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">concat</text>\n    <text x=\"500\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 12, 128, 128)</text>\n  </g>\n  <g data-claude-anchor=\"embed\">\n    <rect x=\"610\" y=\"95\" width=\"130\" height=\"80\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"675\" y=\"128\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">EmbedInput</text>\n    <text x=\"675\" y=\"146\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">conv 12 → 128</text>\n    <text x=\"675\" y=\"230\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B, 128, 128, 128)</text>\n  </g>\n  <g stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\" fill=\"none\" marker-end=\"url(#sdB)\">\n    <path d=\"M172,135 L226,135\"/>\n    <path d=\"M382,135 L436,135\"/>\n    <path d=\"M566,135 L606,135\"/>\n  </g>\n  <g data-claude-anchor=\"legend\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"20\" y=\"262\">LL = low-pass in both directions (a blurred half-size image); LH, HL, HH = horizontal, vertical, diagonal detail.</text>\n    <text x=\"20\" y=\"280\">512 × 512 (dwt_2): LL is transformed again; level-1 details are space-to-depth reshaped → (B, 48, 128, 128).</text>\n  </g>\n</svg>",
+   "caption": "Figure 3. One-level 5/3 wavelet downsampling at 256 × 256: the noisy image becomes four half-resolution bands that are stacked as 12 channels and embedded by a convolution; the transform is exactly invertible and is undone at the output (cf. paper Fig. 6).",
+   "number": "3",
+   "anchors": {
+    "image": "s3-2",
+    "dwt": "s3-3",
+    "stack": "s3-3",
+    "embed": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 6"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X[\"tokens X (B, 256, 2048)\"] --> N1[\"Norm\"]\n  N1 --> FC1[\"Dense 2048 to 8192 + SiLU\"]\n  EMB[\"emb (B, 1024)\"] --> SS[\"Dense to scale, shift (B, 8192)\"]\n  FC1 --> MOD[\"h * (1 + scale) + shift\"]\n  SS --> MOD\n  MOD --> DR[\"Dropout 0.2\"]\n  DR --> FC2[\"Dense 8192 to 2048 (zero init)\"]\n  FC2 -->|\"(B, 256, 2048)\"| A1[\"X + MLP\"]\n  X --> A1\n  A1 --> N2[\"Norm\"]\n  N2 --> QKV[\"q, k, v: 4 heads x 512\"]\n  QKV --> QK[\"q, k LayerNorm, softmax(qk / sqrt 512)\"]\n  QK -->|\"(B, 4, 256, 256)\"| AV[\"weights x v, Dense (zero init)\"]\n  AV --> A2[\"X + Attn\"]\n  A1 --> A2\n  A2 -->|\"(B, 256, 2048), x 36\"| OUT[\"next block\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class QKV,QK,AV attn\n  class FC1,FC2,MOD,SS mlp\n  class N1,N2,DR norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "tokens X (B, 256, 2048)",
+      "type": "other"
+     },
+     {
+      "id": "N1",
+      "label": "Norm",
+      "type": "norm"
+     },
+     {
+      "id": "FC1",
+      "label": "Dense 2048 to 8192 + SiLU",
+      "type": "mlp"
+     },
+     {
+      "id": "EMB",
+      "label": "emb (B, 1024)",
+      "type": "other"
+     },
+     {
+      "id": "SS",
+      "label": "Dense to scale, shift (B, 8192)",
+      "type": "mlp"
+     },
+     {
+      "id": "MOD",
+      "label": "h * (1 + scale) + shift",
+      "type": "mlp"
+     },
+     {
+      "id": "DR",
+      "label": "Dropout 0.2",
+      "type": "norm"
+     },
+     {
+      "id": "FC2",
+      "label": "Dense 8192 to 2048 (zero init)",
+      "type": "mlp"
+     },
+     {
+      "id": "A1",
+      "label": "X + MLP",
+      "type": "mlp"
+     },
+     {
+      "id": "N2",
+      "label": "Norm",
+      "type": "norm"
+     },
+     {
+      "id": "QKV",
+      "label": "q, k, v: 4 heads x 512",
+      "type": "attention"
+     },
+     {
+      "id": "QK",
+      "label": "q, k LayerNorm, softmax(qk / sqrt 512)",
+      "type": "attention"
+     },
+     {
+      "id": "AV",
+      "label": "weights x v, Dense (zero init)",
+      "type": "attention"
+     },
+     {
+      "id": "A2",
+      "label": "X + Attn",
+      "type": "attention"
+     },
+     {
+      "id": "OUT",
+      "label": "next block",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "N1",
+      "to": "FC1",
+      "kind": "main"
+     },
+     {
+      "from": "EMB",
+      "to": "SS",
+      "kind": "main"
+     },
+     {
+      "from": "FC1",
+      "to": "MOD",
+      "kind": "main"
+     },
+     {
+      "from": "SS",
+      "to": "MOD",
+      "kind": "main"
+     },
+     {
+      "from": "MOD",
+      "to": "DR",
+      "kind": "main"
+     },
+     {
+      "from": "DR",
+      "to": "FC2",
+      "kind": "main"
+     },
+     {
+      "from": "FC2",
+      "to": "A1",
+      "kind": "main",
+      "label": "(B, 256, 2048)"
+     },
+     {
+      "from": "X",
+      "to": "A1",
+      "kind": "main"
+     },
+     {
+      "from": "A1",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "N2",
+      "to": "QKV",
+      "kind": "main"
+     },
+     {
+      "from": "QKV",
+      "to": "QK",
+      "kind": "main"
+     },
+     {
+      "from": "QK",
+      "to": "AV",
+      "kind": "main",
+      "label": "(B, 4, 256, 256)"
+     },
+     {
+      "from": "AV",
+      "to": "A2",
+      "kind": "main"
+     },
+     {
+      "from": "A1",
+      "to": "A2",
+      "kind": "main"
+     },
+     {
+      "from": "A2",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B, 256, 2048), x 36"
+     }
+    ]
+   },
+   "caption": "Figure 4. One U-ViT transformer block as in App. B.2.1: the conditioned MLP block (3.7) followed by self-attention with normalized queries and keys (3.8), both with residual connections; repeated 36 times at 16 × 16 (cf. paper Fig. 7).",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 7, App. B.2.1"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  H[\"h from below (B, c, r, r)\"] --> N1[\"NormalizeWithBias\"]\n  S[\"skip from 3.5 (B, c, r, r)\"] --> N2[\"NormalizeWithBias\"]\n  N1 --> AV[\"(N1 + N2) / sqrt 2\"]\n  N2 --> AV\n  AV --> C1[\"SiLU, conv 3x3\"]\n  E[\"emb (B, 1024)\"] --> L[\"Dense to scale, shift (B, 2c)\"]\n  C1 --> M[\"Norm * (1 + scale) + shift, SiLU\"]\n  L --> M\n  M --> C2[\"conv 3x3 (zero init)\"]\n  C2 --> ADD[\"h + residual\"]\n  H --> ADD\n  ADD -->|\"(B, c, r, r)\"| OUT[\"next ResBlock\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class C1,C2,L conv\n  class N1,N2,AV,M norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "H",
+      "label": "h from below (B, c, r, r)",
+      "type": "other"
+     },
+     {
+      "id": "N1",
+      "label": "NormalizeWithBias",
+      "type": "norm"
+     },
+     {
+      "id": "S",
+      "label": "skip from 3.5 (B, c, r, r)",
+      "type": "other"
+     },
+     {
+      "id": "N2",
+      "label": "NormalizeWithBias",
+      "type": "norm"
+     },
+     {
+      "id": "AV",
+      "label": "(N1 + N2) / sqrt 2",
+      "type": "norm"
+     },
+     {
+      "id": "C1",
+      "label": "SiLU, conv 3x3",
+      "type": "conv"
+     },
+     {
+      "id": "E",
+      "label": "emb (B, 1024)",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "Dense to scale, shift (B, 2c)",
+      "type": "conv"
+     },
+     {
+      "id": "M",
+      "label": "Norm * (1 + scale) + shift, SiLU",
+      "type": "norm"
+     },
+     {
+      "id": "C2",
+      "label": "conv 3x3 (zero init)",
+      "type": "conv"
+     },
+     {
+      "id": "ADD",
+      "label": "h + residual",
+      "type": "add"
+     },
+     {
+      "id": "OUT",
+      "label": "next ResBlock",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "H",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "N1",
+      "to": "AV",
+      "kind": "main"
+     },
+     {
+      "from": "N2",
+      "to": "AV",
+      "kind": "main"
+     },
+     {
+      "from": "AV",
+      "to": "C1",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "C1",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "C2",
+      "kind": "main"
+     },
+     {
+      "from": "C2",
+      "to": "ADD",
+      "kind": "main"
+     },
+     {
+      "from": "H",
+      "to": "ADD",
+      "kind": "main"
+     },
+     {
+      "from": "ADD",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(B, c, r, r)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Up-path ResBlock with an additive, normalized skip connection, as in the App. B.2.1 `resnet_block(x, emb, skip_h)`; down-path ResBlocks (3.5) are the same without the skip branch (cf. paper Fig. 7).",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 7, App. B.2.1"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  V[\"v_hat (B, 3, 256, 256)\"] --> E[\"eps_hat = sigma z + alpha v_hat\"]\n  Z[\"z_t, alpha, sigma\"] --> E\n  E --> P256[\"full res: MSE / 256\"]\n  E --> P128[\"avg-pool 128: MSE / 128\"]\n  E --> P64[\"avg-pool 64: MSE / 64\"]\n  E --> P32[\"avg-pool 32: MSE / 32\"]\n  EPS[\"true eps, pooled the same way\"] --> P32\n  P256 --> SUM[\"sum (Eq. 7)\"]\n  P128 --> SUM\n  P64 --> SUM\n  P32 --> SUM\n  SUM -->|\"scalar\"| L[\"loss\"]\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class P256,P128,P64,P32,SUM,L loss\n  class E norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "V",
+      "label": "v_hat (B, 3, 256, 256)",
+      "type": "other"
+     },
+     {
+      "id": "E",
+      "label": "eps_hat = sigma z + alpha v_hat",
+      "type": "norm"
+     },
+     {
+      "id": "Z",
+      "label": "z_t, alpha, sigma",
+      "type": "other"
+     },
+     {
+      "id": "P256",
+      "label": "full res: MSE / 256",
+      "type": "loss"
+     },
+     {
+      "id": "P128",
+      "label": "avg-pool 128: MSE / 128",
+      "type": "loss"
+     },
+     {
+      "id": "P64",
+      "label": "avg-pool 64: MSE / 64",
+      "type": "loss"
+     },
+     {
+      "id": "P32",
+      "label": "avg-pool 32: MSE / 32",
+      "type": "loss"
+     },
+     {
+      "id": "EPS",
+      "label": "true eps, pooled the same way",
+      "type": "other"
+     },
+     {
+      "id": "SUM",
+      "label": "sum (Eq. 7)",
+      "type": "loss"
+     },
+     {
+      "id": "L",
+      "label": "loss",
+      "type": "loss"
+     }
+    ],
+    "edges": [
+     {
+      "from": "V",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "Z",
+      "to": "E",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "P256",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "P128",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "P64",
+      "kind": "main"
+     },
+     {
+      "from": "E",
+      "to": "P32",
+      "kind": "main"
+     },
+     {
+      "from": "EPS",
+      "to": "P32",
+      "kind": "main"
+     },
+     {
+      "from": "P256",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "P128",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "P64",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "P32",
+      "to": "SUM",
+      "kind": "main"
+     },
+     {
+      "from": "SUM",
+      "to": "L",
+      "kind": "main",
+      "label": "scalar"
+     }
+    ]
+   },
+   "caption": "Figure 6. The multiscale loss at 256 × 256 with base resolution 32: the noise prediction and the true noise are average-pooled to each resolution, compared, and summed with weights 1/s (cf. paper §3.2, Eq. 7). Without the multiscale option only the full-resolution term is used.",
+   "number": "6",
+   "paper_ref": "cf. paper §3.2, Eq. 7"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  N[\"z ~ N(0, I) (B, 3, 256, 256)\"] --> LOOP{\"for t = 1 ... 1/T_s\"}\n  LOOP --> NET[\"U-ViT(z, logSNR_t, y) (3.3-3.10)\"]\n  NET --> G[\"guidance: (1+eta) cond - eta uncond\"]\n  G --> X[\"x_hat = alpha z - sigma v_hat, clip [-1, 1]\"]\n  X --> MU[\"mu = r (alpha_s / alpha_t) z + (1 - r) alpha_s x_hat\"]\n  MU --> NS[\"z_s = mu + sigma xi (noise_param 0.2)\"]\n  NS --> LOOP\n  LOOP -->|\"t reaches 0\"| FIN[\"final x_hat (B, 3, 256, 256)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class NET attn\n  class X,MU,NS,G norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "N",
+      "label": "z ~ N(0, I) (B, 3, 256, 256)",
+      "type": "other"
+     },
+     {
+      "id": "LOOP",
+      "label": "for t = 1 ... 1/T_s",
+      "type": "other"
+     },
+     {
+      "id": "NET",
+      "label": "U-ViT(z, logSNR_t, y) (3.3-3.10)",
+      "type": "attention"
+     },
+     {
+      "id": "G",
+      "label": "guidance: (1+eta) cond - eta uncond",
+      "type": "norm"
+     },
+     {
+      "id": "X",
+      "label": "x_hat = alpha z - sigma v_hat, clip [-1, 1]",
+      "type": "norm"
+     },
+     {
+      "id": "MU",
+      "label": "mu = r (alpha_s / alpha_t) z + (1 - r) alpha_s x_hat",
+      "type": "norm"
+     },
+     {
+      "id": "NS",
+      "label": "z_s = mu + sigma xi (noise_param 0.2)",
+      "type": "norm"
+     },
+     {
+      "id": "FIN",
+      "label": "final x_hat (B, 3, 256, 256)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "N",
+      "to": "LOOP",
+      "kind": "main"
+     },
+     {
+      "from": "LOOP",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "G",
+      "to": "X",
+      "kind": "main"
+     },
+     {
+      "from": "X",
+      "to": "MU",
+      "kind": "main"
+     },
+     {
+      "from": "MU",
+      "to": "NS",
+      "kind": "main"
+     },
+     {
+      "from": "NS",
+      "to": "LOOP",
+      "kind": "main"
+     },
+     {
+      "from": "LOOP",
+      "to": "FIN",
+      "kind": "main",
+      "label": "t reaches 0"
+     }
+    ]
+   },
+   "caption": "Figure 7. DDPM ancestral sampling with v-prediction, x-clipping and optional classifier-free guidance, as in the App. A pseudo-code (cf. paper App. A).",
+   "number": "7",
+   "paper_ref": "cf. paper App. A"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  D[\"images x (B, 3, 256, 256), labels y\"] --> Q[\"noising 3.2\"]\n  SCH[\"shifted schedule 3.1\"] -->|\"log SNR (B,)\"| Q\n  SCH --> EMB[\"log-SNR + class emb 3.4\"]\n  Q -->|\"z_t\"| DWT[\"DWT + input conv 3.3\"]\n  DWT -->|\"(B, 128, 128, 128)\"| DOWN[\"down path 3.5\"]\n  DOWN -->|\"(B, 256, 2048)\"| TF[\"36 x (MLP 3.7 + attention 3.8)\"]\n  DOWN -->|\"6 skips\"| UP[\"up path 3.9\"]\n  TF -->|\"(B, 2048, 16, 16)\"| UP\n  EMB -->|\"emb (B, 1024)\"| TF\n  UP --> OUT[\"output + inverse DWT 3.10\"]\n  OUT -->|\"v_hat (B, 3, 256, 256)\"| LOSS[\"loss 3.11 (train)\"]\n  OUT --> SAMP[\"DDPM step 3.12 (infer)\"]\n  SAMP -->|\"z_s, T_s times\"| DWT\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class TF attn\n  class DWT,DOWN,UP,OUT conv\n  class LOSS loss\n  class SCH,Q,SAMP,EMB norm",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "D",
+      "label": "images x (B, 3, 256, 256), labels y",
+      "type": "other"
+     },
+     {
+      "id": "Q",
+      "label": "noising 3.2",
+      "type": "norm"
+     },
+     {
+      "id": "SCH",
+      "label": "shifted schedule 3.1",
+      "type": "norm"
+     },
+     {
+      "id": "EMB",
+      "label": "log-SNR + class emb 3.4",
+      "type": "norm"
+     },
+     {
+      "id": "DWT",
+      "label": "DWT + input conv 3.3",
+      "type": "conv"
+     },
+     {
+      "id": "DOWN",
+      "label": "down path 3.5",
+      "type": "conv"
+     },
+     {
+      "id": "TF",
+      "label": "36 x (MLP 3.7 + attention 3.8)",
+      "type": "attention"
+     },
+     {
+      "id": "UP",
+      "label": "up path 3.9",
+      "type": "conv"
+     },
+     {
+      "id": "OUT",
+      "label": "output + inverse DWT 3.10",
+      "type": "conv"
+     },
+     {
+      "id": "LOSS",
+      "label": "loss 3.11 (train)",
+      "type": "loss"
+     },
+     {
+      "id": "SAMP",
+      "label": "DDPM step 3.12 (infer)",
+      "type": "norm"
+     }
+    ],
+    "edges": [
+     {
+      "from": "D",
+      "to": "Q",
+      "kind": "main"
+     },
+     {
+      "from": "SCH",
+      "to": "Q",
+      "kind": "main",
+      "label": "log SNR (B,)"
+     },
+     {
+      "from": "SCH",
+      "to": "EMB",
+      "kind": "main"
+     },
+     {
+      "from": "Q",
+      "to": "DWT",
+      "kind": "main",
+      "label": "z_t"
+     },
+     {
+      "from": "DWT",
+      "to": "DOWN",
+      "kind": "main",
+      "label": "(B, 128, 128, 128)"
+     },
+     {
+      "from": "DOWN",
+      "to": "TF",
+      "kind": "main",
+      "label": "(B, 256, 2048)"
+     },
+     {
+      "from": "DOWN",
+      "to": "UP",
+      "kind": "main",
+      "label": "6 skips"
+     },
+     {
+      "from": "TF",
+      "to": "UP",
+      "kind": "main",
+      "label": "(B, 2048, 16, 16)"
+     },
+     {
+      "from": "EMB",
+      "to": "TF",
+      "kind": "main",
+      "label": "emb (B, 1024)"
+     },
+     {
+      "from": "UP",
+      "to": "OUT",
+      "kind": "main"
+     },
+     {
+      "from": "OUT",
+      "to": "LOSS",
+      "kind": "main",
+      "label": "v_hat (B, 3, 256, 256)"
+     },
+     {
+      "from": "OUT",
+      "to": "SAMP",
+      "kind": "main"
+     },
+     {
+      "from": "SAMP",
+      "to": "DWT",
+      "kind": "main",
+      "label": "z_s, T_s times"
+     }
+    ]
+   },
+   "caption": "Figure 8. Information flow in training (schedule, noising, network, loss) and inference (the DDPM loop feeding each less noisy image back into the network) (cf. paper Fig. 7, App. A).",
+   "number": "8",
+   "paper_ref": "cf. paper Fig. 7, App. A"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "images per batch",
+   "kind": "input",
+   "display": "2048",
+   "prov_text": "[Stated, App. B.2] U-ViT batch size 2048",
+   "value": 2048,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   },
+   "min": 1,
+   "max": 4096,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image resolution (height = width)",
+   "kind": "config",
+   "display": "256",
+   "prov_text": "[Stated, §5] ImageNet 128, 256, 512",
+   "prov": {
+    "label": "stated",
+    "cite": "§5"
+   }
+  },
+  {
+   "id": "P",
+   "latex": "P",
+   "name": "wavelet downsampling factor (2 per DWT level)",
+   "kind": "config",
+   "display": "2",
+   "prov_text": "[Stated, App. B.2] none / dwt_1 / dwt_2 for 128 / 256 / 512",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "image channels (RGB)",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, §3.3, Fig. 6]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 6"
+   }
+  },
+  {
+   "id": "C_p",
+   "latex": "C_{\\text{p}}",
+   "name": "channels after the wavelet (C_in · P²)",
+   "kind": "derived",
+   "display": "12",
+   "prov_text": "[Derived] 3 · 2²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "C_in*P^2"
+  },
+  {
+   "id": "H_0",
+   "latex": "H_{\\text{0}}",
+   "name": "resolution after the wavelet (H / P)",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Derived] 256 / 2; also 128 / 1 and 512 / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/P"
+  },
+  {
+   "id": "H_1",
+   "latex": "H_{\\text{1}}",
+   "name": "second level resolution (H_0 / 2)",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_0/2"
+  },
+  {
+   "id": "H_2",
+   "latex": "H_{\\text{2}}",
+   "name": "third level resolution (H_0 / 4)",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_0/4"
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "transformer grid side (H_0 / 8)",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Stated, §3.5] transformer at 16 × 16",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5"
+   },
+   "expr": "H_0/8"
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "tokens (S²)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16 × 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "S^2"
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "base channels",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, App. B.2] base_channels = 128",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "C_1",
+   "latex": "C_{\\text{1}}",
+   "name": "channels at the second level (2C)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Stated, App. B.2] channel_multiplier [1, 2, 4, 16]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   },
+   "expr": "2*C"
+  },
+  {
+   "id": "C_2",
+   "latex": "C_{\\text{2}}",
+   "name": "channels at the third level (4C)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   },
+   "expr": "4*C"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "transformer width (16C)",
+   "kind": "derived",
+   "display": "2048",
+   "prov_text": "[Derived] 128 · 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "16*C"
+  },
+  {
+   "id": "F",
+   "latex": "F",
+   "name": "MLP hidden width (4D)",
+   "kind": "derived",
+   "display": "8192",
+   "prov_text": "[Stated, App. B.2.1] expansion_factor = 4; [Derived] 4 · 2048",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2.1"
+   },
+   "expr": "4*D"
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, App. B.2] num_heads = 4",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "head width (D / n_h)",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Derived] 2048 / 4 (head_dim = C // num_heads)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "transformer blocks",
+   "kind": "const",
+   "display": "36",
+   "prov_text": "[Stated, App. B.2] num_transformer_blocks = 36",
+   "value": 36,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "R",
+   "latex": "R",
+   "name": "ResBlocks per convolutional level",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, App. B.2] num_res_blocks = [2, 2, 2]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "E",
+   "latex": "E",
+   "name": "conditioning embedding width",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Stated, App. B.2] emb_channels = 1024",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "id": "K_cls",
+   "latex": "K_{\\text{cls}}",
+   "name": "ImageNet classes",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Assumed, standard ImageNet-1k; the paper says \"class-conditional ImageNet\"]",
+   "value": 1000,
+   "prov": {
+    "label": "assumed",
+    "cite": "standard ImageNet-1k; the paper says \"class-conditional ImageNet\""
+   }
+  },
+  {
+   "id": "d_n",
+   "latex": "d_{\\text{n}}",
+   "name": "noise (reference) resolution of the schedule shift",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Stated, §3.1, §5.1] \"we generally recommend the shift 64 schedule\"",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §5.1"
+   }
+  },
+  {
+   "id": "T_s",
+   "latex": "T_{\\text{s}}",
+   "name": "sampling steps",
+   "kind": "input",
+   "display": "Not specified",
+   "prov_text": "[Stated, App. A] `num_steps` is not given for the ImageNet results",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "u256",
+   "name": "U-ViT 2B, ImageNet 256 × 256, dwt_1 (main)",
+   "values": {
+    "H": {
+     "value": 256,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    },
+    "P": {
+     "value": 2,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 2000000000.0,
+    "display": "≈2B (name 'U-ViT 2B' only; skeleton 2.45B, see §6.3 item 2)",
+    "prov": {
+     "label": "stated",
+     "cite": "Table 7 (model name 'U-ViT 2B'; no exact count in the paper)"
+    }
+   }
+  },
+  {
+   "id": "u128",
+   "name": "U-ViT 2B, ImageNet 128 × 128, no patching",
+   "values": {
+    "H": {
+     "value": 128,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    },
+    "P": {
+     "value": 1,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 2000000000.0,
+    "display": "≈2B (name 'U-ViT 2B' only; skeleton 2.45B, see §6.3 item 2)",
+    "prov": {
+     "label": "stated",
+     "cite": "Table 7 (model name 'U-ViT 2B'; no exact count in the paper)"
+    }
+   }
+  },
+  {
+   "id": "u512",
+   "name": "U-ViT 2B, ImageNet 512 × 512, dwt_2",
+   "values": {
+    "H": {
+     "value": 512,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    },
+    "P": {
+     "value": 4,
+     "prov": {
+      "label": "stated",
+      "cite": "App. B.2: patching none / dwt_1 / dwt_2 for 128 / 256 / 512; architecture otherwise identical"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 2000000000.0,
+    "display": "≈2B (name 'U-ViT 2B' only; skeleton 2.45B, see §6.3 item 2)",
+    "prov": {
+     "label": "stated",
+     "cite": "Table 7 (model name 'U-ViT 2B'; no exact count in the paper)"
+    }
+   }
+  }
+ ],
+ "default_config": "u256",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "data",
+    "label": "Image x + class y",
+    "type": "io",
+    "stage": "s3-2",
+    "sublabel": "[−1, 1]",
+    "phase": "train"
+   },
+   {
+    "id": "sched",
+    "label": "Shifted log-SNR schedule",
+    "type": "diffusion",
+    "stage": "s3-1",
+    "sublabel": "cosine + 2 log(64/H)"
+   },
+   {
+    "id": "noise",
+    "label": "Noising + v target",
+    "type": "diffusion",
+    "stage": "s3-2",
+    "sublabel": "z = α x + σ ε",
+    "phase": "train"
+   },
+   {
+    "id": "cond",
+    "label": "log-SNR + class embedding",
+    "type": "embed",
+    "stage": "s3-4",
+    "sublabel": "sinusoid → MLP → E"
+   },
+   {
+    "id": "dwt",
+    "label": "5/3 DWT + input conv",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "C_in·P² → C"
+   },
+   {
+    "id": "down",
+    "label": "Conv down path",
+    "type": "conv",
+    "stage": "s3-5",
+    "sublabel": "3 levels × 2 ResBlocks"
+   },
+   {
+    "id": "tokens",
+    "label": "Tokens + pos emb",
+    "type": "embed",
+    "stage": "s3-6",
+    "sublabel": "16 × 16 → 256 tokens"
+   },
+   {
+    "id": "mlp",
+    "label": "MLP block",
+    "type": "mlp",
+    "stage": "s3-7",
+    "sublabel": "emb scale/shift, dropout 0.2"
+   },
+   {
+    "id": "attn",
+    "label": "Self-attention",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "4 heads, q/k norm"
+   },
+   {
+    "id": "up",
+    "label": "Conv up path",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "additive normalized skips"
+   },
+   {
+    "id": "out",
+    "label": "Output conv + inverse DWT",
+    "type": "head",
+    "stage": "s3-10",
+    "sublabel": "v̂"
+   },
+   {
+    "id": "loss",
+    "label": "ε-MSE (+ multiscale)",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "ε̂ = σ z + α v̂",
+    "phase": "train"
+   },
+   {
+    "id": "sampler",
+    "label": "DDPM sampler",
+    "type": "sample",
+    "stage": "s3-12",
+    "sublabel": "clip x̂, guidance",
+    "phase": "infer"
+   },
+   {
+    "id": "sample",
+    "label": "Generated image",
+    "type": "io",
+    "stage": "s3-12",
+    "sublabel": "after T_s steps",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "data",
+    "to": "noise",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "sched",
+    "to": "noise",
+    "phase": "train"
+   },
+   {
+    "from": "sched",
+    "to": "cond",
+    "shape": [
+     "B"
+    ],
+    "label": "log SNR"
+   },
+   {
+    "from": "noise",
+    "to": "dwt",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "label": "z_t"
+   },
+   {
+    "from": "dwt",
+    "to": "down",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "down",
+    "kind": "cross",
+    "label": "emb"
+   },
+   {
+    "from": "cond",
+    "to": "mlp",
+    "kind": "cross"
+   },
+   {
+    "from": "cond",
+    "to": "up",
+    "kind": "cross"
+   },
+   {
+    "from": "down",
+    "to": "tokens",
+    "shape": [
+     "B",
+     "D",
+     "S",
+     "S"
+    ]
+   },
+   {
+    "from": "down",
+    "to": "up",
+    "kind": "skip",
+    "label": "6 skips"
+   },
+   {
+    "from": "tokens",
+    "to": "mlp",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "mlp",
+    "to": "attn",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "attn",
+    "to": "up",
+    "shape": [
+     "B",
+     "D",
+     "S",
+     "S"
+    ]
+   },
+   {
+    "from": "up",
+    "to": "out",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ]
+   },
+   {
+    "from": "out",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "label": "v̂",
+    "phase": "train"
+   },
+   {
+    "from": "out",
+    "to": "sampler",
+    "phase": "infer"
+   },
+   {
+    "from": "sampler",
+    "to": "dwt",
+    "label": "loop",
+    "phase": "infer"
+   },
+   {
+    "from": "sampler",
+    "to": "sample",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "tf",
+    "label": "Transformer block at 16 × 16",
+    "nodes": [
+     "mlp",
+     "attn"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Shifted and interpolated log-SNR schedules (Eqs. 4–6, App. A)",
+   "purpose": "`logsnr_schedule_cosine_shifted` (App. A pseudo-code): turn a diffusion time `t ∈ [0, 1]` into the log signal-to-noise ratio of the noisy image, adjusted to the image resolution so that large images receive enough noise [Stated, §3.1, App. A].",
+   "input": {
+    "md": "`t`: `(B,) = (2048,)`, uniform in [0, 1] during training; a grid of `T_s + 1` values when sampling.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "Compute the standard cosine log SNR with its ends clipped to [−15, 15], then add the constant `2·log(d_n / H)`; for the interpolated variant, compute two shifted schedules and mix them linearly in `t`. Convert to `α_t = √sigmoid(log SNR)` and `σ_t = √sigmoid(−log SNR)`.",
+   "output": {
+    "md": "`log SNR(t)`, `α_t`, `σ_t`: each `(B,) = (2048,)`.",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "α_t, σ_t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "Feeds the noising (3.2), the conditioning embedding (3.4, which embeds `log SNR`), the loss conversion (3.11) and the sampler (3.12). No learned parameters.",
+   "plain": "A diffusion model is trained on all noise levels between \"clean\" and \"pure noise\", and the schedule decides how much training time each level gets. The cosine schedule was tuned on 32 × 32 and 64 × 64 images. On a 256 × 256 image the same nominal noise is much weaker in effect: the network's pooling layers average neighbouring pixels, whose content is nearly identical but whose noise is independent, so the averaged image looks cleaner. The paper makes this exact: pooling by 2 halves the noise standard deviation and multiplies the SNR by 4 (Eq. 4). So to make a 256 × 256 image \"look\" at 64 × 64 as noisy as a 64 × 64 image would under the cosine schedule, its SNR must be divided by (256/64)² = 16, i.e. the whole log-SNR curve is moved down by log 16 = 2.77 (Eq. 5). Nothing else about the diffusion changes. The interpolated version bends the curve so that it is strongly shifted at high noise, where the global layout is decided, and only weakly shifted at low noise, where fine details are made.",
+   "why": "With the unshifted cosine schedule at high resolution, the global structure of the image is already fixed for a wide range of times, so the generative process has only a short window to decide the layout (paper Fig. 3) [Stated, §3.1]. Defining the schedule relative to a reference resolution is a one-line change that removes this, and it keeps the cosine schedule that already works at 64 × 64 [Stated, §3.1]. Evidence: at 256 × 256 the U-Net improves from train FID 7.65 / eval 6.87 (cosine at 256) to 5.05 / 4.74 (shift 128), 3.94 / 3.89 (shift 64) and 3.76 / 3.71 (shift 32); at 128 × 128 from 2.96 / 3.38 to 2.41 / 3.03 (shift 64) and 2.26 / 2.88 (shift 32) [Stated, Table 2]. Shift 32 is slightly better at the end, but shift 64 converged faster early, so the paper recommends shift 64 [Stated, §5.1]. The interpolated schedule has no FID ablation; the paper states that shifted schedules tolerate only little guidance (Table 9: at 256 × 256, guidance 1.10 improves train FID to 2.44, 1.40 worsens it to 4.69) and that interpolated schedules work better with higher guidance weights [Stated, §3.1, Table 9]. Trade-off: no compute cost; the price of the shift is that high-frequency details are generated later, in a short stretch near the end of sampling [Stated, §3.1].",
+   "example": "At t = 0.5 the cosine log SNR is 0 (α² = σ² = 0.5). Shift 64 at H = 256 subtracts 2·log 4 = 2.77, so log SNR = −2.77, α_t² = sigmoid(−2.77) = 0.059, σ_t² = 0.941: only 5.9% of the signal power remains, versus 50% unshifted [Derived]. At H = 512 the shift is −4.16 and at t = 0 the clipped endpoint moves from +15 to +10.84; at t = 1 from −15 to −19.16 [Derived, skeleton run]. Interpolated 32 → 256 at 512: log SNR = 13.61, −0.66, −3.47, −6.27, −20.55 at t = 0, 0.25, 0.5, 0.75, 1 [Derived, skeleton run with the App. A ordering].",
+   "pitfalls": [
+    "The clipping range moves with the shift: the endpoints become [−15 + shift, 15 + shift]. If the network's log-SNR embedding (3.4) normalizes by fixed bounds, it must use the shifted ones [Stated, App. A: \"care needs to be taken that the minimum and maximum logsnr hyperparameters are shifted along with the entire schedule\"].",
+    "Eq. 6 in the main text weights `t` on shift 256, while the App. A pseudo-code weights `t` on the low noise resolution (shift 32); the page follows App. A, where the strong shift dominates at high noise (§6.3, item 1).",
+    "Use float32 (or float64) for `tan` near the clipped ends; `log tan` overflows in bfloat16."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\mathrm{SNR}(t)=\\frac{\\alpha_t^2}{\\sigma_t^2},\\qquad \\log\\mathrm{SNR}_{\\cos}(t)=-2\\log\\tan\\!\\big(t_{\\min}+t\\,(t_{\\max}-t_{\\min})\\big),\\ \\ t_{\\min}=\\arctan e^{-7.5},\\ t_{\\max}=\\arctan e^{7.5}\\\\\n&\\mathrm{SNR}^{d/s\\times d/s}(t)=\\mathrm{SNR}^{d\\times d}(t)\\cdot s^2 \\qquad\\text{(Eq. 4)}\\\\\n&\\mathrm{SNR}^{d\\times d}_{\\text{shift }64}(t)=\\mathrm{SNR}^{64\\times 64}(t)\\cdot(64/d)^2,\\qquad \\log\\mathrm{SNR}^{d\\times d}_{\\text{shift }64}(t)=\\log\\mathrm{SNR}_{\\cos}(t)+2\\log(64/d) \\qquad\\text{(Eq. 5)}\\\\\n&\\log\\mathrm{SNR}^{512}_{\\text{interp}(32\\to256)}(t)=t\\,\\log\\mathrm{SNR}^{512}_{\\text{shift }32}(t)+(1-t)\\,\\log\\mathrm{SNR}^{512}_{\\text{shift }256}(t)\\qquad\\text{(Eq. 6, ordering as in App. A)}\\\\\n&\\alpha_t^2=\\mathrm{sigmoid}(\\log\\mathrm{SNR}(t)),\\qquad \\sigma_t^2=\\mathrm{sigmoid}(-\\log\\mathrm{SNR}(t))\n\\end{aligned}",
+     "eq_ref": "Eq. 4",
+     "where": "`SNR(t)` is the ratio of signal power to noise power in the noisy image at time `t`; `α_t` and `σ_t` are the signal and noise scales, with `α_t² + σ_t² = 1`. The first line is the standard cosine schedule written in log-SNR form, with `t_min` and `t_max` chosen so that the log SNR runs from +15 at `t = 0` to −15 at `t = 1` instead of ±∞. Eq. 4 says that average pooling by a factor `s` multiplies the SNR by `s²` (the image content survives, the independent noise partly cancels). Eq. 5 uses this the other way round: define the schedule at the 64 × 64 reference resolution and divide the SNR by `(d/64)²` at resolution `d`, which in log space is the constant shift `2·log(64/d)`. Eq. 6 mixes two shifted schedules, giving weight `t` to the stronger shift (32) and `1 − t` to the weaker one (256). The last line turns log SNR back into the scales used to make the noisy image."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import math, torch\n\ndef logsnr_cosine(t, logsnr_min=-15.0, logsnr_max=15.0):\n    t_min = math.atan(math.exp(-0.5 * logsnr_max)); t_max = math.atan(math.exp(-0.5 * logsnr_min))\n    return -2 * torch.log(torch.tan(t_min + t * (t_max - t_min)))\n\ndef logsnr_shifted(t, image_d, noise_d=64):\n    return logsnr_cosine(t) + 2 * math.log(noise_d / image_d)\n\ndef logsnr_interpolated(t, image_d, noise_d_low=32, noise_d_high=256):\n    return t * logsnr_shifted(t, image_d, noise_d_low) + (1 - t) * logsnr_shifted(t, image_d, noise_d_high)\n\ndef alpha_sigma(logsnr):\n    a, s = torch.sigmoid(logsnr).sqrt(), torch.sigmoid(-logsnr).sqrt()\n    assert a.shape == logsnr.shape and torch.allclose(a ** 2 + s ** 2, torch.ones_like(a))\n    return a, s\n\nt = torch.rand(2048)\na, s = alpha_sigma(logsnr_shifted(t, 256))\nassert a.shape == (2048,)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, App. A"
+   },
+   "nodes": [
+    "sched"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-4",
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "B",
+    "width": "1",
+    "length_label": "images"
+   },
+   "steps": [
+    {
+     "label": "t ~ U(0, 1)",
+     "shape": [
+      "B"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "log SNR = −2 log tan(t_min + t Δ)",
+     "shape": [
+      "B"
+     ],
+     "op": "clipped to ±15",
+     "type": "diffusion"
+    },
+    {
+     "label": "+ 2 log(d_n / H)",
+     "shape": [
+      "B"
+     ],
+     "op": "Eq. 5 shift",
+     "type": "diffusion"
+    },
+    {
+     "label": "(optional) t·shift32 + (1−t)·shift256",
+     "shape": [
+      "B"
+     ],
+     "op": "Eq. 6, App. A order",
+     "type": "diffusion"
+    },
+    {
+     "label": "α² = sigmoid(λ), σ² = sigmoid(−λ)",
+     "shape": [
+      "B"
+     ],
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Forward diffusion and the v-prediction target (Eqs. 1, 3; App. A)",
+   "purpose": "`diffuse(x, alpha_t, sigma_t)` (App. A): make the noisy training input `z_t` from a clean image in one shot, and define what the network must predict [Stated, §2, App. A].",
+   "input": {
+    "md": "Clean images `x`: `(B, C_in, H, H) = (2048, 3, 256, 256)` in [−1, 1]; `α_t`, `σ_t`: `(2048,)` from 3.1.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "α_t, σ_t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Draw `ε ~ N(0, I)` of the image's shape, broadcast `α_t`, `σ_t` to `(B, 1, 1, 1)`, form `z_t`. The regression target used by the network output is `v`; the loss (3.11) converts the prediction to `ε̂`.",
+   "output": {
+    "md": "`z_t`: `(2048, 3, 256, 256)`; target noise `ε`: `(2048, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "noise ε (target)",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "connections": "`z_t` goes to the wavelet input layer (3.3); `ε` (and `x`) go to the loss (3.11).",
+   "plain": "Training never runs the diffusion step by step. Because adding Gaussian noise repeatedly is still Gaussian, the noisy image at any time is just a weighted mix of the clean image and one fresh noise image, with the weights `α_t` and `σ_t` from the schedule. The network then has to undo this mix. It could be asked for the noise (ε), for the clean image (x), or for the combination `v`. The paper asks for `v`: near pure noise, predicting ε is almost impossible to turn into a good image estimate (dividing by a tiny `α_t` amplifies errors), and near the clean end predicting `x` is equally fragile; `v` stays well behaved at both ends.",
+   "why": "The forward process is the standard variance-preserving diffusion of Kingma et al. (2021) and Ho et al. (2020) [Stated, §2]. The paper's choice is the target: ε-prediction \"gives unstable sampling near t = 1\", while v-prediction (Salimans & Ho, 2022) does not, and in initial experiments v-prediction trained more reliably, especially at larger resolutions [Stated, §2]. The paper gives no numeric ablation of the parametrization. Trade-off: none in compute; the loss still compares noises (3.11), so the network output must be converted, which is two multiply-adds per pixel.",
+   "example": "At t = 0.5, 256 × 256, shift 64: α_t = 0.243, σ_t = 0.970 [Derived from 3.1]. One image `z_t` has 3 × 256 × 256 = 196,608 values; a batch of 2,048 is 402.7M values, 805 MB in bfloat16 (1.6 GB in float32) [Derived]. The v target is 0.243·ε − 0.970·x, i.e. mostly the negative image at this noise level.",
+   "pitfalls": [
+    "Broadcast `α_t`, `σ_t` as `(B, 1, 1, 1)`; a `(B,)` tensor silently broadcasts against the last axis.",
+    "Draw a new `ε` for every image and every step; reusing noise across a batch correlates the gradient.",
+    "The App. A loss pseudo-code writes `eps_pred = sigma_t * z_t + alpha_t * v_t` with an undefined `v_t`; it must be the prediction `v_pred` (§6.3, item 4)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&q(z_t\\mid x)=\\mathcal N(z_t\\mid \\alpha_t x,\\ \\sigma_t^2 I),\\qquad z_t=\\alpha_t x+\\sigma_t\\epsilon,\\ \\ \\epsilon\\sim\\mathcal N(0,I)\\qquad\\text{(Eq. 1)}\\\\\n&v_t=\\alpha_t\\epsilon-\\sigma_t x,\\qquad \\hat x=\\alpha_t z_t-\\sigma_t\\hat v_t,\\qquad \\hat\\epsilon_t=\\sigma_t z_t+\\alpha_t\\hat v_t\\qquad\\text{(§2, v-parametrization)}\\\\\n&q(z_s\\mid z_t,x)=\\mathcal N\\!\\big(z_s\\mid \\mu_{t\\to s},\\ \\sigma^2_{t\\to s}I\\big),\\quad \\mu_{t\\to s}=\\frac{\\alpha_{ts}\\sigma_s^2}{\\sigma_t^2}z_t+\\frac{\\alpha_s\\sigma_{ts}^2}{\\sigma_t^2}x,\\quad \\sigma^2_{t\\to s}=\\frac{\\sigma_{ts}^2\\sigma_s^2}{\\sigma_t^2}\\qquad\\text{(Eq. 3)}\n\\end{aligned}",
+     "eq_ref": "Eq. 1",
+     "where": "`x` is the clean image, `ε` standard Gaussian noise of the same shape, and `z_t` the noisy image at time `t`. `v_t` is a rotation of the pair (noise, image): at low noise it is mostly `ε`, at high noise mostly `−x`. The two identities on the second line recover the image guess `x̂` and the noise guess `ε̂` from a predicted `v̂`, using `α_t² + σ_t² = 1`. Eq. 3 is the true one-step denoising distribution from time `t` to an earlier time `s` when `x` is known, with `α_ts = α_t / α_s` and `σ_ts² = σ_t² − α_ts² σ_s²`; the sampler (3.12) uses it with `x` replaced by `x̂`."
+    }
+   ],
+   "code": "import torch\n\ndef diffuse(x, alpha_t, sigma_t):\n    B = x.shape[0]\n    a, s = alpha_t.view(B, 1, 1, 1), sigma_t.view(B, 1, 1, 1)\n    eps = torch.randn_like(x)\n    z = a * x + s * eps\n    v = a * eps - s * x\n    assert z.shape == x.shape == v.shape\n    assert torch.allclose(s * z + a * v, eps, atol=1e-5) and torch.allclose(a * z - s * v, x, atol=1e-5)\n    return z, eps, v\n\nx = torch.rand(4, 3, 256, 256) * 2 - 1\nt = torch.rand(4); ls = logsnr_shifted(t, 256)\nz, eps, v = diffuse(x, torch.sigmoid(ls).sqrt(), torch.sigmoid(-ls).sqrt())",
+   "prov": {
+    "label": "stated",
+    "cite": "§2, App. A"
+   },
+   "nodes": [
+    "data",
+    "noise"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C_in",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "x in [−1, 1]",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "z_t = α_t x + σ_t ε",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eq. 1",
+     "type": "diffusion"
+    },
+    {
+     "label": "v = α_t ε − σ_t x",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "v target",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Wavelet input downsampling and input embedding (§3.3, Fig. 6, App. B)",
+   "purpose": "`patching_type = 'dwt_5/3_2'` plus `EmbedInput` (App. B.2, B.2.1): losslessly reduce the spatial resolution of the input before the first block with the invertible 5/3 discrete wavelet transform (as in JPEG2000), stack the frequency bands as channels, and lift them to `C` feature channels [Stated, §3.3, Fig. 6, App. B.2].",
+   "input": {
+    "md": "`z_t`: `(B, C_in, H, H) = (2048, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "One DWT level splits each channel into a low-pass band LL and three detail bands LH, HL, HH, each at half resolution; concatenating them on the channel axis gives `(B, 12, 128, 128)`. With two levels (512 × 512) the LL band is transformed again: the second-level bands are at 128 × 128 (12 channels), the first-level details at 256 × 256 are reshaped space-to-depth to 128 × 128 × 4 (36 channels), total 48 [Stated, §3.3]. Then a convolution maps `C_p` to `C = 128` channels. The simpler alternative is a `P × P` convolution with stride `P` (\"patching\") [Stated, §3.3].",
+   "output": {
+    "md": "`h_0`: `(B, C, H_0, H_0) = (2048, 128, 128, 128)`; the wavelet output before the convolution is `(2048, 12, 128, 128)`.",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ]
+   },
+   "connections": "From the noising (3.2) during training or from the previous sampler state (3.12); into the convolutional down path (3.5). The inverse transform is applied at the output (3.10).",
+   "plain": "The most expensive feature maps of a pixel-space U-Net are the first ones, at full resolution: at 512 × 512 they dominate memory and are slow because each pixel has few channels. A wavelet transform is a lossless way to trade resolution for channels: it rewrites every 2 × 2 block of pixels as one \"average\" value and three \"difference\" values. The network then starts at 128 × 128 with 12 (or 48) channels instead of 256 × 256 (or 512 × 512) with 3. It is similar to cutting the image into patches, but the bands are already separated into coarse and fine content, which is a convenient input for a network that should first decide coarse structure.",
+   "why": "Memory for feature maps grows linearly with the number of pixels even at constant FLOPs, and low channel counts make operations memory-bound so accelerators idle [Stated, §3.3]. Downsampling immediately and upsampling as the last step avoids this, and the high-resolution blocks that are skipped are moved to lower levels so that the number of blocks stays the same [Stated, §3.3, App. B.1]. Evidence on a 512 × 512 U-Net: no downsampling 5.60 / 5.23 FID train / eval at 100% speed; DWT-1 5.42 / 4.97 at 139%; DWT-2 4.85 / 4.58 at 146%; Conv 2 × 2 5.99 / 5.33 at 137%; Conv 4 × 4 5.04 / 4.80 at 146% [Stated, Table 5]. So downsampling is not only cheaper but better; the paper suggests it lets the network optimize better for sample quality [Stated, §5.1]. The strided convolution is the simpler option and \"performs similarly, albeit slightly worse\" [Stated, §3.3]. Trade-off: a wavelet implementation and its inverse are extra code; at 1024 × 1024 even 4 × 4 patching leaves 256 × 256 feature maps [Stated, App. C].",
+   "example": "256 × 256 (dwt_1): `(2048, 3, 256, 256)` → LL, LH, HL, HH each `(2048, 3, 128, 128)` → concat `(2048, 12, 128, 128)` → 3 × 3 conv 12 → 128: 9 · 12 · 128 + 128 = 13,952 parameters [Derived; kernel size Assumed] → `(2048, 128, 128, 128)`, 4.29G values, 8.6 GB in bfloat16 [Derived]. 512 × 512 (dwt_2): `(B, 3, 512, 512)` → `(B, 48, 128, 128)`; the conv has 55,424 parameters. 128 × 128: no transform, `(B, 3, 128, 128)`, 3,584 parameters [Derived]. The skeleton's DWT inverts to within 4.8 × 10⁻⁷ [Derived, skeleton run].",
+   "pitfalls": [
+    "The channel order of the bands must be the same in the forward and inverse transform (3.10); the paper does not specify it.",
+    "The first-level detail bands at 512 × 512 must be reshaped space-to-depth to the lowest resolution, not pooled [Stated, §3.3].",
+    "The paper's U-Net at 512 uses `dwt_2` and redistributes skipped blocks (App. B.1); comparing \"no downsampling\" with \"DWT\" at equal FLOPs is not what Table 5 does."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&d[n]=x[2n+1]-\\tfrac12\\big(x[2n]+x[2n+2]\\big),\\qquad s[n]=x[2n]+\\tfrac14\\big(d[n-1]+d[n]\\big)\\qquad\\text{(5/3 lifting, per axis)}\\\\\n&\\mathrm{DWT}_1(z)=\\big[LL,\\ LH,\\ HL,\\ HH\\big]\\in\\mathbb R^{B\\times 4C_{in}\\times H/2\\times H/2},\\qquad h_0=W_{\\text{in}}*\\mathrm{DWT}(z)+b_{\\text{in}}\n\\end{aligned}",
+     "where": "The first line is the lifting form of the 5/3 (LeGall) wavelet along one axis: the \"detail\" `d` is how much each odd sample differs from the average of its two even neighbours (a high-pass filter), and the \"smooth\" `s` corrects each even sample with its neighbouring details (a low-pass filter). Applying it to rows and then columns gives four half-size bands: LL (smooth in both directions, a blurred half-size image) and LH, HL, HH (horizontal, vertical and diagonal detail). The lifting steps can be undone exactly by running them backwards, so no information is lost. `W_in` and `b_in` are the input convolution, `h_0` its output. The exact lifting normalization and boundary handling are not given in the paper, which links an external implementation guide [Stated, §3.3, footnote 1]; the page uses symmetric extension and no rescaling [Assumed; alternatives: √2-normalized bands, periodic extension]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass WaveletEmbed(nn.Module):\n    def __init__(self, levels=1, C_in=3, C=128):\n        super().__init__()\n        self.patch = DWTPatch(levels)            # skeleton §6.1: lifting 5/3 DWT, space-to-depth for level-1 details\n        P = 2 ** levels\n        self.conv = nn.Conv2d(C_in * P * P, C, 3, padding=1)\n    def forward(self, z):\n        B, _, H, W = z.shape\n        y = self.patch(z)\n        h = self.conv(y)\n        P = 2 ** self.patch.levels\n        assert h.shape == (B, self.conv.out_channels, H // P, W // P)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 6, App. B.2"
+   },
+   "nodes": [
+    "dwt"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-12"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "H_0^2",
+    "width": "C_p",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "z_t",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "5/3 lifting along W, then H",
+     "shape": [
+      "B",
+      "4*C_in",
+      "H/2",
+      "H/2"
+     ],
+     "op": "one DWT level",
+     "type": "preprocess"
+    },
+    {
+     "label": "stack bands as channels",
+     "shape": [
+      "B",
+      "C_p",
+      "H_0",
+      "H_0"
+     ],
+     "op": "dwt_1 at 256",
+     "type": "concat"
+    },
+    {
+     "label": "conv 3×3, C_p → C",
+     "shape": [
+      "B",
+      "C",
+      "H_0",
+      "H_0"
+     ],
+     "op": "EmbedInput",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Noise-level and class embedding (App. A, App. B.2)",
+   "purpose": "`get_logsnr_emb(logsnr)` plus the class embedding: one vector of width `E = 1024` per image that tells every ResBlock and every transformer MLP block the current noise level and the class [Stated, App. A, App. B.2: emb_channels = 1024 \"for diffusion time, image class\"].",
+   "input": {
+    "md": "`log SNR(t)`: `(B,) = (2048,)`; class labels `y`: `(2048,)`, replaced by a \"no class\" token for 10% of the images [Stated, App. A].",
+    "shape": [
+     "B"
+    ],
+    "extra": [
+     {
+      "name": "class labels",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Map `log SNR` to the embedding input (`logsnr_input_type = 'linear'` [Stated, App. B.2]; the page rescales the shifted range linearly to [0, 1000] [Assumed; alternatives: feed log SNR directly, or arctan of exp]), a sinusoidal code of width `C` [Assumed], Linear C → E, SiLU, Linear E → E [Assumed]; add a learned class vector from a table of `K_cls + 1` rows (the extra row for the dropped class) [Assumed].",
+   "output": {
+    "md": "`emb`: `(B, E) = (2048, 1024)`.",
+    "shape": [
+     "B",
+     "E"
+    ]
+   },
+   "connections": "Broadcast to all 12 ResBlocks (3.5, 3.9), where a linear layer turns it into a scale and shift, and to all 36 MLP blocks of the transformer (3.7). It does not enter the self-attention (3.8).",
+   "plain": "The same network denoises nearly clean and nearly pure-noise images, and does so for 1,000 different classes. It is told which situation it is in through this single vector. The paper conditions on the log signal-to-noise ratio rather than on the time, which is natural when the schedule is shifted: two resolutions with different shifts at the same `t` have different noise, but the same log SNR means the same per-pixel noise. The class enters by simple addition, and dropping it 10% of the time trains an unconditional model inside the same network for classifier-free guidance.",
+   "why": "Conditioning on log SNR follows Kingma et al. (2021), whose finding is that the SNR is what matters [Stated, §2]. The App. A warning that the logsnr endpoints move with the shift and must be accounted for in the embedding shows that the embedding depends on the schedule's range [Stated, App. A]. The 10% label dropout enables classifier-free guidance (Ho & Salimans, 2022) [Stated, App. A]. The paper gives no ablation of the embedding. Cost: about 2.2M parameters, 0.09% of the model [Derived, §4.4].",
+   "example": "Shifted range at 256: λ ∈ [−17.77, 12.23]; t = 0.5 → log SNR −2.77 → u = 1000 · 15/30 = 500 [Derived]. Sinusoid `(2048, 128)` → Linear 128 → 1024 (132,096 parameters) → SiLU → Linear 1024 → 1024 (1,049,600) → plus class table 1,001 × 1,024 (1,025,024) = 2,206,720 parameters [Derived; layer sizes Assumed].",
+   "pitfalls": [
+    "If the embedding normalizes by the unshifted bounds ±15, shifted log SNR values fall outside the trained range at the ends [Stated, App. A].",
+    "Use one extra embedding row (or a zero vector) for the dropped class, and use the same token for the unconditional pass of guidance (3.12).",
+    "Text-to-image models replace the class vector by T5-XXL token embeddings used through cross-attention (3.8); whether a pooled text vector is also added to `emb` is Not specified."
+   ],
+   "equations": [
+    {
+     "latex": "u=1000\\cdot\\frac{\\log\\mathrm{SNR}(t)-\\lambda_{\\min}}{\\lambda_{\\max}-\\lambda_{\\min}},\\qquad e=W_2\\,\\mathrm{SiLU}\\big(W_1\\,\\mathrm{PE}_C(u)+b_1\\big)+b_2+E_{\\text{cls}}[y]",
+     "where": "`λ_min`, `λ_max` are the clipping bounds of the (shifted) schedule, `u` the rescaled noise level, `PE_C(u)` a vector of `C` sines and cosines of `u` at geometrically spaced frequencies, `W_1, b_1, W_2, b_2` the two linear layers, and `E_cls[y]` the learned vector of class `y` (or of the \"no class\" token). `e` is the conditioning embedding."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn\n\nclass CondEmbed(nn.Module):\n    def __init__(self, C=128, E=1024, num_classes=1000, lo=-15.0 + 2 * math.log(64 / 256), hi=15.0 + 2 * math.log(64 / 256)):\n        super().__init__(); self.C, self.lo, self.hi = C, lo, hi\n        self.mlp = nn.Sequential(nn.Linear(C, E), nn.SiLU(), nn.Linear(E, E))\n        self.label = nn.Embedding(num_classes + 1, E)\n    def forward(self, logsnr, y):\n        u = (logsnr - self.lo) / (self.hi - self.lo) * 1000.0\n        half = self.C // 2\n        f = torch.exp(-math.log(10000.0) * torch.arange(half) / half)\n        pe = torch.cat([torch.sin(u[:, None] * f), torch.cos(u[:, None] * f)], -1)\n        emb = self.mlp(pe) + self.label(y)\n        assert emb.shape == (logsnr.shape[0], self.mlp[-1].out_features)\n        return emb",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A, App. B.2: emb_channels = 1024 \"for diffusion time, image class\""
+   },
+   "nodes": [
+    "cond"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-5",
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "E",
+    "length_label": "vector"
+   },
+   "steps": [
+    {
+     "label": "rescale log SNR linearly",
+     "shape": [
+      "B"
+     ],
+     "op": "shifted bounds",
+     "type": "preprocess"
+    },
+    {
+     "label": "sinusoid",
+     "shape": [
+      "B",
+      "C"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "Linear C → E, SiLU, Linear E → E",
+     "shape": [
+      "B",
+      "E"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "+ class vector (10% null)",
+     "shape": [
+      "B",
+      "E"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Convolutional down path: ResBlocks at 128, 64 and 32 (§3.3, App. B.2.1)",
+   "purpose": "The \"down path\" of `uvit()` (App. B.2.1): a small convolutional encoder that extracts local features at 128 × 128, 64 × 64 and 32 × 32 and reduces the map to 16 × 16, where the transformer runs; each ResBlock output is kept as a skip for the up path [Stated, §3.5, App. B.2.1, Fig. 7].",
+   "input": {
+    "md": "`h_0`: `(B, C, H_0, H_0) = (2048, 128, 128, 128)`; `emb`: `(2048, 1024)`.",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E"
+      ]
+     }
+    ]
+   },
+   "operations": "For each level i = 0, 1, 2 with widths 128, 256, 512 and `R = 2` ResBlocks: ResBlock = NormalizeWithBias, SiLU, 3 × 3 conv, scale-and-shift of a second NormalizeWithBias by `emb`, SiLU, zero-initialized 3 × 3 conv, residual add [Stated, App. B.2.1]; push each block output to the skip list; then `downsample` to the next width. The paper's U-Net uses average pooling to downsample (Fig. 7) [Stated, Fig. 7]; the channel change is done here with a 1 × 1 convolution [Assumed; alternatives: strided conv]. NormalizeWithBias is taken as GroupNorm with 32 groups [Assumed; alternatives: LayerNorm over channels]. No dropout in these blocks (U-ViT dropout is in the transformer only) [Stated, App. B.2].",
+   "output": {
+    "md": "`(B, 16C, S, S) = (2048, 2048, 16, 16)` plus six skip tensors: two `(2048, 128, 128, 128)`, two `(2048, 256, 64, 64)`, two `(2048, 512, 32, 32)`.",
+    "shape": [
+     "B",
+     "D",
+     "S",
+     "S"
+    ],
+    "extra": [
+     {
+      "name": "6 skips (largest)",
+      "shape": [
+       "B",
+       "C",
+       "H_0",
+       "H_0"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.3 and 3.4; output to the token stage (3.6); skips to the matching up-path blocks (3.9).",
+   "plain": "Before the transformer can reason about the whole image at 16 × 16, something has to summarize each 8 × 8 region of the 128 × 128 feature map into one rich vector. Three short convolutional stages do this: at each resolution two residual blocks refine local features, conditioned on noise level and class, then the map is halved and the channel count grows. The block outputs are saved because the decoder needs this fine detail back later. These stages are deliberately small (0.7% of the parameters, §4.4), since high-resolution layers are the expensive ones in memory.",
+   "why": "A standard diffusion U-Net halves channels each time resolution doubles, which keeps FLOPs per layer constant but halves compute per feature, makes the operations memory-bound and causes out-of-memory errors from large activations [Stated, §3.3]. Table 1 shows the scale: at batch 1,024 a 256 × 256 × 128 feature map costs 16 GB, a 16 × 16 × 1,024 one 0.5 GB, so roughly 23 layers at 16 × 16 cost the memory of one at 256 × 256 [Stated, Table 1, §3.3]. Hence the paper keeps the high-resolution part thin and scales at 16 × 16 [Stated, §3.3]. The baseline used in the ablations, the paper's U-Net, does the same with convolutions: at 128 × 128 it has 3, 4, 4, 12 and 4 blocks at 128, 64, 32, 16 and 8 with channel multipliers 1, 2, 4, 8, 8 [Stated, App. B.1], and Table 4 shows that adding 16 × 16 blocks helps: 2 + 3 blocks FID 3.42 / 3.59, 4 + 5 2.98 / 3.29, 8 + 9 2.46 / 3.00, 12 + 13 2.41 / 3.03, at 114%, 100%, 76% and 62% speed [Stated, Table 4]. The ResBlock itself is the standard diffusion residual block with scale-shift conditioning; it has no ablation in the paper. Trade-off: the encoder holds little capacity, so fine detail must be carried through the skips.",
+   "example": "Level 0: `(2048, 128, 128, 128)` → 2 ResBlocks (558,080 parameters each) → avg-pool → 1 × 1 conv 128 → 256 → `(2048, 256, 64, 64)`. Level 1: 2 ResBlocks (1,705,984 each) → `(2048, 512, 32, 32)`. Level 2: 2 ResBlocks (5,771,264 each) → avg-pool, 1 × 1 conv 512 → 2048 → `(2048, 2048, 16, 16)` [Derived, skeleton]. Each level-0 activation is 4.29G values (8.6 GB in bfloat16); the six skip tensors hold 2 · (4.29 + 2.15 + 1.07)G = 15.0G values, 30 GB per batch in bfloat16, sharded over 128 devices [Derived].",
+   "pitfalls": [
+    "Push every ResBlock output (not the downsampled map) to the skip list; the up path pops them in reverse order.",
+    "Zero-initialize the second convolution of each ResBlock (`kernel_init = zeros` in App. B.2.1).",
+    "The U-ViT has `R = 2` up blocks per level, not `R + 1` as in many U-Nets (the paper's U-Net uses \"2 + 3\"-style counts) [Stated, §5.1, App. B.2.1]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{RB}(x,e)=x+W_2*\\mathrm{SiLU}\\Big(\\mathrm{N}_2\\big(W_1*\\mathrm{SiLU}(\\mathrm{N}_1(x))\\big)\\odot(1+\\gamma(e))+\\beta(e)\\Big),\\qquad [\\gamma,\\beta]=W_e\\,e",
+     "where": "`x` is the block input, `N_1`, `N_2` normalization layers with learned scale and bias, `W_1`, `W_2` 3 × 3 convolutions (`W_2` initialized to zero, so a new block starts as the identity), `e` the conditioning embedding, `W_e` a linear layer producing a per-channel scale `γ` and shift `β`, and `⊙` element-wise multiplication. The block adds a conditioned correction to its input."
+    }
+   ],
+   "code": "import math, torch, torch.nn as nn, torch.nn.functional as F\n\nclass DownPath(nn.Module):\n    def __init__(self, C=128, mult=(1, 2, 4, 16), R=(2, 2, 2), E=1024):\n        super().__init__()\n        self.levels = nn.ModuleList([nn.ModuleList([ResBlock(C * mult[i], E) for _ in range(r)]) for i, r in enumerate(R)])\n        self.downs = nn.ModuleList([Down(C * mult[i], C * mult[i + 1]) for i in range(len(R))])\n    def forward(self, h, emb):\n        B, _, H0, _ = h.shape; hs = []\n        for blocks, down in zip(self.levels, self.downs):\n            for blk in blocks:\n                h = blk(h, emb); hs.append(h)\n            h = down(h)\n        assert h.shape == (B, self.downs[-1].proj.out_channels, H0 // 8, H0 // 8) and len(hs) == 6\n        return h, hs",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5, App. B.2.1, Fig. 7"
+   },
+   "nodes": [
+    "down"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "S^2",
+    "width": "D",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "2 × ResBlock at H_0",
+     "shape": [
+      "B",
+      "C",
+      "H_0",
+      "H_0"
+     ],
+     "op": "Norm·(1+γ)+β",
+     "type": "conv"
+    },
+    {
+     "label": "avg-pool + 1×1 conv → 2C",
+     "shape": [
+      "B",
+      "C_1",
+      "H_1",
+      "H_1"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "2 × ResBlock",
+     "shape": [
+      "B",
+      "C_1",
+      "H_1",
+      "H_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "avg-pool + 1×1 conv → 4C",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "2 × ResBlock",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "avg-pool + 1×1 conv → 16C",
+     "shape": [
+      "B",
+      "D",
+      "S",
+      "S"
+     ],
+     "type": "pool"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Tokens at 16 × 16 and positional embedding (§3.5, App. B.2.1)",
+   "purpose": "The reshape and `pos_emb` parameter at the start of \"The transformer\" in `uvit()` (App. B.2.1): turn the 16 × 16 feature map into a sequence of 256 tokens and give each position a learned vector [Stated, App. B.2.1].",
+   "input": {
+    "md": "`(B, D, S, S) = (2048, 2048, 16, 16)`.",
+    "shape": [
+     "B",
+     "D",
+     "S",
+     "S"
+    ]
+   },
+   "operations": "Flatten the spatial grid to `(B, N, D)` and add a learned positional embedding of shape `(N, D)`, initialized from a normal distribution with standard deviation 0.01 [Stated, App. B.2.1].",
+   "output": {
+    "md": "`X_0`: `(B, N, D) = (2048, 256, 2048)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "From the down path (3.5); into the first of 36 transformer blocks (3.7, 3.8). After the last block the tokens are reshaped back to `(B, D, S, S)` for the up path (3.9).",
+   "plain": "A transformer treats its input as a set of tokens and has no built-in notion of where each one is. Each of the 256 cells of the 16 × 16 grid becomes one token, and a learned position vector is added so that the transformer can tell top-left from bottom-right. Because the convolutions before it already mixed neighbouring information, the tokens also carry some position implicitly.",
+   "why": "16 × 16 is the resolution at which many diffusion U-Nets start using self-attention and at which vision transformers operate successfully for classification [Stated, §3.3]; it is small enough that a 2,048-channel feature map and its parameters fit comfortably in memory [Stated, §3.3]. The learned positional embedding is the ViT choice; the paper gives no ablation of it or of the token resolution itself. Trade-off: 524,288 parameters, and the model is tied to a 16 × 16 grid (other resolutions change the wavelet levels so that the grid stays 16 × 16) [Derived; Stated, App. B.2].",
+   "example": "2048 × 2048 × 16 × 16 = 1.07G values → `(2048, 256, 2048)`, 2.1 GB in bfloat16 for the whole batch, 16.8 MB per device with 128 devices [Derived]. Positional embedding 256 × 2048 = 524,288 parameters [Derived].",
+   "pitfalls": [
+    "In channels-first PyTorch, flatten with `h.flatten(2).transpose(1, 2)`; a plain `reshape(B, H*W, C)` as in the channels-last pseudo-code scrambles positions.",
+    "Reshape back with the inverse operation before the up path."
+   ],
+   "equations": [
+    {
+     "latex": "X_0=\\mathrm{reshape}(h)\\in\\mathbb R^{B\\times N\\times D}+P,\\qquad P\\in\\mathbb R^{N\\times D},\\ P_{ij}\\sim\\mathcal N(0,0.01^2)\\ \\text{at init}",
+     "where": "`h` is the 16 × 16 map, `X_0` the token sequence fed to the first transformer block, `N = S² = 256` the number of tokens, `D = 2048` the token width and `P` the learned positional embedding."
+    }
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass ToTokens(nn.Module):\n    def __init__(self, S=16, D=2048):\n        super().__init__(); self.pos = nn.Parameter(torch.randn(S * S, D) * 0.01)\n    def forward(self, h):\n        B, D, S, _ = h.shape\n        x = h.flatten(2).transpose(1, 2) + self.pos[None]\n        assert x.shape == (B, S * S, D)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2.1"
+   },
+   "nodes": [
+    "tokens"
+   ],
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "flatten 16 × 16",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "+ learned pos emb",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "op": "init N(0, 0.01²)",
+     "type": "embed"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Transformer MLP block with conditioning and low-resolution dropout (§3.4, App. B.2.1)",
+   "purpose": "`mlp_block(x, emb)` (App. B.2.1): the feed-forward half of each of the 36 transformer blocks; it is where the noise level and class enter the transformer and the only place where the U-ViT uses dropout [Stated, §3.4, App. B.2, App. B.2.1].",
+   "input": {
+    "md": "Tokens `X`: `(B, N, D) = (2048, 256, 2048)`; `emb`: `(2048, 1024)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "emb",
+      "shape": [
+       "B",
+       "E"
+      ]
+     }
+    ]
+   },
+   "operations": "Normalize (taken as LayerNorm with scale and no bias [Assumed; alternatives: RMSNorm]); Dense D → 4D; SiLU (\"swish\"); modulate with a scale and a shift computed from `emb` by two separate dense layers; dropout 0.2; zero-initialized Dense 4D → D; residual add. Within a transformer block the MLP comes first, then self-attention (3.8) [Stated, App. B.2.1].",
+   "output": {
+    "md": "`(B, N, D) = (2048, 256, 2048)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "From 3.6 (first block) or from the previous block's self-attention (3.8); into the self-attention of the same block (3.8). Repeated L = 36 times.",
+   "plain": "Each token is processed on its own by a wide two-layer network that can compute complex features of its 8 × 8 region. This is also how the transformer learns \"how noisy is the input and which class should it look like\": after the first layer, every hidden unit is scaled and shifted by amounts computed from the conditioning vector. Dropout randomly zeroes 20% of the hidden units during training, which keeps the very large model (1.8B parameters in these MLPs) from memorizing ImageNet's 1.28M images.",
+   "why": "Dropout: earlier diffusion models used one global dropout rate for all residual blocks, and CDM used dropout only in its low-resolution model, with none in its super-resolution models [Stated, §3.4]. The paper hypothesizes that because capacity is now concentrated at low resolution, regularizing only those layers is enough and avoids regularizing the memory-expensive high-resolution layers [Stated, §3.4]. Evidence (U-Net, 128 × 128): dropout from resolution 64: 2.27 / 2.85 FID train / eval; from 32: 2.31 / 2.87; from 16: 2.41 / 3.03; everywhere (from 128): 3.19 / 3.85; none (700K iterations): 3.74 / 3.91 [Stated, Table 3]. Dropout everywhere is too aggressive and no dropout overfits, which may explain why dropout was rarely used for high-resolution diffusion [Stated, §5.1]. The paper uses \"from 16\" because it converged faster early [Stated, §5.1]; in the U-ViT this becomes dropout 0.2 inside the transformer only [Stated, App. B.2]. Scaling: the MLP replaces the convolution of the U-Net's 16 × 16 blocks; a self-attention plus MLP combination has high accelerator utilization, so large models train somewhat faster [Stated, §3.5]. Conditioning by scale and shift after the activation follows the pseudo-code; the paper gives no ablation of it. Trade-off: these 36 MLPs hold 73.9% of the parameters (§4.4), and the scale and shift layers alone are 604.6M, a quarter of the model [Derived]; larger U-ViTs still show a train/eval FID gap, which the paper reads as a need for even stronger regularization [Stated, §5.2].",
+   "example": "`(2048, 256, 2048)` → LayerNorm → Dense 2048 → 8192 (16,785,408 parameters) → `(2048, 256, 8192)` (4.29G values, 8.6 GB in bfloat16) → SiLU → × (1 + scale) + shift, each from Dense 1024 → 8192 (8,396,800 parameters each) → dropout 0.2 → Dense 8192 → 2048 (16,779,264) → `(2048, 256, 2048)`. One MLP block: 50,360,320 parameters; × 36 = 1,812,971,520 [Derived, skeleton].",
+   "pitfalls": [
+    "The scale and shift come from `emb` (shape `(B, F)`) and must be broadcast over tokens: `scale[:, None]`.",
+    "The modulation is applied after the SiLU, not to the normalized input as in DiT's adaLN.",
+    "Dropout only in training mode; the paper's U-Net uses dropout 0.1 in ResBlocks at ≤ 16 × 16 instead (App. B.1)."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{MLP}(X,e)=W_{\\text{out}}\\,\\mathrm{Drop}_{0.2}\\Big(\\mathrm{SiLU}\\big(W_{\\text{in}}\\,\\mathrm{Norm}(X)\\big)\\odot\\big(1+W_\\gamma e\\big)+W_\\beta e\\Big),\\qquad X\\leftarrow X+\\mathrm{MLP}(X,e)",
+     "where": "`X` is the token sequence, `Norm` a per-token normalization, `W_in` the expansion to `F = 4D = 8192` hidden units, `W_γ e` and `W_β e` a per-hidden-unit scale and shift computed from the conditioning embedding `e` (shared by all tokens of an image), `Drop_0.2` dropout with rate 0.2 during training, and `W_out` the zero-initialized projection back to `D`. The block adds its output to the tokens (residual connection)."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass MLPBlock(nn.Module):\n    def __init__(self, D=2048, E=1024, expansion=4, p_drop=0.2):\n        super().__init__(); Fh = expansion * D\n        self.norm = nn.LayerNorm(D, bias=False)\n        self.fc1 = nn.Linear(D, Fh); self.scale = nn.Linear(E, Fh); self.shift = nn.Linear(E, Fh)\n        self.drop = nn.Dropout(p_drop)\n        self.fc2 = nn.Linear(Fh, D); nn.init.zeros_(self.fc2.weight); nn.init.zeros_(self.fc2.bias)\n    def forward(self, x, emb):\n        B, N, D = x.shape\n        h = F.silu(self.fc1(self.norm(x)))\n        h = h * (1 + self.scale(emb)[:, None]) + self.shift(emb)[:, None]\n        out = self.fc2(self.drop(h))\n        assert out.shape == (B, N, D)\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, App. B.2, App. B.2.1"
+   },
+   "nodes": [
+    "mlp"
+   ],
+   "repeat": "L",
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-8",
+     "s3-4"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "Norm",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Dense D → 4D, SiLU",
+     "shape": [
+      "B",
+      "N",
+      "F"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "× (1 + scale(emb)) + shift(emb)",
+     "shape": [
+      "B",
+      "N",
+      "F"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "dropout 0.2",
+     "shape": [
+      "B",
+      "N",
+      "F"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "Dense 4D → D (zero init)",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "residual add",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Transformer self-attention with normalized queries and keys (§3.5, App. B.2.1)",
+   "purpose": "`self_attention(x, text_emb)` (App. B.2.1): the second half of each transformer block; every token looks at all 256 tokens, which lets the model coordinate the global layout of the image [Stated, §3.5, App. B.2.1].",
+   "input": {
+    "md": "Tokens `X`: `(B, N, D) = (2048, 256, 2048)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "Normalize; project to queries, keys and values with `n_h = 4` heads of width `d_h = D / n_h = 512`; normalize queries and keys (NormalizeWithBias, taken as LayerNorm over the head dimension [Assumed]); scale queries by `d_h^(−1/2)`; softmax attention; zero-initialized output projection; residual add. No causal mask, no conditioning on `emb` [Stated, App. B.2.1]. Text-to-image models additionally attend to T5-XXL text embeddings (cross-attention) in the transformer [Stated, §5.1]; its exact placement and widths are Not specified.",
+   "output": {
+    "md": "`(B, N, D) = (2048, 256, 2048)`; attention weights `(B, n_h, N, N) = (2048, 4, 256, 256)` internally.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "From the MLP block of the same transformer block (3.7); into the next block's MLP (3.7) or, after block 36, back to a `(B, D, S, S)` map for the up path (3.9). In the U-ViT these middle blocks have residual connections only, no skip connections to the decoder [Stated, App. B.2, Fig. 7].",
+   "plain": "Convolutions only see neighbours; to make a coherent image (one dog, not three halves of dogs), distant regions must agree. Self-attention lets every 8 × 8 region of the 128 × 128 feature map compare itself with every other region and pull in information from the relevant ones. Doing this at 16 × 16, with 256 tokens, keeps the attention matrix small (65,536 entries per head) while still covering the whole image. Normalizing queries and keys keeps the attention weights from becoming extremely peaked as the model grows, which helps training stability.",
+   "why": "The U-ViT is the \"one step further\" of scaling at 16 × 16: where a U-Net level already has self-attention, its convolutional layers are replaced by MLP blocks, which turns that level into a standard transformer and bridges DiT-style transformers with U-Nets [Stated, §3.5]. Self-attention plus MLP has high accelerator utilization, so large models train somewhat faster [Stated, §3.5]. Evidence: the U-ViT 2B improves train FID over the U-Net at every resolution, 2.26 → 1.94 (128), 3.76 → 2.77 (256) and 4.30 → 3.54 (512), with IS 137.3 → 171.9, 171.6 → 211.8 and 171.0 → 205.3, but not eval FID (2.88 → 3.23, 3.71 → 3.75, 4.28 → 4.53) [Stated, Table 7]. The two models also differ in batch size (2,048 vs 512) and training length, which the paper says affects FID and IS considerably [Stated, App. B.2], so this is not a clean ablation of the attention design. The query/key normalization has no ablation in the paper. Trade-off: 604.4M parameters in the 36 attention layers (24.6%) [Derived]; attention cost grows with the square of the token count, which is why it is used only at 16 × 16 (and at 32 × 32 in the text-to-image model, to improve detail) [Stated, §5.1].",
+   "example": "Per image: Q, K, V each `(256, 4, 512)`; scores `(4, 256, 256)` = 262,144 values; for the batch, 537M score values (1.07 GB in bfloat16) per block [Derived]. QKᵀ and AV together: 2 · 256² · 2048 = 268M multiply-adds (537M FLOPs) per image per block [Derived]. Parameters: 4 · (2048² + 2048) for Q, K, V and O + 2048 (input norm scale) + 2 · 2 · 512 (q and k norms) = 16,789,504 per block; × 36 = 604,422,144 [Derived, skeleton].",
+   "pitfalls": [
+    "Head width is `D // num_heads = 512`, unusually large; do not assume the common 64.",
+    "The q and k normalizations are applied per head (shape `(…, n_h, d_h)`), before the `d_h^(−1/2)` scaling.",
+    "The App. B.2.1 signature passes `text_emb` even for class-conditional models; for ImageNet it is unused."
+   ],
+   "equations": [
+    {
+     "latex": "Q=\\mathrm{N}_q\\big(\\mathrm{Norm}(X)W_Q\\big),\\ K=\\mathrm{N}_k\\big(\\mathrm{Norm}(X)W_K\\big),\\ V=\\mathrm{Norm}(X)W_V,\\qquad\nA=\\mathrm{softmax}\\!\\Big(\\frac{QK^\\top}{\\sqrt{d_h}}\\Big),\\qquad X\\leftarrow X+(AV)\\,W_O",
+     "where": "`W_Q`, `W_K`, `W_V` project each token to 4 heads of width 512; `N_q`, `N_k` normalize each head's query and key vectors (so their dot products cannot grow without bound); `A` is the `N × N` matrix of attention weights per head, where row `i` says how much token `i` reads from every other token; `W_O` (initialized to zero) mixes the heads back to width `D`."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass SelfAttention(nn.Module):\n    def __init__(self, D=2048, heads=4):\n        super().__init__(); self.h, self.dh = heads, D // heads\n        self.norm = nn.LayerNorm(D, bias=False)\n        self.q, self.k, self.v = nn.Linear(D, D), nn.Linear(D, D), nn.Linear(D, D)\n        self.qn, self.kn = nn.LayerNorm(self.dh), nn.LayerNorm(self.dh)\n        self.o = nn.Linear(D, D); nn.init.zeros_(self.o.weight); nn.init.zeros_(self.o.bias)\n    def forward(self, x):\n        B, N, D = x.shape\n        xn = self.norm(x)\n        q = self.qn(self.q(xn).view(B, N, self.h, self.dh)) * self.dh ** -0.5\n        k = self.kn(self.k(xn).view(B, N, self.h, self.dh))\n        v = self.v(xn).view(B, N, self.h, self.dh)\n        w = torch.einsum(\"bqhd,bkhd->bhqk\", q, k).softmax(-1)\n        assert w.shape == (B, self.h, N, N)\n        out = self.o(torch.einsum(\"bhqk,bkhd->bqhd\", w, v).reshape(B, N, D))\n        assert out.shape == (B, N, D)\n        return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5, App. B.2.1"
+   },
+   "nodes": [
+    "attn"
+   ],
+   "repeat": "L",
+   "links": {
+    "from": [
+     "s3-7"
+    ],
+    "to": [
+     "s3-7",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 8,
+    "note": "Self-attention over the 256 tokens of the 16 × 16 grid, 4 heads of width 512, queries and keys LayerNorm-ed per head (illustrative pattern). Text-to-image models add cross-attention to T5-XXL tokens (sizes Not specified)."
+   },
+   "steps": [
+    {
+     "label": "Norm",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "q, k, v: 4 heads × 512",
+     "shape": [
+      "B",
+      "N",
+      "n_h",
+      "d_h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "LayerNorm q, k per head",
+     "shape": [
+      "B",
+      "N",
+      "n_h",
+      "d_h"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "softmax(q kᵀ / √d_h)",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "N"
+     ],
+     "op": "scores",
+     "type": "attention"
+    },
+    {
+     "label": "weights × v, Dense (zero init)",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "residual add",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Convolutional up path with additive normalized skips (App. B.2.1, Fig. 7)",
+   "purpose": "The \"up path\" of `uvit()` (App. B.2.1): return from 16 × 16 to 128 × 128, merging the encoder's saved features at each resolution so that fine detail lost in the bottleneck is restored [Stated, App. B.2.1, Fig. 7].",
+   "input": {
+    "md": "`(B, D, S, S) = (2048, 2048, 16, 16)`; six skip tensors from 3.5; `emb`.",
+    "shape": [
+     "B",
+     "D",
+     "S",
+     "S"
+    ],
+    "extra": [
+     {
+      "name": "skips",
+      "shape": [
+       "B",
+       "C",
+       "H_0",
+       "H_0"
+      ]
+     }
+    ]
+   },
+   "operations": "For levels 2, 1, 0: `upsample` to the level width (nearest-neighbour ×2 and a 1 × 1 convolution [Assumed; the paper shows \"Upsample\" in Fig. 7]), then `R = 2` ResBlocks, each popping one skip tensor. The skip is merged by normalizing both the block input and the skip and averaging them with a `1/√2` factor, not by concatenation [Stated, App. B.2.1].",
+   "output": {
+    "md": "`(B, C, H_0, H_0) = (2048, 128, 128, 128)`.",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ]
+   },
+   "connections": "From the transformer (3.8) and the down-path skips (3.5); conditioned by `emb` (3.4); into the output layer (3.10).",
+   "plain": "The transformer has decided what goes where, but only on a 16 × 16 grid. The up path paints the details back in: at each resolution it enlarges the map, then mixes in the features the encoder computed at the same resolution (edges, textures, the exact noise pattern), so the output can be sharp. Adding normalized features instead of stacking them keeps the up path as thin as the down path.",
+   "why": "Skip connections are what make U-Nets work for denoising: the output must match the input pixel by pixel. In the U-ViT only the ResBlocks on the higher levels use skips; the transformer blocks in the middle use only residual connections [Stated, App. B.2, Fig. 7]. Additive normalized skips keep the channel count fixed, unlike concatenation in ADM-style U-Nets where decoder inputs are wider; the paper gives no ablation of this choice. Trade-off: the six skip tensors must be kept in memory between the down and up passes (about 30 GB per batch in bfloat16, §3.5).",
+   "example": "`(2048, 2048, 16, 16)` → up ×2, 1 × 1 conv 2048 → 512 → `(2048, 512, 32, 32)` + 2 ResBlocks with skips (5,772,288 parameters each) → up, conv 512 → 256 → `(2048, 256, 64, 64)` + 2 ResBlocks (1,706,496 each) → up, conv 256 → 128 → `(2048, 128, 128, 128)` + 2 ResBlocks (558,336 each) [Derived, skeleton]. Up path total 17,287,552 parameters [Derived].",
+   "pitfalls": [
+    "Pop skips in last-in, first-out order; the first up block at 32 × 32 takes the last down block's output.",
+    "The skip needs its own normalization layer (`NormalizeWithBias(skip_h)`), separate from the input normalization.",
+    "Upsample before the ResBlocks of each level (the pseudo-code calls `upsample` at the start of each level)."
+   ],
+   "equations": [
+    {
+     "latex": "h\\leftarrow\\frac{\\mathrm{N}(h)+\\mathrm{N}_{\\text{skip}}(h_{\\text{skip}})}{\\sqrt2},\\qquad \\text{then the ResBlock of 3.5 on }h\\text{ with the residual taken from the un-normalized input}",
+     "where": "`h` is the up-path feature map, `h_skip` the encoder feature map of the same resolution and width, and `N`, `N_skip` two separate normalization layers. Dividing by `√2` keeps the variance of the sum equal to that of each normalized term. The rest is the ResBlock of 3.5."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass UpPath(nn.Module):\n    def __init__(self, C=128, mult=(1, 2, 4, 16), R=(2, 2, 2), E=1024):\n        super().__init__()\n        idx = list(reversed(range(len(R))))\n        self.ups = nn.ModuleList([Up(C * mult[i + 1], C * mult[i]) for i in idx])\n        self.levels = nn.ModuleList([nn.ModuleList([ResBlock(C * mult[i], E, with_skip=True) for _ in range(R[i])]) for i in idx])\n    def forward(self, h, hs, emb):\n        B = h.shape[0]\n        for up, blocks in zip(self.ups, self.levels):\n            h = up(h)\n            for blk in blocks:\n                h = blk(h, emb, skip=hs.pop())\n        assert not hs and h.shape[:2] == (B, self.ups[-1].proj.out_channels)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2.1, Fig. 7"
+   },
+   "nodes": [
+    "up"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-5",
+     "s3-4"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H_0^2",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "up ×2 + 1×1 conv → 4C",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "2 × ResBlock, (N(h)+N(skip))/√2",
+     "shape": [
+      "B",
+      "C_2",
+      "H_2",
+      "H_2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "up ×2 + 1×1 conv → 2C",
+     "shape": [
+      "B",
+      "C_1",
+      "H_1",
+      "H_1"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "2 × ResBlock with skips",
+     "shape": [
+      "B",
+      "C_1",
+      "H_1",
+      "H_1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "up ×2 + 1×1 conv → C",
+     "shape": [
+      "B",
+      "C",
+      "H_0",
+      "H_0"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "2 × ResBlock with skips",
+     "shape": [
+      "B",
+      "C",
+      "H_0",
+      "H_0"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Output projection and inverse wavelet (App. B.2.1)",
+   "purpose": "`ProjectOutput` and the inverse DWT: map the 128-channel feature map back to the wavelet-band channels and undo the wavelet, giving `v̂` at full image resolution [Stated, App. B.2.1; inverse DWT Assumed from the invertible design of §3.3].",
+   "input": {
+    "md": "`(B, C, H_0, H_0) = (2048, 128, 128, 128)`.",
+    "shape": [
+     "B",
+     "C",
+     "H_0",
+     "H_0"
+    ]
+   },
+   "operations": "Normalization, SiLU and a zero-initialized 3 × 3 convolution to `C_p = 12` channels [Assumed; the paper only names `ProjectOutput(last_h, C)`]; split the channels back into the LL, LH, HL, HH bands and apply the inverse 5/3 lifting (3.3) [Assumed].",
+   "output": {
+    "md": "`v̂`: `(B, C_in, H, H) = (2048, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "From the up path (3.9); to the loss (3.11) during training and to the sampler step (3.12) during inference.",
+   "plain": "The network has worked at 128 × 128 internally. The last layer predicts, for every 128 × 128 position, the 12 wavelet coefficients of the answer (an average and three detail values per colour), and the inverse wavelet reassembles them into a 256 × 256 image-shaped prediction. Because the wavelet is exactly invertible, no resolution is lost by having worked at half size.",
+   "why": "Upsampling as the last step mirrors downsampling as the first step [Stated, §3.3]; the alternative, a transposed convolution with the same stride as the patching convolution, performs similarly but slightly worse [Stated, §3.3, Table 5]. The paper gives no separate ablation of the output layer. Trade-off: tiny cost (14,092 parameters at 256) [Derived].",
+   "example": "`(2048, 128, 128, 128)` → GroupNorm, SiLU → conv 128 → 12: 9 · 128 · 12 + 12 = 13,836 parameters (+ 256 for the norm) → `(2048, 12, 128, 128)` → inverse DWT → `(2048, 3, 256, 256)` [Derived].",
+   "pitfalls": [
+    "Undo the bands in the same order as the forward transform; a channel permutation here gives a scrambled but plausible-looking image early in training.",
+    "For 512 × 512 undo the space-to-depth of the level-1 details before the first inverse level."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat v=\\mathrm{IDWT}\\Big(W_{\\text{out}}*\\mathrm{SiLU}\\big(\\mathrm{N}(h)\\big)+b_{\\text{out}}\\Big)\\in\\mathbb R^{B\\times C_{in}\\times H\\times H}",
+     "where": "`N` is a normalization, `W_out`, `b_out` the output convolution (zero at initialization, so the untrained network predicts `v̂ = 0`), and `IDWT` the exact inverse of the input wavelet."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass OutputHead(nn.Module):\n    def __init__(self, levels=1, C=128, C_in=3):\n        super().__init__(); P = 2 ** levels\n        self.patch = DWTPatch(levels); self.C_in = C_in\n        self.norm = nn.GroupNorm(32, C)\n        self.conv = nn.Conv2d(C, C_in * P * P, 3, padding=1); nn.init.zeros_(self.conv.weight); nn.init.zeros_(self.conv.bias)\n    def forward(self, h):\n        B, _, H0, _ = h.shape\n        v = self.patch.inverse(self.conv(F.silu(self.norm(h))), self.C_in)\n        P = 2 ** self.patch.levels\n        assert v.shape == (B, self.C_in, H0 * P, H0 * P)\n        return v",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2.1; inverse DWT Assumed from the invertible design of §3.3"
+   },
+   "nodes": [
+    "out"
+   ],
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": [
+     "s3-11",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "H^2",
+    "width": "C_in",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "Norm + SiLU",
+     "shape": [
+      "B",
+      "C",
+      "H_0",
+      "H_0"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "conv 3×3, C → C_p (zero init)",
+     "shape": [
+      "B",
+      "C_p",
+      "H_0",
+      "H_0"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "inverse 5/3 DWT",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "v̂",
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Training loss: ε error through v, and the multiscale loss (Eq. 2, Eq. 7, App. A)",
+   "purpose": "`loss(x)` (App. A) and the multiscale training loss (§3.2): score the network's prediction, optionally at several resolutions, and drop the class label 10% of the time [Stated, §2, §3.2, App. A].",
+   "input": {
+    "md": "`v̂`: `(2048, 3, 256, 256)`; `z_t`, `ε`, `x`, `α_t`, `σ_t` from 3.1–3.2.",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ],
+    "extra": [
+     {
+      "name": "z_t, ε",
+      "shape": [
+       "B",
+       "C_in",
+       "H",
+       "H"
+      ]
+     }
+    ]
+   },
+   "operations": "Convert `ε̂ = σ_t z_t + α_t v̂`; compute the mean squared error to `ε` (U-Net runs, \"epsilon loss\") or between `v̂` and `v` (U-ViT runs, `mean_loss_type = 'v_mse'`) [Stated, App. A, App. B.2]; for the multiscale loss, average-pool both `ε` and `ε̂` to s × s for s = 32, 64, …, H and add the per-resolution losses with weight `1/s` [Stated, §3.2]. Average over the batch.",
+   "output": {
+    "md": "A scalar loss; per-image losses `(2048,)`.",
+    "shape": [
+     "1"
+    ],
+    "extra": [
+     {
+      "name": "per-image loss",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "From the output (3.10) and the noising (3.2); its gradient flows back through 3.10 to 3.3 and into the embeddings (3.4).",
+   "plain": "The basic loss asks: how far is the network's noise estimate from the noise that was really added? At high resolution most of the squared error is in fine, pixel-level detail, so training spends its effort there, while the overall composition, which matters most to how good an image looks, gets a small share of the gradient. The multiscale loss also compares blurred versions of the true and predicted noise at 32 × 32, 64 × 64 and so on, and counts those comparisons more heavily, so mistakes in coarse structure are punished more.",
+   "why": "Even with the shifted schedule, the training loss at high resolution is dominated by high-frequency details [Stated, §3.2]; losses at higher resolutions are also noisier, so their weight is decreased [Stated, §3.2]. Evidence: at 512 × 512 the multiscale loss improves FID train / eval / IS from 4.85 / 4.58 / 156.1 to 4.30 / 4.28 / 171.0; at 256 × 256 it is slightly worse, 3.76 / 3.71 / 171.6 → 4.00 / 3.89 / 171.0 [Stated, Table 6]; at 1024 × 1024 train FID improves from 8.10 to 6.06 [Stated, App. C]. So the paper uses it for 512 × 512 and above. Using v-MSE instead of ε-MSE for the U-ViT made only minor differences in small experiments [Stated, App. B.2]. Trade-off: a few extra pooling operations; whether the U-ViT runs use the multiscale loss is Not specified.",
+   "example": "256 × 256, base 32: four terms at s = 32, 64, 128, 256 with weights 1/32, 1/64, 1/128, 1/256 (relative 8 : 4 : 2 : 1) [Derived]. Pooling a 256 × 256 noise image to 32 × 32 averages 64 independent values per pixel, so the pooled noise has variance 1/64 [Derived]; the 1/s weights partly compensate for these shrinking magnitudes while still favouring low resolutions. Class dropout: about 205 of 2,048 labels per batch become the null class [Derived].",
+   "pitfalls": [
+    "Pool both `ε` and `ε̂`; pooling only the prediction compares mismatched quantities.",
+    "The loss is on `ε`, not on `v`, for the paper's U-Net experiments; the App. A pseudo-code converts `v̂` to `ε̂` before the MSE.",
+    "Drop the label before the forward pass, with the same null token used later for guidance."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\mathcal L=\\mathbb E_{t\\sim U(0,1),\\,\\epsilon}\\ \\big\\|\\epsilon-\\hat\\epsilon_\\theta(\\alpha_t x+\\sigma_t\\epsilon,\\,t)\\big\\|^2\\qquad(w(t)=1;\\ \\text{ELBO weight } w(t)=-\\tfrac{d}{dt}\\log\\mathrm{SNR}(t)\\ \\text{in Eq. 2})\\\\\n&\\mathcal L^{d\\times d}_\\theta(x)=\\frac1{d^2}\\,\\mathbb E_{\\epsilon,t}\\big\\|D^{d\\times d}[\\epsilon]-D^{d\\times d}[\\hat\\epsilon_\\theta(\\alpha_t x+\\sigma_t\\epsilon,t)]\\big\\|_2^2,\\qquad\n\\tilde{\\mathcal L}^{d\\times d}_\\theta(x)=\\sum_{s\\in\\{32,64,\\dots,d\\}}\\frac1s\\,\\mathcal L^{s\\times s}_\\theta(x)\\qquad\\text{(Eq. 7)}\n\\end{aligned}",
+     "eq_ref": "Eq. 7",
+     "where": "`ε̂_θ` is the network's noise prediction, obtained from `v̂`. The first line is the standard unweighted noise loss of Ho et al. (2020); the variational bound of Eq. 2 would weight each time by the rate of change of log SNR, which the paper does not use. In Eq. 7, `D^{d×d}` downsamples to `d × d` (average pooling); `L^{d×d}` is the mean squared error between the downsampled true and predicted noise, normalized by the number of pixels; the multiscale loss sums these from 32 × 32 up to the full resolution with weight `1/s`, so lower resolutions weigh more. Because downsampling is linear, `D[ε̂]` is a valid denoising model for the downsampled data, so each term is a consistent diffusion loss [Stated, §3.2]."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef multiscale_mse(eps, eps_hat, base=32):\n    B, d = eps.shape[0], eps.shape[-1]; total, s = 0.0, base\n    while s <= d:\n        a, b = F.adaptive_avg_pool2d(eps, s), F.adaptive_avg_pool2d(eps_hat, s)\n        total = total + ((a - b) ** 2).mean(dim=(1, 2, 3)) / s\n        s *= 2\n    assert total.shape == (B,)\n    return total\n\ndef training_loss(model, x, y, image_d=256, noise_d=64, multiscale=False, p_uncond=0.1, null_class=1000):\n    B = x.shape[0]\n    logsnr = logsnr_shifted(torch.rand(B), image_d, noise_d)\n    a = torch.sigmoid(logsnr).sqrt().view(B, 1, 1, 1); s = torch.sigmoid(-logsnr).sqrt().view(B, 1, 1, 1)\n    eps = torch.randn_like(x); z = a * x + s * eps\n    y = torch.where(torch.rand(B) < p_uncond, torch.full_like(y, null_class), y)\n    v_hat = model(z, logsnr, y)\n    eps_hat = s * z + a * v_hat\n    assert eps_hat.shape == x.shape\n    per = multiscale_mse(eps, eps_hat) if multiscale else ((eps - eps_hat) ** 2).mean(dim=(1, 2, 3))\n    return per.mean()",
+   "prov": {
+    "label": "stated",
+    "cite": "§2, §3.2, App. A"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-2",
+     "s3-1"
+    ]
+   },
+   "track": {
+    "length": "B",
+    "width": "1",
+    "length_label": "images"
+   },
+   "steps": [
+    {
+     "label": "ε̂ = σ z_t + α v̂",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "‖ε − ε̂‖² / H²",
+     "shape": [
+      "B"
+     ],
+     "op": "full resolution",
+     "type": "loss"
+    },
+    {
+     "label": "(multiscale) avg-pool to 32, 64, …",
+     "shape": [
+      "B",
+      "C_in",
+      "32",
+      "32"
+     ],
+     "op": "Eq. 7",
+     "type": "pool"
+    },
+    {
+     "label": "Σ (1/s) L^{s×s}",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "batch mean",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Sampling: DDPM ancestral sampler, clipping, guidance and distillation (App. A)",
+   "purpose": "`sample(x_shape)` and `ddpm_sampler_step` (App. A): generate an image by starting from pure noise and repeatedly applying the learned denoising step from time `t` to `s < t` [Stated, App. A].",
+   "input": {
+    "md": "Noise `z_1 ~ N(0, I)`: `(B, C_in, H, H) = (B, 3, 256, 256)`; class labels `y`; number of steps `T_s` (Not specified for the ImageNet results).",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "operations": "For `t = 1, …, 1/T_s`: compute `log SNR` at `t` and `s = t − 1/T_s`; run the network; form `x̂ = α_t z_t − σ_t v̂` and clip it to [−1, 1]; compute the posterior mean of Eq. 3 with `x̂`; add noise whose log variance interpolates between the two standard choices with `noise_param = 0.2` (1.0 for COCO FID) [Stated, App. A]. At the end return the clipped mean prediction `x̂` instead of sampling. With guidance, combine conditional and unconditional predictions (Eq. 7 of App. A) [Stated, App. A].",
+   "output": {
+    "md": "Samples `x̂`: `(B, 3, 256, 256)` in [−1, 1].",
+    "shape": [
+     "B",
+     "C_in",
+     "H",
+     "H"
+    ]
+   },
+   "connections": "Calls the whole network (3.3–3.10) once per step (twice with guidance), with the schedule of 3.1 and the embedding of 3.4; the null class from 3.11's label dropout gives the unconditional prediction.",
+   "plain": "Generation runs the noising backwards. At each step the network guesses the clean image; the guess is clipped to the valid pixel range, and the sampler moves the current noisy image a little toward that guess, adding back a controlled amount of fresh noise so that the process stays a proper random walk. Near the end almost no noise remains and the last guess is returned directly. Guidance runs the network with and without the class and exaggerates the difference, which makes samples more typical of the class (higher Inception score) at the cost of diversity (worse FID).",
+   "why": "The paper uses the standard DDPM sampler to keep the model \"simple\" and to show that the gains come from training, not from a special sampler [Stated, App. A, §5.2]. Clipping predictions in x-space is \"an important but not often discussed detail\" [Stated, App. A]. All Table 7 comparisons use no guidance because guidance and other sampling modifications inflate visual quality metrics and hide how well the model is fitted [Stated, §5.2]. Evidence for guidance (Table 9, U-ViT): at 256 × 256, scale 1.0 / 1.05 / 1.10 / 1.20 give train FID 2.77 / 2.46 / 2.44 / 2.96 and IS 211.8 / 235.3 / 256.3 / 289.8; at 3.0, FID 13.61 and IS 455.7 [Stated, Table 9]. Distillation (Meng et al., 2022) applies to the single stage only and gives 0.42 s per 512 × 512 text-to-image sample on a TPUv4 (2.00 s for a batch of 8) [Stated, App. A, Fig. 9]. Trade-off: undistilled sampling needs `T_s` network passes; with guidance each step costs two.",
+   "example": "One sampling step at 256 × 256 with B = 8: z `(8, 3, 256, 256)` → wavelet `(8, 12, 128, 128)` → network → v̂ `(8, 3, 256, 256)`; with guidance a second pass with the null class. At t = 0.5 → s = 0.49 with `T_s = 100`: log SNR −2.77 → −2.71 (shift 64; the cosine log SNR changes by about 2π·0.01 = 0.063), r = e^(−0.063) ≈ 0.94, so the weight on `z_t` is 0.94·α_s/α_t and on `x̂` 0.06·α_s [Derived].",
+   "pitfalls": [
+    "The App. A step writes `min_lvar = (1 - exp(logsnr_t - logsnr_s)) + log_sigmoid(-logsnr_s)`; the first term must be `log(1 − r)` (log of `σ_ts²/σ_t²`), and the variable names `min_lvar`/`min_logvar` are inconsistent (§6.3, item 5).",
+    "`alpha_st` in the pseudo-code must be `α_s/α_t`; with `α_t/α_s` the mean is wrong.",
+    "Use the shifted schedule of the training resolution at sampling time; using the unshifted cosine schedule gives washed-out samples."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{aligned}\n&\\hat x=\\mathrm{clip}(\\alpha_t z_t-\\sigma_t\\hat v,\\,-1,\\,1),\\qquad r=e^{\\log\\mathrm{SNR}_t-\\log\\mathrm{SNR}_s}=\\mathrm{SNR}_t/\\mathrm{SNR}_s\\\\\n&\\mu=r\\,\\frac{\\alpha_s}{\\alpha_t}\\,z_t+(1-r)\\,\\alpha_s\\,\\hat x,\\qquad\n\\log\\sigma^2=\\gamma\\,\\big[\\log(1-r)+\\log\\sigma_t^2\\big]+(1-\\gamma)\\big[\\log(1-r)+\\log\\sigma_s^2\\big],\\qquad z_s=\\mu+\\sigma\\,\\xi\\\\\n&\\hat\\epsilon_{\\text{guided}}=(1+\\eta)\\,\\hat\\epsilon(z_t,\\text{cond})-\\eta\\,\\hat\\epsilon(z_t)\\qquad\\text{(App. A, Eq. 7; same form for }\\hat v\\text{ or }\\hat x)\n\\end{aligned}",
+     "where": "`x̂` is the clipped image estimate, `r ≤ 1` the ratio of the SNRs at the current and next time, `μ` the mean of the true denoising step of Eq. 3 written with `r` (`α_s/α_t` is `alpha_st` in the pseudo-code), `γ = noise_param` mixes the small (posterior) and large (forward) variance in log space, `ξ` fresh standard noise, and `z_s` the less noisy image. In the guidance formula `η > 0` sets how strongly the conditional prediction is pushed away from the unconditional one; the paper reports the scale as `1 + η`."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\n@torch.no_grad()\ndef ddpm_sample(model, y, image_d=256, steps=100, noise_param=0.2, guidance=1.0, null_class=1000):\n    B = y.shape[0]; z = torch.randn(B, 3, image_d, image_d)\n    sched = lambda u: logsnr_shifted(torch.full((B,), float(u)), image_d, 64)\n    def v_pred(z, l):\n        v = model(z, l, y)\n        return v if guidance == 1.0 else guidance * v + (1 - guidance) * model(z, l, torch.full_like(y, null_class))\n    for i in reversed(range(1, steps + 1)):\n        lt, ls = sched(i / steps), sched((i - 1) / steps)\n        at, st, as_ = [torch.sigmoid(q).sqrt().view(B, 1, 1, 1) for q in (lt, -lt, ls)]\n        x = (at * z - st * v_pred(z, lt)).clamp(-1, 1)\n        r = torch.exp(lt - ls).view(B, 1, 1, 1)\n        mu = r * (as_ / at) * z + (1 - r) * as_ * x\n        lv_min = torch.log1p(-r) + F.logsigmoid(-ls).view(B, 1, 1, 1)\n        lv_max = torch.log1p(-r) + F.logsigmoid(-lt).view(B, 1, 1, 1)\n        z = mu + torch.exp(0.5 * (noise_param * lv_max + (1 - noise_param) * lv_min)) * torch.randn_like(z)\n    l0 = sched(0.0); a0, s0 = [torch.sigmoid(q).sqrt().view(B, 1, 1, 1) for q in (l0, -l0)]\n    out = (a0 * z - s0 * v_pred(z, l0)).clamp(-1, 1)\n    assert out.shape == (B, 3, image_d, image_d)\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   },
+   "nodes": [
+    "sampler",
+    "sample"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "T_s",
+    "width": "C_in",
+    "length_label": "sampling steps"
+   },
+   "steps": [
+    {
+     "label": "z ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "network (×2 with guidance)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "T_s passes",
+     "type": "attention"
+    },
+    {
+     "label": "x̂ = clip(α z − σ v̂)",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "μ = r (α_s/α_t) z + (1 − r) α_s x̂",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "Eq. 3",
+     "type": "diffusion"
+    },
+    {
+     "label": "z_s = μ + σ ξ",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "op": "noise_param 0.2",
+     "type": "sample"
+    },
+    {
+     "label": "final clipped x̂",
+     "shape": [
+      "B",
+      "C_in",
+      "H",
+      "H"
+     ],
+     "type": "io"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "process",
+   "value": "variance preserving, continuous t ∈ [0, 1]",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2"
+   }
+  },
+  {
+   "name": "base schedule",
+   "value": "α-cosine, log SNR = −2 log tan(πt/2), clipped to [−15, 15]",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §2, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2, App. A"
+   }
+  },
+  {
+   "name": "shift",
+   "value": "log SNR + 2 log(d_n / H), d_n = 64 (Tables 6–7 U-Nets: 32 at 256, 64 at 512)",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.1, Eq. 5, Table 6]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Eq. 5, Table 6"
+   }
+  },
+  {
+   "name": "interpolated schedule (guidance / text-to-image)",
+   "value": "shift 32 → shift 256 at 512 × 512 (Eq. 6)",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "prediction / loss",
+   "value": "v prediction; loss on ε (U-Net) or on v (U-ViT, `mean_loss_type = v_mse`)",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §2, App. A, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2, App. A, App. B.2"
+   }
+  },
+  {
+   "name": "log-SNR input to the network",
+   "value": "`logsnr_input_type = linear`",
+   "group": "Diffusion",
+   "prov_text": "[Stated, App. B.2]; exact mapping Not specified",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "multiscale loss",
+   "value": "weights 1/s for s = 32, 64, …, H (512 U-Net; App. C 1024)",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.2, Eq. 7, Table 6]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Eq. 7, Table 6"
+   }
+  },
+  {
+   "name": "class dropout for classifier-free guidance",
+   "value": "10%",
+   "group": "Conditioning",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "base_channels, channel_multiplier",
+   "value": "128, [1, 2, 4, 16]",
+   "group": "U-ViT",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "num_res_blocks, num_transformer_blocks, num_heads",
+   "value": "[2, 2, 2], 36, 4",
+   "group": "U-ViT",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "transformer_dropout",
+   "value": "0.2 (only in the MLP blocks)",
+   "group": "U-ViT",
+   "prov_text": "[Stated, App. B.2, App. B.2.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2, App. B.2.1"
+   }
+  },
+  {
+   "name": "patching_type",
+   "value": "none (128), dwt_1 (256), dwt_2 (512), 5/3 wavelet",
+   "group": "U-ViT",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "Adam β₁, β₂, ε",
+   "value": "0.9, 0.99, 1e−12",
+   "group": "U-ViT optimizer",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "learning rate, warm-up",
+   "value": "1e−4, 10,000 steps",
+   "group": "U-ViT optimizer",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "weight decay, EMA, grad clip",
+   "value": "0.0, 0.9999, 1.0",
+   "group": "U-ViT optimizer",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "batch size, steps",
+   "value": "2048, 500K (text-to-image: 700K)",
+   "group": "U-ViT optimizer",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "devices, speed",
+   "value": "128 TPUv4, 1.5 steps / s",
+   "group": "U-ViT compute",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "batch, lr, warm-up",
+   "value": "512, 5e−5, 10,000",
+   "group": "U-Net optimizer",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "Adam β₂",
+   "value": "0.99 (0.999 for ImageNet 128)",
+   "group": "U-Net optimizer",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "128 × 128",
+   "value": "base 128, multipliers [1, 2, 4, 8, 8], blocks [3, 4, 4, 12, 4], attention at 16 and 8, 4 heads, dropout 0.1 from 16, 1.5M steps",
+   "group": "U-Net",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "256 × 256",
+   "value": "multipliers [1, 1, 2, 4, 8, 8], blocks [1, 2, 2, 4, 12, 4], otherwise as 128, 2M steps",
+   "group": "U-Net",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "512 × 512",
+   "value": "dwt_2 patching; 4× downsampling layout multipliers [2, 3, 4, 8, 8], blocks [3, 3, 4, 12, 4], 2M steps",
+   "group": "U-Net",
+   "prov_text": "[Stated, App. B.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.1"
+   }
+  },
+  {
+   "name": "devices, speed",
+   "value": "64 TPUv2, 1.15 steps / s (256, no patching)",
+   "group": "U-Net compute",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  },
+  {
+   "name": "type",
+   "value": "DDPM ancestral, static x-clipping to [−1, 1]",
+   "group": "Sampler",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "noise_param (log-variance interpolation)",
+   "value": "0.2 (1.0 for COCO FID)",
+   "group": "Sampler",
+   "prov_text": "[Stated, App. A]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "name": "text encoder, conditioning",
+   "value": "frozen T5-XXL, cross-attention in the transformer; self-attention also at 32 × 32",
+   "group": "Text-to-image",
+   "prov_text": "[Stated, §3.6, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.6, §5.1"
+   }
+  },
+  {
+   "name": "resolutions",
+   "value": "256 × 256, 512 × 512, 384 × 640 (portrait flag)",
+   "group": "Text-to-image",
+   "prov_text": "[Stated, §3.6]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.6"
+   }
+  }
+ ],
+ "config_note": "Shapes are written channels first, `(B, C, H, W)`, for PyTorch; the paper's pseudo-code is channels last (JAX/Flax) [Stated, App. B.2.1]. Diffusion time `t` is continuous in [0, 1] [Stated, §2]. The main configuration is the class-conditional U-ViT on ImageNet 256 × 256 (`patching_type = dwt_1`); the 128 × 128 (no patching) and 512 × 512 (`dwt_2`) U-ViTs differ only in the input resolution and the number of wavelet levels [Stated, App. B.2]. These are the three configurations of this page.",
+ "stages_intro": "The page follows one training step of the main configuration, the U-ViT at 256 × 256, through 12 stages, then the sampler. Stages 3.1–3.2 are fixed diffusion maths, 3.3–3.10 are one forward pass of the network, 3.11 is the loss and 3.12 the sampler. The paper's four main findings live in specific stages: the schedule shift in 3.1, scaling at 16 × 16 in 3.5–3.8, dropout placement in 3.7, and input downsampling in 3.3; the multiscale loss is in 3.11. Worked examples use B = 2048 and bfloat16-sized activations (2 bytes per value) unless stated.",
+ "interactions": {
+  "intro": "simple diffusion has one trained network surrounded by fixed diffusion maths. The schedule (3.1) sets the noise level for each image, the noising (3.2) produces the input and target, the network (3.3–3.10) maps the noisy image, noise level and class to `v̂`, and the loss (3.11) or the sampler (3.12) uses `v̂`. The paper's findings act at different points: the schedule shift and interpolation change only 3.1 (and the embedding range in 3.4); the multiscale loss changes only 3.11; input downsampling adds 3.3 and 3.10; scaling at 16 × 16 and dropout placement shape 3.5–3.9. The U-ViT concentrates 98.5% of its parameters in the 36 transformer blocks at 16 × 16, while the convolutional levels around it hold 1.4% [Derived, §4.4].",
+  "roles": [
+   {
+    "component": "Shifted log-SNR schedule (3.1)",
+    "text": "decides how much noise each training image gets, adjusted for resolution so that the global layout is destroyed and must be learned."
+   },
+   {
+    "component": "Noising and v target (3.2)",
+    "text": "makes the input `z_t` and defines the quantity the network predicts."
+   },
+   {
+    "component": "Wavelet input layer (3.3)",
+    "text": "halves (or quarters) the resolution without losing information, removing the most expensive feature maps."
+   },
+   {
+    "component": "Conditioning embedding (3.4)",
+    "text": "tells the network the noise level and the class (or \"no class\")."
+   },
+   {
+    "component": "Convolutional down path (3.5)",
+    "text": "thin encoder from 128 × 128 to 16 × 16; saves skips."
+   },
+   {
+    "component": "Tokens and positional embedding (3.6)",
+    "text": "turn the 16 × 16 map into 256 position-aware tokens."
+   },
+   {
+    "component": "Transformer MLP blocks (3.7)",
+    "text": "most of the capacity, conditioned by scale and shift, the only dropout."
+   },
+   {
+    "component": "Transformer self-attention (3.8)",
+    "text": "global coordination of the layout across all 256 tokens."
+   },
+   {
+    "component": "Convolutional up path (3.9)",
+    "text": "restores resolution and detail with additive skips."
+   },
+   {
+    "component": "Output and inverse wavelet (3.10)",
+    "text": "produce `v̂` at full resolution."
+   },
+   {
+    "component": "Loss (3.11)",
+    "text": "ε- (or v-) MSE, optionally multiscale; label dropout for guidance."
+   },
+   {
+    "component": "Sampler (3.12)",
+    "text": "DDPM steps with clipping, optional guidance, optional distillation."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load a batch of B = 2,048 ImageNet images at 256 × 256 in [−1, 1] with their class labels [Stated, App. B.2]; preprocessing (crop, flips) is Not specified."
+     },
+     {
+      "md": "Draw `t ~ U(0, 1)` per image and compute `log SNR` with the shift 2·log(64/256) (3.1, Eq. 5)."
+     },
+     {
+      "md": "Draw `ε` and form `z_t = α_t x + σ_t ε` (3.2, Eq. 1)."
+     },
+     {
+      "md": "Replace 10% of the labels by the null class (3.11)."
+     },
+     {
+      "md": "Run the U-ViT: DWT to `(B, 12, 128, 128)`, input conv, down path to `(B, 2048, 16, 16)`, 36 transformer blocks on `(B, 256, 2048)`, up path with skips, output conv and inverse DWT to `v̂` `(B, 3, 256, 256)` (3.3–3.10)."
+     },
+     {
+      "md": "Compute the loss: `ε̂ = σ_t z_t + α_t v̂` and MSE to `ε` (or v-MSE for the U-ViT runs), optionally multiscale with weights 1/s (3.11, Eq. 7)."
+     },
+     {
+      "md": "Backpropagate; clip the gradient norm to 1.0; Adam (β₁ 0.9, β₂ 0.99, ε 1e−12) with learning rate 1e−4 after a 10,000-step warm-up, no weight decay; update the EMA (0.9999) [Stated, App. B.2]."
+     },
+     {
+      "md": "Repeat for 500K steps on 128 TPUv4 with sharded weights (1.5 steps / s) [Stated, §3.3, App. B.2]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose the class labels, the number of steps `T_s` (Not specified for ImageNet), the guidance scale (1.0 for the paper's FIDs) and `noise_param` (0.2) [Stated, App. A, §5.2]."
+     },
+     {
+      "md": "Draw `z ~ N(0, I)` of shape `(B, 3, 256, 256)`."
+     },
+     {
+      "md": "For each step from t = 1 down: run the network (twice with guidance), form and clip `x̂`, compute `μ` and the step variance, sample `z_s` (3.12)."
+     },
+     {
+      "md": "Return the final clipped `x̂` and convert from [−1, 1] to 8-bit pixels. For fast generation, a distilled model needs only a few steps (0.42 s per 512 × 512 image on a TPUv4) [Stated, App. A]."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-8"
+  ]
+ },
+ "params": [
+  {
+   "name": "Noise-level and class embedding (3.4)",
+   "value": 2206720,
+   "how": "C·E + E + E·E + E + (K_cls + 1)·E",
+   "expr": "C*E + E + E^2 + E + (K_cls+1)*E",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "C·E + E + E·E + E + (K_cls + 1)·E"
+   }
+  },
+  {
+   "name": "Input embedding conv (3.3)",
+   "value": 13952,
+   "how": "9·C_p·C + C",
+   "expr": "9*C_p*C + C",
+   "nodes": [
+    "dwt"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9·C_p·C + C"
+   }
+  },
+  {
+   "name": "Down-path ResBlocks (3.5)",
+   "value": 16070656,
+   "how": "2·Σ over c ∈ {C, 2C, 4C} of (18c² + 2cE + 8c) = 756·C² + 28·C·E + 112·C",
+   "expr": "756*C^2 + 28*C*E + 112*C",
+   "nodes": [
+    "down"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·Σ over c ∈ {C, 2C, 4C} of (18c² + 2cE + 8c) = 756·C² + 28·C·E + 112·C"
+   }
+  },
+  {
+   "name": "Downsamplers (3.5)",
+   "value": 1215232,
+   "how": "1 × 1 convs C→2C, 2C→4C, 4C→16C: 74·C² + 22·C",
+   "expr": "74*C^2 + 22*C",
+   "nodes": [
+    "down"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "1 × 1 convs C→2C, 2C→4C, 4C→16C: 74·C² + 22·C"
+   }
+  },
+  {
+   "name": "Positional embedding (3.6)",
+   "value": 524288,
+   "how": "N·D",
+   "expr": "N*D",
+   "nodes": [
+    "tokens"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "N·D"
+   }
+  },
+  {
+   "name": "Transformer MLP blocks (3.7)",
+   "value": 1812971520,
+   "how": "L·(2·D·F + 2·E·F + 3·F + 2·D) with F = 4D: L·(8·D² + 8·D·E + 14·D)",
+   "expr": "L*(8*D^2 + 8*D*E + 14*D)",
+   "nodes": [
+    "mlp"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(2·D·F + 2·E·F + 3·F + 2·D) with F = 4D: L·(8·D² + 8·D·E + 14·D)"
+   }
+  },
+  {
+   "name": "Transformer self-attention (3.8)",
+   "value": 604422144,
+   "how": "L·(4·D² + 5·D + 4·d_h)",
+   "expr": "L*(4*D^2 + 5*D + 4*d_h)",
+   "nodes": [
+    "attn"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L·(4·D² + 5·D + 4·d_h)"
+   }
+  },
+  {
+   "name": "Upsamplers (3.9)",
+   "value": 1213312,
+   "how": "1 × 1 convs 16C→4C, 4C→2C, 2C→C: 74·C² + 7·C",
+   "expr": "74*C^2 + 7*C",
+   "nodes": [
+    "up"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "1 × 1 convs 16C→4C, 4C→2C, 2C→C: 74·C² + 7·C"
+   }
+  },
+  {
+   "name": "Up-path ResBlocks (3.9)",
+   "value": 16074240,
+   "how": "756·C² + 28·C·E + 140·C",
+   "expr": "756*C^2 + 28*C*E + 140*C",
+   "nodes": [
+    "up"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "756·C² + 28·C·E + 140·C"
+   }
+  },
+  {
+   "name": "Output projection (3.10)",
+   "value": 14092,
+   "how": "2·C + 9·C·C_p + C_p",
+   "expr": "2*C + 9*C*C_p + C_p",
+   "nodes": [
+    "out"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2·C + 9·C·C_p + C_p"
+   }
+  }
+ ],
+ "params_note": "The paper gives no exact parameter count; \"U-ViT 2B\" is the model's name [Stated, Table 7]. Counts below are [Derived] from this page's skeleton (§6.1), which follows the App. B.2 configuration and the App. B.2.1 pseudo-code, with the unstated layer types marked [Assumed] in §3 (GroupNorm and LayerNorm parameter counts, 1 × 1 resampling convolutions, a 3 × 3 input and output convolution, the embedding MLP widths). They are for the main configuration (256 × 256, dwt_1, C_p = 12); 128 × 128 and 512 × 512 differ only in the input and output convolutions (totals 2,454,705,411 and 2,454,809,136) [Derived, skeleton run]. With C = 128, E = 1,024 and D = 16C = 2,048, a down-path ResBlock of width c has 18c² + 2cE + 8c parameters (two 3 × 3 convolutions, the emb-to-scale-shift layer, two norms), an up-path ResBlock 2c more for the skip norm.\n\nTotal = sum of the rows = 2,454,726,156 [Derived]. The skeleton's 2.45B is 23% above the name \"2B\". The difference is almost exactly the emb-to-scale-shift layers of the 36 MLP blocks (604.6M): without them the count is 1.85B [Derived]. Either the name is loosely rounded, or the released model's MLP modulation differs from the pseudo-code (§6.3, item 2). The transformer holds 98.5% of the parameters; the convolutional U-Net around it about 1.4%. Training compute: 500K steps × 2,048 images ≈ 1.02B image presentations, about 800 ImageNet epochs [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Shifted log-SNR schedule",
+    "input": "t `(2048,)`",
+    "ops": "cosine log SNR clipped ±15, + 2 log(64/256) (Eq. 5); interpolated variant (Eq. 6); α² = sigmoid(λ)",
+    "output": "log SNR, α, σ `(2048,)`",
+    "prov": "[Stated, §3.1, App. A]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Noising and v target",
+    "input": "`(2048, 3, 256, 256)`",
+    "ops": "z = α x + σ ε; v = α ε − σ x",
+    "output": "`(2048, 3, 256, 256)`",
+    "prov": "[Stated, §2, App. A]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Wavelet input + embed",
+    "input": "`(2048, 3, 256, 256)`",
+    "ops": "5/3 DWT (1 level), concat bands, conv 12 → 128",
+    "output": "`(2048, 128, 128, 128)`",
+    "prov": "[Stated, §3.3, App. B.2]; conv size [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Conditioning embedding",
+    "input": "log SNR `(2048,)`, y `(2048,)`",
+    "ops": "linear rescale, sinusoid, MLP → 1024, + class vector",
+    "output": "`(2048, 1024)`",
+    "prov": "[Stated, App. B.2]; layers [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Conv down path",
+    "input": "`(2048, 128, 128, 128)`",
+    "ops": "3 levels × 2 ResBlocks (128, 256, 512 ch), avg-pool + 1 × 1 conv",
+    "output": "`(2048, 2048, 16, 16)` + 6 skips",
+    "prov": "[Stated, App. B.2, B.2.1]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Tokens + positional embedding",
+    "input": "`(2048, 2048, 16, 16)`",
+    "ops": "flatten, + learned pos emb (init N(0, 0.01²))",
+    "output": "`(2048, 256, 2048)`",
+    "prov": "[Stated, App. B.2.1]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Transformer MLP block",
+    "input": "`(2048, 256, 2048)`",
+    "ops": "Norm, Dense → 8192, SiLU, × (1 + scale) + shift from emb, dropout 0.2, Dense → 2048, residual; × 36",
+    "output": "`(2048, 256, 2048)`",
+    "prov": "[Stated, App. B.2, B.2.1]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Transformer self-attention",
+    "input": "`(2048, 256, 2048)`",
+    "ops": "Norm, q k v (4 × 512), q/k norm, softmax, Dense, residual; × 36",
+    "output": "`(2048, 256, 2048)`",
+    "prov": "[Stated, App. B.2.1]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Conv up path",
+    "input": "`(2048, 2048, 16, 16)` + skips",
+    "ops": "3 × (upsample, 2 ResBlocks with (N(h) + N(skip))/√2)",
+    "output": "`(2048, 128, 128, 128)`",
+    "prov": "[Stated, App. B.2.1]; upsampler [Assumed]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Output + inverse DWT",
+    "input": "`(2048, 128, 128, 128)`",
+    "ops": "Norm, SiLU, conv 128 → 12, inverse 5/3 DWT",
+    "output": "v̂ `(2048, 3, 256, 256)`",
+    "prov": "[Stated, App. B.2.1]; inverse DWT [Assumed]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Loss",
+    "input": "v̂, z, ε `(2048, 3, 256, 256)`",
+    "ops": "ε̂ = σ z + α v̂, MSE; multiscale Σ (1/s) L^{s×s} (Eq. 7); 10% label dropout",
+    "output": "scalar",
+    "prov": "[Stated, §3.2, App. A, B.2]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "DDPM sampler",
+    "input": "noise `(B, 3, 256, 256)`",
+    "ops": "x̂ = clip(α z − σ v̂), μ from Eq. 3, log-variance mix 0.2, guidance (App. A Eq. 7)",
+    "output": "samples `(B, 3, 256, 256)`",
+    "prov": "[Stated, App. A]",
+    "stage": "s3-12"
+   }
+  ],
+  "intro": "Shapes for the main configuration (ImageNet 256 × 256, U-ViT, B = 2048)."
+ },
+ "impl": {
+  "intro": "No official code has been released; the paper's App. A gives pseudo-code for the schedules, loss and sampler and App. B.2.1 for the U-ViT modules [Stated, App. A, App. B.2.1]. The skeleton below follows that pseudo-code in PyTorch. It was run on the meta device at full size for all three configurations (shape asserts and parameter counts) and as a reduced-width model on CPU (training loss with the multiscale option, backward pass, three-step guided sampling); the 5/3 wavelet round trip is exact to 4.8 × 10⁻⁷ (`skeleton_run.out`). The page's per-stage code snippets use the classes defined here.",
+  "full_code": "import math, torch, torch.nn as nn, torch.nn.functional as F\n\n# ---- 3.1 schedules\ndef logsnr_cosine(t, lo=-15.0, hi=15.0):\n    t_min, t_max = math.atan(math.exp(-0.5 * hi)), math.atan(math.exp(-0.5 * lo))\n    return -2 * torch.log(torch.tan(t_min + t * (t_max - t_min)))\ndef logsnr_shifted(t, image_d, noise_d=64):\n    return logsnr_cosine(t) + 2 * math.log(noise_d / image_d)\n\n# ---- 3.3 / 3.10 5/3 wavelet by lifting (symmetric extension) [Assumed details]\ndef _split(x, dim):\n    ev = x.index_select(dim, torch.arange(0, x.shape[dim], 2, device=x.device))\n    od = x.index_select(dim, torch.arange(1, x.shape[dim], 2, device=x.device))\n    return ev, od\ndef _shift_next(a, dim):\n    return torch.cat([a.narrow(dim, 1, a.shape[dim] - 1), a.narrow(dim, a.shape[dim] - 1, 1)], dim)\ndef _shift_prev(a, dim):\n    return torch.cat([a.narrow(dim, 0, 1), a.narrow(dim, 0, a.shape[dim] - 1)], dim)\ndef _lift(x, dim):\n    ev, od = _split(x, dim)\n    d = od - 0.5 * (ev + _shift_next(ev, dim))\n    s = ev + 0.25 * (_shift_prev(d, dim) + d)\n    return s, d\ndef _unlift(s, d, dim):\n    ev = s - 0.25 * (_shift_prev(d, dim) + d)\n    od = d + 0.5 * (ev + _shift_next(ev, dim))\n    return torch.stack([ev, od], dim + 1).flatten(dim, dim + 1)\ndef dwt2(x):\n    lo, hi = _lift(x, 3); ll, lh = _lift(lo, 2); hl, hh = _lift(hi, 2)\n    return ll, torch.cat([lh, hl, hh], 1)\ndef idwt2(ll, det):\n    lh, hl, hh = det.split(ll.shape[1], 1)\n    return _unlift(_unlift(ll, lh, 2), _unlift(hl, hh, 2), 3)\n\nclass DWTPatch(nn.Module):\n    def __init__(self, levels): super().__init__(); self.levels = levels\n    def forward(self, x):\n        B, C, H, W = x.shape; parts, cur = [], x\n        for lev in range(self.levels):\n            cur, det = dwt2(cur); r = 2 ** (self.levels - 1 - lev)\n            parts.append(F.pixel_unshuffle(det, r) if r > 1 else det)\n        out = torch.cat([cur] + parts[::-1], 1); P = 2 ** self.levels\n        assert out.shape == (B, C * P * P, H // P, W // P)\n        return out\n    def inverse(self, y, C=3):\n        if self.levels == 0: return y\n        cur, off = y[:, :C], C\n        for lev in reversed(range(self.levels)):\n            r = 2 ** (self.levels - 1 - lev); n = 3 * C * r * r\n            det = y[:, off:off + n]; det = F.pixel_shuffle(det, r) if r > 1 else det; off += n\n            cur = idwt2(cur, det)\n        return cur\n\n# ---- 3.4 conditioning\nclass CondEmbed(nn.Module):\n    def __init__(self, C=128, E=1024, num_classes=1000, lo=-15.0, hi=15.0):\n        super().__init__(); self.C, self.lo, self.hi = C, lo, hi\n        self.mlp = nn.Sequential(nn.Linear(C, E), nn.SiLU(), nn.Linear(E, E))\n        self.label = nn.Embedding(num_classes + 1, E)\n    def forward(self, logsnr, y):\n        u = (logsnr - self.lo) / (self.hi - self.lo) * 1000.0; half = self.C // 2\n        f = torch.exp(-math.log(10000.0) * torch.arange(half, device=u.device) / half)\n        emb = self.mlp(torch.cat([torch.sin(u[:, None] * f), torch.cos(u[:, None] * f)], -1)) + self.label(y)\n        assert emb.shape == (logsnr.shape[0], self.mlp[-1].out_features)\n        return emb\n\n# ---- 3.5 / 3.9 ResBlock, resampling\nclass ResBlock(nn.Module):\n    def __init__(self, C, E, with_skip=False):\n        super().__init__()\n        self.n_in = nn.GroupNorm(32, C); self.n_skip = nn.GroupNorm(32, C) if with_skip else None\n        self.conv1 = nn.Conv2d(C, C, 3, padding=1); self.emb = nn.Linear(E, 2 * C); self.n_mid = nn.GroupNorm(32, C)\n        self.conv2 = nn.Conv2d(C, C, 3, padding=1); nn.init.zeros_(self.conv2.weight); nn.init.zeros_(self.conv2.bias)\n    def forward(self, x, emb, skip=None):\n        h = self.n_in(x)\n        if skip is not None:\n            assert skip.shape == x.shape\n            h = (h + self.n_skip(skip)) / math.sqrt(2)\n        h = self.conv1(F.silu(h))\n        scale, shift = self.emb(emb)[:, :, None, None].chunk(2, 1)\n        out = x + self.conv2(F.silu(self.n_mid(h) * (1 + scale) + shift))\n        assert out.shape == x.shape\n        return out\nclass Down(nn.Module):\n    def __init__(self, Ci, Co): super().__init__(); self.proj = nn.Conv2d(Ci, Co, 1)\n    def forward(self, x): return self.proj(F.avg_pool2d(x, 2))\nclass Up(nn.Module):\n    def __init__(self, Ci, Co): super().__init__(); self.proj = nn.Conv2d(Ci, Co, 1)\n    def forward(self, x): return self.proj(F.interpolate(x, scale_factor=2, mode=\"nearest\"))\n\n# ---- 3.7 / 3.8 transformer block\nclass MLPBlock(nn.Module):\n    def __init__(self, D, E, expansion=4, p_drop=0.2):\n        super().__init__(); Fh = expansion * D\n        self.norm = nn.LayerNorm(D, bias=False); self.fc1 = nn.Linear(D, Fh)\n        self.scale = nn.Linear(E, Fh); self.shift = nn.Linear(E, Fh); self.drop = nn.Dropout(p_drop)\n        self.fc2 = nn.Linear(Fh, D); nn.init.zeros_(self.fc2.weight); nn.init.zeros_(self.fc2.bias)\n    def forward(self, x, emb):\n        h = F.silu(self.fc1(self.norm(x))) * (1 + self.scale(emb)[:, None]) + self.shift(emb)[:, None]\n        out = self.fc2(self.drop(h)); assert out.shape == x.shape\n        return out\nclass SelfAttention(nn.Module):\n    def __init__(self, D, heads=4):\n        super().__init__(); self.h, self.dh = heads, D // heads\n        self.norm = nn.LayerNorm(D, bias=False)\n        self.q, self.k, self.v = nn.Linear(D, D), nn.Linear(D, D), nn.Linear(D, D)\n        self.qn, self.kn = nn.LayerNorm(self.dh), nn.LayerNorm(self.dh)\n        self.o = nn.Linear(D, D); nn.init.zeros_(self.o.weight); nn.init.zeros_(self.o.bias)\n    def forward(self, x):\n        B, N, D = x.shape; xn = self.norm(x)\n        q = self.qn(self.q(xn).view(B, N, self.h, self.dh)) * self.dh ** -0.5\n        k = self.kn(self.k(xn).view(B, N, self.h, self.dh)); v = self.v(xn).view(B, N, self.h, self.dh)\n        w = torch.einsum(\"bqhd,bkhd->bhqk\", q, k).softmax(-1); assert w.shape == (B, self.h, N, N)\n        out = self.o(torch.einsum(\"bhqk,bkhd->bqhd\", w, v).reshape(B, N, D)); assert out.shape == x.shape\n        return out\nclass TransformerBlock(nn.Module):\n    def __init__(self, D, E, heads=4, p_drop=0.2):\n        super().__init__(); self.mlp = MLPBlock(D, E, 4, p_drop); self.attn = SelfAttention(D, heads)\n    def forward(self, x, emb):\n        x = x + self.mlp(x, emb)\n        return x + self.attn(x)\n\n# ---- full U-ViT\nclass UViT(nn.Module):\n    def __init__(self, image=256, dwt_levels=1, C=128, mult=(1, 2, 4, 16), R=(2, 2, 2), L=36, heads=4, E=1024,\n                 num_classes=1000, p_drop=0.2, C_in=3):\n        super().__init__()\n        self.image, self.C_in, self.patch = image, C_in, DWTPatch(dwt_levels)\n        P = 2 ** dwt_levels; Cp = C_in * P * P; self.H0 = image // P; self.S = self.H0 // 2 ** len(R); self.D = D = C * mult[-1]\n        shift = 2 * math.log(64 / image)\n        self.cond = CondEmbed(C, E, num_classes, -15.0 + shift, 15.0 + shift)\n        self.embed_input = nn.Conv2d(Cp, C * mult[0], 3, padding=1)\n        self.down = nn.ModuleList([nn.ModuleList([ResBlock(C * mult[i], E) for _ in range(r)]) for i, r in enumerate(R)])\n        self.downs = nn.ModuleList([Down(C * mult[i], C * mult[i + 1]) for i in range(len(R))])\n        self.pos = nn.Parameter(torch.randn(self.S * self.S, D) * 0.01)\n        self.blocks = nn.ModuleList([TransformerBlock(D, E, heads, p_drop) for _ in range(L)])\n        rev = list(reversed(range(len(R))))\n        self.ups = nn.ModuleList([Up(C * mult[i + 1], C * mult[i]) for i in rev])\n        self.up = nn.ModuleList([nn.ModuleList([ResBlock(C * mult[i], E, with_skip=True) for _ in range(R[i])]) for i in rev])\n        self.out_norm = nn.GroupNorm(32, C * mult[0])\n        self.out_conv = nn.Conv2d(C * mult[0], Cp, 3, padding=1); nn.init.zeros_(self.out_conv.weight); nn.init.zeros_(self.out_conv.bias)\n\n    def forward(self, z, logsnr, y):\n        B, C_in, H, W = z.shape\n        assert (C_in, H, W) == (self.C_in, self.image, self.image)\n        emb = self.cond(logsnr, y)\n        h = self.embed_input(self.patch(z)); assert h.shape[2:] == (self.H0, self.H0)\n        hs = []\n        for blocks, ds in zip(self.down, self.downs):\n            for blk in blocks:\n                h = blk(h, emb); hs.append(h)\n            h = ds(h)\n        assert h.shape == (B, self.D, self.S, self.S)\n        t = h.flatten(2).transpose(1, 2) + self.pos[None]\n        for blk in self.blocks:\n            t = blk(t, emb)\n        assert t.shape == (B, self.S * self.S, self.D)\n        h = t.transpose(1, 2).reshape(B, self.D, self.S, self.S)\n        for us, blocks in zip(self.ups, self.up):\n            h = us(h)\n            for blk in blocks:\n                h = blk(h, emb, skip=hs.pop())\n        assert not hs and h.shape[2:] == (self.H0, self.H0)\n        v = self.patch.inverse(self.out_conv(F.silu(self.out_norm(h))), C_in)\n        assert v.shape == (B, C_in, H, W)\n        return v\n\nif __name__ == \"__main__\":\n    with torch.device(\"meta\"):                      # full size, no memory\n        m = UViT(256, 1)\n        v = m(torch.empty(2, 3, 256, 256), torch.empty(2), torch.zeros(2, dtype=torch.long))\n    assert v.shape == (2, 3, 256, 256)\n    print(sum(p.numel() for p in m.parameters()))   # 2,454,726,156",
+  "notes": [
+   "Zero initialization of the last layer of every residual branch: the second ResBlock convolution, the MLP output projection and the attention output projection (`kernel_init = zeros`), so each block starts as the identity and the network starts by predicting `v̂ = 0` [Stated, App. B.2.1]; the zero-initialized output convolution is [Assumed]. Other initializations are Not specified.",
+   "Positional embedding: learned, initialized from N(0, 0.01²), added once before the first transformer block [Stated, App. B.2.1].",
+   "Normalization: `Normalize` (transformer pre-norm) and `NormalizeWithBias` (ResBlocks, skips, q and k) are not defined in the paper; the page uses LayerNorm without bias, GroupNorm(32) and per-head LayerNorm with bias respectively [Assumed; alternatives: RMSNorm, LayerNorm with bias everywhere].",
+   "Conditioning: ResBlocks scale and shift the second normalization by `emb` (`Norm(h)·(1 + scale) + shift`); MLP blocks scale and shift the hidden activation after the SiLU [Stated, App. B.2.1]. Self-attention is not conditioned.",
+   "Noise level is given to the network as log SNR (`logsnr_input_type = linear`), not as t [Stated, App. A, App. B.2]; the embedding must use the shifted log-SNR range [Stated, App. A].",
+   "Dropout: 0.2 in the transformer MLP blocks only (U-ViT); 0.1 in ResBlocks at ≤ 16 × 16 (U-Net) [Stated, App. B.1, App. B.2].",
+   "EMA 0.9999, gradient clipping 1.0, weights sharded across devices instead of model parallelism [Stated, §3.3, App. B]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Direction of the interpolated schedule",
+    "md": "Direction of the interpolated schedule. Eq. 6 writes `t·logSNR_shift256 + (1 − t)·logSNR_shift32`, while the App. A pseudo-code returns `t·logsnr_low + (1 − t)·logsnr_high` with `logsnr_low` computed from the low noise resolution (32), i.e. t weights shift 32 [Stated, §3.1, App. A]. Consequence: the strong shift dominates either near pure noise (App. A) or near the clean end (Eq. 6). Assumption: App. A, which matches the text's \"starting at shift 32\" for a sampler that starts at t = 1 and the stated goal of more time for high-frequency details. Test: train both on a 512 × 512 subset with guidance and compare FID/CLIP; also check which variant reproduces the shape of paper Fig. 5."
+   },
+   {
+    "title": "Parameter count of \"U-ViT 2B\"",
+    "md": "Parameter count of \"U-ViT 2B\". The name suggests about 2B parameters [Stated, Table 7]; the pseudo-code configuration gives 2,454,726,156 [Derived, skeleton]. The difference is close to the 36 MLP scale and shift layers (604.6M); without them the total is 1.85B [Derived]. Consequence: either the name is rounded or the MLP modulation is lighter (e.g. one shared projection or a smaller width). The page follows the pseudo-code; the configurations carry the name's 2B as reported_params with the default 2% tolerance, so the parameter check flags the gap. Test: none possible without the released model."
+   },
+   {
+    "title": "Which loss the U-ViT uses",
+    "md": "Which loss the U-ViT uses. §2 states the standard epsilon loss for the paper, while App. B.2 lists `mean_loss_type = 'v_mse'` for the U-ViT and says the loss \"is computed on v instead of epsilon\", with only minor differences in small experiments [Stated, §2, App. B.2]. The page shows ε-MSE through v (App. A) in the code and notes the v-MSE option. Also Not specified: whether the U-ViT runs used the multiscale loss and which shift (32 or 64); the U-ViT settings list no schedule. The page assumes shift 64 and no multiscale loss for the U-ViT [Assumed]."
+   },
+   {
+    "title": "Pseudo-code typo in the loss",
+    "md": "Pseudo-code typo in the loss: `eps_pred = sigma_t * z_t + alpha_t * v_t` uses an undefined `v_t`; it must be the network output `v_pred` [Stated, App. A]. The page uses `v_pred`."
+   },
+   {
+    "title": "Pseudo-code issues in the sampler step",
+    "md": "Pseudo-code issues in the sampler step: `min_lvar = (1 - exp(logsnr_t - logsnr_s)) + log_sigmoid(-logsnr_s)` lacks a `log` around the first term (the posterior log variance is `log(1 − r) + log σ_s²`), the names `min_lvar`/`min_logvar` differ, and `alpha_t`, `sigma_t`, `alpha_s`, `alpha_st` are used without being computed [Stated, App. A]. The page uses `log1p(−r)` and `alpha_st = α_s/α_t`, which reproduces Eq. 3. Test: check that with `noise_param = 0` the step variance equals `σ_{t→s}²` of Eq. 3."
+   },
+   {
+    "title": "Wavelet details",
+    "md": "Wavelet details. Normalization of the 5/3 bands, boundary handling and band order are Not specified (the paper links an external guide) [Stated, §3.3]. The page uses unnormalized lifting with symmetric extension and the order [LL, LH, HL, HH]. Any exact, invertible choice gives the same information; scaling affects the input statistics. Test: compare training curves with √2-normalized bands."
+   },
+   {
+    "title": "Layer types not named in the paper",
+    "md": "Layer types not named in the paper: `downsample`/`upsample` (the U-Net figure shows average pooling and \"Upsample\"), `EmbedInput`, `ProjectOutput`, `get_logsnr_emb`, the class embedding and the null class [Assumed]. They hold 0.15% of the parameters, so the parameter count is insensitive to them."
+   },
+   {
+    "title": "Text-to-image architecture",
+    "md": "Text-to-image architecture. Cross-attention to T5-XXL embeddings \"in the transformer\" and self-attention at 32 × 32 are stated [Stated, §5.1], but their widths, placement inside the block and whether text also enters `emb` are Not specified. The page does not model the text-to-image variant in the skeleton."
+   },
+   {
+    "title": "Sampling steps for ImageNet FIDs (`num_steps`) and the evaluation protocol for \"FID train\" vs \"FID eval\" (reference statistics from the train or eval split) are",
+    "md": "Sampling steps for ImageNet FIDs (`num_steps`) and the evaluation protocol for \"FID train\" vs \"FID eval\" (reference statistics from the train or eval split) are Not specified beyond FID50K [Stated, §5.1]."
+   },
+   {
+    "title": "Table 6 note",
+    "md": "Table 6 note: the 256 × 256 U-Net uses shift 32 and the 512 one shift 64, while App. B.1 lists shift 64 for all U-Nets \"unless noted otherwise\" [Stated, Table 6, App. B.1]. The Table 7 U-Net numbers at 256 equal the Table 2 shift-32 row (3.76 / 3.71), so the reported 256 U-Net uses shift 32 [Derived]."
+   }
+  ],
+  "checklist": [
+   "Dummy forward pass: `UViT(256, 1)` maps `(2, 3, 256, 256)` to `(2, 3, 256, 256)`; `UViT(128, 0)` and `UViT(512, 2)` likewise; all asserts pass (checked on the meta device).",
+   "Parameter count: 2,454,726,156 at 256 (2,454,705,411 at 128, 2,454,809,136 at 512); per-module counts as in §4.4 (checked); compare against the name \"2B\" (23% gap, §6.3 item 2).",
+   "Wavelet: `DWTPatch(1)` and `DWTPatch(2)` invert exactly (max error 3.6 × 10⁻⁷ and 4.8 × 10⁻⁷ in float32, checked).",
+   "Schedule: shift at 256 is −2.77 and at 512 −4.16; `α² + σ² = 1`; the clipped endpoints move with the shift (checked).",
+   "Training step on a reduced-width model: loss finite, gradients reach every parameter (checked on CPU, multiscale on).",
+   "Sampler: with `noise_param = 0` the variance equals Eq. 3's `σ_{t→s}²`; with guidance 1.0 only one network call per step.",
+   "Table 2 reproduction (needs training): a 256 × 256 U-Net with shift 64 vs unshifted cosine should show roughly 3.9 vs 7.7 train FID.",
+   "Table 5 reproduction (needs training): DWT-2 is faster and better than no downsampling at 512 × 512."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

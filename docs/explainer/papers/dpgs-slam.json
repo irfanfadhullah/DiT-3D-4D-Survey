@@ -1,0 +1,3029 @@
+{
+ "schema_version": 1,
+ "id": "dpgs-slam",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-26",
+  "notes": [
+   "Completion added: symbol kinds (H, W, r, L, ρ, d_ctx inputs; T, n_obj, N_O, N_G symbolic; H_z = H/8, W_z = W/8, N_s = ρ·H·W, P_g = 11 + 3·(L+1)² derived), main graph, stage shapes/steps/track/links, parameter expressions for the nine rows (match the §6.1 skeleton's meta-device counts: LoRA 1,594,368 at r = 8; 59 · N_s = 1,132,800), anchors for the four SVG figures, two alternative configs (SH degree 0; SD 2 text width 1024).",
+   "Built from the paper only (arXiv 2611.12038 v2, PDF and HTML): the tracker gives no code link and neither the paper nor its arXiv page links an official repository. No checkpoint was downloaded; counts come from the page's own skeleton.",
+   "Assumptions (see §6.3): 480 × 640 processing resolution (TUM/BONN frame size); Stable Diffusion 1.x inpainting with LoRA on q/k/v/out of all 16 attention blocks; SH degree 3; ρ also applied to the first frame; replacement before new observed primitives within a keyframe.",
+   "Graph: the update edges back into the map (mapping → G_O, generated primitives → G_G, replacement → G_G deletions) are described in stages 3.4, 3.9–3.11 and drawn in Figure 1 instead of the main graph, which would otherwise contain cycles; fan-out edges from the keyframe node carry short labels; the keyframe → replacement link (V_f, D̃_f) is described in stage 3.11 instead of drawn, because the layout routed it through the LoRA node.",
+   "Tags: new modality 'RGB video → camera poses + 3D' (closest existing: 'RGB-D video → 6D pose + 3D', 'images → camera poses'); other tags are existing vocabulary."
+  ],
+  "paper_url": "https://arxiv.org/abs/2611.12038"
+ },
+ "meta": {
+  "title": "#143 DPGS-SLAM — Diffusion-Prior and Provenance-Aware Monocular Gaussian Splatting SLAM",
+  "catalog_no": "143",
+  "short_name": "DPGS-SLAM",
+  "byline": "Luo et al., 2026 · Paper: https://arxiv.org/abs/2611.12038",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2611.12038",
+   "pdf": "https://arxiv.org/pdf/2611.12038"
+  },
+  "year": 2026,
+  "authors": [
+   "Luo et al."
+  ],
+  "summary": "A camera carried through a room should be able to work out where it is and build a detailed 3D model of the room at the same time, but people walking through the scene break both tasks: their motion confuses the position estimate, and they hide parts of the background that the model then lacks. Earlier dynamic-scene systems detect the moving people and simply ignore those pixels, which protects the position estimate but leaves holes, blur or ghost-like shapes wherever the background was hidden for a long time. DPGS-SLAM ignores the moving people in the same way, and in addition asks an image inpainting diffusion model, running in the background, to paint the hidden background of selected key frames; this painted content becomes temporary 3D points that are clearly labelled as generated, never used to estimate the camera position or to refine the real map, and deleted as soon as the camera actually sees that background. On three sequences of the StaDy4D benchmark the rendered background is 4.60 dB sharper in PSNR than with WildGS-SLAM, while camera tracking stays as accurate as the best previous method on TUM RGB-D (1.2 cm error) and slightly better on BONN RGB-D (2.7 cm against 2.8 cm for DROID-W).",
+  "overview": [
+   {
+    "md": "The task is dense visual SLAM (simultaneous localization and mapping) from a single moving RGB camera: for every frame, estimate the camera pose, and incrementally build a dense map that can render realistic images [Stated, §I]. The map here is 3D Gaussian splatting (3DGS, Kerbl et al., 2023), a cloud of small semi-transparent ellipsoids that can be rendered quickly and optimized by gradient descent; SLAM systems such as SplaTAM and MonoGS (both 2024) track and map with it at high quality in static scenes [Stated, §I, §II-B]. The input is monocular RGB only: no depth sensor and no ground-truth depth are used for tracking, mapping or completion [Stated, §IV-A1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "The paper names the limitations of three lines of earlier work [Stated, §I, §II]:"
+   },
+   {
+    "md": "- Static-scene SLAM. Classical ORB-SLAM, DSO and ORB-SLAM3, and the 3DGS systems SplaTAM, MonoGS and Photo-SLAM assume a rigid world. Moving objects break feature matches and photometric consistency, so tracking drifts and the Gaussian map accumulates temporally inconsistent updates, noise and ghosting. In Table I, SplaTAM averages 80.6 cm trajectory error on BONN RGB-D and ORB-SLAM3 39.4 cm.\n- Dynamic SLAM by suppression. DynaSLAM, DG-SLAM, RoDyn-SLAM, GassiDy, DRG-SLAM, WildGS-SLAM (learned per-pixel uncertainty) and DROID-W (uncertainty-aware bundle adjustment) detect dynamic regions with geometry, flow, semantics or uncertainty and exclude or down-weight them. This protects the pose estimate, but it supplies no observation of the background behind the moving object: regions that stay hidden, persistently or intermittently, end up missing, sparse or weakly constrained, which shows as local blur, ghosting or unstable Gaussians. Soft suppression (Zhou et al., 2025) can also keep some dynamic contamination. NeRF-based dynamic systems (DN-SLAM, RoDyn-SLAM) are also slow and often need a depth sensor or predefined dynamic priors.\n- Diffusion-based completion for reconstruction. NeRFiller, InFusion, SplatFill, RI3D and others fill unobserved regions with diffusion priors, but offline; generated content has no real observation behind it, and nothing in these methods keeps it from corrupting camera tracking or the optimization of the observed map when used inside incremental SLAM."
+   },
+   {
+    "md": "Motion masks from flow alone (Motion removal, FlowFusion) or geometry checks (StaticFusion, ReFusion) are noisy and unstable over time, and semantic classes alone cannot tell a moving from a standing person [Stated, §II-C]. The gap: a monocular SLAM system that removes dynamic content reliably and also gives hidden background a reasonable, clearly separated stand-in until real observations arrive."
+   },
+   {
+    "md": "Core idea: treat every Gaussian primitive's origin as a first-class property. Primitives created from real static pixels (OBSERVED) do all the work of tracking and map optimization; primitives created from diffusion-painted pixels (GENERATED) only fill visual holes, are frozen, and are deleted once real pixels of that surface are seen. The diffusion model runs in a separate worker so the SLAM loop never waits for it [Stated, §I, §III].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Motion-aware dynamic-region identification [Stated, §I, §III-A]. Every S = 10 frames, a pretrained OCLR network reads 10 pairs of forward and backward optical flow and proposes moving objects; these are matched to SAM2's tracked masks by IoU and used as box and point prompts, and SAM2 then propagates object masks frame by frame. This addresses the noisy, temporally unstable masks of flow-only and geometry-only detectors and the inability of semantic detectors to tell moving from static instances."
+   },
+   {
+    "md": "2. Asynchronous diffusion-based background completion [Stated, §I, §III-B]. A Stable Diffusion inpainting model, adapted to indoor static backgrounds with LoRA, paints the masked region of selected keyframes whose dynamic region is not yet covered by the map; Metric3D v2 predicts depth for the painted frame so it can be lifted to 3D. This addresses the missing background that suppression-only methods (DG-SLAM, RoDyn-SLAM, WildGS-SLAM) leave behind, without blocking tracking."
+   },
+   {
+    "md": "3. Provenance-aware Gaussian mapping [Stated, §I, §III-C5]. Each primitive carries a label OBSERVED or GENERATED; generated primitives are excluded from pose estimation and observed-map optimization, and a depth-aware projective rule deletes them when a later keyframe sees the real surface, while new observed primitives are initialized only from real RGB and predicted depth. This addresses the risk, left open by offline diffusion-completion methods, that unverified generated content corrupts tracking or the real map."
+   },
+   {
+    "md": "4. An evaluation on TUM RGB-D, BONN RGB-D and StaDy4D with monocular RGB input, with tracking, reconstruction, runtime and geometry ablations [Stated, §I, §IV]."
+   },
+   {
+    "md": "Step 1, per-frame inputs. Each RGB frame (H × W pixels, assumed 480 × 640 for TUM and BONN) goes to Metric3D v2, a pretrained network that predicts depth in metres from a single image; this predicted depth replaces the depth sensor everywhere in the system [Stated, §III-C2, §III-C3].",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 2, find moving objects. Every 10 frames (S, the detection interval), a pretrained optical-flow network computes how each pixel moves to the next frame and to the previous frame over a window of 10 frames (Δ, the window length). OCLR, a pretrained network that splits a flow field into object layers, turns this stack into candidate masks of moving objects at the current frame. Each candidate is matched to the objects that SAM2 (Segment Anything Model 2, a video segmenter with memory) is already tracking, using the intersection over union (IoU) of the masks and a threshold of 0.5; unmatched candidates become new objects. The candidate's box and interior points are given to SAM2 as prompts, and SAM2 then follows every registered object through the following frames. The motion mask M_t is the union of all object masks; once an object has moved, it stays masked even if it stops. The static observation mask V_t keeps pixels that have valid colour and valid predicted depth and are not in M_t [Stated, §III-A, Eq. 1–3]."
+   },
+   {
+    "md": "Step 3, a map with labels. The map is a set of 3D Gaussians, each with a centre, a shape (covariance), an opacity, a colour model (spherical harmonics) and a provenance label q that is either OBSERVED or GENERATED. At the first SLAM frame, valid static pixels are lifted into 3D with the predicted depth and the camera intrinsics and become the first observed Gaussians [Stated, §III-C1, §III-C2, Eq. 15]."
+   },
+   {
+    "md": "Step 4, tracking. For each new frame, only the camera pose is optimized, for 100 gradient steps, so that the observed Gaussians, rendered from that pose, match the frame's colours (photometric loss, weight 0.9) and its predicted depth (geometric loss, weight 0.1), counting only pixels in V_t. Generated Gaussians and dynamic pixels contribute nothing [Stated, §III-C3, Eq. 16–18]."
+   },
+   {
+    "md": "Step 5, keyframes and the completion trigger. A frame becomes a keyframe when the observed Gaussians it sees overlap too little with those of the last keyframe, or when the camera has moved far relative to the scene depth. For a keyframe, the system renders how much of the image is already covered by the map (accumulated opacity of at least 0.5) and measures the share of the image that is both dynamic and uncovered; if that share reaches 3 % of the image, the keyframe is sent to the diffusion worker [Stated, §III-B2, §III-C4, Eq. 10–13, §IV-A4]."
+   },
+   {
+    "md": "Step 6, painting the background, in the background. The worker runs the LoRA-adapted Stable Diffusion inpainting model (30 denoising steps, guidance 7.5) on the masked keyframe and keeps the painted pixels only inside the motion mask. The LoRA adapters were trained beforehand on static indoor images from ScanNet and ScanNet++ with synthetic masks, using the usual noise-prediction loss; the base model stays frozen [Stated, §III-B, Eq. 4–9, Eq. 14, §IV-A]. Tracking and mapping keep running meanwhile; the painted frame is never used to estimate a pose."
+   },
+   {
+    "md": "Step 7, mapping. With poses fixed, every new keyframe adds observed Gaussians from a random 6.25 % (ρ) of its valid static pixels, using real colours and predicted depth, and the observed Gaussians are optimized for 150 iterations on the last 10 keyframes plus 2 random older ones, with the same colour and depth losses and a term that keeps each Gaussian roughly round (isotropic) [Stated, §III-C5, Eq. 19–20, §IV-A4]."
+   },
+   {
+    "md": "Step 8, generated Gaussians and their removal. When a painted frame comes back, Metric3D v2 predicts its depth, and the pixels that were uncovered at submission and are still uncovered become GENERATED Gaussians at the pose saved at submission. They are rendered but frozen. Whenever a later keyframe sees a valid static pixel where a generated Gaussian projects, and the Gaussian is in front of the predicted surface or at most 5 cm behind it, that Gaussian is deleted; the real surface is then rebuilt from the keyframe's own observed Gaussians, which inherit nothing from the deleted ones [Stated, §III-C5, Eq. 21–24]."
+   },
+   {
+    "md": "Analogy: a restorer fills the damaged parts of a fresco with clearly marked provisional paint, never uses those parts to align the photographs of the wall, and scrapes the provisional paint off wherever the original surface is uncovered."
+   },
+   {
+    "md": "Trajectory error is ATE RMSE in cm (lower is better); StaDy4D metrics compare renders with the paired static frames (SSIM and LPIPS × 100).",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| BONN RGB-D, 4 dynamic sequences | ATE RMSE ↓ (avg) | DROID-W 2.8; WildGS-SLAM 3.1; GassiDy 7.8; RoDyn-SLAM 12.2 | 2.7 | [Stated, Table I] |\n| TUM RGB-D, 4 dynamic sequences | ATE RMSE ↓ (avg) | DROID-W 1.2; WildGS-SLAM 1.3; DynaSLAM 2.0 | 1.2 | [Stated, Table I] |\n| StaDy4D, 3 sequences, static background | PSNR ↑ / SSIM ↑ / LPIPS ↓ (avg) | WildGS-SLAM 21.2 / 76.3 / 25.1; DROID-W 21.8 / 76.6 / 26.7 | 25.8 / 84.2 / 22.1 (+4.60 dB, +7.97 SSIM points, −2.97 LPIPS vs WildGS-SLAM) | [Stated, Table II, §IV-C3]; averages [Derived] |\n| Ablation: motion masks (TUM) | ATE RMSE ↓ | no masks 3.1; OCLR only, no SAM2 2.4 | full 1.2 | [Stated, Table IV] |\n| Ablation: geometric loss in tracking (TUM) | ATE RMSE ↓ | photometric only 2.3 | photometric + geometric 1.2 | [Stated, Table IV] |\n| Ablation: suppression vs completion, inside dynamic masks | PSNR / SSIM / LPIPS | hard mask 11.5 / 43.7 / 50.5; soft mask 13.9 / 45.4 / 51.0; adaptive weighting 12.2 / 41.5 / 51.9 | full 22.1 / 73.7 / 36.3 | [Stated, Table V] |\n| Ablation: replacement of generated primitives, inside masks | PSNR / SSIM / LPIPS | without replacement 16.5 / 56.2 / 43.5 | with replacement 22.1 / 73.7 / 36.3 | [Stated, Table V] |\n| Ablation: outside dynamic masks | PSNR / SSIM / LPIPS | hard mask 25.2 / 80.2 / 23.6 | full 26.1 / 84.8 / 21.4 | [Stated, Table V] |\n| Geometry inside dynamic masks | coverage-penalized AbsRel ↓ | hard mask 0.523; without replacement 0.078 | full 0.073 | [Stated, Table VI] |\n| Runtime, StaDy4D, RTX A6000 | tracking / mapping ms per frame ↓ | WildGS-SLAM 372 / 3587; DROID-W 249 / 1661; MonoGS 579 / 1134 | 510 / 1205 | [Stated, Table III] |"
+   },
+   {
+    "md": "What the numbers show. On tracking, DPGS-SLAM matches the best previous method rather than beating it clearly: 1.2 cm on TUM RGB-D equals DROID-W at the reported precision, and 2.7 cm on BONN RGB-D is 0.1 cm below DROID-W, so the main contribution is not tracking accuracy but keeping tracking intact while completing the map [Stated, Table I, §IV-B1]. The tracking ablation shows that this accuracy relies on the masks and the predicted-depth term: without motion masks the TUM error rises to 3.1 cm, with OCLR alone to 2.4 cm, and without the geometric loss to 2.3 cm [Stated, Table IV]. The reconstruction gains sit where the moving objects were: inside the dynamic masks, completion with replacement reaches 22.1 dB PSNR against 11.5–13.9 dB for the three suppression variants, a 9.9 dB gain over adaptive (WildGS-style) weighting, and deleting generated primitives when real pixels arrive adds 5.6 dB over keeping them; outside the masks the configurations differ by about 1 dB [Stated, Table V, §IV-D2]. Geometry follows the same pattern: Metric3D v2 is about as accurate on painted frames (AbsRel 0.053) as on real static frames (0.049), and the map's masked-region error drops from 0.523 with hard masking to 0.073 [Stated, Table VI]. Costs and limitations: tracking takes 510 ms per frame, slower than WildGS-SLAM and DROID-W, mostly from 100 pose iterations (292.1 ms) and motion masks (179.5 ms, of which 50.5 ms block tracking); loading the diffusion model costs 5790 ms once and each completion about 390 ms, run asynchronously; the system is not guaranteed real-time. Periodic flow-based detection can miss a newly entering object for a few frames, regions that are never observed keep possibly wrong generated appearance and geometry, the reconstruction study covers only three synthetic StaDy4D sequences, and no code is released [Stated, §IV-C4, §IV-E]."
+   }
+  ],
+  "focus": "Pose, localization and mapping",
+  "venue": "arXiv 2026",
+  "tags": {
+   "task": [
+    "camera pose estimation",
+    "3D inpainting"
+   ],
+   "family": [
+    "SLAM",
+    "latent diffusion",
+    "U-Net",
+    "optical flow"
+   ],
+   "modality": [
+    "RGB video → camera poses + 3D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "depth",
+    "optical flow"
+   ]
+  },
+  "takeaways": [
+   "**Provenance labels split one map into two roles**: OBSERVED primitives (from real static pixels) drive tracking and mapping; GENERATED primitives (from diffusion-painted pixels) are frozen, rendered for coverage and display only [Stated, §III-C1, §III-C3, §III-C5].",
+   "**Completion runs beside SLAM**: keyframes whose dynamic region is ≥ 3 % uncovered by the map are inpainted by a LoRA-adapted Stable Diffusion model in a separate worker (≈ 390 ms each), lifted with Metric3D v2 depth, and never used for pose estimation [Stated, §III-B2, Eq. 10–14, §IV-C4].",
+   "**Depth-aware replacement**: a later keyframe deletes generated primitives that project onto valid static pixels and lie at most 0.05 m behind the predicted surface; inside dynamic masks this raises PSNR from 16.5 to 22.1 dB [Stated, Eq. 24, Table V].",
+   "**Results**: ATE 1.2 cm (TUM) and 2.7 cm (BONN) from monocular RGB, on par with DROID-W; StaDy4D background PSNR +4.60 dB over WildGS-SLAM; tracking 510 ms/frame [Stated, Tables I–III]."
+  ],
+  "bibtex": "@article{luo2026dpgsslam,\n  title = {DPGS-SLAM: Diffusion-Prior and Provenance-Aware Monocular Gaussian Splatting SLAM for Dynamic Visual Sensing},\n  author = {Luo, Yifan and Matsumaru, Takafumi and Dutta, Vibekananda and He, Xin},\n  journal = {arXiv preprint arXiv:2611.12038},\n  year = {2026}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 560\" role=\"img\" aria-label=\"DPGS-SLAM pipeline: monocular frames with Metric3D v2 depth, OCLR motion discovery and SAM2 masks give a static observation mask; a provenance-labelled Gaussian map is tracked and mapped with observed primitives only; keyframes with large uncovered dynamic regions are completed asynchronously by a LoRA-adapted inpainting model, lifted to generated primitives, and generated primitives are deleted by a depth-aware rule when real observations arrive\" font-size=\"12\">\n<defs><marker id=\"f1-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">DPGS-SLAM: motion masks, provenance-aware 3DGS SLAM and asynchronous completion (cf. paper Fig. 1)</text>\n<text x=\"20\" y=\"48\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(a) Motion mask generation (paper §III-A), every frame; discovery every S = 10 frames</text>\n<text x=\"20\" y=\"186\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(c) Provenance-aware 3DGS SLAM (paper §III-C): only OBSERVED primitives and static pixels drive pose and map optimization</text>\n<text x=\"392\" y=\"340\" font-size=\"11\" fill=\"var(--cds-text-primary)\">(b) Asynchronous diffusion background completion (paper §III-B) and integration</text>\n<g data-claude-anchor=\"inputs\">\n<rect x=\"20\" y=\"58\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"127.5\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">RGB frame + depth [3.1]</text>\n<text x=\"127.5\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">I_t (H, W, 3), monocular only</text>\n<text x=\"127.5\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Metric3D v2 → D̃_t (H, W)</text>\n<text x=\"127.5\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">frozen depth network</text>\n</g>\n<g data-claude-anchor=\"oclr\">\n<rect x=\"272\" y=\"58\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"379.5\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Motion discovery [3.2]</text>\n<text x=\"379.5\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Δ = 10 flow pairs F⁺, F⁻ (Eq. 1)</text>\n<text x=\"379.5\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">OCLR (frozen), (Δ, 4, H, W)</text>\n<text x=\"379.5\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">modal candidates at frame r</text>\n</g>\n<g data-claude-anchor=\"sam2\">\n<rect x=\"524\" y=\"58\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"631.5\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SAM2 masks [3.3]</text>\n<text x=\"631.5\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">IoU ≥ 0.5 greedy association</text>\n<text x=\"631.5\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">box + point prompts, propagate</text>\n<text x=\"631.5\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">M_t = OR of objects (Eq. 2)</text>\n</g>\n<g data-claude-anchor=\"vmask\">\n<rect x=\"776\" y=\"58\" width=\"205\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"878.5\" y=\"76\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Static mask V_t [3.3]</text>\n<text x=\"878.5\" y=\"93\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">V_rgb ⊙ V_depth ⊙ (1 − M_t)</text>\n<text x=\"878.5\" y=\"107\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(Eq. 3)</text>\n<text x=\"878.5\" y=\"121\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(H, W) binary</text>\n</g>\n<g data-claude-anchor=\"gmap\">\n<rect x=\"20\" y=\"196\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"127.5\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Gaussian map [3.4]</text>\n<text x=\"127.5\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">G = G_O ∪ G_G, label q_i (Eq. 15)</text>\n<text x=\"127.5\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">init: back-project V_t_init</text>\n<text x=\"127.5\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">G_O optimized by [3.9], G_G fixed</text>\n</g>\n<g data-claude-anchor=\"track\">\n<rect x=\"272\" y=\"196\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"379.5\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Camera tracking [3.5]</text>\n<text x=\"379.5\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">only G_O, only V_t pixels</text>\n<text x=\"379.5\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">0.9 L_pho + 0.1 L_geo (Eq. 18)</text>\n<text x=\"379.5\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">100 Adam steps → T_CW</text>\n</g>\n<g data-claude-anchor=\"kf\">\n<rect x=\"524\" y=\"196\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"631.5\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Keyframes + trigger [3.6]</text>\n<text x=\"631.5\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">co-visibility IoU of G_O</text>\n<text x=\"631.5\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">U_t = M_t ⊙ (1 − C_t) (Eq. 11)</text>\n<text x=\"631.5\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">submit if a_t ≥ 0.03 (Eq. 13)</text>\n</g>\n<g data-claude-anchor=\"map\">\n<rect x=\"776\" y=\"196\" width=\"205\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"878.5\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Observed mapping [3.9]</text>\n<text x=\"878.5\" y=\"231\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">new G_O from ρ = 0.0625 (Eq. 19)</text>\n<text x=\"878.5\" y=\"245\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">window 10 + 2 keyframes</text>\n<text x=\"878.5\" y=\"259\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">L_map + iso (Eq. 20), 150 it</text>\n</g>\n<g data-claude-anchor=\"lora\">\n<rect x=\"20\" y=\"350\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"127.5\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">LoRA inpainting model [3.7]</text>\n<text x=\"127.5\" y=\"385\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">SD inpainting, frozen U-Net/VAE</text>\n<text x=\"127.5\" y=\"399\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">LoRA rank 8, ε-loss (Eq. 4–9)</text>\n<text x=\"127.5\" y=\"413\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">trained offline on ScanNet(++)</text>\n</g>\n<g data-claude-anchor=\"complete\">\n<rect x=\"272\" y=\"350\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"379.5\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Async completion [3.8]</text>\n<text x=\"379.5\" y=\"385\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">worker thread, 30 steps, CFG 7.5</text>\n<text x=\"379.5\" y=\"399\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">B_t = M ⊙ Î + (1 − M) ⊙ I (Eq. 14)</text>\n<text x=\"379.5\" y=\"413\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">never used for pose</text>\n</g>\n<g data-claude-anchor=\"gen\">\n<rect x=\"524\" y=\"350\" width=\"215\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"631.5\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Generated primitives [3.10]</text>\n<text x=\"631.5\" y=\"385\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">D̂_t = Metric3D(B_t) (Eq. 21)</text>\n<text x=\"631.5\" y=\"399\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">uncovered U_t pixels → 3D (Eq. 22)</text>\n<text x=\"631.5\" y=\"413\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">q_i = GENERATED, fixed</text>\n</g>\n<g data-claude-anchor=\"replace\">\n<rect x=\"776\" y=\"350\" width=\"205\" height=\"92\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"878.5\" y=\"368\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Depth-aware replacement [3.11]</text>\n<text x=\"878.5\" y=\"385\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">project G_G centres (Eq. 23)</text>\n<text x=\"878.5\" y=\"399\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">delete if V_f = 1 and</text>\n<text x=\"878.5\" y=\"413\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">z ≤ D̃_f + 0.05 m (Eq. 24)</text>\n</g>\n<path d=\"M235 104 L270 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"238\" y=\"97\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frames</text>\n<path d=\"M487 104 L522 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"492\" y=\"97\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">cand.</text>\n<path d=\"M739 104 L774 104\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"748\" y=\"97\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">M_t</text>\n<path d=\"M878 150 L878 194\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"884\" y=\"176\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">V_t</text>\n<path d=\"M820 150 L820 166 L380 166 L380 194\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"560\" y=\"162\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">V_t, D̃_t</text>\n<path d=\"M235 242 L270 242\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"240\" y=\"235\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">G_O</text>\n<path d=\"M487 242 L522 242\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"492\" y=\"235\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">T_CW</text>\n<path d=\"M739 242 L774 242\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"742\" y=\"235\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">keyframe</text>\n<path d=\"M600 288 L600 318 L380 318 L380 348\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"400\" y=\"314\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">masked keyframe</text>\n<path d=\"M878 288 L878 348\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"884\" y=\"322\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">V_f, D̃_f</text>\n<path d=\"M235 396 L270 396\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"248\" y=\"389\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">φ</text>\n<path d=\"M487 396 L522 396\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"496\" y=\"389\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">B_t</text>\n<path d=\"M776 410 L741 410\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"744\" y=\"426\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">delete</text>\n<path d=\"M631 442 L631 462 L8 462 L8 268 L18 268\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\" marker-end=\"url(#f1-a)\"></path>\n<text x=\"240\" y=\"458\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">add G_G (when the worker finishes)</text>\n<rect x=\"20\" y=\"492\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"52\" y=\"502\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">frozen pre-trained network</text>\n<rect x=\"210\" y=\"492\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"242\" y=\"502\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">optimized online</text>\n<rect x=\"400\" y=\"492\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"432\" y=\"502\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">geometric rule / mask</text>\n<rect x=\"590\" y=\"492\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"622\" y=\"502\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">generative branch</text>\n<path d=\"M780 498 L806 498\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"5 3\" fill=\"none\"></path>\n<text x=\"812\" y=\"502\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">asynchronous / update</text>\n<text x=\"20\" y=\"535\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Shapes use H × W = 480 × 640 (TUM / BONN frame size, assumed; the paper states no processing resolution). Generated primitives are rendered for visualization only.</text>\n</svg>",
+   "caption": "Figure 1. DPGS-SLAM end to end (cf. paper Fig. 1). Frames and predicted depth [3.1] feed motion discovery [3.2] and SAM2 masks [3.3]; the provenance-labelled map [3.4] is tracked [3.5] and mapped [3.9] with observed content only; keyframes [3.6] with uncovered dynamic regions go to the LoRA inpainting model [3.7, 3.8], whose output becomes generated primitives [3.10] that the replacement rule [3.11] deletes when real observations arrive.",
+   "number": "1",
+   "anchors": {
+    "inputs": "s3-1",
+    "oclr": "s3-2",
+    "sam2": "s3-3",
+    "vmask": "s3-3",
+    "gmap": "s3-4",
+    "track": "s3-5",
+    "kf": "s3-6",
+    "map": "s3-9",
+    "lora": "s3-7",
+    "complete": "s3-8",
+    "gen": "s3-10",
+    "replace": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 1"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  I[\"I_t (480,640,3)\"] --> M3D[\"Metric3D v2 (frozen)\"]\n  M3D -->|\"D̃_t (480,640)\"| V[\"finite & > 0 → V_depth\"]\n  V -->|\"(480,640)\"| OUT[\"to 3.3–3.5, 3.9, 3.11\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class M3D attn\n  class V conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "I_t (480,640,3)",
+      "type": "io"
+     },
+     {
+      "id": "M3D",
+      "label": "Metric3D v2 (frozen)",
+      "type": "embed"
+     },
+     {
+      "id": "V",
+      "label": "finite & > 0 → V_depth",
+      "type": "preprocess"
+     },
+     {
+      "id": "OUT",
+      "label": "to 3.3–3.5, 3.9, 3.11",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "M3D",
+      "kind": "main"
+     },
+     {
+      "from": "M3D",
+      "to": "V",
+      "kind": "main",
+      "label": "D̃_t (480,640)"
+     },
+     {
+      "from": "V",
+      "to": "OUT",
+      "kind": "main",
+      "label": "(480,640)"
+     }
+    ]
+   },
+   "caption": "Figure 2. Per-frame metric depth (cf. paper Fig. 5): one frozen network gives the depth used by every geometric term.",
+   "number": "2",
+   "paper_ref": "cf. paper Fig. 5, §III-C2"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 380\" role=\"img\" aria-label=\"Motion mask generation: at a detection frame r, ten forward and backward optical-flow pairs are stacked into a four-channel input for OCLR, whose modal masks are matched to SAM2's propagated masks by greedy IoU; matched objects keep their identity and unmatched candidates become new objects; SAM2 refines the masks from box and point prompts and propagates them; the union of object masks is the motion mask, and its complement with validity masks is the static observation mask\" font-size=\"12\">\n<defs><marker id=\"f3-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Motion masks from flow-based discovery and SAM2 tracking (cf. paper Fig. 2, Eq. 1–3)</text>\n<g data-claude-anchor=\"flows\">\n<rect x=\"20\" y=\"50\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"120.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Optical flow [3.2]</text>\n<text x=\"120.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F⁺_s = F(I_s, I_s+1)</text>\n<text x=\"120.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">F⁻_s = F(I_s, I_s−1)</text>\n<text x=\"120.0\" y=\"113\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">s = r−9 … r, (10, 4, H, W)</text>\n</g>\n<g data-claude-anchor=\"oclr\">\n<rect x=\"255\" y=\"50\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"355.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">OCLR (frozen) [3.2]</text>\n<text x=\"355.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">amodal layers + ordering</text>\n<text x=\"355.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">→ modal masks at frame r</text>\n<text x=\"355.0\" y=\"113\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">candidates c_1 … c_m</text>\n</g>\n<g data-claude-anchor=\"match\">\n<rect x=\"490\" y=\"50\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"590.0\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Association [3.3]</text>\n<text x=\"590.0\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">IoU(c_j, SAM2 mask of id i)</text>\n<text x=\"590.0\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">greedy, descending, ≥ 0.5</text>\n<text x=\"590.0\" y=\"113\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">unmatched → new id</text>\n</g>\n<g data-claude-anchor=\"prop\">\n<rect x=\"490\" y=\"200\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"590.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SAM2 tracker [3.3]</text>\n<text x=\"590.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">memory of registered ids O_t</text>\n<text x=\"590.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">propagate every frame</text>\n<text x=\"590.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">M_t^(i) visible masks</text>\n</g>\n<g data-claude-anchor=\"refine\">\n<rect x=\"725\" y=\"50\" width=\"215\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"832.5\" y=\"68\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Prompted refinement [3.3]</text>\n<text x=\"832.5\" y=\"85\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">box + interior positive points</text>\n<text x=\"832.5\" y=\"99\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">refine (matched) / init (new)</text>\n<text x=\"832.5\" y=\"113\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">used from frame r onward</text>\n</g>\n<g data-claude-anchor=\"union\">\n<rect x=\"255\" y=\"200\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"355.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Motion mask [3.3]</text>\n<text x=\"355.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">M_t = ⋁_i M_t^(i) (Eq. 2)</text>\n<text x=\"355.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">objects stay masked</text>\n<text x=\"355.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">while stopped and visible</text>\n</g>\n<g data-claude-anchor=\"vmask\">\n<rect x=\"20\" y=\"200\" width=\"200\" height=\"110\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"120.0\" y=\"218\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">Static mask [3.3]</text>\n<text x=\"120.0\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">V_t = V_rgb ⊙ V_depth ⊙ (1 − M_t)</text>\n<text x=\"120.0\" y=\"249\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">(Eq. 3)</text>\n<text x=\"120.0\" y=\"263\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">drives tracking + mapping</text>\n</g>\n<path d=\"M220 105 L253 105\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"224\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">flows</text>\n<path d=\"M455 105 L488 105\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"462\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">modal</text>\n<path d=\"M690 105 L723 105\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"698\" y=\"98\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">ids</text>\n<path d=\"M590 200 L590 162\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"596\" y=\"184\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">masks at r</text>\n<path d=\"M832 160 L832 255 L692 255\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"742\" y=\"250\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">refined masks</text>\n<path d=\"M490 255 L457 255\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"459\" y=\"248\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">masks</text>\n<path d=\"M255 255 L222 255\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f3-a)\"></path>\n<text x=\"228\" y=\"248\" text-anchor=\"start\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">M_t</text>\n<rect x=\"20\" y=\"340\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-3)\" stroke-dasharray=\"5 3\"></rect>\n<text x=\"52\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">frozen pre-trained network</text>\n<rect x=\"260\" y=\"340\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"292\" y=\"350\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">matching / mask algebra</text>\n</svg>",
+   "caption": "Figure 3. Motion mask generation (cf. paper Fig. 2): flow windows feed OCLR [3.2]; candidates are associated with SAM2's tracked objects, refined and propagated, and their union gives the motion and static masks [3.3].",
+   "number": "3",
+   "anchors": {
+    "flows": "s3-2",
+    "oclr": "s3-2",
+    "match": "s3-3",
+    "prop": "s3-3",
+    "refine": "s3-3",
+    "union": "s3-3",
+    "vmask": "s3-3"
+   },
+   "paper_ref": "cf. paper Fig. 2, Eq. 1–3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  V[\"V_t_init (480,640)\"] --> BP[\"back-project with D̃, K\"]\n  D[\"D̃_t_init (480,640)\"] --> BP\n  BP -->|\"(N_s,3) centres\"| GO[\"G_O, q = OBSERVED\"]\n  GG[\"G_G, q = GENERATED (empty)\"]\n  GO --> R1[\"tracking / mapping (3.5, 3.9)\"]\n  GO --> R2[\"coverage + display (3.6)\"]\n  GG --> R2\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class GO attn\n  class BP conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "V",
+      "label": "V_t_init (480,640)",
+      "type": "io"
+     },
+     {
+      "id": "BP",
+      "label": "back-project with D̃, K",
+      "type": "preprocess"
+     },
+     {
+      "id": "D",
+      "label": "D̃_t_init (480,640)",
+      "type": "io"
+     },
+     {
+      "id": "GO",
+      "label": "G_O, q = OBSERVED",
+      "type": "repr"
+     },
+     {
+      "id": "GG",
+      "label": "G_G, q = GENERATED (empty)",
+      "type": "repr"
+     },
+     {
+      "id": "R1",
+      "label": "tracking / mapping (3.5, 3.9)",
+      "type": "other"
+     },
+     {
+      "id": "R2",
+      "label": "coverage + display (3.6)",
+      "type": "render"
+     }
+    ],
+    "edges": [
+     {
+      "from": "V",
+      "to": "BP",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "BP",
+      "kind": "main"
+     },
+     {
+      "from": "BP",
+      "to": "GO",
+      "kind": "main",
+      "label": "(N_s,3) centres"
+     },
+     {
+      "from": "GO",
+      "to": "R1",
+      "kind": "main"
+     },
+     {
+      "from": "GO",
+      "to": "R2",
+      "kind": "main"
+     },
+     {
+      "from": "GG",
+      "to": "R2",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 4. Provenance-labelled map and initialization (cf. paper Fig. 5, Eq. 15): only G_O feeds optimization; G_O ∪ G_G is rendered for coverage and visualization.",
+   "number": "4",
+   "paper_ref": "cf. paper Fig. 5, Eq. 15"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  P0[\"T_CW init (previous pose)\"] --> R[\"render G_O: rgb (480,640,3), depth (480,640)\"]\n  R --> L[\"0.9·L_pho + 0.1·L_geo on V_t (Eq. 16–18)\"]\n  I[\"I_t, D̃_t, V_t\"] --> L\n  L -->|\"∇ pose only\"| A[\"Adam step (lr 0.003 rot / 0.001 trans)\"]\n  A -->|\"× 100\"| R\n  A --> OUT[\"T_CW^t (4,4)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class R attn\n  class L conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "P0",
+      "label": "T_CW init (previous pose)",
+      "type": "io"
+     },
+     {
+      "id": "R",
+      "label": "render G_O: rgb (480,640,3), depth (480,640)",
+      "type": "render"
+     },
+     {
+      "id": "L",
+      "label": "0.9·L_pho + 0.1·L_geo on V_t (Eq. 16–18)",
+      "type": "loss"
+     },
+     {
+      "id": "I",
+      "label": "I_t, D̃_t, V_t",
+      "type": "io"
+     },
+     {
+      "id": "A",
+      "label": "Adam step (lr 0.003 rot / 0.001 trans)",
+      "type": "other"
+     },
+     {
+      "id": "OUT",
+      "label": "T_CW^t (4,4)",
+      "type": "io"
+     }
+    ],
+    "edges": [
+     {
+      "from": "P0",
+      "to": "R",
+      "kind": "main"
+     },
+     {
+      "from": "R",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "I",
+      "to": "L",
+      "kind": "main"
+     },
+     {
+      "from": "L",
+      "to": "A",
+      "kind": "main",
+      "label": "∇ pose only"
+     },
+     {
+      "from": "A",
+      "to": "R",
+      "kind": "main",
+      "label": "× 100"
+     },
+     {
+      "from": "A",
+      "to": "OUT",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 5. Tracking loop (cf. paper Fig. 1 (c.1)): only the pose is optimized, only observed primitives and static pixels count.",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 1 (c.1), Eq. 16–18"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  P[\"T_CW^t\"] --> CV[\"IoU of visible G_O vs last keyframe\"]\n  CV -->|\"low IoU or large motion\"| KF[\"keyframe\"]\n  KF --> ACC[\"render A_all of G_O ∪ G_G (480,640)\"]\n  ACC -->|\"≥ 0.5 → C_t\"| U[\"U_t = M_t ⊙ (1 − C_t)\"]\n  U -->|\"a_t ≥ 0.03\"| TASK[\"submit to worker (3.8)\"]\n  KF --> MAP[\"mapping (3.9)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class ACC attn\n  class U conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "P",
+      "label": "T_CW^t",
+      "type": "io"
+     },
+     {
+      "id": "CV",
+      "label": "IoU of visible G_O vs last keyframe",
+      "type": "other"
+     },
+     {
+      "id": "KF",
+      "label": "keyframe",
+      "type": "other"
+     },
+     {
+      "id": "ACC",
+      "label": "render A_all of G_O ∪ G_G (480,640)",
+      "type": "render"
+     },
+     {
+      "id": "U",
+      "label": "U_t = M_t ⊙ (1 − C_t)",
+      "type": "other"
+     },
+     {
+      "id": "TASK",
+      "label": "submit to worker (3.8)",
+      "type": "diffusion"
+     },
+     {
+      "id": "MAP",
+      "label": "mapping (3.9)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "P",
+      "to": "CV",
+      "kind": "main"
+     },
+     {
+      "from": "CV",
+      "to": "KF",
+      "kind": "main",
+      "label": "low IoU or large motion"
+     },
+     {
+      "from": "KF",
+      "to": "ACC",
+      "kind": "main"
+     },
+     {
+      "from": "ACC",
+      "to": "U",
+      "kind": "main",
+      "label": "≥ 0.5 → C_t"
+     },
+     {
+      "from": "U",
+      "to": "TASK",
+      "kind": "main",
+      "label": "a_t ≥ 0.03"
+     },
+     {
+      "from": "KF",
+      "to": "MAP",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 6. Keyframe selection and the completion trigger (cf. paper Fig. 1 (c.2), Eq. 10–13).",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 1 (c.2), Eq. 10–13"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  GT[\"I_gt (480,640,3)\"] --> MASK[\"mask with M_tr (Eq. 4)\"]\n  GT --> E1[\"E_VAE (frozen)\"]\n  MASK --> E2[\"E_VAE (frozen)\"]\n  E1 -->|\"z_0 (4,60,80)\"| NOISE[\"z_n (Eq. 7)\"]\n  E2 -->|\"z_mask (4,60,80)\"| CAT[\"concat 9 ch\"]\n  NOISE --> CAT\n  MTR[\"M_tr → S (1,60,80)\"] --> CAT\n  CAT --> UNET[\"U-Net θ0 frozen + LoRA φ (r = 8)\"]\n  UNET -->|\"ε̂ (4,60,80)\"| LOSS[\"‖ε̂ − ε‖² (Eq. 9)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class UNET attn\n  class LOSS conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "GT",
+      "label": "I_gt (480,640,3)",
+      "type": "io"
+     },
+     {
+      "id": "MASK",
+      "label": "mask with M_tr (Eq. 4)",
+      "type": "preprocess"
+     },
+     {
+      "id": "E1",
+      "label": "E_VAE (frozen)",
+      "type": "vae"
+     },
+     {
+      "id": "E2",
+      "label": "E_VAE (frozen)",
+      "type": "vae"
+     },
+     {
+      "id": "NOISE",
+      "label": "z_n (Eq. 7)",
+      "type": "sample"
+     },
+     {
+      "id": "CAT",
+      "label": "concat 9 ch",
+      "type": "concat"
+     },
+     {
+      "id": "MTR",
+      "label": "M_tr → S (1,60,80)",
+      "type": "preprocess"
+     },
+     {
+      "id": "UNET",
+      "label": "U-Net θ0 frozen + LoRA φ (r = 8)",
+      "type": "diffusion"
+     },
+     {
+      "id": "LOSS",
+      "label": "‖ε̂ − ε‖² (Eq. 9)",
+      "type": "loss"
+     }
+    ],
+    "edges": [
+     {
+      "from": "GT",
+      "to": "MASK",
+      "kind": "main"
+     },
+     {
+      "from": "GT",
+      "to": "E1",
+      "kind": "main"
+     },
+     {
+      "from": "MASK",
+      "to": "E2",
+      "kind": "main"
+     },
+     {
+      "from": "E1",
+      "to": "NOISE",
+      "kind": "main",
+      "label": "z_0 (4,60,80)"
+     },
+     {
+      "from": "E2",
+      "to": "CAT",
+      "kind": "main",
+      "label": "z_mask (4,60,80)"
+     },
+     {
+      "from": "NOISE",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "MTR",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "CAT",
+      "to": "UNET",
+      "kind": "main"
+     },
+     {
+      "from": "UNET",
+      "to": "LOSS",
+      "kind": "main",
+      "label": "ε̂ (4,60,80)"
+     }
+    ]
+   },
+   "caption": "Figure 7. LoRA fine-tuning of the inpainting model (cf. paper Fig. 3, Eq. 4–9).",
+   "number": "7",
+   "paper_ref": "cf. paper Fig. 3, Eq. 4–9"
+  },
+  {
+   "id": "fig-8",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 330\" role=\"img\" aria-label=\"Asynchronous timeline: the tracking lane runs on every frame, mapping runs on each keyframe, and a separate diffusion worker completes eligible keyframes; when a result arrives, generated primitives are added at the saved pose without blocking tracking\" font-size=\"12\">\n<defs><marker id=\"f8-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Asynchronous completion: tracking never waits for diffusion (cf. paper Fig. 4, §IV-C4)</text>\n<text x=\"20\" y=\"86\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Tracking [3.5]</text>\n<path d=\"M190 82 L930 82\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 4\"></path>\n<text x=\"20\" y=\"156\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Mapping [3.9]</text>\n<path d=\"M190 152 L930 152\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 4\"></path>\n<text x=\"20\" y=\"226\" font-size=\"11\" fill=\"var(--cds-text-primary)\">Diffusion worker [3.8]</text>\n<path d=\"M190 222 L930 222\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"2 4\"></path>\n<g data-claude-anchor=\"tracklane\">\n<rect x=\"195\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"235\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"275\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"315\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"355\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"395\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"435\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"475\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"515\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"555\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"595\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"635\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"675\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"715\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"755\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"795\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"835\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<rect x=\"875\" y=\"72\" width=\"30\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"195\" y=\"64\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">frame t: 100 pose iterations on G_O (510 ms/frame incl. masks, Table III)</text></g>\n<g data-claude-anchor=\"maplane\">\n<rect x=\"225\" y=\"142\" width=\"110\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.32\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"280\" y=\"156\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--cds-text-primary)\">keyframe: 150 it</text>\n<rect x=\"465\" y=\"142\" width=\"110\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.32\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"520\" y=\"156\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--cds-text-primary)\">keyframe: 150 it</text>\n<rect x=\"745\" y=\"142\" width=\"110\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.32\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"800\" y=\"156\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--cds-text-primary)\">keyframe: 150 it</text>\n</g>\n<g data-claude-anchor=\"worker\">\n<rect x=\"235\" y=\"212\" width=\"165\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"317.5\" y=\"226\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--cds-text-primary)\">inpaint (≈ 390 ms)</text>\n<rect x=\"475\" y=\"212\" width=\"165\" height=\"20\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.25\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"557.5\" y=\"226\" text-anchor=\"middle\" font-size=\"9.5\" fill=\"var(--cds-text-primary)\">inpaint (≈ 390 ms)</text>\n</g>\n<path d=\"M232 164 L238 210\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f8-a)\"></path>\n<path d=\"M472 164 L478 210\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f8-a)\"></path>\n<g data-claude-anchor=\"integrate\">\n<path d=\"M400 222 L420 250 L420 260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f8-a)\"></path>\n<path d=\"M640 222 L660 250 L660 260\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.3\" marker-end=\"url(#f8-a)\"></path>\n<text x=\"330\" y=\"276\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">integrate [3.10]: recompute coverage at the saved pose, add G_G</text></g>\n<text x=\"745\" y=\"200\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">a_t &lt; 0.03: no task</text>\n<rect x=\"20\" y=\"298\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-1)\"></rect>\n<text x=\"52\" y=\"308\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">online optimization</text>\n<rect x=\"240\" y=\"298\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"272\" y=\"308\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">diffusion worker</text>\n</svg>",
+   "caption": "Figure 8. Asynchronous execution (cf. paper Fig. 4, §IV-C4): tracking [3.5] and mapping [3.9] continue while the worker [3.8] inpaints; finished results are integrated [3.10] at their saved pose.",
+   "number": "8",
+   "anchors": {
+    "tracklane": "s3-5",
+    "maplane": "s3-9",
+    "worker": "s3-8",
+    "integrate": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 4, §IV-C4"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  KF[\"keyframe f: I_f, D̃_f, V_f\"] --> S[\"Sample_ρ(V_f), ρ = 0.0625\"]\n  S -->|\"(≤ 19200, 3)\"| ADD[\"new G_O (q = OBSERVED)\"]\n  ADD --> OPT[\"150 it: Σ_W (0.9 L_pho + 0.1 L_geo) + 10 · iso\"]\n  WIN[\"W = 10 window + 2 random\"] --> OPT\n  OPT --> GO[\"updated G_O\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class OPT attn\n  class S conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "KF",
+      "label": "keyframe f: I_f, D̃_f, V_f",
+      "type": "io"
+     },
+     {
+      "id": "S",
+      "label": "Sample_ρ(V_f), ρ = 0.0625",
+      "type": "sample"
+     },
+     {
+      "id": "ADD",
+      "label": "new G_O (q = OBSERVED)",
+      "type": "repr"
+     },
+     {
+      "id": "OPT",
+      "label": "150 it: Σ_W (0.9 L_pho + 0.1 L_geo) + 10 · iso",
+      "type": "loss"
+     },
+     {
+      "id": "WIN",
+      "label": "W = 10 window + 2 random",
+      "type": "other"
+     },
+     {
+      "id": "GO",
+      "label": "updated G_O",
+      "type": "repr"
+     }
+    ],
+    "edges": [
+     {
+      "from": "KF",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "S",
+      "to": "ADD",
+      "kind": "main",
+      "label": "(≤ 19200, 3)"
+     },
+     {
+      "from": "ADD",
+      "to": "OPT",
+      "kind": "main"
+     },
+     {
+      "from": "WIN",
+      "to": "OPT",
+      "kind": "main"
+     },
+     {
+      "from": "OPT",
+      "to": "GO",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 9. Mapping on observed content (cf. paper Fig. 1 (c.3), Eq. 19–20).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 1 (c.3), Eq. 19–20"
+  },
+  {
+   "id": "fig-10",
+   "kind": "svg",
+   "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 900 330\" role=\"img\" aria-label=\"Depth-aware replacement seen from the side: a later keyframe projects each generated primitive centre to its nearest pixel; if that pixel is a valid static pixel and the primitive lies in front of the predicted static surface or less than 5 cm behind it, the primitive is deleted; primitives further behind, or projecting onto masked pixels, are kept\" font-size=\"12\">\n<defs><marker id=\"f11-a\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M0 0L10 5L0 10z\" fill=\"var(--cds-chart-axis)\"></path></marker></defs>\n<text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Which generated primitives are deleted (cf. paper Eq. 23–24)</text>\n<g data-claude-anchor=\"proj\">\n<circle cx=\"70\" cy=\"170\" r=\"8\" fill=\"var(--cds-chart-categorical-1)\"></circle>\n<text x=\"70\" y=\"198\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">keyframe f, T_CW^f</text>\n<path d=\"M78 170 L820 170\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.2\" marker-end=\"url(#f11-a)\"></path>\n<text x=\"100\" y=\"160\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">ray through pixel u_i,f = round(π(K p_i,f))</text>\n</g>\n<g data-claude-anchor=\"rule\">\n<path d=\"M560 60 L560 280\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"3\"></path>\n<text x=\"560\" y=\"52\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">predicted static surface D̃_f(u)</text>\n<rect x=\"560\" y=\"60\" width=\"40\" height=\"220\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\"></rect>\n<text x=\"604\" y=\"292\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">τ_replace = 0.05 m</text>\n<circle cx=\"380\" cy=\"170\" r=\"9\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\" stroke=\"var(--cds-chart-categorical-2)\"></circle>\n<text x=\"380\" y=\"215\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">in front: delete</text>\n<circle cx=\"585\" cy=\"170\" r=\"9\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.5\" stroke=\"var(--cds-chart-categorical-2)\"></circle>\n<text x=\"585\" y=\"235\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">within band: delete</text>\n<circle cx=\"730\" cy=\"170\" r=\"9\" fill=\"none\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"2\"></circle>\n<text x=\"730\" y=\"215\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">far behind: keep</text>\n<text x=\"730\" y=\"229\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--cds-text-secondary)\">(unverified from this view)</text>\n<text x=\"40\" y=\"262\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">[3.11] delete ⇔ z &gt; 0, u in image, V_f(u) = 1, z ≤ D̃_f(u) + τ_replace.</text>\n<text x=\"40\" y=\"278\" font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">Pixel masked as dynamic (V_f = 0): keep, the real surface is still hidden.</text>\n</g>\n<rect x=\"20\" y=\"305\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-categorical-2)\"></rect>\n<text x=\"52\" y=\"315\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">generated primitive (G_G)</text>\n<rect x=\"280\" y=\"305\" width=\"26\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.16\" stroke=\"var(--cds-chart-status-good)\"></rect>\n<text x=\"312\" y=\"315\" font-size=\"10.5\" fill=\"var(--cds-text-primary)\">observed surface + tolerance</text>\n</svg>",
+   "caption": "Figure 10. Depth-aware replacement (cf. paper Eq. 23–24): the projected centre [3.11] decides deletion by the static mask and the tolerance band behind the predicted surface.",
+   "number": "10",
+   "anchors": {
+    "proj": "s3-11",
+    "rule": "s3-11"
+   },
+   "paper_ref": "cf. paper Eq. 23–24"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IN[\"I_t (480,640,3)\"] --> D[\"Metric3D v2 (3.1)\"]\n  IN --> MD[\"OCLR discovery (3.2)\"]\n  MD --> SM[\"SAM2 masks, V_t (3.3)\"]\n  D --> SM\n  SM --> TR[\"tracking on G_O (3.5)\"]\n  GM[\"G_O ∪ G_G (3.4)\"] --> TR\n  TR --> KF[\"keyframe + trigger (3.6)\"]\n  KF --> MP[\"observed mapping (3.9)\"]\n  MP --> GM\n  KF --> WK[\"async inpainting (3.8)\"]\n  LO[\"LoRA model (3.7, offline)\"] --> WK\n  WK --> GN[\"generated primitives (3.10)\"]\n  GN --> GM\n  KF --> RP[\"replacement (3.11)\"]\n  RP --> GM\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class WK,LO attn\n  class TR,MP conv",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IN",
+      "label": "I_t (480,640,3)",
+      "type": "io"
+     },
+     {
+      "id": "D",
+      "label": "Metric3D v2 (3.1)",
+      "type": "embed"
+     },
+     {
+      "id": "MD",
+      "label": "OCLR discovery (3.2)",
+      "type": "embed"
+     },
+     {
+      "id": "SM",
+      "label": "SAM2 masks, V_t (3.3)",
+      "type": "preprocess"
+     },
+     {
+      "id": "TR",
+      "label": "tracking on G_O (3.5)",
+      "type": "loss"
+     },
+     {
+      "id": "GM",
+      "label": "G_O ∪ G_G (3.4)",
+      "type": "repr"
+     },
+     {
+      "id": "KF",
+      "label": "keyframe + trigger (3.6)",
+      "type": "other"
+     },
+     {
+      "id": "MP",
+      "label": "observed mapping (3.9)",
+      "type": "loss"
+     },
+     {
+      "id": "WK",
+      "label": "async inpainting (3.8)",
+      "type": "diffusion"
+     },
+     {
+      "id": "LO",
+      "label": "LoRA model (3.7, offline)",
+      "type": "diffusion"
+     },
+     {
+      "id": "GN",
+      "label": "generated primitives (3.10)",
+      "type": "repr"
+     },
+     {
+      "id": "RP",
+      "label": "replacement (3.11)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IN",
+      "to": "D",
+      "kind": "main"
+     },
+     {
+      "from": "IN",
+      "to": "MD",
+      "kind": "main"
+     },
+     {
+      "from": "MD",
+      "to": "SM",
+      "kind": "main"
+     },
+     {
+      "from": "D",
+      "to": "SM",
+      "kind": "main"
+     },
+     {
+      "from": "SM",
+      "to": "TR",
+      "kind": "main"
+     },
+     {
+      "from": "GM",
+      "to": "TR",
+      "kind": "main"
+     },
+     {
+      "from": "TR",
+      "to": "KF",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "MP",
+      "kind": "main"
+     },
+     {
+      "from": "MP",
+      "to": "GM",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "WK",
+      "kind": "main"
+     },
+     {
+      "from": "LO",
+      "to": "WK",
+      "kind": "main"
+     },
+     {
+      "from": "WK",
+      "to": "GN",
+      "kind": "main"
+     },
+     {
+      "from": "GN",
+      "to": "GM",
+      "kind": "main"
+     },
+     {
+      "from": "KF",
+      "to": "RP",
+      "kind": "main"
+     },
+     {
+      "from": "RP",
+      "to": "GM",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 11. Information flow (cf. paper Fig. 1): the observed subset drives tracking and mapping; the generated subset is written by the worker and pruned by replacement.",
+   "number": "11",
+   "paper_ref": "cf. paper Fig. 1"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "frame height",
+   "kind": "input",
+   "display": "480",
+   "prov_text": "[Assumed, TUM / BONN frame size; not stated in the paper]",
+   "value": 480,
+   "prov": {
+    "label": "assumed",
+    "cite": "TUM / BONN frame size; not stated in the paper"
+   },
+   "min": 96,
+   "max": 1080,
+   "step": 8
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "frame width",
+   "kind": "input",
+   "display": "640",
+   "prov_text": "[Assumed, as H]",
+   "value": 640,
+   "prov": {
+    "label": "assumed",
+    "cite": "as H"
+   },
+   "min": 128,
+   "max": 1920,
+   "step": 8
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "frames in the sequence",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "[Stated, §III-A] symbol only",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   }
+  },
+  {
+   "id": "S",
+   "latex": "S",
+   "name": "motion-discovery interval (frames)",
+   "kind": "const",
+   "display": "10",
+   "prov_text": "[Stated, §IV-A4]",
+   "value": 10,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "id": "Delta",
+   "latex": "Δ",
+   "name": "flow pairs per detection window",
+   "kind": "const",
+   "display": "10",
+   "prov_text": "[Stated, §IV-A4]",
+   "value": 10,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "id": "n_obj",
+   "latex": "n_{\\text{obj}}",
+   "name": "registered dynamic objects",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "[Stated, §III-A] symbol O_t",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   }
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Assumed, Stable Diffusion VAE; paper gives the symbol only]",
+   "value": 4,
+   "prov": {
+    "label": "assumed",
+    "cite": "Stable Diffusion VAE; paper gives the symbol only"
+   }
+  },
+  {
+   "id": "H_z",
+   "latex": "H_{\\text{z}}",
+   "name": "latent height",
+   "kind": "derived",
+   "display": "60",
+   "prov_text": "[Derived] H / 8 [Assumed, SD VAE factor 8]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/8"
+  },
+  {
+   "id": "W_z",
+   "latex": "W_{\\text{z}}",
+   "name": "latent width",
+   "kind": "derived",
+   "display": "80",
+   "prov_text": "[Derived] W / 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/8"
+  },
+  {
+   "id": "r",
+   "latex": "r",
+   "name": "LoRA rank",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Stated, §IV-A4]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   },
+   "min": 1,
+   "max": 64,
+   "step": 1
+  },
+  {
+   "id": "d_ctx",
+   "latex": "d_{\\text{ctx}}",
+   "name": "text-embedding width of the U-Net cross-attention",
+   "kind": "input",
+   "display": "768",
+   "prov_text": "[Assumed, Stable Diffusion 1.x inpainting; alternatives: 1024 for SD 2 inpainting]",
+   "value": 768,
+   "prov": {
+    "label": "assumed",
+    "cite": "Stable Diffusion 1.x inpainting; alternatives: 1024 for SD 2 inpainting"
+   },
+   "min": 768,
+   "max": 1024,
+   "step": 256
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "maximum spherical-harmonics degree",
+   "kind": "input",
+   "display": "3",
+   "prov_text": "[Assumed, 3DGS default followed per §IV-A4; alternatives: 0 as in MonoGS]",
+   "value": 3,
+   "prov": {
+    "label": "assumed",
+    "cite": "3DGS default followed per §IV-A4; alternatives: 0 as in MonoGS"
+   },
+   "min": 0,
+   "max": 3,
+   "step": 1
+  },
+  {
+   "id": "rho",
+   "latex": "\\rho",
+   "name": "fraction of valid static pixels turned into new observed primitives",
+   "kind": "input",
+   "display": "0.0625",
+   "prov_text": "[Stated, §IV-A4]",
+   "value": 0.0625,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   },
+   "min": 0.01,
+   "max": 1,
+   "step": 0.0025
+  },
+  {
+   "id": "N_s",
+   "latex": "N_{\\text{s}}",
+   "name": "new observed primitives per keyframe (upper bound, all pixels valid)",
+   "kind": "derived",
+   "display": "19,200",
+   "prov_text": "[Derived] ρ · H · W = 0.0625 · 480 · 640",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "rho*H*W"
+  },
+  {
+   "id": "W_c",
+   "latex": "W_{\\text{c}}",
+   "name": "keyframes in the sliding window",
+   "kind": "const",
+   "display": "10",
+   "prov_text": "[Stated, §IV-A4]",
+   "value": 10,
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "id": "W_r",
+   "latex": "W_{\\text{r}}",
+   "name": "random past keyframes per mapping step",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, §III-C5, §IV-A4]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C5, §IV-A4"
+   }
+  },
+  {
+   "id": "N_O",
+   "latex": "N_{\\text{O}}",
+   "name": "observed primitives in the map",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "[Stated, §III-C1] symbol G_O",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C1"
+   }
+  },
+  {
+   "id": "N_G",
+   "latex": "N_{\\text{G}}",
+   "name": "generated primitives in the map",
+   "kind": "input",
+   "display": "data dependent",
+   "prov_text": "[Stated, §III-C1] symbol G_G",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C1"
+   }
+  },
+  {
+   "id": "P_g",
+   "latex": "P_{\\text{g}}",
+   "name": "trainable values per Gaussian",
+   "kind": "derived",
+   "display": "59",
+   "prov_text": "[Derived] 3 + 3 + 4 + 1 + 3 · (L + 1)² (§4.4)",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "11+3*(L+1)^2"
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "TUM / BONN frame 480 × 640, SD 1.x inpainting, SH degree 3 (assumed)",
+   "values": {}
+  },
+  {
+   "id": "sh0",
+   "name": "MonoGS-style colour, SH degree 0 (alternative)",
+   "values": {
+    "L": {
+     "value": 0,
+     "prov": {
+      "label": "assumed",
+      "cite": "MonoGS default; paper gives L symbolically"
+     }
+    }
+   }
+  },
+  {
+   "id": "sd2",
+   "name": "SD 2 inpainting text width 1024 (alternative)",
+   "values": {
+    "d_ctx": {
+     "value": 1024,
+     "prov": {
+      "label": "assumed",
+      "cite": "base-model version not stated"
+     }
+    }
+   }
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "inputs",
+    "label": "RGB frame + Metric3D v2",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "D̃_t, validity"
+   },
+   {
+    "id": "oclr",
+    "label": "Motion discovery (OCLR)",
+    "type": "embed",
+    "stage": "s3-2",
+    "sublabel": "every S = 10 frames, Eq. 1"
+   },
+   {
+    "id": "sam2",
+    "label": "SAM2 masks + static mask",
+    "type": "preprocess",
+    "stage": "s3-3",
+    "sublabel": "Eq. 2–3"
+   },
+   {
+    "id": "gmap",
+    "label": "Provenance-labelled map",
+    "type": "repr",
+    "stage": "s3-4",
+    "sublabel": "G_O ∪ G_G, Eq. 15"
+   },
+   {
+    "id": "track",
+    "label": "Camera tracking",
+    "type": "loss",
+    "stage": "s3-5",
+    "sublabel": "G_O only, Eq. 16–18"
+   },
+   {
+    "id": "kf",
+    "label": "Keyframes + trigger",
+    "type": "other",
+    "stage": "s3-6",
+    "sublabel": "Eq. 10–13"
+   },
+   {
+    "id": "map",
+    "label": "Observed mapping",
+    "type": "loss",
+    "stage": "s3-9",
+    "sublabel": "Eq. 19–20"
+   },
+   {
+    "id": "lora",
+    "label": "LoRA inpainting model",
+    "type": "diffusion",
+    "stage": "s3-7",
+    "sublabel": "offline, Eq. 4–9",
+    "phase": "train"
+   },
+   {
+    "id": "complete",
+    "label": "Async completion",
+    "type": "diffusion",
+    "stage": "s3-8",
+    "sublabel": "worker, Eq. 14"
+   },
+   {
+    "id": "gen",
+    "label": "Generated primitives",
+    "type": "repr",
+    "stage": "s3-10",
+    "sublabel": "Eq. 21–22"
+   },
+   {
+    "id": "replace",
+    "label": "Depth-aware replacement",
+    "type": "other",
+    "stage": "s3-11",
+    "sublabel": "Eq. 23–24"
+   }
+  ],
+  "edges": [
+   {
+    "from": "inputs",
+    "to": "oclr",
+    "shape": [
+     "Delta",
+     "4",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "oclr",
+    "to": "sam2",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "label": "cand."
+   },
+   {
+    "from": "sam2",
+    "to": "track",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "gmap",
+    "to": "track",
+    "shape": [
+     "N_O",
+     "P_g"
+    ]
+   },
+   {
+    "from": "track",
+    "to": "kf",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   {
+    "from": "kf",
+    "to": "map",
+    "label": "kf"
+   },
+   {
+    "from": "kf",
+    "to": "complete",
+    "label": "task"
+   },
+   {
+    "from": "lora",
+    "to": "complete",
+    "kind": "cross",
+    "label": "φ"
+   },
+   {
+    "from": "complete",
+    "to": "gen",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ]
+   },
+   {
+    "from": "gen",
+    "to": "replace",
+    "shape": [
+     "N_G",
+     "3"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Monocular input and predicted metric depth",
+   "purpose": "Per-frame input and Metric3D v2 depth: gives every frame a metric depth map, the substitute for a depth sensor used by initialization, tracking, mapping and the replacement rule [Stated, §III-C2, §III-C3].",
+   "input": {
+    "md": "RGB frame I_t, `(H, W, 3) = (480, 640, 3)`, and intrinsics K `(3, 3)` [Stated, §III-A, §IV-A1]; [Assumed, resolution].",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ]
+   },
+   "operations": "Metric3D v2 predicts D̃_t from the original (not completed) frame; finite positive predictions form the depth-validity mask V^depth_t; all depth maps hold camera-frame z [Stated, §III-C2].",
+   "output": {
+    "md": "D̃_t `(480, 640)` and V^depth_t `(480, 640)`.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "V_depth",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "To the static mask (3.3), initialization (3.4), the geometric losses of tracking (3.5) and mapping (3.9), and the replacement rule (3.11).",
+   "plain": "A single photo carries no absolute scale, so a monocular system normally knows the scene only up to an unknown size. Metric3D v2 is a large pretrained network that looks at one image and guesses depth in metres, which gives DPGS-SLAM a metric scale and a per-pixel depth target without any sensor. It is applied to every frame that is tracked, so each frame comes with its own depth map; where the network fails to predict a valid number, that pixel is simply left out.",
+   "why": "MonoGS, the monocular 3DGS baseline, drops the geometric loss when no depth sensor is available; DPGS-SLAM keeps it with predicted depth [Stated, §III-C5], and the tracking ablation shows why: removing the geometric term raises the TUM average error from 1.2 cm to 2.3 cm [Stated, Table IV]. Predicted depth also lets new Gaussians start at a sensible distance (the initialization strategy follows WildGS-SLAM [Stated, §III-C2]). The cost is a network pass per frame and a dependence on its accuracy; Table VI shows its error on StaDy4D is low (AbsRel 0.049–0.053), but the paper gives no ablation that swaps the depth network.",
+   "example": "480 × 640 = 307,200 pixels per frame, each with an RGB triple and one predicted depth [Derived]. The paper times Metric3D v2 only as part of tracking and mapping (Table III).",
+   "pitfalls": [
+    "Use the intrinsics of the resolution actually fed to SLAM; Eq. 22 uses \"the intrinsic matrix for the image resolution used\" [Stated, §III-C5].",
+    "Predict depth from the original frame for tracking and mapping, and from the completed frame only for generated primitives (3.10); mixing them would leak generated content into tracking."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde{\\mathbf D}_t = \\mathrm{Metric3D}(\\mathbf I_t),\\qquad V^{\\mathrm{depth}}_t(u,v) = \\mathbb I\\big[\\tilde D_t(u,v)\\ \\text{finite and} > 0\\big]",
+     "where": "D̃_t is the predicted depth in metres of each pixel along the camera's z axis, and the indicator 𝕀[·] marks pixels where the prediction is usable. The same network later reads painted frames (3.10), so the system uses one depth source for real and generated content."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef depth_and_validity(I, depth_net):\n    # I: (H, W, 3) RGB in [0, 1]; depth_net: frozen monocular metric depth model\n    H, W, _ = I.shape\n    D = depth_net(I)\n    assert D.shape == (H, W)\n    V_depth = torch.isfinite(D) & (D > 0)\n    return D, V_depth",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C2, §III-C3"
+   },
+   "nodes": [
+    "inputs"
+   ],
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-4",
+     "s3-5",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "RGB frame I_t",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "Metric3D v2 (frozen)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "op": "metric depth",
+     "type": "embed"
+    },
+    {
+     "label": "finite & > 0 → V_depth",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Optical-flow motion discovery with OCLR (Eq. 1)",
+   "purpose": "Motion discovery: every S frames, proposes masks of objects that move independently of the camera, from RGB alone and independently of SLAM poses [Stated, §III-A].",
+   "input": {
+    "md": "Frames I_{r−Δ} … I_{r+1} around a detection frame r with Δ + 1 ≤ r ≤ T − 1; Δ = 10 [Stated, §III-A, §IV-A4].",
+    "shape": [
+     "Delta",
+     "4",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "A pretrained flow estimator F computes forward and backward flow for each source frame s = r − Δ + 1 … r on the source grid; the two 2-channel flows are concatenated into 4 channels per frame, matching OCLR's input; OCLR predicts amodal object layers and a layer ordering, which are composed into modal (visible) masks at frame r, the motion candidates [Stated, §III-A, Eq. 1].",
+   "output": {
+    "md": "A list of modal candidate masks at frame r, each `(480, 640)` binary; number data dependent.",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From the raw frames; to association and SAM2 prompting (3.3).",
+   "plain": "When the camera moves, the whole image flows in a pattern set by the camera motion and the scene depth; a walking person flows differently. OCLR (object-centric layered representation) is a network trained to read a short sequence of flow fields and separate them into object layers, including an ordering of which object is in front. Looking at ten frames of flow in both directions rather than one makes slow or briefly paused motion easier to see. Only the visible part of each object at the detection frame is kept as a candidate.",
+   "why": "Flow-only detectors such as Motion removal and FlowFusion, and geometric checks such as StaticFusion and ReFusion, give noisy and temporally unstable masks, and semantic detectors cannot tell moving from standing people [Stated, §II-C]; OCLR supplies object-level motion cues that are then made temporally consistent by SAM2 (3.3). Running it only every 10 frames limits cost: flow estimation is the largest part of mask generation at 141.8 ms per frame, OCLR only 6.2 ms [Stated, §IV-C4]. The ablation \"OCLR only\" (masks from OCLR on every frame, no SAM2) gives 2.4 cm average ATE on TUM against 3.1 cm without masks, so OCLR alone already helps [Stated, Table IV]. The trade-off is latency: a newly entering object can go undetected until the next detection frame [Stated, §IV-E].",
+   "example": "With S = Δ = 10, the first detection frame is r = 11 (frames 10 and 12 complete the window), then r = 21, 31, … [Derived] from Δ + 1 ≤ r. OCLR's input is a stack `(10, 4, 480, 640)`, 12,288,000 flow values [Derived] 10 · 4 · 480 · 640.",
+   "pitfalls": [
+    "Backward flow F⁻_s must be computed on frame s's grid (source frame s, target s − 1), not as the negated forward flow of s − 1.",
+    "Detection frames are chosen by frame index, not by SLAM keyframes; the paper decouples discovery from pose estimates and keyframe selection [Stated, §III-A]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf F_s^{+} = \\mathcal F(\\mathbf I_s,\\mathbf I_{s+1}),\\qquad \\mathbf F_s^{-} = \\mathcal F(\\mathbf I_s,\\mathbf I_{s-1}),\\qquad s\\in\\{r-\\Delta+1,\\ldots,r\\}",
+     "where": "F⁺_s says where each pixel of frame s goes in the next frame and F⁻_s where it came from in the previous one; both live on frame s's pixel grid. A complete window therefore needs Δ + 2 frames, so detection at r waits for frame r + 1, and SLAM starts at the first detection frame t_init [Stated, §III-A]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch\n\ndef oclr_input(frames, flow_net, r, Delta=10):\n    # frames: list of (3, H, W) tensors; returns the (Delta, 4, H, W) stack of Eq. 1 for detection frame r\n    out = []\n    for s in range(r - Delta + 1, r + 1):\n        f_fwd = flow_net(frames[s], frames[s + 1])            # (2, H, W) on frame s's grid\n        f_bwd = flow_net(frames[s], frames[s - 1])            # (2, H, W)\n        out.append(torch.cat([f_fwd, f_bwd], 0))\n    x = torch.stack(out)\n    assert x.shape == (Delta, 4) + frames[r].shape[1:]\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   },
+   "nodes": [
+    "oclr"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "4*Delta",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "frames r−Δ … r+1",
+     "shape": [
+      "Delta+2",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "forward + backward flow (Eq. 1)",
+     "shape": [
+      "Delta",
+      "4",
+      "H",
+      "W"
+     ],
+     "op": "pretrained flow",
+     "type": "embed"
+    },
+    {
+     "label": "OCLR amodal layers + order",
+     "shape": [
+      "'n_layers'",
+      "H",
+      "W"
+     ],
+     "op": "frozen",
+     "type": "embed"
+    },
+    {
+     "label": "modal candidates at r",
+     "shape": [
+      "'n_cand'",
+      "H",
+      "W"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "SAM2 association, propagation and the static mask (Eq. 2–3)",
+   "purpose": "Mask refinement and tracking: turns sporadic OCLR candidates into object identities with temporally consistent masks, and combines them into the motion mask and the static observation mask [Stated, §III-A, Fig. 2].",
+   "input": {
+    "md": "Candidates at frame r `(480, 640)` each, SAM2's propagated masks of registered objects at r, every frame I_t, V^depth_t from 3.1.",
+    "shape": [
+     "'n_cand'",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "propagated masks",
+      "shape": [
+       "n_obj",
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Greedy one-to-one matching of candidates to propagated masks in descending IoU, rejecting pairs below 0.5; matched objects keep their IDs, unmatched candidates get new IDs. Each candidate's bounding box and interior positive points prompt SAM2 to refine (matched) or initialize (new) the object's mask, used for frame r and forward propagation. Registered objects stay masked while stopped and visible. Masks are combined by OR (Eq. 2); image–mask pairs are submitted to SLAM in order once final and never revised; after the last detection SAM2 keeps propagating [Stated, §III-A, Eq. 2–3].",
+   "output": {
+    "md": "M_t and V_t, each `(480, 640)` binary, for every frame from t_init on.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "V_t",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.1 and 3.2; V_t to tracking (3.5), mapping and new primitives (3.9) and the replacement rule (3.11); M_t to the completion trigger and compositing (3.6, 3.8).",
+   "plain": "OCLR says \"something moves here\" every tenth frame; SAM2, a promptable video segmenter, draws a precise outline and keeps following that object in every frame. Matching by overlap decides whether a candidate is an object SAM2 already follows (keep its name) or a new one. Because a person who stops walking is still a potential mover, objects stay registered once found. The static mask then marks every pixel the SLAM system may trust: it has a colour, it has a depth prediction, and no registered object covers it.",
+   "why": "Per-frame flow masks are noisy and flicker; propagating with SAM2 gives spatially sharp and temporally consistent masks [Stated, §II-C, §III-A]. The tracking ablation isolates this: OCLR alone gives 2.4 cm average ATE on TUM, OCLR plus SAM2 refinement and propagation 1.2 cm [Stated, Table IV], and in Fig. 7 the DPGS-SLAM masks follow the moving objects on BONN more closely than RoDyn-SLAM's masks and DROID-W's uncertainty maps. SAM2 costs 30.0 ms per frame, and running mask generation in parallel limits its blocking time on tracking to 50.5 ms per frame [Stated, §IV-C4]. Treating a stopped object as dynamic is conservative: it may hide static background, which is what completion (3.8) is for.",
+   "example": "Two candidates at r = 21 with IoUs 0.72 (object 0) and 0.31 (object 0): the first keeps ID 0, the second is below 0.5 and becomes object 1 [Derived] from the rule. With one person covering 15 % of a 480 × 640 frame, M_t has 46,080 ones and V_t at most 261,120 [Derived] 0.15 · 307,200; 307,200 − 46,080 (example values).",
+   "pitfalls": [
+    "Matching must be one-to-one: once a candidate or a tracked ID is used, skip further pairs containing it.",
+    "Submitted masks are final; a later detection must not rewrite masks of frames already given to SLAM [Stated, §III-A]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf M_t = \\bigvee_{i\\in\\mathcal O_t}\\mathbf M_t^{(i)},\\qquad\n\\mathbf V_t = \\mathbf V^{\\mathrm{rgb}}_t\\odot\\mathbf V^{\\mathrm{depth}}_t\\odot(1-\\mathbf M_t)",
+     "where": "O_t is the set of object IDs registered up to frame t and M_t^(i) the visible mask of object i (zero if it is not visible); ⋁ is a pixel-wise OR, so M_t is 1 wherever any registered object is. V_t multiplies three binary maps: valid RGB, valid predicted depth, and \"not dynamic\", so it is 1 exactly on pixels that are trustworthy static observations."
+    }
+   ],
+   "code": "import torch\n\ndef iou(a, b):\n    return (a & b).sum().item() / max((a | b).sum().item(), 1)\n\ndef associate(cands, tracked, thr=0.5):\n    # cands: list of (H, W) bool; tracked: {id: (H, W) bool}; greedy one-to-one, descending IoU\n    pairs = sorted(((iou(c, m), i, k) for i, c in enumerate(cands) for k, m in tracked.items()), reverse=True)\n    match, used_c, used_k = {}, set(), set()\n    for s, i, k in pairs:\n        if s >= thr and i not in used_c and k not in used_k:\n            match[i] = k; used_c.add(i); used_k.add(k)\n    nxt = max(tracked, default=-1) + 1\n    for i in range(len(cands)):\n        if i not in match:\n            match[i] = nxt; nxt += 1\n    return match\n\ndef static_mask(I, D, obj_masks):\n    H, W, _ = I.shape\n    M = torch.zeros(H, W, dtype=torch.bool)\n    for m in obj_masks:\n        M |= m                                                 # Eq. 2\n    V = torch.isfinite(I).all(-1) & torch.isfinite(D) & (D > 0) & ~M   # Eq. 3\n    assert M.shape == V.shape == (H, W)\n    return M, V",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A, Fig. 2"
+   },
+   "nodes": [
+    "sam2"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-2"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-8",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "n_obj",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "IoU matrix cand × tracked",
+     "shape": [
+      "'n_cand'",
+      "n_obj"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "greedy match ≥ 0.5, new ids",
+     "shape": [
+      "n_obj"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "SAM2 refine (box + points)",
+     "shape": [
+      "n_obj",
+      "H",
+      "W"
+     ],
+     "op": "frozen",
+     "type": "embed"
+    },
+    {
+     "label": "propagate every frame",
+     "shape": [
+      "n_obj",
+      "H",
+      "W"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "OR → M_t (Eq. 2)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "pool"
+    },
+    {
+     "label": "V_t = V_rgb ⊙ V_depth ⊙ (1 − M_t)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "op": "Eq. 3",
+     "type": "preprocess"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Provenance-labelled Gaussian map and initialization (Eq. 15)",
+   "purpose": "Map representation: a 3DGS map whose primitives carry a provenance label, and its initialization from the first SLAM frame [Stated, §III-C1, §III-C2].",
+   "input": {
+    "md": "At t_init: I_{t_init} `(480, 640, 3)`, D̃_{t_init} `(480, 640)`, V_{t_init}, K.",
+    "shape": [
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "depth",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Valid static pixels are back-projected with predicted depth and intrinsics (as Eq. 22, with the initial pose) and become primitives with q = OBSERVED; colours come from the frame. Rendering uses standard 3DGS rasterization and alpha compositing from a world-to-camera pose T_CW ∈ SE(3) [Stated, §III-C1, §III-C2, Eq. 15].",
+   "output": {
+    "md": "G_O with up to H · W primitives from the first frame (the paper does not say whether the first frame is subsampled; the page applies ρ as for keyframes); G_G empty.",
+    "shape": [
+     "N_s",
+     "P_g"
+    ]
+   },
+   "connections": "To tracking (3.5, G_O only), coverage rendering (3.6, G_O ∪ G_G), mapping (3.9, G_O), integration (3.10, adds to G_G) and replacement (3.11, deletes from G_G).",
+   "plain": "The map is a cloud of fuzzy coloured blobs. Each blob now also carries a tag saying where it came from: from a real pixel the camera saw, or from a pixel that a diffusion model painted. The tag never changes; it only decides who may use or move the blob. At the start, the first frame's trustworthy static pixels are pushed out to their predicted depth to form the first blobs, all tagged observed.",
+   "why": "Earlier completion methods (NeRFiller, InFusion, SplatFill) merge generated content into one representation, which in incremental SLAM would let unverified geometry steer pose estimation and the real map [Stated, §II-A]. A per-primitive label is the cheapest way to separate the two roles inside one renderer: the combined map renders complete images, the observed map alone is optimized. The paper's evidence for keeping generated content separate is indirect: tracking stays at 1.2 cm on TUM with generated primitives excluded [Stated, §IV-B1, Table I], and Table V's \"w/o replacement\" row keeps isolation but not deletion; there is no ablation that lets generated primitives into tracking. The cost is one label per primitive and two renders (observed-only for losses, combined for coverage and display).",
+   "example": "With ρ = 0.0625 applied to a fully valid first frame, G_O starts with 19,200 primitives of 59 values each, 1,132,800 trainable values [Derived] (§4.4).",
+   "pitfalls": [
+    "Keep G_G out of the optimizer entirely (no gradients, no densification), not just with zero loss weight.",
+    "Store the label alongside the parameters so pruning and densification keep them aligned."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal G = \\{G_i = (\\boldsymbol\\mu_i,\\boldsymbol\\Sigma_i,o_i,\\mathbf h_i,q_i)\\mid i=1,\\ldots,N\\},\\qquad q_i\\in\\{\\mathrm{OBSERVED},\\mathrm{GENERATED}\\},\\qquad \\mathcal G=\\mathcal G_{\\mathrm O}\\cup\\mathcal G_{\\mathrm G}",
+     "where": "μ_i is the 3D centre, Σ_i the 3 × 3 covariance (stored as a scale vector and a rotation), o_i ∈ (0, 1) the opacity, h_i ∈ R^{3×(L+1)²} the spherical-harmonics colour coefficients, and q_i the provenance label. G_O and G_G are the observed and generated subsets; the label decides whether a primitive is optimized and how it is updated."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import torch\nimport torch.nn as nn\n\nclass GaussianMap(nn.Module):\n    def __init__(self, n, L=3):\n        super().__init__()\n        self.mu = nn.Parameter(torch.zeros(n, 3))\n        self.log_scale = nn.Parameter(torch.zeros(n, 3))\n        self.rot = nn.Parameter(torch.zeros(n, 4))\n        self.opacity = nn.Parameter(torch.zeros(n, 1))\n        self.sh = nn.Parameter(torch.zeros(n, (L + 1) ** 2, 3))\n        self.register_buffer(\"q\", torch.zeros(n, dtype=torch.long))   # 0 = OBSERVED, 1 = GENERATED\n\nm = GaussianMap(19200)\nassert sum(p.numel() for p in m.parameters()) == 19200 * 59",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C1, §III-C2"
+   },
+   "nodes": [
+    "gmap"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-9",
+     "s3-10",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_s",
+    "width": "P_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "sample valid static pixels",
+     "shape": [
+      "N_s"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "back-project with D̃, K",
+     "shape": [
+      "N_s",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "G_O, q = OBSERVED",
+     "shape": [
+      "N_s",
+      "P_g"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "G_G empty",
+     "shape": [
+      "0",
+      "P_g"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Camera tracking on observed primitives (Eq. 16–18)",
+   "purpose": "Tracking: estimates the world-to-camera pose T_CW^t of each new frame with the map fixed [Stated, §III-C3].",
+   "input": {
+    "md": "I_t `(480, 640, 3)`, D̃_t `(480, 640)`, V_t, G_O, the previous pose as initialization.",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "G_O",
+      "shape": [
+       "N_O",
+       "P_g"
+      ]
+     }
+    ]
+   },
+   "operations": "Render colour and depth of G_O from the current pose estimate; compute masked L1 photometric and geometric residuals; minimize their weighted sum with Adam for N_track = 100 iterations (lr 0.003 rotation, 0.001 translation) [Stated, §III-C3, Eq. 16–18, §IV-A4].",
+   "output": {
+    "md": "T_CW^t ∈ SE(3), a 4 × 4 matrix.",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "connections": "From 3.1, 3.3, 3.4; to keyframing (3.6), mapping (3.9, poses fixed there), completion submission (saved pose, 3.8) and replacement (3.11).",
+   "plain": "To find where the camera is, the system imagines what the map would look like from a guessed position, compares that picture and its depth with what the camera actually sees, and nudges the guess 100 times to reduce the difference. Two things are left out of the comparison: pixels covered by moving objects, and blobs that came from painted content. Both would make the comparison disagree with reality and pull the estimate the wrong way.",
+   "why": "Static-scene 3DGS trackers such as SplaTAM and MonoGS let moving objects into this comparison and drift badly in dynamic scenes (SplaTAM 101.6 cm average on TUM) [Stated, Table I]. Masking dynamic pixels is the suppression idea of DG-SLAM and RoDyn-SLAM; excluding generated primitives is new, so that painted content, which has no real observation behind it, cannot bias the pose [Stated, §III-C3]. Evidence: without motion masks TUM ATE rises from 1.2 to 3.1 cm, and without the geometric term to 2.3 cm [Stated, Table IV]. Cost: 100 iterations take 292.1 ms per frame, the largest part of the 510 ms tracking time, slower than WildGS-SLAM (372 ms) and DROID-W (249 ms) [Stated, §IV-C4, Table III].",
+   "example": "Each iteration renders 307,200 colour and depth values; over 100 iterations that is 30,720,000 residual pixels per frame [Derived] 100 · 480 · 640. If a person covers 15 % of the image, 46,080 pixels per render are excluded (example value).",
+   "pitfalls": [
+    "Use a separate learning rate for rotation and translation and parameterize the update on SE(3) (e.g. an axis-angle increment), not on the raw matrix.",
+    "The reported ATE is on the full trajectory including non-keyframes after Sim(3) Umeyama alignment [Stated, §IV-A2], so every frame must be tracked, not only keyframes."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L^t_{\\mathrm{pho}} = \\big\\lVert \\mathbf V_t\\odot[\\mathcal R_{\\mathrm{rgb}}(\\mathcal G_{\\mathrm O},\\mathbf T^t_{\\mathrm{CW}})-\\mathbf I_t]\\big\\rVert_1,\\quad\n\\mathcal L^t_{\\mathrm{geo}} = \\big\\lVert \\mathbf V_t\\odot[\\mathcal R_{\\mathrm{depth}}(\\mathcal G_{\\mathrm O},\\mathbf T^t_{\\mathrm{CW}})-\\tilde{\\mathbf D}_t]\\big\\rVert_1,\\quad\n\\mathcal L^t_{\\mathrm{track}} = \\lambda_{\\mathrm{pho}}\\mathcal L^t_{\\mathrm{pho}}+\\lambda_{\\mathrm{geo}}\\mathcal L^t_{\\mathrm{geo}}",
+     "where": "R_rgb and R_depth render an `(H, W, 3)` colour image and an `(H, W)` depth image of the observed map from pose T_CW^t. The photometric term is the absolute colour difference to the real frame, the geometric term the absolute difference to the predicted depth, both counted only on static valid pixels. λ_pho = 0.9 and λ_geo = 0.1 balance them. Only the pose receives gradients; generated primitives and dynamic pixels contribute none."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch\n\ndef track(render_obs, I, D, V, R0, t0, so3_exp, iters=100, lam_pho=0.9, lam_geo=0.1):\n    # render_obs(R, t) -> (rgb (H,W,3), depth (H,W)) of G_O only; V: (H, W) bool static mask\n    H, W = V.shape\n    w = torch.zeros(3, requires_grad=True); tau = torch.zeros(3, requires_grad=True)\n    opt = torch.optim.Adam([{\"params\": [w], \"lr\": 0.003}, {\"params\": [tau], \"lr\": 0.001}])\n    for _ in range(iters):\n        R = so3_exp(w) @ R0; t = so3_exp(w) @ t0 + tau\n        rgb, dep = render_obs(R, t)\n        assert rgb.shape == (H, W, 3) and dep.shape == (H, W)\n        Vf = V.float()\n        loss = lam_pho * (Vf[..., None] * (rgb - I)).abs().sum() + lam_geo * (Vf * (dep - D)).abs().sum()\n        opt.zero_grad(); loss.backward(); opt.step()\n    return (so3_exp(w) @ R0).detach(), (so3_exp(w) @ t0 + tau).detach()",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C3"
+   },
+   "nodes": [
+    "track"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3",
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-8",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "4",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "render G_O colour",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "render G_O depth",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "masked L1: 0.9 pho + 0.1 geo",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 16–18",
+     "type": "loss"
+    },
+    {
+     "label": "Adam on pose, × 100",
+     "shape": [
+      "6"
+     ],
+     "op": "lr 0.003 / 0.001",
+     "type": "other"
+    },
+    {
+     "label": "T_CW^t",
+     "shape": [
+      "4",
+      "4"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Keyframing, coverage and the completion trigger (Eq. 10–13)",
+   "purpose": "Keyframe selection and completion scheduling: decides which frames update the map, and which keyframes are worth a diffusion completion [Stated, §III-B2, §III-C4].",
+   "input": {
+    "md": "The tracked pose T_CW^t, G_O (co-visibility), G_O ∪ G_G (coverage), M_t.",
+    "shape": [
+     "4",
+     "4"
+    ]
+   },
+   "operations": "Co-visibility is the IoU of the sets of visible observed primitives in the current frame and the latest keyframe; the frame becomes a keyframe if this IoU is below a threshold or the camera moved far relative to the median rendered depth of the observed map in the latest keyframe (thresholds Not specified). For a keyframe, render accumulated opacity of the combined map, threshold it into coverage C_t, intersect with M_t to get the uncovered dynamic region U_t, and submit a diffusion task if its normalized area a_t reaches τ_comp. Real static pixels of the keyframe go to mapping at once [Stated, §III-B2, §III-C4, Eq. 10–13].",
+   "output": {
+    "md": "A keyframe flag, U_t `(480, 640)`, a_t (scalar) and, if triggered, a task (masked keyframe, M_t, U_t and the pose saved at submission).",
+    "shape": [
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From tracking (3.5) and masks (3.3); keyframes to mapping (3.9) and replacement (3.11); tasks to the worker (3.8).",
+   "plain": "Not every frame is worth remembering: a new keyframe is taken when the camera sees a noticeably different set of map blobs or has travelled far compared with how deep the scene is. For each keyframe, the system checks whether the region hidden by moving objects is already filled in the map, by earlier real views or by earlier painted content. Only if a sizable part, at least 3 % of the image, is both hidden and empty does it ask the diffusion model to paint; small leftover gaps are not worth the cost.",
+   "why": "Optimizing every frame is too expensive, so a co-visibility window, as in MonoGS-style 3DGS SLAM, keeps the map update bounded [Stated, §III-C4]. Measuring coverage on the combined map avoids repainting regions already filled by earlier completions, and the area threshold prioritizes sizable unsupported regions while limiting requests for small residual gaps [Stated, §IV-A4]. The paper gives no ablation of τ_cov, τ_comp or the keyframe thresholds; the values were chosen in preliminary experiments and kept fixed [Stated, §IV-A4].",
+   "example": "At 480 × 640, a_t ≥ 0.03 means at least 9,216 uncovered dynamic pixels, for example a 96 × 96 patch [Derived] 0.03 · 307,200. A person covering 15 % of the frame with half of it already covered gives a_t = 0.075, so a task is submitted (example values).",
+   "pitfalls": [
+    "Coverage uses the combined map, co-visibility only the observed map; swapping them changes both behaviours.",
+    "Save U_t and the pose at submission: the result may arrive several frames later and must be integrated at the source keyframe's pose [Stated, §III-C5]."
+   ],
+   "equations": [
+    {
+     "latex": "C_t(u,v)=\\mathbb I\\big[A^{\\mathrm{all}}_t(u,v)\\ge\\tau_{\\mathrm{cov}}\\big],\\quad\n\\mathbf U_t=\\mathbf M_t\\odot(\\mathbf 1_{H\\times W}-\\mathbf C_t),\\quad\na_t=\\frac{1}{HW}\\sum_{v=1}^{H}\\sum_{u=1}^{W}U_t(u,v),\\quad a_t\\ge\\tau_{\\mathrm{comp}}",
+     "where": "A^all_t is the accumulated opacity rendered from G_O ∪ G_G at the frame's pose, in [0, 1]: how much of each pixel's ray is already blocked by the map. C_t marks pixels where it is at least τ_cov = 0.5. U_t keeps dynamic pixels that the map does not yet cover, a_t is their share of the image, and a task is scheduled only if a_t ≥ τ_comp = 0.03."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch\n\ndef completion_trigger(acc_all, M, tau_cov=0.5, tau_comp=0.03):\n    # acc_all: (H, W) accumulated opacity of G_O ∪ G_G; M: (H, W) bool motion mask\n    H, W = M.shape\n    assert acc_all.shape == (H, W)\n    C = acc_all >= tau_cov                                     # Eq. 10\n    U = M & ~C                                                 # Eq. 11\n    a = U.float().sum() / (H * W)                              # Eq. 12\n    return U, bool(a >= tau_comp)                              # Eq. 13",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B2, §III-C4"
+   },
+   "nodes": [
+    "kf"
+   ],
+   "links": {
+    "from": [
+     "s3-3",
+     "s3-5"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "1",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "IoU of visible G_O sets",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "render A_all (G_O ∪ G_G)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "C_t = A_all ≥ 0.5 (Eq. 10)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "U_t = M_t ⊙ (1 − C_t) (Eq. 11)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "a_t ≥ 0.03 → submit (Eq. 12–13)",
+     "shape": [
+      "1"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "LoRA fine-tuning of the inpainting model (Eq. 4–9)",
+   "purpose": "Offline adaptation of a latent diffusion inpainting model to static indoor backgrounds, training only LoRA adapters [Stated, §III-B1].",
+   "input": {
+    "md": "Static images I^gt `(H, W, 3)` from ScanNet and ScanNet++ and sampled binary masks M^tr `(H, W)` [Stated, §III-B1, §IV-A1]; training resolution Not specified.",
+    "shape": [
+     "9",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "operations": "Mask the image (Eq. 4); encode the clean and masked images with the frozen VAE (Eq. 5) into `(H_z, W_z, C_z)` latents; resize the mask to latent resolution (Eq. 6); add noise at a random timestep (Eq. 7); the frozen U-Net with LoRA predicts the noise from the channel-wise concatenation of noisy latent, masked latent and mask, conditioned on the timestep and a text embedding (Eq. 8); minimize the squared error (Eq. 9) over the LoRA parameters φ only (rank 8, lr 10⁻⁴) [Stated, Eq. 4–9, §IV-A4].",
+   "output": {
+    "md": "LoRA weights φ; for an SD-1.x-sized U-Net with LoRA on every attention projection, 1,594,368 values (§4.4) [Assumed, target layers].",
+    "shape": [
+     "C_z",
+     "H_z",
+     "W_z"
+    ]
+   },
+   "connections": "Offline; the adapted model is used by the asynchronous worker (3.8).",
+   "plain": "A general-purpose inpainting model knows how to fill holes in photos, but not specifically how to fill them with the walls, floors and furniture of an indoor scene behind a person. The authors take indoor images that contain no people, cut random holes into them, and teach the model to restore the missing part. To keep this cheap and avoid damaging what the model already knows, they freeze all original weights and train only small low-rank add-on matrices (LoRA) inside the U-Net.",
+   "why": "Full fine-tuning of the U-Net would be costlier and risk forgetting; LoRA trains a small fraction of the weights and leaves the base model intact [Stated, §III-B1]. Training on static scenes matches the job: generate static background, not people. Masks are synthetic because no paired dynamic/static real data is needed. The paper gives no ablation comparing the base and the LoRA-adapted model, so the gain of fine-tuning itself is not measured; the evidence for completion overall is Table V (inside-mask PSNR 22.1 dB with completion against 11.5–13.9 dB without) and Table VI, where Metric3D v2 on completed frames (AbsRel 0.053) is close to real static frames (0.049) [Stated, Table V, Table VI]. No scene-specific fine-tuning is done on the evaluated sequences [Stated, §IV-E].",
+   "example": "At 480 × 640, z_0 and z^mask are `(4, 60, 80)`, m^lat `(1, 60, 80)`, and the U-Net input `(9, 60, 80)` [Derived] with the SD VAE factor 8 and C_z = 4 [Assumed]. LoRA at rank 8 adds 8 · (d_in + d_out) values per projection, e.g. 5,120 for a 320 × 320 projection [Derived].",
+   "pitfalls": [
+    "Initialize B to zero so training starts exactly at the base model.",
+    "The mask is in [0, 1] after resampling (Eq. 6); do not re-binarize it, the inpainting U-Net was pretrained on resized masks.",
+    "The text prompt p is Not specified; an empty or fixed indoor prompt are both plausible."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf I^{\\mathrm{mask}}=(1-\\mathbf M^{\\mathrm{tr}})\\odot\\mathbf I^{\\mathrm{gt}},\\quad\n\\mathbf z_0=\\mathcal E_{\\mathrm{VAE}}(\\mathbf I^{\\mathrm{gt}}),\\ \\mathbf z^{\\mathrm{mask}}=\\mathcal E_{\\mathrm{VAE}}(\\mathbf I^{\\mathrm{mask}}),\\quad\n\\mathbf m^{\\mathrm{lat}}=\\mathcal S(\\mathbf M^{\\mathrm{tr}}),\\quad\n\\mathbf z_n=\\sqrt{\\bar\\alpha_n}\\,\\mathbf z_0+\\sqrt{1-\\bar\\alpha_n}\\,\\boldsymbol\\epsilon,\\quad\n\\hat{\\boldsymbol\\epsilon}=\\epsilon_{\\theta_0,\\phi}([\\mathbf z_n,\\mathbf z^{\\mathrm{mask}},\\mathbf m^{\\mathrm{lat}}],n,\\mathbf c),\\quad\n\\mathcal L_{\\mathrm{diff}}=\\lVert\\hat{\\boldsymbol\\epsilon}-\\boldsymbol\\epsilon\\rVert_2^2",
+     "where": "The masked image keeps only unmasked pixels. E_VAE compresses images into latents; S resizes the mask to latent size. ᾱ_n is the cumulative signal-retention coefficient of the noise schedule at timestep n, so z_n mixes the clean latent with Gaussian noise ε in a known ratio. The U-Net ε_{θ0,φ}, with frozen base weights θ0 and trainable LoRA weights φ, sees the noisy latent, the masked-image latent and the mask stacked as channels, plus the timestep n and the text embedding c = T(p) of a prompt p, and predicts ε; the loss is the squared error of that prediction."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import math\nimport torch\nimport torch.nn as nn\n\nclass LoRALinear(nn.Module):\n    def __init__(self, base: nn.Linear, r=8, alpha=8):\n        super().__init__()\n        self.base, self.scale = base, alpha / r\n        base.requires_grad_(False)\n        self.A = nn.Parameter(torch.randn(r, base.in_features) / math.sqrt(base.in_features))\n        self.B = nn.Parameter(torch.zeros(base.out_features, r))\n    def forward(self, x):\n        return self.base(x) + self.scale * (x @ self.A.T) @ self.B.T\n\ndef unet_input(z0, z_mask, M_tr, abar_n):\n    # z0, z_mask: (B, 4, Hz, Wz); M_tr: (B, 1, H, W); abar_n: (B,)\n    m_lat = nn.functional.interpolate(M_tr, size=z0.shape[-2:], mode=\"bilinear\")   # Eq. 6\n    eps = torch.randn_like(z0)\n    a = abar_n[:, None, None, None]\n    z_n = a.sqrt() * z0 + (1 - a).sqrt() * eps                                      # Eq. 7\n    x = torch.cat([z_n, z_mask, m_lat], 1)\n    assert x.shape == (z0.shape[0], 9) + z0.shape[-2:]\n    return x, eps\n\nlin = LoRALinear(nn.Linear(320, 320))\nassert sum(p.numel() for p in lin.parameters() if p.requires_grad) == 8 * (320 + 320)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B1"
+   },
+   "nodes": [
+    "lora"
+   ],
+   "phase": "train",
+   "links": {
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "H_z*W_z",
+    "width": "9",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "mask static image (Eq. 4)",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "VAE encode z_0, z_mask (Eq. 5)",
+     "shape": [
+      "C_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "frozen",
+     "type": "vae"
+    },
+    {
+     "label": "resize mask (Eq. 6)",
+     "shape": [
+      "1",
+      "H_z",
+      "W_z"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "noise z_n (Eq. 7)",
+     "shape": [
+      "C_z",
+      "H_z",
+      "W_z"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "concat → U-Net + LoRA (Eq. 8)",
+     "shape": [
+      "9",
+      "H_z",
+      "W_z"
+     ],
+     "op": "rank 8",
+     "type": "diffusion"
+    },
+    {
+     "label": "‖ε̂ − ε‖² (Eq. 9)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Asynchronous keyframe completion (Eq. 14)",
+   "purpose": "Background completion of selected keyframes in an independent worker, so that tracking and observed-map optimization never wait [Stated, §III-B2, Fig. 4].",
+   "input": {
+    "md": "The full-resolution masked keyframe (1 − M_t) ⊙ I_t `(480, 640, 3)` and its motion mask M_t `(480, 640)`.",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "M_t",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "The LoRA-adapted model with all parameters fixed denoises for 30 steps with classifier-free guidance scale 7.5, and the VAE decodes the inpainted image Î_t; compositing keeps generated pixels inside the full motion mask and the original pixels elsewhere (Eq. 14). The worker loads the model once [Stated, §III-B2, Eq. 14, §IV-A4, §IV-C4].",
+   "output": {
+    "md": "B_t `(480, 640, 3)`, returned whenever it is ready.",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ]
+   },
+   "connections": "From the trigger (3.6) and the LoRA model (3.7); to generated-primitive integration (3.10).",
+   "plain": "A keyframe with a large unexplained hole is handed to a second process that paints the hole while the SLAM loop moves on. The painter sees the frame with the moving objects blanked out and fills just that area; the rest of the frame stays exactly as photographed. When the painting is done, it is queued for the mapper; until then nothing waits for it.",
+   "why": "Diffusion inference is slow compared with a tracking step (about 390 ms per keyframe plus a one-time load of 5790 ms) [Stated, §IV-C4]; running it synchronously would stall tracking at every completion. Asynchronous execution keeps tracking at 510 ms per frame and mapping at 1205 ms per frame, comparable to MonoGS and lower than WildGS-SLAM's 3587 ms [Stated, Table III]. Compositing inside the full motion mask (not only U_t) keeps the painted region continuous; only the uncovered part becomes geometry later (3.10). The effect of completion as a whole is the jump from 11.5–13.9 dB to 22.1 dB inside dynamic masks in Table V; there is no ablation of synchronous versus asynchronous execution or of the step count.",
+   "example": "30 steps with guidance means 60 U-Net evaluations at latent size `(9, 60, 80)` per keyframe, or 30 with a batched conditional/unconditional pass [Derived] [Assumed, standard CFG implementation]. With the paper's 390 ms per keyframe and a tracking time of 510 ms per frame, a completion typically returns within one or two frames (example reasoning).",
+   "pitfalls": [
+    "Save the source pose and U_t with the task; results arrive out of order relative to tracking.",
+    "The base model, VAE and LoRA are all fixed at inference; only the random seed changes the result."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf B_t = \\mathbf M_t\\odot\\hat{\\mathbf I}_t+(1-\\mathbf M_t)\\odot\\mathbf I_t",
+     "where": "B_t, the background-completed frame, equals the painted image Î_t where the motion mask is 1 and the real frame where it is 0, so every unmasked pixel is unchanged. B_t is never used for camera pose estimation."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef composite(I, I_hat, M):\n    # I, I_hat: (H, W, 3); M: (H, W) bool motion mask -> Eq. 14\n    assert I.shape == I_hat.shape and M.shape == I.shape[:2]\n    m = M[..., None].float()\n    return m * I_hat + (1 - m) * I\n\npool = ThreadPoolExecutor(max_workers=1)\n\ndef submit(inpaint_fn, I, M, U, pose):\n    # returns a future; tracking does not wait on it\n    return (U.clone(), pose), pool.submit(lambda: composite(I, inpaint_fn((1 - M[..., None].float()) * I, M), M))",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B2, Fig. 4"
+   },
+   "nodes": [
+    "complete"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-7"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H_z*W_z",
+    "width": "9",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "masked keyframe",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "VAE encode + mask",
+     "shape": [
+      "9",
+      "H_z",
+      "W_z"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "30 DDIM steps, CFG 7.5",
+     "shape": [
+      "C_z",
+      "H_z",
+      "W_z"
+     ],
+     "op": "worker thread",
+     "type": "diffusion"
+    },
+    {
+     "label": "VAE decode Î_t",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "composite B_t (Eq. 14)",
+     "shape": [
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Observed-map mapping (Eq. 19–20)",
+   "purpose": "Back end: adds observed primitives from each new keyframe and optimizes G_O with poses fixed [Stated, §III-C5].",
+   "input": {
+    "md": "Keyframe f: I_f, D̃_f, V_f, T_CW^f; window W = W_c ∪ W_r; G_O.",
+    "shape": [
+     "W_c+W_r",
+     "H",
+     "W",
+     "3"
+    ]
+   },
+   "operations": "Randomly sample a fraction ρ of valid static pixels (Eq. 19), back-project them with D̃_f and the pose, and add them with q = OBSERVED and colours from I_f, for ordinary static regions and newly revealed background alike. Then run 150 iterations of the mapping loss over the window (Eq. 20): the photometric and geometric losses of Eq. 16–17 per keyframe plus an isotropy term on the scales [Stated, Eq. 19–20, §IV-A4].",
+   "output": {
+    "md": "Updated G_O; at most N_s = 19,200 new primitives per keyframe.",
+    "shape": [
+     "N_O",
+     "P_g"
+    ]
+   },
+   "connections": "From keyframing (3.6), tracking poses (3.5), masks (3.3); G_O feeds tracking (3.5), coverage (3.6) and the replacement rule's companion (newly revealed surfaces, 3.11).",
+   "plain": "Every keyframe contributes new blobs from a random sixteenth of its trustworthy pixels, placed at the predicted depth and coloured with the real colours. Then the recent keyframes, plus two old ones so that distant parts of the map are not forgotten, are re-rendered from their fixed poses and the observed blobs are adjusted to match them better. Painted blobs are neither added nor adjusted here. When background that was hidden becomes visible, it is added exactly like any other static region, from real pixels only.",
+   "why": "The predicted-depth initialization follows WildGS-SLAM and the isotropy term MonoGS [Stated, §III-C5]; unlike MonoGS, the geometric loss is kept with predicted depth, which the tracking ablation supports (2.3 → 1.2 cm) [Stated, Table IV]. Hard exclusion of dynamic pixels alone produces coarse, blurred backgrounds where observations are insufficient (Fig. 9) and only 11.5 dB PSNR inside the masks; soft weighting (0.1) and WildGS-style uncertainty weighting reach 13.9 and 12.2 dB and keep human-shaped ghosting [Stated, Table V, §IV-D2]. Building new observed primitives independently of generated ones, rather than refining generated primitives, keeps the real map free of generated parameters [Stated, §III-C5]. Mapping costs 1205 ms per frame on average [Stated, Table III].",
+   "example": "A keyframe with 85 % static pixels has 261,120 valid pixels and adds about 16,320 primitives [Derived] 0.0625 · 261,120. One mapping step renders 12 keyframes at 307,200 pixels, 3,686,400 residual pixels; 150 steps per update [Derived].",
+   "pitfalls": [
+    "Sample from V_f, not from all pixels: masked dynamic pixels must never create observed primitives.",
+    "Keep poses detached during mapping; the paper has no joint bundle adjustment of poses in the back end."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathbf N_f=\\mathrm{Sample}_\\rho(\\mathbf V_f),\\qquad\n\\mathcal L_{\\mathrm{map}}=\\sum_{f\\in\\mathcal W}\\big(\\lambda_{\\mathrm{pho}}\\mathcal L^f_{\\mathrm{pho}}+\\lambda_{\\mathrm{geo}}\\mathcal L^f_{\\mathrm{geo}}\\big)+\\lambda_{\\mathrm{iso}}\\sum_{G_i\\in\\mathcal G_{\\mathrm O}}\\big\\lVert\\mathbf s_i-\\bar s_i\\mathbf 1_3\\big\\rVert_1",
+     "where": "N_f is the set of sampled pixels. W holds the 10 most recent co-visible keyframes plus 2 random older keyframes, which reduces forgetting of the global map. s_i is the 3-vector of a Gaussian's scales and s̄_i their mean; the last term (weight λ_iso = 10, from MonoGS) penalizes elongated, needle-like Gaussians. Tracking and mapping share residuals but optimize different variables: poses there, observed Gaussians here."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch\n\ndef sample_new(V, rho=0.0625):\n    # V: (H, W) bool -> (H, W) bool selection N_f (Eq. 19)\n    return V & (torch.rand(V.shape) < rho)\n\ndef iso_loss(log_scale):\n    # log_scale: (N_O, 3) -> sum_i || s_i - mean(s_i) 1 ||_1\n    s = log_scale.exp()\n    assert s.shape[-1] == 3\n    return (s - s.mean(-1, keepdim=True)).abs().sum()\n\ndef map_loss(per_kf_losses, log_scale, lam_pho=0.9, lam_geo=0.1, lam_iso=10.0):\n    # per_kf_losses: list of (L_pho, L_geo) over the window W\n    return sum(lam_pho * p + lam_geo * g for p, g in per_kf_losses) + lam_iso * iso_loss(log_scale)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C5"
+   },
+   "nodes": [
+    "map"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3",
+     "s3-5",
+     "s3-6"
+    ],
+    "to": [
+     "s3-4",
+     "s3-5",
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N_s",
+    "width": "P_g",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "Sample_ρ(V_f) (Eq. 19)",
+     "shape": [
+      "N_s"
+     ],
+     "op": "ρ = 0.0625",
+     "type": "sample"
+    },
+    {
+     "label": "back-project, q = OBSERVED",
+     "shape": [
+      "N_s",
+      "P_g"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "render window W_c ∪ W_r",
+     "shape": [
+      "W_c+W_r",
+      "H",
+      "W",
+      "3"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "L_map + 10 · iso (Eq. 20)",
+     "shape": [
+      "1"
+     ],
+     "op": "150 it",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Generated primitives from completed keyframes (Eq. 21–22)",
+   "purpose": "Integration of a finished completion: lifts the still-uncovered painted pixels to provisional GENERATED primitives [Stated, §III-C5].",
+   "input": {
+    "md": "B_t `(480, 640, 3)`, the saved U_t `(480, 640)` and pose T_CW^t, K, the current map.",
+    "shape": [
+     "H",
+     "W",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "U_t",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Predict depth D̂_t from B_t with Metric3D v2 (Eq. 21); recompute coverage from the current map at the saved pose; select pixels in U_t that are still uncovered and have finite positive depth; back-project them (Eq. 22) and add primitives to G_G with colours from B_t and q = GENERATED. They stay fixed [Stated, Eq. 21–22].",
+   "output": {
+    "md": "New G_G primitives, at most a_t · H · W per completion (all of U_t still uncovered); the paper does not state a subsampling for generated primitives.",
+    "shape": [
+     "'n_gen'",
+     "3"
+    ]
+   },
+   "connections": "From the worker (3.8); G_G is rendered for coverage (3.6) and visualization, and is pruned by replacement (3.11). Never used by tracking (3.5) or mapping losses (3.9).",
+   "plain": "When the painted keyframe comes back, the system guesses the depth of the painted background and turns each painted pixel that is still a hole into a fixed, labelled blob at that depth, placed using the camera pose the keyframe had when it was sent. Pixels that meanwhile got filled, for example because the camera saw that background in the frames since, are skipped, so painted content never doubles real content.",
+   "why": "Without completion, hard-masked mapping leaves the hidden background missing: inside dynamic masks the coverage-penalized AbsRel is 0.523 with hard masking and 0.078 with completion but no replacement [Stated, Table VI], and PSNR rises from 11.5 to 16.5 dB [Stated, Table V]. Re-checking coverage at integration time accounts for the asynchrony. Freezing generated primitives prevents gradients from real views pulling unverified geometry around; the paper argues this rather than ablating it [Stated, §III-C5]. Depth on painted frames is reliable enough: Metric3D v2's masked-region AbsRel is 0.053 on completed frames against 0.049 on the real static frames [Stated, Table VI]. The trade-off is that generated geometry may be wrong where it is never observed later [Stated, §IV-E].",
+   "example": "With a_t = 0.075 at 480 × 640, up to 23,040 generated primitives are added [Derived] 0.075 · 307,200 (example a_t). Their centres all come from one depth map and one pose, so their accuracy is bounded by Metric3D v2 on B_t and the tracking error of that keyframe.",
+   "pitfalls": [
+    "Use the pose saved at submission, not the latest pose.",
+    "Exclude these primitives from densification and pruning steps of the observed map; only Eq. 24 removes them."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat{\\mathbf D}_t=\\mathrm{Metric3D}(\\mathbf B_t),\\qquad\n\\hat{\\boldsymbol p}_{\\mathrm c,t}(u,v)=\\hat D_t(u,v)\\,\\mathbf K^{-1}\\bar{\\boldsymbol x},\\qquad\n\\hat{\\boldsymbol p}_{\\mathrm w,t}(u,v)=\\mathbf R^t_{\\mathrm{WC}}\\hat{\\boldsymbol p}_{\\mathrm c,t}(u,v)+\\boldsymbol t^t_{\\mathrm{WC}}",
+     "where": "x̄ = [u, v, 1]ᵀ is the homogeneous pixel coordinate; K⁻¹x̄ is the ray through the pixel with unit z, so multiplying by the predicted depth gives the camera-frame point. R_WC^t and t_WC^t, the inverse of the saved world-to-camera pose, move it to the world frame. t is always the source keyframe, whenever the result arrives."
+    }
+   ],
+   "code": "import torch\n\ndef lift_generated(B, D_hat, U, covered_now, K, R_wc, t_wc):\n    # B: (H, W, 3); D_hat: (H, W); U, covered_now: (H, W) bool\n    H, W = U.shape\n    sel = U & ~covered_now & torch.isfinite(D_hat) & (D_hat > 0)\n    v, u = torch.nonzero(sel, as_tuple=True)\n    xbar = torch.stack([u + 0.5, v + 0.5, torch.ones_like(u, dtype=torch.float)], -1).float()   # (n, 3)\n    p_c = D_hat[sel][:, None] * (xbar @ torch.linalg.inv(K).T)                                   # Eq. 22\n    p_w = p_c @ R_wc.T + t_wc\n    assert p_w.shape == (int(sel.sum()), 3)\n    return p_w, B[sel]                                         # centres and colours of new G_G",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C5"
+   },
+   "nodes": [
+    "gen"
+   ],
+   "links": {
+    "from": [
+     "s3-8"
+    ],
+    "to": [
+     "s3-4",
+     "s3-6",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "D̂_t = Metric3D(B_t) (Eq. 21)",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "recompute coverage at saved pose",
+     "shape": [
+      "H",
+      "W"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "U_t ∧ uncovered ∧ valid depth",
+     "shape": [
+      "'n_gen'"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "back-project (Eq. 22)",
+     "shape": [
+      "'n_gen'",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "add to G_G, fixed",
+     "shape": [
+      "'n_gen'",
+      "P_g"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Depth-aware projective replacement (Eq. 23–24)",
+   "purpose": "Retirement of generated primitives once a later keyframe provides valid static observations of their region [Stated, §III-C5].",
+   "input": {
+    "md": "G_G centres μ_i `(N_G, 3)`; a subsequent keyframe f with T_CW^f, V_f, D̃_f, K.",
+    "shape": [
+     "N_G",
+     "3"
+    ],
+    "extra": [
+     {
+      "name": "V_f, D̃_f",
+      "shape": [
+       "H",
+       "W"
+      ]
+     }
+    ]
+   },
+   "operations": "Transform each generated centre into keyframe f's camera (Eq. 23), take its nearest projected pixel, and delete it if it is in front of the camera, inside the image, on a valid static pixel, and not more than τ_replace = 0.05 m behind the predicted static surface (Eq. 24). The newly revealed pixels are then reconstructed as observed primitives by Eq. 19 and refined by Eq. 20 [Stated, Eq. 23–24].",
+   "output": {
+    "md": "G_G minus G_G^del(f).",
+    "shape": [
+     "N_G"
+    ]
+   },
+   "connections": "Triggered per keyframe (3.6); uses V_f and D̃_f (3.1, 3.3); followed by new observed primitives and mapping (3.9).",
+   "plain": "Each painted blob is a placeholder. When a new keyframe really sees the background at the place where a placeholder projects, two cases arise. If the placeholder sits in front of the real surface, or almost on it, it is either blocking the real view or duplicating it, so it is removed. If it sits well behind the real surface, the camera cannot see it from here, so it might still be correct and is left alone. Pixels still covered by a moving object prove nothing, so placeholders there stay too.",
+   "why": "Keeping generated primitives after real observations arrive lets them obscure the reconstructed background (Fig. 9, wandering sequence) [Stated, §IV-D2]. The ablation quantifies the rule: inside dynamic masks, replacement raises PSNR from 16.5 to 22.1 dB, SSIM from 56.2 to 73.7 and lowers LPIPS from 43.5 to 36.3, while the geometric gain is small (AbsRel 0.078 → 0.073) [Stated, Table V, Table VI]. The rule tests only the projected centre, an approximation of primitive-level visibility, and the 5 cm tolerance absorbs depth-prediction disagreement between the painted and real views [Stated, §III-C5, §IV-A4].",
+   "example": "A keyframe sees a wall at D̃_f = 3.00 m on a valid pixel. Generated centres on that pixel's ray at 2.50 m and 3.04 m are deleted (in front; 4 cm behind, inside the 5 cm band); one at 3.30 m is kept [Derived] from Eq. 24; the §6.1 skeleton checks this exact case.",
+   "pitfalls": [
+    "Use the predicted depth of the real keyframe (D̃_f from I_f), never of a completed frame.",
+    "Check z > 0 before projecting; points behind the camera project to mirrored pixels."
+   ],
+   "equations": [
+    {
+     "latex": "\\boldsymbol p_{i,f}=\\mathbf R^f_{\\mathrm{CW}}\\boldsymbol\\mu_i+\\boldsymbol t^f_{\\mathrm{CW}},\\quad z_{i,f}=[\\boldsymbol p_{i,f}]_3,\\quad\n\\boldsymbol u_{i,f}=\\mathrm{round}(\\pi(\\mathbf K\\boldsymbol p_{i,f})),\\quad\n\\mathcal G^{\\mathrm{del}}_{\\mathrm G}(f)=\\{G_i\\in\\mathcal G_{\\mathrm G}\\mid z_{i,f}>0,\\ \\boldsymbol u_{i,f}\\in\\Omega,\\ V_f(\\boldsymbol u_{i,f})=1,\\ z_{i,f}\\le\\tilde D_f(\\boldsymbol u_{i,f})+\\tau_{\\mathrm{replace}}\\}",
+     "where": "p_{i,f} is the primitive's centre in keyframe f's camera frame and z_{i,f} its depth; π divides by depth, so u_{i,f} is the pixel the centre projects to, rounded component-wise; Ω is the image. A primitive is deleted when that pixel is a trusted static observation and the primitive lies at or in front of the observed surface, or within the tolerance behind it. Primitives further behind are kept: this view cannot verify them."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch\n\ndef replacement_mask(mu, R_cw, t_cw, K, V, D, tau=0.05):\n    # mu: (N_G, 3) generated centres; V: (H, W) bool; D: (H, W) predicted depth of keyframe f\n    H, W = V.shape\n    p = mu @ R_cw.T + t_cw                                      # Eq. 23\n    z = p[:, 2]\n    uvw = p @ K.T\n    u = torch.round(uvw[:, 0] / uvw[:, 2].clamp(min=1e-6) - 0.5).long()\n    v = torch.round(uvw[:, 1] / uvw[:, 2].clamp(min=1e-6) - 0.5).long()\n    inside = (z > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)\n    uc, vc = u.clamp(0, W - 1), v.clamp(0, H - 1)\n    dele = inside & V[vc, uc] & (z <= D[vc, uc] + tau)         # Eq. 24\n    assert dele.shape == (mu.shape[0],)\n    return dele",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C5"
+   },
+   "nodes": [
+    "replace"
+   ],
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3",
+     "s3-6",
+     "s3-10"
+    ],
+    "to": [
+     "s3-4",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_G",
+    "width": "3",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "camera-frame centres (Eq. 23)",
+     "shape": [
+      "N_G",
+      "3"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "nearest pixel round(π(K p))",
+     "shape": [
+      "N_G",
+      "2"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "z > 0, in image, V_f = 1",
+     "shape": [
+      "N_G"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "z ≤ D̃_f + 0.05 m → delete (Eq. 24)",
+     "shape": [
+      "N_G"
+     ],
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "discovery interval S, window Δ, association IoU",
+   "value": "10 frames, 10 flow pairs, 0.5",
+   "group": "Motion masks",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "flow estimator, OCLR, SAM2 variant",
+   "value": "pretrained; models and sizes Not specified",
+   "group": "Motion masks",
+   "prov_text": "[Stated, §III-A]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-A"
+   }
+  },
+  {
+   "name": "monocular metric depth",
+   "value": "Metric3D v2, variant Not specified",
+   "group": "Depth",
+   "prov_text": "[Stated, §III-C2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C2"
+   }
+  },
+  {
+   "name": "loss weights λ_pho, λ_geo",
+   "value": "0.9, 0.1",
+   "group": "Tracking",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "optimizer, iterations",
+   "value": "Adam, lr 0.003 (rotation), 0.001 (translation), N_track = 100 per frame",
+   "group": "Tracking",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "co-visibility and translation thresholds",
+   "value": "Not specified",
+   "group": "Keyframes",
+   "prov_text": "[Stated, §III-C4] (rule only)",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-C4"
+   }
+  },
+  {
+   "name": "window, new-primitive fraction, iso weight",
+   "value": "W_c = 10 + W_r = 2 keyframes, ρ = 0.0625, λ_iso = 10",
+   "group": "Mapping",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "iterations, other Gaussian settings",
+   "value": "150 per update; learning rates etc. follow 3DGS",
+   "group": "Mapping",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "coverage threshold τ_cov, trigger τ_comp",
+   "value": "0.5, 0.03 of the image",
+   "group": "Completion",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "replacement tolerance τ_replace",
+   "value": "0.05 m",
+   "group": "Completion",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "base model, adapter",
+   "value": "Stable Diffusion Inpainting (2022), LoRA rank 8, lr 10⁻⁴; target layers, steps, batch Not specified",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §III-B1, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§III-B1, §IV-A4"
+   }
+  },
+  {
+   "name": "inference",
+   "value": "30 denoising steps, guidance scale 7.5; prompt Not specified",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  },
+  {
+   "name": "training data",
+   "value": "ScanNet and ScanNet++ indoor images with synthetic occlusion masks; mask generator Not specified",
+   "group": "Diffusion",
+   "prov_text": "[Stated, §IV-A1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A1"
+   }
+  },
+  {
+   "name": "GPU",
+   "value": "one NVIDIA RTX A6000",
+   "group": "Hardware",
+   "prov_text": "[Stated, §IV-A4]",
+   "prov": {
+    "label": "stated",
+    "cite": "§IV-A4"
+   }
+  }
+ ],
+ "config_note": "Shapes follow one TUM RGB-D or BONN RGB-D sequence. The paper states no processing resolution; the page uses the datasets' native 480 × 640 frames, which keeps every shape divisible by the latent factor 8 [Assumed, dataset frame size; alternatives: a downscaled SLAM resolution as in MonoGS-style systems]. No official code is released, so every value is from the paper or marked [Assumed].",
+ "stages_intro": "The walkthrough follows one dynamic sequence at 480 × 640. Stages 3.1–3.3 run on every frame and produce the static observation mask; 3.4–3.6 and 3.9 are the SLAM front end and back end; 3.7 is the offline LoRA training of the inpainting model; 3.8 runs in a separate worker; 3.10–3.11 integrate and retire generated content. Only the observed Gaussians, the camera poses and (offline) the LoRA adapters are optimized; the flow network, OCLR, SAM2, Metric3D v2 and the base diffusion model are frozen.",
+ "interactions": {
+  "intro": "DPGS-SLAM separates three streams that share one renderer. The perception stream (3.1–3.3) turns frames into metric depth and a static observation mask; it never looks at the map. The SLAM stream (3.4–3.6, 3.9) uses only real static pixels and only observed primitives: tracking optimizes poses, mapping optimizes observed Gaussians, and the two share the same photometric and geometric residuals. The generative stream (3.7–3.8, 3.10) is gated by the map's coverage and runs in its own worker; it writes only to the generated subset, which is read for coverage and display but never for losses. The replacement rule (3.11) is the only link back: real static observations of a keyframe delete generated primitives, and the same keyframe's observed primitives take their place through ordinary mapping.",
+  "roles": [
+   {
+    "component": "Metric3D v2",
+    "text": "metric depth for every real frame and every completed frame."
+   },
+   {
+    "component": "Optical flow + OCLR",
+    "text": "periodic discovery of moving objects."
+   },
+   {
+    "component": "SAM2",
+    "text": "object identities, refined masks, temporal propagation."
+   },
+   {
+    "component": "Static mask V_t",
+    "text": "the set of trustworthy pixels for all losses."
+   },
+   {
+    "component": "Gaussian map with provenance labels",
+    "text": "one renderer, two roles."
+   },
+   {
+    "component": "Tracking",
+    "text": "pose from observed primitives and static pixels."
+   },
+   {
+    "component": "Keyframing and coverage trigger",
+    "text": "bounded mapping and selective completion."
+   },
+   {
+    "component": "LoRA inpainting model",
+    "text": "background appearance for hidden regions (trained offline)."
+   },
+   {
+    "component": "Asynchronous worker",
+    "text": "completion without blocking SLAM."
+   },
+   {
+    "component": "Observed mapping",
+    "text": "new primitives from real pixels, window optimization."
+   },
+   {
+    "component": "Generated integration",
+    "text": "provisional primitives in still-uncovered regions."
+   },
+   {
+    "component": "Depth-aware replacement",
+    "text": "retire generated primitives once real background is seen."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample a static ScanNet or ScanNet++ image and a synthetic mask; mask, encode, resize the mask, add noise (Eq. 4–7)."
+     },
+     {
+      "md": "Predict the noise with the frozen U-Net plus LoRA from the 9-channel input, timestep and text embedding (Eq. 8)."
+     },
+     {
+      "md": "Update φ with the squared error (Eq. 9), lr 10⁻⁴, rank 8; all other weights frozen.",
+      "equations": [
+       {
+        "latex": "\\phi^\\ast=\\arg\\min_\\phi\\ \\mathbb E_{\\mathbf I^{\\mathrm{gt}},\\mathbf M^{\\mathrm{tr}},n,\\boldsymbol\\epsilon}\\big\\lVert\\epsilon_{\\theta_0,\\phi}([\\mathbf z_n,\\mathbf z^{\\mathrm{mask}},\\mathbf m^{\\mathrm{lat}}],n,\\mathbf c)-\\boldsymbol\\epsilon\\big\\rVert_2^2"
+       }
+      ]
+     }
+    ],
+    "intro": "Only the LoRA adapters are trained offline; the SLAM run itself is per-sequence optimization."
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Predict D̃_t (3.1); finalize M_t and V_t (3.2–3.3)."
+     },
+     {
+      "md": "Track T_CW^t on G_O with Eq. 18 (3.5)."
+     },
+     {
+      "md": "Integrate any finished completions as G_G (3.10)."
+     },
+     {
+      "md": "If keyframe (3.6): delete eligible G_G (3.11), add observed primitives from Sample_ρ(V_f) (3.9), test a_t ≥ τ_comp and submit a task (3.6, 3.8), optimize G_O on the window (3.9)."
+     },
+     {
+      "md": "Render G_O ∪ G_G for visualization and evaluation; evaluate ATE on all frames after Sim(3) alignment.",
+      "equations": [
+       {
+        "latex": "\\min_{\\mathbf T^t_{\\mathrm{CW}}}\\mathcal L^t_{\\mathrm{track}}(\\mathcal G_{\\mathrm O})\\ \\ \\text{(every frame)},\\qquad\n\\min_{\\mathcal G_{\\mathrm O}}\\mathcal L_{\\mathrm{map}}\\ \\ \\text{(every keyframe)},\\qquad\n\\mathcal G_{\\mathrm G}\\leftarrow(\\mathcal G_{\\mathrm G}\\setminus\\mathcal G^{\\mathrm{del}}_{\\mathrm G})\\cup\\mathrm{lift}(\\mathbf B_t)",
+        "where": "The step order inside a keyframe (replacement before or after adding observed primitives) is Not specified; the page applies replacement first."
+       }
+      ]
+     }
+    ],
+    "intro": "Per frame t ≥ t_init:"
+   }
+  ],
+  "figures": [
+   "fig-11"
+  ]
+ },
+ "params": [
+  {
+   "name": "LoRA, width-320 blocks (5)",
+   "value": 240640,
+   "how": "5 · r · (14 · 320 + 2 · d_ctx), r = 8, d_ctx = 768",
+   "nodes": [
+    "lora"
+   ],
+   "expr": "5*r*(14*320+2*d_ctx)",
+   "prov": {
+    "label": "derived",
+    "formula": "5 · r · (14 · 320 + 2 · d_ctx), r = 8, d_ctx = 768"
+   }
+  },
+  {
+   "name": "LoRA, width-640 blocks (5)",
+   "value": 419840,
+   "how": "5 · r · (14 · 640 + 2 · d_ctx)",
+   "nodes": [
+    "lora"
+   ],
+   "expr": "5*r*(14*640+2*d_ctx)",
+   "prov": {
+    "label": "derived",
+    "formula": "5 · r · (14 · 640 + 2 · d_ctx)"
+   }
+  },
+  {
+   "name": "LoRA, width-1280 blocks (6, incl. mid)",
+   "value": 933888,
+   "how": "6 · r · (14 · 1280 + 2 · d_ctx)",
+   "nodes": [
+    "lora"
+   ],
+   "expr": "6*r*(14*1280+2*d_ctx)",
+   "prov": {
+    "label": "derived",
+    "formula": "6 · r · (14 · 1280 + 2 · d_ctx)"
+   }
+  },
+  {
+   "name": "Gaussian centres (per keyframe)",
+   "value": 57600,
+   "how": "3 · N_s, N_s = ρ · H · W",
+   "nodes": [
+    "map"
+   ],
+   "expr": "3*N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "3 · N_s, N_s = ρ · H · W"
+   }
+  },
+  {
+   "name": "Gaussian scales",
+   "value": 57600,
+   "how": "3 · N_s",
+   "nodes": [
+    "map"
+   ],
+   "expr": "3*N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "3 · N_s"
+   }
+  },
+  {
+   "name": "Gaussian rotations",
+   "value": 76800,
+   "how": "4 · N_s",
+   "nodes": [
+    "map"
+   ],
+   "expr": "4*N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "4 · N_s"
+   }
+  },
+  {
+   "name": "Gaussian opacities",
+   "value": 19200,
+   "how": "1 · N_s",
+   "nodes": [
+    "map"
+   ],
+   "expr": "N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "1 · N_s"
+   }
+  },
+  {
+   "name": "SH colour, degree 0",
+   "value": 57600,
+   "how": "3 · N_s",
+   "nodes": [
+    "map"
+   ],
+   "expr": "3*N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "3 · N_s"
+   }
+  },
+  {
+   "name": "SH colour, degrees 1–3",
+   "value": 864000,
+   "how": "3 · ((L + 1)² − 1) · N_s",
+   "nodes": [
+    "map"
+   ],
+   "expr": "3*((L+1)^2-1)*N_s",
+   "prov": {
+    "label": "derived",
+    "formula": "3 · ((L + 1)² − 1) · N_s"
+   }
+  }
+ ],
+ "params_note": "The method adds two kinds of trained quantities. Offline, the LoRA adapters of the inpainting U-Net: the paper states rank 8 but not the target layers or base-model version, so the page assumes Stable Diffusion 1.x inpainting with LoRA on the query, key, value and output projections of all 16 transformer blocks (the common diffusers recipe), each projection adding r · (d_in + d_out) values [Assumed; alternatives: SD 2 inpainting (d_ctx = 1024), other target layers]. Per transformer block of width d this is 8 projections, r · (14 · d + 2 · d_ctx) values [Derived]. Online, the observed Gaussians: 3 centre, 3 scale, 4 rotation, 1 opacity and 3 · (L + 1)² colour values each, 59 with L = 3 [Assumed, L]; the table counts one keyframe's new primitives at the upper bound N_s = ρ · H · W = 19,200. Counts were checked by instantiating the §6.1 skeleton's `LoRALinear` stack and `GaussianMap` on the meta device. Generated primitives are frozen and not counted. Frozen networks (flow estimator, OCLR, SAM2, Metric3D v2, the SD U-Net, VAE and text encoder) are not counted: the paper states none of their sizes or variants.\n\nThe total, 2,727,168, is 1,594,368 + 59 · N_s, N_s = 19,200: the offline LoRA adapters plus one keyframe of new observed primitives. The LoRA total, 1,594,368, is about 0.19 % of an 859.5 M SD-1.x U-Net [Derived] [Assumed, U-Net size from the Stable Diffusion release, not this paper]. The map grows by up to 1,132,800 values per keyframe; the final map size is data dependent and not reported. The paper reports no parameter counts.",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Metric3D v2 depth",
+    "input": "`(480, 640, 3)`",
+    "ops": "frozen monocular metric depth, validity",
+    "output": "`(480, 640)`",
+    "prov": "[Stated, §III-C2]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "OCLR motion discovery",
+    "input": "flows `(10, 4, 480, 640)`",
+    "ops": "Eq. 1, every S = 10 frames",
+    "output": "candidate masks `(480, 640)`",
+    "prov": "[Stated, §III-A]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "SAM2 masks, static mask",
+    "input": "candidates, tracked masks",
+    "ops": "IoU ≥ 0.5 greedy, prompts, OR (Eq. 2), Eq. 3",
+    "output": "M_t, V_t `(480, 640)`",
+    "prov": "[Stated, §III-A]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Provenance-labelled map",
+    "input": "`(480, 640)` V, D̃",
+    "ops": "Eq. 15, back-projection, q label",
+    "output": "G_O `(N_O, 59)`, G_G",
+    "prov": "[Stated, §III-C1–C2]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Tracking",
+    "input": "I, D̃, V, G_O",
+    "ops": "Eq. 16–18, Adam × 100, pose only",
+    "output": "T_CW `(4, 4)`",
+    "prov": "[Stated, §III-C3]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Keyframes + trigger",
+    "input": "pose, A^all `(480, 640)`",
+    "ops": "co-visibility IoU; Eq. 10–13",
+    "output": "U_t `(480, 640)`, task",
+    "prov": "[Stated, §III-B2, §III-C4]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "LoRA fine-tuning",
+    "input": "`(9, 60, 80)` latent input",
+    "ops": "Eq. 4–9, rank 8, frozen base",
+    "output": "φ (1,594,368 assumed)",
+    "prov": "[Stated, §III-B1]; count [Assumed]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Async completion",
+    "input": "`(480, 640, 3)`, M_t",
+    "ops": "30 steps, CFG 7.5, Eq. 14",
+    "output": "B_t `(480, 640, 3)`",
+    "prov": "[Stated, §III-B2]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Observed mapping",
+    "input": "keyframe window",
+    "ops": "Eq. 19 (ρ = 0.0625), Eq. 20, 150 it",
+    "output": "G_O (+ ≤ 19,200)",
+    "prov": "[Stated, §III-C5]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Generated primitives",
+    "input": "B_t, U_t, saved pose",
+    "ops": "Eq. 21–22, recomputed coverage",
+    "output": "G_G (+ ≤ a_t · H · W)",
+    "prov": "[Stated, §III-C5]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Replacement",
+    "input": "G_G `(N_G, 3)`, V_f, D̃_f",
+    "ops": "Eq. 23–24, τ = 0.05 m",
+    "output": "G_G minus deleted",
+    "prov": "[Stated, §III-C5]",
+    "stage": "s3-11"
+   }
+  ],
+  "intro": "Shapes for one 480 × 640 frame (assumed resolution)."
+ },
+ "impl": {
+  "intro": "No official code is released (the paper and its arXiv page give no repository link; the tracker has none), so the page is built from the paper alone. The skeleton below re-implements every step on a toy scene: a textured wall and floor with one box walking across, 36 frames of 24 × 32 pixels, analytic optical flow, a flow-outlier detector in place of OCLR, an object-id oracle in place of SAM2, ray-cast depth with 1 % noise in place of Metric3D v2, an isotropic screen-space splatting renderer in place of the CUDA rasterizer, and a tiny untrained latent inpainting U-Net with LoRA in place of Stable Diffusion. It runs the asynchronous worker in a real thread. Toy ρ = 1 and a toy splat size keep the 24 × 32 images covered; the toy trajectory error is not meaningful.",
+  "full_code": "# DPGS-SLAM skeleton: monocular RGB Gaussian-splatting SLAM for dynamic scenes with\n# (a) motion masks from optical-flow motion discovery (OCLR) + SAM2 association/propagation (Eq. 1-3),\n# (b) asynchronous diffusion background completion with a LoRA-adapted latent inpainting model (Eq. 4-14),\n# (c) provenance-aware 3DGS SLAM: OBSERVED primitives for tracking/mapping, GENERATED primitives fixed,\n#     removed by a depth-aware projective rule when real observations arrive (Eq. 15-24).\n# Re-implemented from the paper only (arXiv 2611.12038 v2); no official code is released.\n# Part A counts trainable parameters of the main configuration on the meta device.\n# Part B runs every step on a toy scene (textured wall + floor, one moving box, 36 frames of 24 x 32) with shape\n# asserts. Frozen networks are replaced by stand-ins: analytic optical flow, a flow-outlier detector for OCLR, an\n# object-id oracle for SAM2, noisy ray-cast depth for Metric3D v2, and a tiny untrained latent inpainting U-Net.\nimport math\nimport random\nimport threading\nfrom concurrent.futures import ThreadPoolExecutor\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\ntorch.manual_seed(0)\nrandom.seed(0)\nOBSERVED, GENERATED = 0, 1\nSH_C0 = 0.28209479177387814\n\n\n# ============================================================================ LoRA (Section III-B1)\nclass LoRALinear(nn.Module):\n    \"\"\"y = W0 x + (alpha / r) * B A x; W0 frozen, only A (r x in) and B (out x r) are trained.\"\"\"\n\n    def __init__(self, base: nn.Linear, r=8, alpha=8):\n        super().__init__()\n        self.base, self.r, self.scale = base, r, alpha / r\n        for p in self.base.parameters():\n            p.requires_grad_(False)\n        self.A = nn.Parameter(torch.randn(r, base.in_features) / math.sqrt(base.in_features))\n        self.B = nn.Parameter(torch.zeros(base.out_features, r))       # zero init: starts as the base model\n\n    def forward(self, x):\n        return self.base(x) + self.scale * (x @ self.A.T) @ self.B.T\n\n\ndef sd15_lora_params(r=8, ctx=768):\n    \"\"\"LoRA on to_q/to_k/to_v/to_out of every attention layer of an SD-1.5-sized U-Net (16 transformer blocks).\n    Built on the meta device: A and B matrices only.\"\"\"\n    widths = [320] * 5 + [640] * 5 + [1280] * 6                         # 2 down + 3 up per level, + 1 mid at 1280\n    per = {320: 0, 640: 0, 1280: 0}\n    with torch.device(\"meta\"):\n        for d in widths:\n            projs = [(d, d)] * 4 + [(d, d), (ctx, d), (ctx, d), (d, d)]   # attn1 q,k,v,out ; attn2 q,k(ctx),v(ctx),out\n            for fin, fout in projs:\n                lora = LoRALinear(nn.Linear(fin, fout), r=r)\n                per[d] += lora.A.numel() + lora.B.numel()\n    return per\n\n\n# ============================================================================ Gaussian map (Section III-C1)\nclass GaussianMap(nn.Module):\n    \"\"\"G = {(mu, Sigma, o, h, q)}: centre, covariance (scale + rotation), opacity, SH colour, provenance label.\"\"\"\n\n    def __init__(self, n=0, L=3):\n        super().__init__()\n        self.L = L\n        self.mu = nn.Parameter(torch.zeros(n, 3))\n        self.log_scale = nn.Parameter(torch.zeros(n, 3))\n        self.rot = nn.Parameter(torch.zeros(n, 4))\n        self.opacity = nn.Parameter(torch.zeros(n, 1))\n        self.sh_dc = nn.Parameter(torch.zeros(n, 1, 3))\n        self.sh_rest = nn.Parameter(torch.zeros(n, (L + 1) ** 2 - 1, 3))\n\n    def n(self):\n        return self.mu.shape[0]\n\n    def add(self, mu, rgb, scale):\n        n = mu.shape[0]\n        new = dict(mu=mu, log_scale=scale.log()[:, None].expand(n, 3), rot=torch.tensor([1.0, 0, 0, 0]).expand(n, 4),\n                   opacity=torch.full((n, 1), 3.0),               # sigmoid(3) = 0.95\n                   sh_dc=((rgb - 0.5) / SH_C0)[:, None], sh_rest=torch.zeros(n, (self.L + 1) ** 2 - 1, 3))\n        for k, v in new.items():\n            setattr(self, k, nn.Parameter(torch.cat([getattr(self, k).data, v.detach().clone()], 0)))\n\n    def keep(self, m):\n        for k in (\"mu\", \"log_scale\", \"rot\", \"opacity\", \"sh_dc\", \"sh_rest\"):\n            setattr(self, k, nn.Parameter(getattr(self, k).data[m].clone()))\n\n    def tensors(self):\n        return self.mu, self.log_scale.exp().mean(-1), torch.sigmoid(self.opacity[:, 0]), (SH_C0 * self.sh_dc[:, 0] + 0.5)\n\n\nclass GeneratedMap:\n    \"\"\"G_G: provisional primitives from completed keyframes. Plain tensors: never optimized (fixed).\"\"\"\n\n    def __init__(self):\n        self.mu, self.scale, self.op, self.rgb = (torch.zeros(0, 3), torch.zeros(0), torch.zeros(0), torch.zeros(0, 3))\n\n    def n(self):\n        return self.mu.shape[0]\n\n    def add(self, mu, rgb, scale):\n        self.mu = torch.cat([self.mu, mu]); self.rgb = torch.cat([self.rgb, rgb])\n        self.scale = torch.cat([self.scale, scale]); self.op = torch.cat([self.op, torch.full((mu.shape[0],), 0.88)])\n\n    def keep(self, m):\n        self.mu, self.scale, self.op, self.rgb = self.mu[m], self.scale[m], self.op[m], self.rgb[m]\n\n    def tensors(self):\n        return self.mu, self.scale, self.op, self.rgb\n\n\ndef cat_maps(*maps):\n    ts = [m.tensors() for m in maps if m.n() > 0]\n    return tuple(torch.cat(x, 0) for x in zip(*ts))\n\n\n# ============================================================================ camera + renderer\ndef so3_exp(w):\n    W = torch.zeros(3, 3)\n    W = W + torch.stack([torch.stack([torch.zeros(()), -w[2], w[1]]), torch.stack([w[2], torch.zeros(()), -w[0]]),\n                         torch.stack([-w[1], w[0], torch.zeros(())])])\n    return torch.linalg.matrix_exp(W)\n\n\ndef render(gs, R, t, K, H, W):\n    \"\"\"Toy splatting: isotropic screen-space Gaussians, depth-sorted front-to-back alpha compositing.\n    Returns colour (H,W,3), depth (H,W) and accumulated opacity A (H,W).\"\"\"\n    mu, s, op, rgb = gs\n    Xc = mu @ R.T + t                                               # (N, 3) camera frame\n    z = Xc[:, 2]\n    ok = z > 0.05\n    Xc, z, s, op, rgb = Xc[ok], z[ok], s[ok], op[ok], rgb[ok]\n    order = torch.argsort(z.detach())\n    Xc, z, s, op, rgb = Xc[order], z[order], s[order], op[order], rgb[order]\n    u = K[0, 0] * Xc[:, 0] / z + K[0, 2]\n    v = K[1, 1] * Xc[:, 1] / z + K[1, 2]\n    sig = (K[0, 0] * s / z).clamp(min=0.3)                          # pixel radius\n    vv, uu = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    d2 = (uu.reshape(1, -1) - u[:, None]) ** 2 + (vv.reshape(1, -1) - v[:, None]) ** 2      # (N, P)\n    a = (op[:, None] * torch.exp(-0.5 * d2 / sig[:, None] ** 2)).clamp(max=0.99)\n    T = torch.cumprod(torch.cat([torch.ones(1, H * W), 1 - a[:-1]], 0), 0)\n    w = a * T                                                       # (N, P) blending weights\n    col = (w.T @ rgb).reshape(H, W, 3)\n    acc = w.sum(0).reshape(H, W)\n    dep = (w.T @ z).reshape(H, W) / acc.clamp(min=1e-6)             # opacity-normalized expected depth\n    return col, dep, acc\n\n\ndef backproject(depth, K, R_wc, t_wc, mask):\n    \"\"\"Eq. 22: p_c = D(u,v) K^-1 [u,v,1]^T ; p_w = R_WC p_c + t_WC (pixel centres).\"\"\"\n    H, W = depth.shape\n    vv, uu = torch.meshgrid(torch.arange(H) + 0.5, torch.arange(W) + 0.5, indexing=\"ij\")\n    xbar = torch.stack([uu, vv, torch.ones_like(uu)], -1)[mask]                # (n, 3)\n    pc = depth[mask][:, None] * (xbar @ torch.linalg.inv(K).T)\n    return pc @ R_wc.T + t_wc\n\n\n# ============================================================================ toy world (stand-in for real data)\nclass ToyWorld:\n    \"\"\"Wall at Z = 4 and floor at Y = 1 (static), a box at Z = 2 that walks to the right (dynamic).\"\"\"\n    H, W, T = 24, 32, 36\n\n    def __init__(self):\n        self.K = torch.tensor([[30.0, 0, 16], [0, 30.0, 12], [0, 0, 1]])\n\n    def pose(self, t):                                               # world-to-camera (R_CW, t_CW)\n        yaw = 0.004 * t\n        R = so3_exp(torch.tensor([0.0, yaw, 0.0]))\n        c = torch.tensor([0.015 * t, 0.0, 0.0])                       # camera centre in world\n        return R.T, -R.T @ c\n\n    def box_x(self, t):\n        return -1.2 + 0.06 * t\n\n    def raycast(self, t, dynamic=True):\n        R, tt = self.pose(t)\n        Rwc, c = R.T, -R.T @ tt\n        vv, uu = torch.meshgrid(torch.arange(self.H) + 0.5, torch.arange(self.W) + 0.5, indexing=\"ij\")\n        dc = torch.stack([(uu - 16) / 30, (vv - 12) / 30, torch.ones_like(uu)], -1)\n        dw = dc @ Rwc.T\n        lam = torch.full((self.H, self.W), 1e9); obj = torch.zeros(self.H, self.W, dtype=torch.bool)\n        lw = (4.0 - c[2]) / dw[..., 2]; lam = torch.where(lw > 0, lw, lam)\n        lf = (1.0 - c[1]) / dw[..., 1]; lam = torch.where((lf > 0) & (lf < lam), lf, lam)\n        if dynamic:\n            lb = (2.0 - c[2]) / dw[..., 2]; X = c + lb[..., None] * dw\n            hit = (lb > 0) & (lb < lam) & ((X[..., 0] - self.box_x(t)).abs() < 0.45) & (X[..., 1].abs() < 0.7)\n            lam = torch.where(hit, lb, lam); obj = hit\n        X = c + lam[..., None] * dw\n        rgb = torch.stack([0.5 + 0.35 * torch.sin(5 * X[..., 0] + 2 * X[..., 2]), 0.5 + 0.35 * torch.cos(4 * X[..., 1] + 3 * X[..., 2]),\n                           0.55 + 0.3 * torch.sin(4 * X[..., 2] - 3 * X[..., 0] + 2 * X[..., 1])], -1)\n        rgb[obj] = torch.tensor([0.9, 0.15, 0.15])\n        return rgb.clamp(0, 1), lam, obj, X                             # lam == camera-z depth (dc has z = 1)\n\n    def flow(self, s, s2):\n        \"\"\"Analytic optical flow F(I_s, I_s2) on the source grid: (2, H, W).\"\"\"\n        _, _, obj, X = self.raycast(s)\n        X2 = X.clone(); X2[..., 0] += obj * (self.box_x(s2) - self.box_x(s))\n        R, t = self.pose(s2); Xc = X2 @ R.T + t\n        u = 30 * Xc[..., 0] / Xc[..., 2] + 16; v = 30 * Xc[..., 1] / Xc[..., 2] + 12\n        vv, uu = torch.meshgrid(torch.arange(self.H) + 0.5, torch.arange(self.W) + 0.5, indexing=\"ij\")\n        return torch.stack([u - uu, v - vv])\n\n\ndef metric_depth(world, t, img_is_completed=False):\n    \"\"\"Stand-in for Metric3D v2: ray-cast depth with 1 % noise; a completed frame shows background.\"\"\"\n    _, d, _, _ = world.raycast(t, dynamic=not img_is_completed)\n    return d * (1 + 0.01 * torch.randn_like(d))\n\n\n# ============================================================================ (a) motion masks (Section III-A)\ndef oclr_standin(flows):\n    \"\"\"flows: (Delta, 4, H, W) forward+backward flow per frame. OCLR stand-in: pixels of the last frame whose\n    flow deviates from the dominant (camera) flow -> list of modal candidate masks.\"\"\"\n    Delta, C, H, W = flows.shape\n    assert C == 4\n    f = flows[-1]\n    res = (f - f.flatten(1).median(1).values[:, None, None]).norm(dim=0)\n    cand = res > 0.5\n    return [cand] if cand.sum() > 4 else []\n\n\ndef iou(a, b):\n    return (a & b).sum().item() / max((a | b).sum().item(), 1)\n\n\ndef associate(cands, tracked, thr=0.5):\n    \"\"\"Greedy one-to-one matching in descending IoU, pairs below thr rejected; unmatched candidates get new ids.\"\"\"\n    pairs = sorted(((iou(c, m), i, k) for i, c in enumerate(cands) for k, m in tracked.items()), reverse=True)\n    used_c, used_k, match = set(), set(), {}\n    for s, i, k in pairs:\n        if s < thr or i in used_c or k in used_k:\n            continue\n        match[i] = k; used_c.add(i); used_k.add(k)\n    nxt = max(tracked.keys(), default=-1) + 1\n    for i in range(len(cands)):\n        if i not in match:\n            match[i] = nxt; nxt += 1\n    return match\n\n\nclass SAM2Standin:\n    \"\"\"Oracle segmenter: refine(box prompt) and propagate() return the visible mask of the prompted object.\"\"\"\n\n    def __init__(self, world):\n        self.world, self.objects = world, {}\n\n    def refine(self, t, oid, cand):\n        _, _, obj, _ = self.world.raycast(t)\n        self.objects[oid] = True\n        return obj.clone() if (obj & cand).any() else cand\n\n    def propagate(self, t):\n        _, _, obj, _ = self.world.raycast(t)\n        return {k: obj.clone() for k in self.objects}\n\n\ndef motion_masks(world, S=10, Delta=10, thr=0.5):\n    \"\"\"Returns M_t for t = t_init .. T-1 (Eq. 1-2).\"\"\"\n    sam, masks, tracked = SAM2Standin(world), {}, {}\n    t_init = Delta + 1\n    for t in range(t_init, world.T):\n        tracked = sam.propagate(t)\n        if (t - t_init) % S == 0 and t <= world.T - 2:              # detection frame r (needs I_{r+1})\n            flows = torch.stack([torch.cat([world.flow(s, s + 1), world.flow(s, s - 1)]) for s in range(t - Delta + 1, t + 1)])\n            assert flows.shape == (Delta, 4, world.H, world.W)       # Eq. 1\n            cands = oclr_standin(flows)\n            for i, k in associate(cands, tracked, thr).items():\n                tracked[k] = sam.refine(t, k, cands[i])\n        M = torch.zeros(world.H, world.W, dtype=torch.bool)\n        for m in tracked.values():\n            M |= m                                                   # Eq. 2: pixel-wise OR\n        masks[t] = M\n    return masks, t_init\n\n\n# ============================================================================ (b) diffusion inpainting (Section III-B)\nclass TinyInpaintUNet(nn.Module):\n    \"\"\"Stand-in for the SD inpainting U-Net: input [z_n, z_mask, m_lat] = 4 + 4 + 1 channels, one transformer\n    block with self- and cross-attention (LoRA on q, k, v, out of both), timestep embedding.\"\"\"\n\n    def __init__(self, C=32, ctx=16, r=8):\n        super().__init__()\n        self.cin = nn.Conv2d(9, C, 3, padding=1)\n        self.temb = nn.Linear(1, C)\n        lin = lambda i, o: LoRALinear(nn.Linear(i, o), r=r)\n        self.q1, self.k1, self.v1, self.o1 = lin(C, C), lin(C, C), lin(C, C), lin(C, C)\n        self.q2, self.k2, self.v2, self.o2 = lin(C, C), lin(ctx, C), lin(ctx, C), lin(C, C)\n        self.cout = nn.Conv2d(C, 4, 3, padding=1)\n        for m in (self.cin, self.temb, self.cout):\n            m.requires_grad_(False)\n\n    def attn(self, x, q, k, v, o, ctx):\n        a = torch.softmax(q(x) @ k(ctx).transpose(1, 2) / math.sqrt(x.shape[-1]), -1)\n        return x + o(a @ v(ctx))\n\n    def forward(self, zin, n, c):\n        B, Cin, Hz, Wz = zin.shape\n        assert Cin == 9\n        h = self.cin(zin) + self.temb(n.float()[:, None] / 1000)[:, :, None, None]\n        x = h.flatten(2).transpose(1, 2)                             # (B, Hz*Wz, C) tokens\n        x = self.attn(x, self.q1, self.k1, self.v1, self.o1, x)\n        x = self.attn(x, self.q2, self.k2, self.v2, self.o2, c)\n        eps = self.cout(x.transpose(1, 2).reshape(B, -1, Hz, Wz))\n        assert eps.shape == (B, 4, Hz, Wz)\n        return eps\n\n\nclass FrozenVAE(nn.Module):\n    \"\"\"Stand-in for E_VAE / D_VAE: 8x down/up-sampling, C_z = 4.\"\"\"\n\n    def __init__(self):\n        super().__init__()\n        self.enc, self.dec = nn.Conv2d(3, 4, 8, stride=8), nn.ConvTranspose2d(4, 3, 8, stride=8)\n        self.requires_grad_(False)\n\n    def encode(self, x):\n        return self.enc(x)\n\n    def decode(self, z):\n        return torch.sigmoid(self.dec(z))\n\n\ndef alphas_bar(n_steps=1000, b0=0.00085, b1=0.012):\n    betas = torch.linspace(b0 ** 0.5, b1 ** 0.5, n_steps) ** 2          # SD \"scaled linear\" schedule (assumed)\n    return torch.cumprod(1 - betas, 0)\n\n\ndef lora_train_step(unet, vae, text, I_gt, M_tr, opt, abar):\n    \"\"\"Eq. 4-9 on a batch of static images with synthetic masks.\"\"\"\n    B, _, H, W = I_gt.shape\n    I_mask = (1 - M_tr) * I_gt                                       # Eq. 4\n    z0, z_mask = vae.encode(I_gt), vae.encode(I_mask)                # Eq. 5\n    m_lat = F.interpolate(M_tr, size=z0.shape[-2:], mode=\"bilinear\")  # Eq. 6 (S: spatial resampling)\n    n = torch.randint(0, len(abar), (B,))\n    eps = torch.randn_like(z0)\n    a = abar[n][:, None, None, None]\n    z_n = a.sqrt() * z0 + (1 - a).sqrt() * eps                       # Eq. 7\n    eps_hat = unet(torch.cat([z_n, z_mask, m_lat], 1), n, text)      # Eq. 8\n    loss = ((eps_hat - eps) ** 2).flatten(1).sum(1).mean()           # Eq. 9\n    opt.zero_grad(); loss.backward(); opt.step()\n    return loss.item()\n\n\n@torch.no_grad()\ndef inpaint(unet, vae, text, null, I, M, abar, steps=30, cfg=7.5):\n    \"\"\"Inference with all weights fixed: DDIM, classifier-free guidance; then Eq. 14 compositing.\"\"\"\n    I_mask = (1 - M) * I\n    z_mask = vae.encode(I_mask)\n    m_lat = F.interpolate(M, size=z_mask.shape[-2:], mode=\"bilinear\")\n    z = torch.randn_like(z_mask)\n    ts = torch.linspace(len(abar) - 1, 0, steps).long()\n    for i, n in enumerate(ts):\n        zin = torch.cat([z, z_mask, m_lat], 1)\n        nn_ = n.repeat(I.shape[0])\n        e = unet(zin, nn_, null) + cfg * (unet(zin, nn_, text) - unet(zin, nn_, null))\n        a = abar[n]; a_prev = abar[ts[i + 1]] if i + 1 < steps else torch.tensor(1.0)\n        z0 = (z - (1 - a).sqrt() * e) / a.sqrt()\n        z = a_prev.sqrt() * z0 + (1 - a_prev).sqrt() * e\n    I_hat = vae.decode(z)\n    return M * I_hat + (1 - M) * I                                   # Eq. 14: keep observed pixels\n\n\n# ============================================================================ (c) provenance-aware SLAM (Section III-C)\nclass DPGSSLAM:\n    def __init__(self, world, rho=0.25, lam_pho=0.9, lam_geo=0.1, lam_iso=10.0, n_track=100, n_map=150,\n                 wc=10, wr=2, tau_cov=0.5, tau_comp=0.03, tau_replace=0.05, kf_iou=0.85):\n        self.w, self.K = world, world.K\n        self.__dict__.update(dict(rho=rho, lp=lam_pho, lg=lam_geo, li=lam_iso, n_track=n_track, n_map=n_map, wc=wc, wr=wr,\n                                  tau_cov=tau_cov, tau_comp=tau_comp, tau_rep=tau_replace, kf_iou=kf_iou))\n        self.GO, self.GG = GaussianMap(0), GeneratedMap()\n        self.poses, self.kfs, self.frames = {}, [], {}\n        self.pool, self.futures, self.lock = ThreadPoolExecutor(max_workers=1), [], threading.Lock()\n        self.vae, self.unet = FrozenVAE(), TinyInpaintUNet()\n        self.text, self.null = torch.randn(1, 4, 16), torch.zeros(1, 4, 16)\n        self.abar = alphas_bar()\n        self.log = dict(replaced=0, generated=0, completions=0)\n\n    # ---- Eq. 3\n    def static_mask(self, I, D, M):\n        V_rgb = torch.isfinite(I).all(-1); V_d = torch.isfinite(D) & (D > 0)\n        return V_rgb & V_d & ~M\n\n    # ---- Eq. 16-17\n    def losses(self, gs, R, t, I, D, V):\n        col, dep, _ = render(gs, R, t, self.K, self.w.H, self.w.W)\n        Vf = V.float()\n        pho = (Vf[..., None] * (col - I)).abs().sum() / Vf.sum().clamp(min=1)\n        geo = (Vf * (dep - D)).abs().sum() / Vf.sum().clamp(min=1)\n        return pho, geo\n\n    def init_primitives(self, f, mask):\n        I, D, V, (R, t) = self.frames[f][\"I\"], self.frames[f][\"D\"], self.frames[f][\"V\"], self.poses[f]\n        sel = mask & (torch.rand(mask.shape) < self.rho)               # Eq. 19: Sample_rho(V_f)\n        mu = backproject(D, self.K, R.T, -R.T @ t, sel)\n        scale = 0.7 * D[sel] / self.K[0, 0] / math.sqrt(self.rho)       # ~ pixel footprint / sqrt(rho) (toy choice)\n        self.GO.add(mu, I[sel], scale)\n        return int(sel.sum())\n\n    # ---- Section III-C3: pose only, observed primitives only, valid static pixels only\n    def track(self, f, R0, t0):\n        I, D, V = self.frames[f][\"I\"], self.frames[f][\"D\"], self.frames[f][\"V\"]\n        w = torch.zeros(3, requires_grad=True); tau = torch.zeros(3, requires_grad=True)\n        opt = torch.optim.Adam([{\"params\": [w], \"lr\": 0.003}, {\"params\": [tau], \"lr\": 0.001}])\n        gs = tuple(x.detach() for x in self.GO.tensors())             # Gaussians fixed during tracking\n        first, best = None, None\n        for _ in range(self.n_track):\n            R = so3_exp(w) @ R0; t = so3_exp(w) @ t0 + tau\n            pho, geo = self.losses(gs, R, t, I, D, V)\n            loss = self.lp * pho + self.lg * geo                       # Eq. 18\n            first = loss.item() if first is None else first\n            if best is None or loss.item() < best[0]:\n                best = (loss.item(), R.detach(), t.detach())\n            opt.zero_grad(); loss.backward(); opt.step()\n        assert best[0] <= first\n        return best[1], best[2]\n\n    # ---- Section III-C4\n    def visible_ids(self, R, t):\n        mu = self.GO.mu.detach(); Xc = mu @ R.T + t\n        u = self.K[0, 0] * Xc[:, 0] / Xc[:, 2] + self.K[0, 2]; v = self.K[1, 1] * Xc[:, 1] / Xc[:, 2] + self.K[1, 2]\n        ok = (Xc[:, 2] > 0) & (u >= 0) & (u < self.w.W) & (v >= 0) & (v < self.w.H)\n        return set(torch.nonzero(ok)[:, 0].tolist())\n\n    def is_keyframe(self, f):\n        last = self.kfs[-1]\n        a, b = self.visible_ids(*self.poses[f]), self.visible_ids(*self.poses[last])\n        cov = len(a & b) / max(len(a | b), 1)\n        _, dep, _ = render(tuple(x.detach() for x in self.GO.tensors()), *self.poses[last], self.K, self.w.H, self.w.W)\n        c_f = -self.poses[f][0].T @ self.poses[f][1]; c_l = -self.poses[last][0].T @ self.poses[last][1]\n        return cov < self.kf_iou or (c_f - c_l).norm() > 0.08 * dep.median()\n\n    # ---- Eq. 10-13\n    def coverage(self, R, t):\n        _, _, acc = render(cat_maps(self.GO, self.GG), R, t, self.K, self.w.H, self.w.W)\n        return acc.detach() >= self.tau_cov                           # C_t (Eq. 10)\n\n    def maybe_submit(self, f):\n        M = self.frames[f][\"M\"]\n        U = M & ~self.coverage(*self.poses[f])                       # Eq. 11\n        a = U.float().mean().item()                                  # Eq. 12\n        print(\"  keyframe\", f, \"a_t =\", round(a, 3))\n        if a >= self.tau_comp:                                       # Eq. 13\n            I = self.frames[f][\"I\"].permute(2, 0, 1)[None]\n            job = (f, U.clone(), self.poses[f])                       # source mask + pose saved at submission\n            self.futures.append((job, self.pool.submit(inpaint, self.unet, self.vae, self.text, self.null,\n                                                       I, M[None, None].float(), self.abar)))\n            self.log[\"completions\"] += 1\n\n    # ---- Eq. 21-22: integrate finished completions as GENERATED primitives\n    def integrate(self, wait=False):\n        rest = []\n        for (f, U, (R, t)), fut in self.futures:\n            if not (wait or fut.done()):\n                rest.append(((f, U, (R, t)), fut)); continue\n            B = fut.result()[0].permute(1, 2, 0)                       # completed frame B_t (H, W, 3)\n            assert B.shape == (self.w.H, self.w.W, 3)\n            D_hat = metric_depth(self.w, f, img_is_completed=True)    # Eq. 21 (stand-in)\n            sel = U & ~self.coverage(R, t) & torch.isfinite(D_hat) & (D_hat > 0)  # recomputed coverage\n            mu = backproject(D_hat, self.K, R.T, -R.T @ t, sel)       # Eq. 22\n            self.GG.add(mu, B[sel], D_hat[sel] / self.K[0, 0])\n            self.log[\"generated\"] += int(sel.sum())\n        self.futures = rest\n\n    # ---- Eq. 23-24\n    def replace(self, f):\n        if self.GG.n() == 0:\n            return 0\n        R, t = self.poses[f]; V, D = self.frames[f][\"V\"], self.frames[f][\"D\"]\n        p = self.GG.mu @ R.T + t; z = p[:, 2]                         # Eq. 23\n        uv = self.K @ p.T\n        u = torch.round(uv[0] / uv[2].clamp(min=1e-6) - 0.5).long(); v = torch.round(uv[1] / uv[2].clamp(min=1e-6) - 0.5).long()\n        inside = (z > 0) & (u >= 0) & (u < self.w.W) & (v >= 0) & (v < self.w.H)\n        uc, vc = u.clamp(0, self.w.W - 1), v.clamp(0, self.w.H - 1)\n        dele = inside & V[vc, uc] & (z <= D[vc, uc] + self.tau_rep)    # Eq. 24\n        self.GG.keep(~dele)\n        self.log[\"replaced\"] += int(dele.sum())\n        return int(dele.sum())\n\n    # ---- Eq. 20: poses fixed, G_O optimized, G_G untouched\n    def map(self):\n        W_c = self.kfs[-self.wc:]\n        past = [k for k in self.kfs if k not in W_c]\n        Wset = W_c + random.sample(past, min(self.wr, len(past)))\n        opt = torch.optim.Adam([{\"params\": [self.GO.mu], \"lr\": 1e-3}, {\"params\": [self.GO.sh_dc], \"lr\": 5e-3},\n                                {\"params\": [self.GO.opacity], \"lr\": 5e-2}, {\"params\": [self.GO.log_scale], \"lr\": 5e-3}])\n        for _ in range(self.n_map):\n            loss = 0\n            for f in Wset:\n                pho, geo = self.losses(self.GO.tensors(), *self.poses[f], self.frames[f][\"I\"], self.frames[f][\"D\"], self.frames[f][\"V\"])\n                loss = loss + self.lp * pho + self.lg * geo\n            s = self.GO.log_scale.exp()\n            loss = loss + self.li * (s - s.mean(1, keepdim=True)).abs().sum() / max(self.GO.n(), 1)\n            opt.zero_grad(); loss.backward(); opt.step()\n        return float(loss.detach())\n\n    def run(self):\n        masks, t_init = motion_masks(self.w)\n        for f in range(t_init, self.w.T):\n            I, _, obj, _ = self.w.raycast(f)\n            D = metric_depth(self.w, f)\n            M = masks[f]\n            assert I.shape == (self.w.H, self.w.W, 3) and D.shape == M.shape == (self.w.H, self.w.W)\n            self.frames[f] = dict(I=I, D=D, M=M, V=self.static_mask(I, D, M))\n            if f == t_init:                                          # Section III-C2\n                self.poses[f] = self.w.pose(f)\n                n0 = self.init_primitives(f, self.frames[f][\"V\"])\n                self.kfs.append(f); self.map()\n                continue\n            Rp, tp = self.poses[f - 1]\n            self.poses[f] = self.track(f, Rp, tp)\n            self.integrate()                                          # asynchronous results, when ready\n            if self.is_keyframe(f):\n                self.kfs.append(f)\n                self.replace(f)                                       # Eq. 24 before adding observed primitives\n                self.init_primitives(f, self.frames[f][\"V\"])          # Eq. 19 (static + newly revealed pixels)\n                self.maybe_submit(f)                                  # Eq. 10-13 -> async worker\n                self.map()                                            # Eq. 20\n        self.integrate(wait=True)\n        self.pool.shutdown()\n        err = torch.stack([(-self.poses[f][0].T @ self.poses[f][1]) - (-self.w.pose(f)[0].T @ self.w.pose(f)[1])\n                           for f in self.poses]).norm(dim=1)\n        return dict(n_init=n0, keyframes=len(self.kfs), G_O=self.GO.n(), G_G=self.GG.n(), ate_rmse=float(err.pow(2).mean().sqrt()), **self.log)\n\n\n# ============================================================================ Part A: trainable parameters\ndef gaussian_counts(H=480, W=640, rho=0.0625, L=3):\n    n_s = int(rho * H * W)                                          # new observed primitives per keyframe (upper bound)\n    with torch.device(\"meta\"):\n        g = GaussianMap(n_s, L)\n    return n_s, {k: p.numel() for k, p in g.named_parameters()}\n\n\nif __name__ == \"__main__\":\n    per = sd15_lora_params(r=8)\n    print(\"LoRA (r = 8, SD-1.5-sized U-Net):\", {k: f\"{v:,d}\" for k, v in per.items()}, \"total\", f\"{sum(per.values()):,d}\")\n    n_s, g = gaussian_counts()\n    print(\"Gaussians per keyframe N_s =\", n_s, {k: f\"{v:,d}\" for k, v in g.items()}, \"total\", f\"{sum(g.values()):,d}\",\n          f\"({sum(g.values()) // n_s} per primitive)\")\n    # LoRA training step on toy data (Eq. 4-9): only A, B receive gradients\n    vae, unet = FrozenVAE(), TinyInpaintUNet()\n    train_p = [p for p in unet.parameters() if p.requires_grad]\n    lora_ids = {id(t) for m in unet.modules() if isinstance(m, LoRALinear) for t in (m.A, m.B)}\n    assert {id(p) for p in train_p} == lora_ids                     # base U-Net, VAE, text encoder frozen\n    opt = torch.optim.AdamW(train_p, lr=1e-4)\n    I_gt = torch.rand(2, 3, 24, 32); M_tr = (torch.rand(2, 1, 24, 32) > 0.7).float()\n    l = lora_train_step(unet, vae, torch.randn(2, 4, 16), I_gt, M_tr, opt, alphas_bar())\n    print(\"LoRA step loss\", round(l, 3), \"trainable\", sum(p.numel() for p in train_p))\n    # Eq. 22-24 on exact geometry: wall at 3 m seen by a keyframe; three generated primitives on one pixel ray\n    w = ToyWorld(); slam = DPGSSLAM(w)\n    R, t = torch.eye(3), torch.zeros(3)\n    D = torch.full((w.H, w.W), 3.0); slam.frames[0] = dict(V=torch.ones(w.H, w.W, dtype=torch.bool), D=D); slam.poses[0] = (R, t)\n    ray = backproject(torch.ones(w.H, w.W), w.K, R, t, torch.zeros(w.H, w.W, dtype=torch.bool).index_put_((torch.tensor([5]), torch.tensor([7])), torch.tensor(True)))\n    slam.GG.add(torch.cat([ray * 2.5, ray * 3.04, ray * 3.3]), torch.rand(3, 3), torch.full((3,), 0.01))\n    assert slam.replace(0) == 2 and torch.allclose(slam.GG.mu[:, 2], torch.tensor([3.3]))   # in front / within 5 cm deleted, 30 cm behind kept\n    # full toy SLAM run\n    out = DPGSSLAM(ToyWorld(), rho=1.0).run()\n    print(out)\n    assert out[\"G_O\"] > out[\"n_init\"] and out[\"completions\"] >= 1\n    print(\"all asserts passed\")",
+  "notes": [
+   "Observed primitives: centres by back-projecting sampled static pixels with predicted depth (Eq. 19, 22); colours from the real frame as SH degree 0; initial scale, rotation and opacity Not specified (the paper follows WildGS-SLAM's predicted-depth initialization) [Stated, §III-C2, §III-C5].",
+   "Generated primitives: same back-projection with D̂_t from the completed frame; colours from B_t; fixed afterwards.",
+   "LoRA: B = 0, A random, so training starts at the base inpainting model [Assumed, standard LoRA]; scale α / r Not specified.",
+   "Normalization: depth in metres from Metric3D v2, no scene rescaling stated; SSIM and LPIPS reported × 100.",
+   "Positional encoding: none in the SLAM part; view-dependent colour by spherical harmonics up to degree L; the U-Net uses its own sinusoidal timestep embedding."
+  ],
+  "ambiguities": [
+   {
+    "title": "Base inpainting model",
+    "md": "Base inpainting model. \"Stable Diffusion Inpainting (2022)\" could be SD 1.5 inpainting (text width 768) or SD 2 inpainting (1024). Consequence: LoRA count and quality. The page assumes SD 1.x. Test: count LoRA weights in a released checkpoint, if any."
+   },
+   {
+    "title": "LoRA target layers and scale",
+    "md": "LoRA target layers and scale. Only the rank (8) and lr (10⁻⁴) are stated; §4.4 assumes q, k, v, out of all attention layers. Test: compare counts or ablate targets."
+   },
+   {
+    "title": "Processing resolution",
+    "md": "Processing resolution. Not stated; the page uses 480 × 640, the native TUM and BONN size. Diffusion runs on the \"full-resolution\" masked image [Stated, §III-B2]; if SLAM runs downscaled, all per-frame counts scale with H · W."
+   },
+   {
+    "title": "Spherical-harmonics degree",
+    "md": "Spherical-harmonics degree. h_i has (L + 1)² coefficients; L is not given. 3DGS uses 3, MonoGS 0; §4.4 uses 3 (59 values per Gaussian, 14 with L = 0)."
+   },
+   {
+    "title": "Keyframe thresholds",
+    "md": "Keyframe thresholds. The co-visibility IoU threshold and the translation-to-median-depth ratio are not given. The skeleton uses toy values."
+   },
+   {
+    "title": "First-frame sampling",
+    "md": "First-frame sampling. §III-C2 initializes from \"valid static pixels\" without stating ρ; §III-C5 applies ρ to new keyframes. The page applies ρ to both."
+   },
+   {
+    "title": "Generated-primitive density",
+    "md": "Generated-primitive density. Eq. 22 lifts every eligible pixel; whether generated pixels are also subsampled by ρ is not stated. Test: count G_G growth per completion."
+   },
+   {
+    "title": "Order inside a keyframe",
+    "md": "Order inside a keyframe. Whether replacement (Eq. 24) runs before or after adding new observed primitives and mapping is not stated; the result is the same unless mapping densifies near generated content. The page runs replacement first."
+   },
+   {
+    "title": "Rendered depth in tracking",
+    "md": "Rendered depth in tracking. R_depth is not defined as opacity-normalized or accumulated; Table VI uses \"opacity-normalized expected camera-axis depth\" for evaluation. The skeleton uses the normalized form."
+   },
+   {
+    "title": "Projection convention",
+    "md": "Projection convention. Eq. 24 rounds π(K p) to the nearest pixel; whether pixel centres are at integers or half-integers is not stated. The skeleton uses half-integer centres."
+   },
+   {
+    "title": "Flow network, OCLR and SAM2 variants, Metric3D v2 backbone, text prompt and synthetic mask generator are Not specified.",
+    "md": "Flow network, OCLR and SAM2 variants, Metric3D v2 backbone, text prompt and synthetic mask generator are Not specified."
+   },
+   {
+    "title": "Baseline provenance",
+    "md": "Baseline provenance. Table I baselines are collected from RoDyn-SLAM, GassiDy and DROID-W, with averages recomputed over the four sequences; StaDy4D baselines were run by the authors. Consequence: Table I mixes input modalities (D marks dense, not monocular) [Stated, §IV-A3]."
+   }
+  ],
+  "checklist": [
+   "Dummy forward: `python3 skeleton.py` runs motion masks (Eq. 1–3), initialization, tracking (Eq. 16–18), keyframing and the trigger (Eq. 10–13), a LoRA training step (Eq. 4–9), asynchronous inpainting with compositing (Eq. 14), mapping (Eq. 19–20), generated integration (Eq. 21–22) and replacement (Eq. 23–24), with all asserts passing.",
+   "Parameter counts match §4.4: LoRA 240,640 + 419,840 + 933,888 = 1,594,368 at r = 8; 59 values per Gaussian, 1,132,800 for N_s = 19,200.",
+   "Eq. 24 on exact geometry: wall at 3.00 m; generated centres at 2.50 m and 3.04 m deleted, 3.30 m kept.",
+   "Only LoRA A and B receive gradients in the training step; the base U-Net and VAE stay frozen.",
+   "Tracking never reads G_G; coverage reads G_O ∪ G_G.",
+   "Main results: TUM average ATE ≈ 1.2 cm, BONN ≈ 2.7 cm (Table I); StaDy4D average PSNR ≈ 25.8 dB, 4.60 dB above WildGS-SLAM (Table II).",
+   "Ablation trend: inside-mask PSNR 22.1 dB with replacement vs 16.5 dB without (Table V)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

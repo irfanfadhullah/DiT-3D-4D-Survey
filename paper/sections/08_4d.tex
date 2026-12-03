@@ -1,0 +1,182 @@
+\section{4D: adding time}\label{sec:08_4d}
+
+Fig.~\ref{fig:m-recon4d} illustrates the 4D designs of this section (panels a--b) and the reconstruction designs of Sec.~\ref{sec:09_genrecon} (panels c--f). The 4D family extends the representations of the previous sections along time: a 4D sample is a 3D scene observed
+over time, so a generator has to be consistent across viewpoints at a fixed moment and across moments from a fixed
+viewpoint. Paired data for both axes are rare, because almost no real capture records a moving scene from many
+synchronized cameras. The design question is therefore how to factorize time and viewpoint: which axis is inherited
+from an existing prior (a multi-view model, a video model, or neither), which axis must be learned, and whether the 4D
+representation is denoised directly or fitted afterwards. The 20 papers of this section split almost evenly by
+backbone: 8 DiT, 1 MM-DiT and 1 other transformer denoiser against 5 hybrid U-Net + transformer and 4 U-Net denoisers,
+plus one regression model (L4GM). By primary consistency mechanism (Sec.~\ref{sec:04_framework}, Fig.~\ref{fig:f2}),
+6 papers use a native 3D/4D latent, 6 multi-view or 3D attention and 4 rendered 3D features as conditioning.
+Object-centric generators that reuse multi-view U-Nets stay with the U-Net, driving world models that train their own
+occupancy latents use DiTs, and the most recent scene-level methods fine-tune large video DiTs
+(Table~\ref{tab:08_4d-1}).
+
+\subsection{Views $\times$ frames grids from multi-view and video priors}
+
+The most common design treats a 4D sample as a matrix of images indexed by view and time and denoises a block of that
+matrix with a video-style latent diffusion model; consistency comes from attention along both axes, and the 4D
+representation is fitted afterwards by per-scene optimization. \citet{sv4d} make this factorization explicit. One SV4D
+pass denoises 40 latents (8 views $\times$ 5 frames), 207,360 latent positions, with spatial attention inside each
+image, view attention across the views of one frame and frame attention across the frames of one view. The view
+attention is fine-tuned from SV3D$_p$ and the frame attention is initialized from SVD-xt, so each axis comes from a
+prior that already knows it. The cost is memory: the full view--time matrix does not fit in one pass and needs a mixed
+sampling schedule, and each object still takes 15--20 minutes of dynamic-NeRF optimization. SV4D 2.0 \citep{sv4d-2}
+replaces separate view attention with 3D attention over $V\times H\times W$ per frame and uses 4 views $\times$ 12
+frames per pass; on its ObjaverseDy benchmark FV4D falls from 458.34 (SV4D) to 256.84, and the 4D fit still adds 21
+minutes. Diffusion4D \citep{diffusion4d} takes the most compressed factorization: a 4D asset is rendered as one
+24-frame orbital video in which view $k$ is also time $k$, so any multi-view video model can be fine-tuned without a
+second axis, but camera and time cannot be varied independently.
+\paragraph{The view--time grid, formally.}
+A views $\times$ frames sample is a latent $z \in \mathbb{R}^{V \times T \times h \times w \times C}$ with $V$ views,
+$T$ frames and $h \times w$ positions per image. Full attention over all $N = VThw$ positions costs
+$\mathcal{O}(N^2 C)$ per layer. Factorized designs instead alternate attentions along one axis at a time, treating
+the other indices as a batch:
+\begin{equation}
+  \underbrace{\mathcal{O}\big( VT \, (hw)^2 \, C \big)}_{\text{within an image}} \; + \;
+  \underbrace{\mathcal{O}\big( T\, hw \, V^2 \, C \big)}_{\text{across views, fixed frame}} \; + \;
+  \underbrace{\mathcal{O}\big( V\, hw \, T^2 \, C \big)}_{\text{across frames, fixed view}} .
+  \label{eq:08_4d-factor}
+\end{equation}
+Besides the cost, the factorization is what lets each axis be initialized from a model that already knows it, a
+multi-view model for views and a video model for frames \citep{sv4d}. Its price is that two tokens differing in both
+view and frame never attend to each other directly and exchange information only through the stack of layers. SV4D
+2.0 merges the first two terms into one attention over the $V h w$ tokens of a frame \citep{sv4d-2}, and
+Diffusion4D collapses the grid to its diagonal, one frame per view \citep{diffusion4d}.
+
+Scene-level methods inherit a multi-view or camera-controlled model and add time as a condition. \citet{cat4d}
+fine-tune CAT3D with a per-view time embedding next to per-view raymaps, so that camera and scene time are separate
+inputs; an alternating multi-view/temporal sampler builds the view--time grid, and a 4D-GS fit takes about 25 minutes.
+On NSFF with fixed viewpoint and varying time CAT4D reaches PSNR 21.97 against 19.77 for 4DiM. GenXD \citep{genxd}
+initializes its multi-view and temporal layers from SVD, conditions on Pl\"ucker rays and a scalar motion strength,
+and accepts any number of conditioning views through masked latents. 4Real \citep{4real} generates a reference video
+and a freeze-time orbit with a pixel-space video model and reconstructs deformable 3D Gaussians with score
+distillation, at 1.5 hours per scene; its successor 4Real-Video \citep{4real-video} removes the optimization from the
+generator by running a frozen 600M pixel-space video DiT as two streams (fixed view and freeze time) joined by trained
+synchronization layers, producing an $8\times8$ grid of frames in about 1 minute. Two video DiT methods condition on
+geometry instead of cameras: GS-DiT \citep{gs-dit} renders a pseudo 4D Gaussian field built from dense point tracks
+along the new trajectory and lets CogVideoX re-generate the video (DAVIS re-shooting PSNR 19.18 against 14.12 for
+MonST3R), and TesserAct \citep{tesseract} fine-tunes CogVideoX-5B-I2V to emit RGB, depth and normal videos from a fixed
+camera and integrates them into a 4D point cloud.
+
+Most of these pipelines end by fitting a dynamic representation to the generated grid. For deformable Gaussians the
+scene is a canonical Gaussian set (Eq.~\eqref{eq:07_gaussians-cov}) moved by a learned field of scene time $\tau$,
+\begin{equation}
+  \mu_k(\tau) = \mu_k + \Delta_\mu(\mu_k, \tau), \qquad
+  q_k(\tau) = q_k + \Delta_q(\mu_k, \tau), \qquad
+  s_k(\tau) = s_k + \Delta_s(\mu_k, \tau),
+  \label{eq:08_4d-deform}
+\end{equation}
+where $q_k$ and $s_k$ are the rotation quaternion and the scales of Gaussian $k$, and $\Delta$ is a small network, an
+MLP or a factorized space--time grid (K-Planes, HexPlane) with MLP heads. The generated frame at view $v$ and time
+$\tau$ supervises $\mathcal{R}(S(\tau), \pi_v)$ as in Eq.~\eqref{eq:recon}. CAT4D fits a 4D-GS model with a K-Planes
+deformation field, and 4Real a canonical 3DGS with per-frame and temporal deformation MLPs; in 4Real the per-frame
+deformation is meant to absorb the multi-view inconsistencies of the generated video \citep{cat4d,4real}. Because
+appearance is shared through the canonical set, the fit enforces 4D consistency after sampling, at the cost of the
+per-scene optimization times listed above.
+
+
+\paragraph{Camera versus object motion.} The grid methods differ mainly in how they keep camera motion and object
+motion apart (by construction, attention axis, a time embedding, separate streams, or an explicit field), and none
+claims full separation: CAT4D lists that the camera ``cannot be fully
+disentangled from temporal progression'' \citep{cat4d}, GenXD reports that temporal consistency and object motion are
+hard to keep during large camera movements \citep{genxd}, and SV4D 2.0 notes that its camera parametrization limits it
+to object-centric videos \citep{sv4d-2}.
+
+\subsection{Feed-forward 4D reconstruction and point maps}
+
+A second group skips the generated image grid and outputs geometry per frame. L4GM \citep{l4gm} is the regression end:
+the pretrained LGM U-Net gains temporal attention and maps a monocular video, plus three generated side views of the
+first frame, to 65,536 Gaussians per frame in about 0.3\,s per 16-frame pass. Trained on 12M rendered videos of 44K
+animated objects, it reports FVD 691.87 in 3\,s on Consistent4D against 992.21 for STAG4D in 1 hour; its stated
+limitation is the one regression always has: motion ambiguity and occlusions are averaged rather than sampled.
+4DNeX \citep{4dnex} fine-tunes Wan2.1-I2V-14B with LoRA to generate an RGB video and an XYZ point-map video side by
+side, so a video DiT emits a dynamic point cloud in one pass of 35,100 tokens. Geo4D \citep{geo4d} fine-tunes the
+DynamiCrafter U-Net to output point, disparity and ray maps for 16-frame clips and aligns sliding-window clips by
+optimization into a world frame, training only on synthetic data. Both treat the video prior as a geometry estimator,
+which links them to the depth models of Sec.~\ref{sec:09_genrecon}.
+
+\subsection{Native 4D latents and driving world models}
+
+Driving is the one setting in the corpus with dense 4D labels: nuScenes with Occ3D occupancy gives every frame a
+semantic voxel grid. Methods here train their own occupancy autoencoders and denoise the 4D latent directly. OccSora
+\citep{occsora} compresses 32 occupancy frames with a 4D VQ tokenizer (a 512$\times$ reduction) and generates the 2,500
+tokens with a DiT conditioned on the ego trajectory; the compression is costly, since the tokenizer reconstructs at
+mIoU 27.4 against 65.7 for OccWorld at ratio 16. DOME \citep{dome} uses a continuous Occ-VAE (6,875 tokens per 11-frame
+window), reconstructs at mIoU 83.1 and forecasts occupancy at an average mIoU of 27.10 against 19.93 for OccLLaMA.
+DynamicCity \citep{dynamiccity} encodes a sequence as a six-plane HexPlane tiled into one map for an image DiT; its VAE
+reaches 74.22\% mIoU on 16-frame CarlaSC against 33.40\% for OccSora. Occupancy then serves as a 3D scaffold for camera
+video. UniScene \citep{uniscene} generates occupancy from a BEV layout with a small DiT, renders it into semantic and
+depth maps and conditions a multi-view video U-Net on them (FVD 71.94 against 112.65 for a multi-view Vista); X-Scene
+\citep{x-scene} pairs triplane occupancy diffusion with a multi-view U-Net; and DrivingSphere \citep{drivingsphere}
+composes a static occupancy scene and an actor bank into a 4D occupancy world rendered by an Open-Sora ST-DiT. The
+denoisers are small and the token counts low because the occupancy grid is already compact and no image prior has to
+be preserved.
+
+\subsection{Motion of given assets}
+
+The last group starts from an existing object and generates only its motion. AnimateAnyMesh \citep{animateanymesh}
+compresses vertex trajectories into 512 tokens and generates them with a rectified-flow MM-DiT conditioned on the
+clean shape and on text; it animates a mesh in about 6\,s, against about 14 minutes for Animate3D. Puppet-Master
+\citep{puppet-master} keeps the motion in 2D: SVD is fine-tuned so that up to 5 drags on one image produce a video of
+part-level motion, without any explicit 3D output.
+
+\begin{table*}[!htbp]
+\centering
+\caption{Representative 4D methods. Tokens are latent (or pixel) positions per denoiser call as recorded; FF =
+feed-forward. Results and timings follow each paper's own setting.}
+\label{tab:08_4d-1}
+{\footnotesize
+\begin{tabularx}{\textwidth}{lYYYYYYY}
+\toprule
+Method & Denoiser & Generated space & Tokens / call & Consistency mechanism & Base model (init.) & 4D training data & Inference \\
+\midrule
+SV4D \citep{sv4d} & U-Net + transf. & SVD latents, 8 views $\times$ 5 frames & 207,360 & multi-view / 3D attention & SV3D$_p$ + SVD-xt & ObjaverseDy (synthetic) & FF + NeRF fit (15--20 min) \\
+SV4D 2.0 \citep{sv4d-2} & U-Net & SD2.1-VAE latents, 4 views $\times$ 12 frames & 48 $\times$ 72 $\times$ 72 & multi-view / 3D attention & SV3D$_p$ + SVD & ObjaverseDy++ (synthetic) & FF + 4D fit (21 min) \\
+CAT4D \citep{cat4d} & U-Net + transf. & image latents, 13 targets & 53,248 & multi-view / 3D attention & CAT3D & $\sim$42k animated assets, Kubric, augmented real & FF + 4D-GS (25 min) \\
+Diffusion4D \citep{diffusion4d} & U-Net + transf. & 24-frame orbit (view $k$ = time $k$) & 24,576 & multi-view / 3D attention & VideoMV & 54K animated Objaverse & FF + 4DGS (8 min total) \\
+GenXD \citep{genxd} & U-Net + transf. & 12 frames with Pl\"ucker rays & 12,288 & multi-view / 3D attention & SVD & CamVid-30K + 44K animated & FF + 4D-GS (4 min total) \\
+4Real-Video \citep{4real-video} & DiT (pixel space) & $8\times8$ grid of frames & 589,824 px & multi-view / 3D attention & frozen 600M video DiT & pseudo-4D warps + $\sim$15,000 animated & FF ($\sim$1 min) \\
+L4GM \citep{l4gm} & none (regression) & per-frame 3D Gaussians & -- & feed-forward 3D decoder & LGM & Objaverse-4D, 44K objects & FF (0.3\,s / pass) \\
+4DNeX \citep{4dnex} & DiT + LoRA & RGB + XYZ video latent & 35,100 & native 4D latent & Wan2.1-I2V-14B & 4DNeX-10M pseudo-labels & FF ($\sim$15 min) \\
+Geo4D \citep{geo4d} & U-Net & point / disparity / ray latents & 40,960 per group & native 4D latent & DynamiCrafter & 5 synthetic datasets & FF + clip alignment \\
+OccSora \citep{occsora} & DiT & 4D occupancy tokens & 2,500 & native 4D latent & none & nuScenes + Occ3D & FF \\
+DOME \citep{dome} & DiT & Occ-VAE latents, 11 frames & 6,875 & native 4D latent & none & nuScenes + Occ3D & FF \\
+AnimateAnyMesh \citep{animateanymesh} & MM-DiT & vertex-trajectory latent & 512 & native 4D latent & none (CLIP text) & DyMesh, $>$4M sequences & FF ($\sim$6\,s) \\
+\bottomrule
+\end{tabularx}}
+\end{table*}
+
+\subsection{Data and evaluation}
+
+Object-level methods all draw their 4D supervision from animated Objaverse assets rendered on camera orbits, between
+about 10k and 54K assets per paper \citep{sv4d,sv4d-2,diffusion4d,l4gm,cat4d,genxd,4real-video,puppet-master}, and
+AnimateAnyMesh names its fewer than 100k unique identities as a limit on generalization \citep{animateanymesh}.
+Scene-level methods fill the missing cells of the view--time grid with other models: CAT4D animates images with a
+video model and adds novel views of static-camera videos with CAT3D, 4Real-Video warps real frames into pseudo-4D grids,
+GenXD poses about 30K real videos with ParticleSfM, 4DNeX labels its 4DNeX-10M set with DUSt3R, MonST3R and MegaSaM,
+GS-DiT builds pseudo 4D fields for 400K WebVid clips, and TesserAct annotates robot videos with depth and normal
+estimators \citep{cat4d,4real-video,genxd,4dnex,gs-dit,tesseract}. 4DNeX names the noise of these pseudo-labels as its
+main limitation, and Geo4D avoids real data entirely \citep{4dnex,geo4d}. Driving methods train on nuScenes, Occ3D-Waymo
+or CarlaSC, which is why they can afford native 4D latents \citep{dome,dynamiccity}.
+
+The only shared object-level protocol is the Consistent4D benchmark (8 dynamic animations, one input view); SV4D, L4GM
+and SV4D 2.0 all list STAG4D at FVD 992.21 on it, so their rows are the closest the group has to a common protocol
+\citep{sv4d,l4gm,sv4d-2}. Beyond it, each paper uses its own held-out objects or scenes, scene-level geometry is rarely
+measured (4DNeX reports no geometric metric for its point maps \citep{4dnex}), and several headline claims of this group
+disagree with the papers' own tables; Sec.~\ref{sec:11_evaluation} documents these cases (SV4D, OccSora, X-Scene, Geo4D,
+DrivingSphere). The 4D group has 240 open-question items, of which 86 are paper versus code and 29 paper-internal
+inconsistencies (Sec.~\ref{sec:13_audit}).
+
+\paragraph{Takeaways.} (i) Time is almost always added as a second axis on a prior that already solved the first:
+SV3D/CAT3D/VideoMV for views plus SVD-style frame attention, or a video DiT plus a geometry stream. Only driving and
+mesh-animation methods learn a 4D latent space of their own, and they are the ones with dense 4D labels or explicit
+vertex trajectories; 4DNeX and Geo4D reach a native 4D output by pushing point maps through an inherited video VAE.
+(ii) The backbone follows the inherited prior: object-centric grids stay on SV3D/SVD U-Nets, while recent scene-level
+methods (4DNeX, GS-DiT, TesserAct, 4Real-Video) fine-tune video DiTs, and occupancy world models train DiTs from scratch
+on 2,500--6,875 tokens \citep{4dnex,gs-dit,tesseract,4real-video,occsora,dome}. (iii) Most generative 4D pipelines still
+end in a per-scene fit of minutes (4 to 25) or hours (1.5 for 4Real); L4GM and 4DNeX are the feed-forward exceptions
+\citep{genxd,cat4d,4real,l4gm,4dnex}. (iv) Camera--motion disentanglement is admitted as incomplete by the methods that
+attempt it \citep{cat4d,genxd}. (v) Evaluation is the weakest part: apart from the small Consistent4D benchmark,
+protocols are per paper (Sec.~\ref{sec:11_evaluation}).

@@ -1,0 +1,274 @@
+\section{Foundations: the diffusion-transformer toolkit that 3D and 4D methods reuse}\label{sec:03_foundations}
+
+Fig.~\ref{fig:m-foundations} summarizes the six components discussed below. Almost every method in this survey inherits its machinery from image and video generation: a transformer denoiser
+over patch tokens, a training target that is increasingly a flow-matching velocity, and the latent of a pretrained
+autoencoder. This section covers only the parts of that toolkit that 3D and 4D methods reuse. One quantity ties them
+together: the number of tokens the denoiser attends over. Compression and patch size set it, it sets the cost of
+attention, and it grows fastest when one image becomes a set of views, a video or a 3D volume.
+Table~\ref{tab:03_foundations-1} lists the levers with evidence; the background papers of the corpus that extend each
+lever appear in grouped citations.
+
+\subsection{The DiT block, conditioning and the token count}
+
+\citet{dit} replaced the convolutional U-Net of latent diffusion \citep{ldm} with a plain ViT-style transformer. The
+32$\times$32$\times$4 latent of a 256$\times$256 image is cut into $p\times p$ patches, giving $(32/p)^2$ tokens;
+DiT-XL/2 uses $p=2$, hence 256 tokens, 675M parameters and 118.6 Gflops per forward pass. Timestep and class enter
+every block through adaLN-Zero: a small network regresses per-channel shift, scale and gate vectors from the condition,
+and the gates start at zero so that every block is the identity at initialization. In the ablation at 400K steps,
+adaLN-Zero reaches FID 19.47, against 26.14 for cross-attention and 35.24 for condition tokens in the sequence. Patch
+size is the compute knob: halving $p$ quadruples the tokens at almost no parameter cost. With guidance, DiT-XL/2 reaches FID 2.27 on class-conditional ImageNet 256$\times$256, and U-ViT
+\citep{uvit} reaches 2.29 with all inputs as tokens and long skips between shallow and deep blocks. Both results
+indicate that the multi-resolution structure of the U-Net is not needed for generation on a compact image latent.
+
+In the notation of Sec.~\ref{sec:04_framework-formal}, a DiT block updates every token $h \in \mathbb{R}^{C}$ twice,
+once with self-attention and once with an MLP, and both updates are modulated by the time and the condition:
+\begin{equation}
+  h \leftarrow h + \alpha \odot F\big(\mathrm{LN}(h) \odot (1 + \gamma) + \beta\big), \qquad
+  (\gamma, \beta, \alpha) = \mathrm{MLP}\big(e(t) + e(c)\big),
+  \label{eq:03_foundations-adaln}
+\end{equation}
+where $F$ is the attention or MLP sub-layer, LN a layer normalization without learned affine parameters, $\odot$ a
+per-channel product, and $e(t)$, $e(c)$ embeddings of the timestep and the class. The scale $\gamma$ and shift
+$\beta$ set the statistics of the sub-layer input, and the gate $\alpha$ sets how much of its output enters the
+residual stream; the same vectors act on every token, so the condition steers the whole sample without occupying
+sequence positions. Initializing the modulation so that $\alpha = 0$ makes each block the identity at the start of
+training. The paper states this zero initialization for $\alpha$ only, while the released code zeroes all six vectors
+and uses the $(1+\gamma)$ form (Sec.~\ref{sec:13_audit}) \citep{dit}. DiT also trains with the label randomly replaced
+by a learned null embedding $\varnothing$, which enables classifier-free guidance at sampling time:
+\begin{equation}
+  \tilde{D}_\theta(z_t, t, c) = D_\theta(z_t, t, \varnothing)
+  + w \big( D_\theta(z_t, t, c) - D_\theta(z_t, t, \varnothing) \big).
+  \label{eq:03_foundations-cfg}
+\end{equation}
+With $w = 1$ this is the conditional model; $w > 1$ extrapolates away from the unconditional prediction and trades
+diversity for fidelity (DiT-XL/2 reports its best FID at $w = 1.5$). The rule is the same for the noise and the
+velocity targets of Eq.~\eqref{eq:objectives} and for any condition that can be dropped in training.
+
+Captions do not fit into a modulation vector, and three designs that carry text into the block reappear in 3D work.
+PixArt-$\alpha$ \citep{pixart-alpha} inserts cross-attention to 120 text tokens into DiT-XL/2 and shares one
+modulation network across blocks. The MM-DiT of SD3 \citep{sd3} gives text and image tokens separate weights and lets them meet in one
+joint attention over the concatenated sequence (154 text plus 4096 image tokens at 1024 px); the largest model has 8B
+parameters. CogVideoX \citep{cogvideox} shares all heavy weights between text and video
+tokens and differs only in their modulation (``expert AdaLN''). Later text-to-image systems vary these designs rather
+than replace them \citep{pixart-sigma,hunyuan-dit,lumina-next,lumina-image-2,qwen-image,seedream-3,hidream-i1,playground-v3};
+DiT-Air reports that a plain DiT on concatenated text and noise tokens matches PixArt and MM-DiT with fewer parameters
+\citep{dit-air}, timestep-dependent attention \citep{diffit} has not displaced adaLN, and FiT and NiT pack images of
+any shape into variable-length sequences \citep{fit,nit}. More important for 3D, joint attention turns any condition
+into tokens: FLUX.1 Kontext concatenates context-image tokens with target tokens and separates them by an offset in 3D
+RoPE \citep{flux-kontext}; OminiControl appends VAE-encoded condition images to the sequence and trains 14.5M LoRA
+parameters \citep{ominicontrol}; and related work caches condition keys and values, tiles related images into one
+canvas or puts many editing tasks into one sequence \citep{easycontrol,in-context-lora,ace,omnigen,omnigen2}.
+Editing, restoration and unified language-and-image models reuse the same block
+\citep{stable-flow,rf-solver,dreamclear,transfusion,bagel,blip3-o,metaquery}. Reference views, camera
+rays and partial renders enter multi-view DiTs in exactly this way (Sec.~\ref{sec:05_transfer}).
+
+Joint attention is compact to state. With $N$ latent tokens $x \in \mathbb{R}^{N \times C}$ and $L$ condition tokens
+$c \in \mathbb{R}^{L \times C}$, each stream is projected with its own weights and attention runs over the
+concatenated sequence,
+\begin{equation}
+  [\,x';\, c'\,] = \mathrm{softmax}\Big(\frac{Q K^\top}{\sqrt{d}}\Big) V, \qquad
+  Q = \begin{bmatrix} x W_Q^{x} \\ c\, W_Q^{c} \end{bmatrix}, \;
+  K = \begin{bmatrix} x W_K^{x} \\ c\, W_K^{c} \end{bmatrix}, \;
+  V = \begin{bmatrix} x W_V^{x} \\ c\, W_V^{c} \end{bmatrix},
+  \label{eq:03_foundations-joint}
+\end{equation}
+per head of width $d$, after which the output is split back into the two streams \citep{sd3}. Every latent token
+reads every condition token and vice versa, at a cost of $\mathcal{O}((N+L)^2 C)$. Cross-attention is the special case
+in which only the rows of $x$ act as queries and $c$ is not updated, and CogVideoX's expert AdaLN corresponds to shared
+projections $W^{x} = W^{c}$ with stream-specific modulation \citep{cogvideox}. Nothing in
+Eq.~\eqref{eq:03_foundations-joint} depends on what a condition token means, which is why reference views, rays and
+renders can be appended in the same way.
+
+Patchification sets the sequence length, and the sequence length sets the cost. An autoencoder that compresses a clip
+of $T_0$ frames at $H_0 \times W_0$ pixels by $f_t$ in time and $f_s$ in space gives a latent of $T \times H \times W$
+positions ($T \approx T_0/f_t$, $H = H_0/f_s$, $W = W_0/f_s$), and patches of $p_t \times p \times p$ turn it into
+\begin{equation}
+  N = \frac{T}{p_t} \cdot \frac{H}{p} \cdot \frac{W}{p}
+  \quad \text{tokens, at a per-layer cost of} \quad
+  \underbrace{\mathcal{O}(N^2 C)}_{\text{attention}} + \underbrace{\mathcal{O}(N C^2)}_{\text{projections and MLP}} .
+  \label{eq:03_foundations-tokens}
+\end{equation}
+Compression and patch size thus enter $N$ in the same way; halving $p$ multiplies $N$ by four and the attention term
+by sixteen, and the quadratic term dominates once $N$ is large compared with $C$. The foundation models already span a wide range: 256 tokens for DiT and SiT on
+ImageNet 256, 4096 image tokens for PixArt-$\alpha$ and SD3 at 1024 px, 6144 for 121 LTX-Video frames at
+768$\times$512, 17,776 for a 49-frame 480$\times$720 CogVideoX clip including 226 text tokens, and 75,888 for 204
+Step-Video-T2V frames at 544$\times$992 \citep{dit,sit,pixart-alpha,sd3,ltx-video,cogvideox,step-video-t2v}. A 3D or
+4D method that denoises several views or frames of such a latent multiplies these counts, which is why the efficiency
+levers of Sec.~\ref{sec:03_foundations-eff} matter.
+
+\begin{table*}[!htbp]
+\centering
+\caption{The diffusion-transformer toolkit reused by 3D and 4D methods. ``Core'' are the foundation papers of this
+section; ``background'' are image, video and cross-domain papers that extend each lever. Results follow each paper's
+own benchmark and setting and are not comparable across rows.}
+\label{tab:03_foundations-1}
+\footnotesize
+\begin{tabular}{@{}p{1.9cm}p{3.2cm}p{2.1cm}p{4.1cm}p{3.8cm}@{}}
+\toprule
+Lever & Mechanism & Core papers & Background papers & Reported result \\
+\midrule
+Transformer denoiser & latent patches as tokens; adaLN-Zero time and class modulation & \cite{dit,uvit} & \cite{diffit,fit,nit,lumina-next} & DiT-XL/2: 256 tokens, 675M, ImageNet-256 FID 2.27; U-ViT-H/2: FID 2.29 \\
+Text and condition injection & cross-attention, joint (MM-DiT) attention, condition tokens & \cite{pixart-alpha,sd3,cogvideox} & \cite{hunyuan-dit,pixart-sigma,dit-air,lumina-image-2,playground-v3,hidream-i1,qwen-image,flux-kontext,ominicontrol} & PixArt-$\alpha$: COCO FID-30K 7.32 in 753 A100 days; OminiControl: 14.5M LoRA parameters \\
+Flow-matching objective & velocity regression on straight noise--data paths & \cite{flow-matching,rectified-flow,stochastic-interpolants,sit} & \cite{iddpm,vdm-pp,adm,cdm} & same DiT backbone: SiT FID 2.06 vs DiT 2.27 \\
+Timestep design & logit-normal sampling; resolution-dependent shift & \cite{sd3,open-sora,ltx-video} & \cite{simple-diffusion} & SD3: logit-normal rectified flow has best mean rank 1.54 \\
+Compact latents & higher spatial and temporal compression, more channels & \cite{ldm,ltx-video,step-video-t2v} & \cite{dc-ae,sana,maetok,eq-vae,vqgan,vq-vae-2,seaweed-7b} & DC-AE f64: 64 tokens at 512 px; LTX-Video 1:192, 6144 tokens for 121 frames \\
+Representation alignment & align hidden states or the latent with a frozen encoder & \cite{repa} & \cite{repa-e,reg,redi,sra,lsep,u-repa,lightningdit,rae,raev2,ddt} & REPA: over 17.5$\times$ faster convergence; RAEv2: gFID 1.06 at 80 epochs \\
+Pixel-space DiT & no autoencoder; large patches plus detail heads & -- & \cite{pixelflow,pixnerd,dip,pixeldit,jit,simple-diffusion,hdit,inf-dit} & ImageNet 256: JiT-G/16 FID 1.82; PixelDiT FID 1.61 \\
+Spatio-temporal backbone & factorized or full 3D attention over video latents & \cite{latte,open-sora,open-sora-plan,cogvideox,step-video-t2v} & \cite{allegro,easyanimate,goku,movie-gen,open-sora-2,seedance-1} & CogVideoX: 17,776 tokens; Step-Video-T2V: 75,888 tokens \\
+Training-time token reduction & masking, routing, mixture of experts, token merging & -- & \cite{mdt,maskdit,sd-dit,tread,dit-moe,u-dit,udt,dig,zigma,dit-scaling-laws} & MaskDiT: about 31\% of DiT's training cost; TREAD: up to 37$\times$ faster convergence \\
+Sparse attention & local tiles, head-wise or learned block sparsity & \cite{open-sora-plan} & \cite{sliding-tile-attention,sparse-videogen,vsa} & STA on HunyuanVideo: 945 s to 268 s \\
+Caching and quantization & reuse outputs across steps; low-bit weights and activations & -- & \cite{teacache,learning-to-cache,ptq4dit} & TeaCache: up to 6.83$\times$ \\
+Few-step and causal sampling & distillation; average-velocity or self-consistent objectives; block-causal rollout & \cite{rectified-flow} & \cite{meanflow,shortcut-models,imm,ladd,sana-sprint,causvid,self-forcing,magi-1} & MeanFlow: 1-NFE FID 3.43; IMM: 8-step FID 1.99 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Objectives: from noise prediction to flow matching}
+
+DiT, LDM, PixArt-$\alpha$, Latte, CogVideoX and Open-Sora Plan use the noise ($\epsilon$) or velocity ($v$)
+parameterization of discrete-time diffusion \citep{dit,ldm,pixart-alpha,latte,cogvideox,open-sora-plan}, inherited from
+pixel-space U-Nets \citep{iddpm,adm,cdm,vdm-pp}. \citet{flow-matching} regress a network onto a conditional vector field
+that carries noise to data; the optimal-transport path, a straight line, gives straighter trajectories than diffusion paths. Rectified flow
+\citep{rectified-flow} reaches the same straight-line regression, straightens paths further by retraining on its own
+noise--data pairs and distills to one step. Stochastic interpolants
+\citep{stochastic-interpolants} unify flows, diffusions and bridges, but report only qualitative samples. All three
+used pixel-space U-Nets.
+
+\citet{sit} separate the objective from the architecture: the unchanged DiT backbone, retrained as a velocity model on
+a linear interpolant, lowers ImageNet 256 FID from 2.27 to 2.06. SD3 \citep{sd3} ranks diffusion and rectified-flow
+formulations over 24 settings; rectified flow with logit-normal timestep sampling, which concentrates training on
+intermediate noise levels, has the best mean rank (1.54). Shifting timesteps toward higher noise at higher resolution,
+frame or token count is now standard \citep{simple-diffusion,open-sora,ltx-video}.
+
+The records suggest three reasons why 3D and 4D generators adopted flow matching, and only one concerns sample quality.
+The first is inheritance: the bases most reused in 3D work train with it, including SD3, FLUX, Wan, HunyuanVideo,
+Open-Sora, LTX-Video and Step-Video-T2V \citep{sd3,flux-kontext,wan,hunyuanvideo,open-sora,ltx-video,step-video-t2v},
+and fine-tuning their weights keeps their objective. The second is step count: Open-Sora cut video sampling from 100 to
+30 steps with rectified flow. The third is generality: velocity regression needs only a noise and a data tensor, so the
+same loss trains TRELLIS's sparse-voxel latents \citep{trellis}. Among core papers with a generative stage, the share
+whose main generator is trained with flow matching or rectified flow grows from 6 of 45 in 2024 to 42 of 106 in 2025 and 10 of 18 in 2026. The controlled %NUM-OK: counts of generators[0].objective over core records by corpus year; denominators match T1b
+comparisons behind the switch are image-domain ones (SiT, SD3); no core 3D/4D record lists an objective comparison
+among its headline results.
+
+\subsection{The latent: compression, token budget and representation alignment}
+
+\citet{ldm} moved diffusion into the latent space of a perceptual autoencoder that is trained once and frozen, with
+spatial downsampling $f$ between 4 and 8 (LDM-KL-8-G: COCO FID 12.63). The autoencoder fixes the token budget before
+the denoiser is designed, and its reconstruction error bounds fidelity. Later designs trade these two effects. SD3
+widened the latent from 4 to 16 channels because 16 channels reconstruct best (rFID 1.06 against 2.41) \citep{sd3}.
+Higher compression buys fewer tokens: DC-AE reaches 64 tokens for a 512$\times$512 image at f64 \citep{dc-ae}, with
+related compact or regularized tokenizers in \citep{sana,sana-1-5,maetok,eq-vae,vq-vae-2,vqgan}.
+Video sharpens the trade-off. CogVideoX reports that a larger compression ratio hurt reconstruction \citep{cogvideox};
+LTX-Video compresses 1:192 into 128 channels and lets the decoder perform the last denoising step \citep{ltx-video};
+Step-Video-T2V uses a 16$\times$16$\times$8 VAE with patch size 1 \citep{step-video-t2v}, and Seaweed-7B reports that a
+64$\times$ video VAE outperforms DiT patchification \citep{seaweed-7b}; other video bases follow the same direction
+\citep{seedance-1,open-sora-2}. Native 3D latents
+face the same choice between dense grids and compact token sets (Sec.~\ref{sec:06_native3d}).
+
+A second line asks what the denoiser's hidden states should encode. REPA \citep{repa} adds a training-only loss that
+pulls the hidden tokens of SiT-XL/2, through a small MLP, toward the patch features of a frozen DINOv2 on the clean
+image; it reaches at 400K iterations the FID that vanilla SiT reaches at 7M, over 17.5$\times$ faster. The idea has
+since moved into the tokenizer, the sequence and the model: aligned or frozen self-supervised encoders serve as the
+latent itself (RAEv2: gFID 1.06 at 80 epochs) \citep{repa-e,lightningdit,rae,raev2}, semantic features are denoised
+jointly with the latent \citep{reg,redi}, and further variants drop the external encoder, split the denoiser or adopt
+REPA in production models \citep{sra,lsep,u-repa,ddt,seedream-3,ace-step}. For 3D,
+TRELLIS compresses DINOv2 features aggregated per active voxel into its 3D latent \citep{trellis}, and Geometry Forcing
+aligns a video DiT with a frozen 3D model (VGGT) to improve 3D consistency at no inference cost \citep{geometry-forcing}.
+
+Formally, REPA taps the hidden tokens $h_t^{[n]}$, $n = 1, \dots, N$, of an early block $k$ of $D_\theta$ on input
+$z_t$, maps them with a small MLP $h_\phi$, and compares them with the patch features $y^{\star[n]}$ of a frozen encoder
+applied to the clean image:
+\begin{equation}
+  \mathcal{L} = \mathcal{L}_{\mathrm{FM}} + \lambda\, \mathcal{L}_{\mathrm{REPA}}, \qquad
+  \mathcal{L}_{\mathrm{REPA}} = -\, \mathbb{E}_{z_0, \epsilon, t} \Big[ \frac{1}{N} \sum_{n=1}^{N}
+  \mathrm{sim}\big( y^{\star[n]}, h_\phi(h_t^{[n]}) \big) \Big],
+  \label{eq:03_foundations-repa}
+\end{equation}
+with $\mathcal{L}_{\mathrm{FM}}$ the velocity loss of Eq.~\eqref{eq:objectives} and $\mathrm{sim}$ the cosine
+similarity. The loss asks the first $k$ blocks to recover, from a noisy input, the features that a strong encoder
+computes from the clean one; projector and encoder are discarded after training, so sampling cost is unchanged
+\citep{repa}. Geometry Forcing keeps this structure with frozen VGGT features as $y^\star$ (an angular, cosine term)
+and adds a second term that regresses the feature magnitude \citep{geometry-forcing}.
+
+
+Pixel-space DiTs remove the autoencoder and its reconstruction ceiling, at the price of more tokens or new output
+heads. Early designs kept multi-scale structure \citep{simple-diffusion,hdit,inf-dit}; recent ones use large patches
+and restore detail inside each patch with a resolution pyramid, per-patch neural fields, a convolutional detail head
+or a pixel-level pathway \citep{pixelflow,pixnerd,dip,pixeldit}, and JiT shows that predicting the clean image lets a
+plain large-patch ViT work without any tokenizer (JiT-G/16: FID 1.82) \citep{jit}. These are image models with
+different training lengths and guidance, so their FIDs are not a ranking. The 3D counterpart, denoising an explicit
+representation without a learned latent, appears in Sec.~\ref{sec:06_native3d} and Sec.~\ref{sec:07_gaussians}.
+
+\subsection{Video DiTs as spatio-temporal backbones}
+
+Latte \citep{latte} is DiT applied to video: a 16-frame 256$\times$256 clip gives 4096 tokens, and attention is
+factorized into a spatial pass within a frame and a temporal pass across frames. Open-Sora 1.2 \citep{open-sora} keeps the factorization so that each frame passes through pretrained PixArt weights.
+Open-Sora Plan \citep{open-sora-plan} replaces factorization with Skiparse, a sparse attention that keeps global
+coverage in every block.
+
+Larger video models dropped factorization. CogVideoX \citep{cogvideox} compresses 8$\times$8 in space and 4$\times$ in
+time with a 3D causal VAE, so 49 frames become 13 latent frames, and runs 3D full attention jointly over 17,550 video
+and 226 text tokens. Step-Video-T2V \citep{step-video-t2v} uses 3D full attention at 30B parameters, and LTX-Video's
+1:192 latent leaves so few tokens that full attention is cheap: 5 s of 768$\times$512 video in about 2 s on one H100
+\citep{ltx-video}. Allegro, Goku and Movie Gen also use full attention \citep{allegro,goku,movie-gen}, and EasyAnimate
+adds a motion module to PixArt-$\alpha$ \citep{easyanimate}. Wan 2.1 and HunyuanVideo, the open bases that later 3D work
+inherits most, are flow-matching DiTs on 4$\times$8$\times$8, 16-channel causal VAE latents with 75,600 and 118,800
+tokens at 720p \citep{wan,hunyuanvideo} (Sec.~\ref{sec:12_crosscutting} compares these budgets with 3D representations).
+
+These video models are the priors reused for 3D and 4D (Fig.~\ref{fig:f3}; Sec.~\ref{sec:12_crosscutting} counts the
+reuses). Two properties make a video DiT a natural 3D prior: its latent is already a sequence of views of one scene,
+and its 3D attention is the same operation as the multi-view attention of Sec.~\ref{sec:05_transfer}. Spatio-temporal
+attention alone does not enforce 3D consistency, however; that needs one of the consistency mechanisms of
+Sec.~\ref{sec:04_framework}. Causal and long-horizon variants are templates for world models and 4D rollouts:
+block-causal generation with few-step distillation \citep{causvid,self-forcing,magi-1}, packed frame histories
+\citep{framepack}, pyramidal flows \citep{pyramidal-flow}, diffusion forcing \citep{skyreels-v2}, multi-shot context
+\citep{long-context-tuning} and arbitrary-length restoration \citep{seedvr}.
+
+\subsection{Efficiency levers when 3D tokens explode}\label{sec:03_foundations-eff}
+
+Multi-view and 4D generation multiply token counts that already reach 118,800 for one 720p HunyuanVideo clip
+\citep{hunyuanvideo}. Four families of levers reduce the cost, nearly all developed on image or video DiTs. The first
+reduces tokens in training: MDT masks 30--50\% of tokens \citep{mdt}, MaskDiT trains on 50\% of patches at about 31\%
+of DiT's cost \citep{maskdit}, SD-DiT replaces mask tokens with a discrimination loss \citep{sd-dit}, and TREAD routes a
+random 50\% of tokens past a span of blocks, reporting up to 37$\times$ faster convergence \citep{tread}. Others change
+capacity or shape: sparse experts \citep{dit-moe}, token downsampling or merging \citep{u-dit,udt}, linear attention or
+Mamba scans \citep{dig,zigma}, and isoFLOP scaling laws \citep{dit-scaling-laws}.
+
+The second family sparsifies attention. Sliding tile attention restricts each query to a local 3D window and cuts
+HunyuanVideo's generation time from 945 s to 268 s with fine-tuning, at a VBench total of 82.62\% against 82.71\% for
+dense attention \citep{sliding-tile-attention}; Sparse VideoGen labels heads as spatial or temporal online
+\citep{sparse-videogen}; and VSA learns a coarse-to-fine selection of token cubes \citep{vsa}. The third family lowers
+the cost per step: TeaCache reuses the previous output when the timestep-modulated input changes little, reaching
+6.83$\times$ on Open-Sora-Plan \citep{teacache}, Learning-to-Cache learns which layers to skip \citep{learning-to-cache},
+and PTQ4DiT quantizes DiT-XL/2 to 8-bit weights and activations \citep{ptq4dit}. The fourth family lowers the number of
+steps, by distillation \citep{ladd,sana-sprint,step-video-t2v} or by objectives that are few-step by construction:
+MeanFlow regresses the average velocity over an interval (1-NFE FID 3.43 on ImageNet 256) \citep{meanflow}, shortcut
+models condition on the step size \citep{shortcut-models}, and Inductive Moment Matching reaches FID 1.99 in 8 steps
+without a teacher \citep{imm}. Most of these levers assume a regular grid (tiles, cubes, frames); whether they hold for
+sparse or unordered 3D token sets is largely untested in the corpus (Sec.~\ref{sec:14_open_problems}).
+
+\subsection{The same backbone beyond media}
+
+The DiT recipe has spread beyond media, which shows which parts of the toolkit depend on pixels. Audio DiTs denoise mel
+spectrograms or audio latents along time \citep{f5-tts,e2-tts,ditto-tts,seed-tts,stable-audio-open,tangoflux,make-an-audio-2,mmaudio,diffrhythm,ace-step}.
+In robotics the denoised tokens are action chunks
+or future frame latents \citep{pi0,rdt-1b,gr00t-n1,dita,nwm}. In science the tokens are atoms, residues or mesh
+nodes: AlphaFold 3 replaces its structure module with a diffusion transformer over raw atom coordinates and uses random
+rotation augmentation instead of an equivariant network \citep{alphafold3}; Proteina and ADiT likewise train
+non-equivariant transformers on 3D coordinates or per-atom latents \citep{proteina,adit}, and the same recipe samples
+weather, human motion and language \citep{gencast,mdm,llada}. Two lessons carry over to 3D: a transformer over an unordered set of 3D points can be trained with
+augmentation rather than built-in equivariance, and the backbone is indifferent to what a token means as long as the
+sequence stays short enough.
+
+\paragraph{Takeaways.}
+(i) The block design has largely stabilized: adaptive normalization carries the timestep (adaLN-Zero beat
+cross-attention and condition tokens in DiT's ablation) and attention carries everything else, so any condition can
+become tokens \citep{dit,sd3}, the mechanism multi-view and camera-conditioned methods exploit. (ii) Flow matching
+spread to 3D and 4D mostly by inheritance from SD3, FLUX, Wan and HunyuanVideo; its controlled advantage was measured
+on images (SiT: FID 2.27 to 2.06 on the same backbone), not under a 3D protocol \citep{sit}. (iii) The autoencoder, not
+the denoiser, sets the token budget: full 3D attention became affordable as video compression grew, at a
+reconstruction cost CogVideoX reports \citep{ltx-video,step-video-t2v,cogvideox}; 3D latents face the same trade-off.
+(iv) Aligning hidden states with a frozen self-supervised encoder speeds training by over 17.5$\times$ on images
+\citep{repa}; among core papers only Geometry Forcing uses a REPA-style loss, with a 3D encoder as the target
+\citep{geometry-forcing}. (v) The efficiency levers were validated on image and video grids only, and even the
+foundation papers carry paper-versus-code differences (Sec.~\ref{sec:13_audit}).

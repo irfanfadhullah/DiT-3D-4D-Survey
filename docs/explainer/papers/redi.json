@@ -1,0 +1,3572 @@
+{
+ "schema_version": 1,
+ "id": "redi",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv 2504.16064 v3, including App. A–G) and the official code; doc.md is generated from doc_src.md + fig*.svg + skeleton.py by rebuild.sh. Completion added: symbol kinds/expressions (h_l = H/f, N = (h_l/p)(w_l/p), C_x = p²C, C_z = p²r, C_j = C + r, H_e = 224H/256, g_e = H_e/P_e, N_sep = 2N, d_k = D/n_h), three configs (SiT-XL/2 default, L/2, B/2) with the reported 675M / 458M / 130M, main graph (15 nodes, block group), stage shapes/steps/attention/track/links, parameter expressions, figure anchors, Mermaid node types.",
+   "Code: zelaki/ReDi pinned at 58c65a8 (the tracker's code link). It was read, and its SiT class (models.py) was instantiated on CPU without weights for B/2, L/2 and XL/2 with in_channels = 12 (work/redi/official_check.py); nothing was installed, trained or downloaded besides the repository. The released code covers only the SiT version with merged tokens; the DiT version and separate tokens come from the paper. Code facts are tagged Assumed with file:line.",
+   "Parameter check: every §4.4 row comes from the §6.1 skeleton and equals the official class module by module (XL/2 675,184,944 incl. the frozen 294,912-entry position table; L/2 458,151,984; B/2 130,549,296), within 0.03% of the paper's 675M / 458M / 130M (Tables 1, 3, 4). The REPA projector row (8,131,328) is in_total = false. No constant formula was added.",
+   "Paper vs code (the page follows the code for the SiT version): representation dropout zeros the clean z₀ before noising (paper: 'zero out z_t'; RG at inference zeros the noisy input), one dropout draw per batch, per-modality mean losses instead of the squared norms of Eq. 6/18, t = 1 is data (paper Eq. 14 has the reverse), learn_sigma False in train_redi.py / sample_ddp.py but True in sample.py, PCA not whitened, 302 vs 300 PCA batches. Paper-internal: text 3.6 vs Table 5 3.5 (REPA + ReDi, 1M), text 1.64 vs Table 2 1.61 (800 epochs); README lists 1.64 for a 600-epoch checkpoint. See doc §6.3.",
+   "Main graph: training path img → VAE / DINOv2 → PCA → joint noising → embedding; inference path noise → embedding (label 'each step') → blocks → final layer → guidance → SDE sampler → decoder, drawn acyclic (the sampler's repeated calls to the transformer are described in the cards and Fig. 1). Fan-out / fan-in edges (image → DINOv2, final layer → guidance, noise → embedding, condition c → blocks) carry short labels instead of shapes; their shapes are in the stage cards.",
+   "Inputs: B (256, training batch), H (256; 512 is the only other size the code accepts), r (PCA rank 8; the paper's Fig. 7 sweeps 1–32, which changes the patch embedding and head sizes). D, L and n_h follow the selected backbone; the rest are constants of the released configuration.",
+   "Tags: all reused from the catalog vocabulary (no new tags). 'representation alignment' is not used because ReDi generates the representation rather than aligning to it; the optional REPA term is described in 3.8."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2504.16064"
+ },
+ "meta": {
+  "title": "ReDi — Boosting Generative Image Modeling via Joint Image-Feature Synthesis",
+  "short_name": "ReDi",
+  "byline": "Kouzelis et al., 2025 · Paper: https://arxiv.org/abs/2504.16064 · Code: https://github.com/zelaki/ReDi",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2504.16064",
+   "pdf": "https://arxiv.org/pdf/2504.16064",
+   "code": "https://github.com/zelaki/ReDi/tree/58c65a8b8efdd613e8174c2ea924e89c953732ca",
+   "project": "https://representationdiffusion.github.io/"
+  },
+  "year": 2025,
+  "authors": [
+   "Kouzelis et al."
+  ],
+  "summary": "Latent diffusion transformers such as DiT and SiT make excellent images but learn slowly, because the network has to discover by itself what the objects in an image are while it is also learning to reproduce fine detail. The previous fix, REPA, adds a second training loss that pulls the transformer's hidden features towards those of a pretrained vision model (DINOv2); it helps, but the semantic knowledge only reaches the network indirectly, through an extra alignment head, and the model never actually generates the semantics. ReDi instead makes the diffusion model generate two things at once from the same noise: the usual compressed image (the VAE latent) and a compact, eight-number-per-location summary of the DINOv2 features of that image, packed into the same tokens so the transformer barely changes. Because the semantic part is now generated alongside the image, it can also steer sampling, which the paper calls Representation Guidance. Without classifier-free guidance, SiT-XL/2 with ReDi reaches an FID of 7.5 after 400 thousand training steps, better than plain SiT-XL/2 after 7 million steps (8.3) and REPA at the same 400 thousand steps (7.9), roughly a 23-fold speed-up in training; with guidance it reaches an FID of 1.72 after 350 epochs, against 2.06 for SiT-XL/2 after 1,400 epochs and 1.80 for REPA after 800.",
+  "overview": [
+   {
+    "md": "The task is class-conditional (and unconditional) image generation on ImageNet at 256 × 256 pixels with latent diffusion models [Stated, §1, §4.1]. A latent diffusion model works in two steps: a variational autoencoder (VAE) compresses an image into a small grid of numbers, the latent, and a diffusion network learns to turn random noise into such latents, which the VAE decoder turns back into pixels (Rombach et al., LDM) [Stated, §1]. The diffusion network that matters here is a Vision Transformer: DiT (Peebles & Xie) cuts the 32 × 32 × 4 latent into 2 × 2 patches, so an image becomes 256 tokens, and processes them with transformer blocks conditioned on the time step and the class; SiT (Ma et al.) keeps exactly this network and replaces the discrete-time noise-prediction training of DiT by a continuous \"interpolant\" (flow-matching) formulation that predicts a velocity [Stated, §3.1, App. A.1]. Both are slow to train: DiT-XL/2 and SiT-XL/2 need about 7 million steps at batch size 256 (≈ 1,400 ImageNet epochs) to reach their best FID of 9.6 and 8.3 without guidance [Stated, Table 1, Table 2]; [Derived] 7M × 256 / 1.28M images ≈ 1,400 epochs.",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Why training is slow. The features inside a diffusion model do carry semantics, and they have been used for classification, segmentation, correspondence and pose estimation, but they are clearly worse than those of dedicated self-supervised encoders such as MAE, SimCLR, DINO/DINOv2 or CLIP [Stated, §1, §2]. The paper attributes this to a tension in the denoising objective: the same network must keep precise low-level detail to reconstruct the latent and at the same time build a semantic understanding of the scene [Stated, §1]. If semantics emerge only slowly, so does the global coherence of the samples."
+   },
+   {
+    "md": "REPA, the closest prior work. Representation Alignment (Yu et al., ICLR 2025) showed that the link between representation quality and generation quality can be exploited: during training it projects the hidden tokens of an early transformer block (block 8) through a small MLP and maximises their cosine similarity with the DINOv2 patch features of the clean image, as an extra loss weighted 0.5 next to the denoising loss [Stated, §1, §2, App. B.3]. REPA speeds up SiT-XL/2 a lot (FID 7.9 at 400K steps instead of 17.2), but it has three limitations that ReDi targets [Stated, §1, Table 1]: (i) the semantic features act only as a distillation target on intermediate features, so the network never has to model them as part of the data; (ii) it needs an additional objective, a projection head and a choice of layer and weight; (iii) at sampling time the alignment is gone, so the learned semantics cannot be used to steer generation."
+   },
+   {
+    "md": "Joint generation of several modalities. Other works generate an image together with a second signal: CoDi aligns several modalities in one latent space, 4M trains a joint multimodal model, WVD generates RGB and XYZ frames, GEM images and depth maps, MT-Diffusion adds CLIP image features as one of several outputs, and VideoJAM generates appearance and motion jointly and guides with the motion [Stated, §2]. These either do not measure how the extra modality affects image quality, or are not about the image-generation training efficiency question at all [Stated, §2]."
+   },
+   {
+    "md": "The gap. Can a pretrained self-supervised representation help a diffusion transformer more directly than through an alignment loss — by making the representation part of what is generated — while keeping the DiT/SiT architecture and its compute essentially unchanged?"
+   },
+   {
+    "md": "Core insight: instead of aligning the diffusion model's internal features with DINOv2, add (a compressed version of) the DINOv2 features of each training image to the data the diffusion model must generate. The network then has to learn the joint distribution of low-level latents and high-level semantics, and the easier-to-learn semantic part becomes a scaffold for the image part [Stated, §1, §3.2].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. ReDi, joint image–representation diffusion. The VAE latent and the DINOv2 patch features are noised with the same schedule and the same time step, and one transformer predicts the noise (DiT) or velocity (SiT) of both, with a summed loss (Eq. 6 / Eq. 18). It addresses REPA's limitation (i) and (ii): the semantics are modelled, not distilled, and no extra objective or projection head is needed. SiT-XL/2 at 400K steps: FID 17.2 (SiT) → 7.9 (REPA) → 7.5 (ReDi); DiT-L/2: 23.2 → 15.6 → 10.5 [Stated, §3.2, Table 1]."
+   },
+   {
+    "md": "2. Minimal architecture changes, in two variants. \"Merged tokens\" adds the embedded representation to the embedded latent of the same patch, so the token count stays at 256 and the cost is unchanged; \"separate tokens\" appends the representation tokens to the sequence (512 tokens, ≈ 2× compute). Both need only an extra input embedding and output head [Stated, §3.3, Table 6]. This addresses the cost of adding a second modality: with merged tokens the throughput of DiT-B/2 is 4.51 vs 4.52 images/s [Stated, Table 6]."
+   },
+   {
+    "md": "3. PCA-reduced representations. DINOv2-B's 768 channels would swamp the 4-channel latent, so the features are projected onto their top 8 principal components (fitted once on ImageNet) [Stated, §3.4, §4.1]. This addresses the capacity imbalance: with all 32 tested components FID is 36.9, with 8 it is 25.7, without any DINOv2 43 (DiT-B/2, Fig. 7) [Stated, Fig. 7]."
+   },
+   {
+    "md": "4. Representation Guidance (RG). Training sometimes drops the representation (probability 0.2), so at sampling time the model can be run with and without it and the difference amplified, steering the image towards agreement with the semantics it is generating (Eq. 13) [Stated, §3.5]. This addresses REPA's limitation (iii) and works without class labels: DiT-XL/2 + ReDi 8.7 → 5.9; unconditional DiT-XL/2 + ReDi 25.1 → 22.6 [Stated, Tables 3–4]."
+   },
+   {
+    "md": "5. An empirical study across DiT and SiT, B/L/XL sizes, conditional and unconditional generation, and on top of REPA, showing ≈ 23× faster convergence than DiT/SiT, ≈ 6× faster than REPA, and that ReDi and REPA are complementary (REPA + ReDi matches converged REPA's 5.9 at 350K instead of 4M steps) [Stated, Fig. 2, Table 5]."
+   },
+   {
+    "md": "Data preparation for one training image. Take an ImageNet image, centre-cropped to 256 × 256 pixels. Two frozen, pretrained networks look at it. The Stable Diffusion VAE encoder compresses it 8× in each direction into the latent x₀, a 32 × 32 grid with 4 numbers per cell; the numbers are multiplied by 0.18215 so that their spread is close to one [Stated, §4.1]; [Assumed, `train_redi.py:L268–273`, `L318`]. The self-supervised DINOv2-B/14 encoder (with registers) looks at the same image, resized to 224 × 224, and describes each 14 × 14-pixel patch by a 768-number feature vector, a 16 × 16 grid of 256 such vectors [Stated, §4.1]; [Assumed, `train_redi.py:L55–73`, `L300`]. These vectors encode what is where: which object part, which material, which object instance.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Compressing the semantics. 768 numbers per location are far more than the 4 of the latent. ReDi standardises each of the 768 feature dimensions, then keeps only the projection onto the 8 directions in which DINOv2 features vary most across ImageNet (the top 8 principal components of a PCA fitted once on 76,800 images); r, the number of kept components, is 8 [Stated, §3.4, §4.1]. The resulting 16 × 16 × 8 map is upsampled bilinearly to 32 × 32 so that every latent cell has its own 8 semantic numbers; this map is z₀ [Stated, §3.2, §4.1]. Think of z₀ as a coarse \"semantic colouring\" of the image: neighbouring pixels of the same object get similar values, different objects different ones (paper Fig. 5 shows such maps)."
+   },
+   {
+    "md": "The joint diffusion process. The latent and the semantic map are stacked into one 12-channel 32 × 32 tensor [Assumed, `train_redi.py:L320`]. Training picks a random time t and random Gaussian noise of the same shape, and mixes data and noise with the same proportions for both parts. In the SiT (flow-matching) version used by the released code, the noisy state is x_t = t·x₀ + (1 − t)·ε_x for the latent and z_t = t·z₀ + (1 − t)·ε_z for the semantic map, so t = 0 is pure noise and t = 1 clean data; the network must predict the velocity, the direction data − noise, of both parts [Stated, App. A.2, Eq. 17–18]; [Assumed, `transport/path.py:L23–29`, `L114–136`]. In the DiT (DDPM) version the mixing follows the usual variance-preserving schedule and the network predicts the added noise (Eq. 5–6) [Stated, §3.2]. The important point is that the network sees a noisy image and a noisy semantic map that belong together, and must clean up both."
+   },
+   {
+    "md": "Feeding both to the transformer. DiT and SiT cut the latent into 2 × 2 patches (256 tokens of 4 × 4 = 16 numbers) and project each patch linearly to the transformer width D (1,152 for the XL model). ReDi does the same for the semantic map (256 patches of 2 × 2 × 8 = 32 numbers) with its own linear projection and simply adds the two projections, so each token now describes both the noisy latent and the noisy semantics of its patch (\"merged tokens\", Eq. 7) [Stated, §3.3]. The transformer itself — 28 blocks of self-attention and MLP, each modulated by the embedding of t and of the class label (adaLN-Zero) — is unchanged [Stated, §3.3, Table 7]. At the end, two linear heads read every output token: one predicts the 16 latent numbers, the other the 32 semantic numbers of the patch (Eq. 8). In the released code these are a single 12-channel patch embedding and a single 48-output head, which is mathematically the same thing [Assumed, `models.py:L180`, `L190`, `train_redi.py:L189–197`]. The alternative, \"separate tokens\", gives the semantic patches their own 256 tokens, doubling the sequence (Eq. 9–10) [Stated, §3.3]."
+   },
+   {
+    "md": "The training loss. The loss is the usual squared error of the latent prediction plus λ_z = 1 times the squared error of the semantic prediction (Eq. 6, Eq. 18) [Stated, §3.2, App. A.2]. There is no other objective. Because the semantic map is much smoother and lower-dimensional than the latent, the network learns it early; and because it has to predict both parts consistently, the latent prediction can lean on the semantics as they form. The paper's explanation for the speed-up is that this forces the diffusion model to explicitly model high-level structure together with low-level detail [Stated, §1, §5]."
+   },
+   {
+    "md": "Making the semantic part steerable. With probability 0.2 a training step drops the semantics: the semantic input is zeroed and its loss switched off, so the same network also learns to denoise the latent alone [Stated, §3.5, §4.1]; [Assumed, `transport/transport.py:L135–137`]. At sampling time it can therefore produce two predictions for the latent, one that sees the semantic channels and one that does not. Representation Guidance moves along the difference, amplified by a weight w_r slightly above one (1.1 for XL, 1.5 for B), exactly as classifier-free guidance does with class labels (Eq. 11–13) [Stated, §3.5, §4.1]. Intuitively, it sharpens the image towards whatever the jointly generated semantic map says the scene contains."
+   },
+   {
+    "md": "Sampling. Start from 12 channels of Gaussian noise and run the usual SiT sampler (an Euler–Maruyama SDE solver with 250 steps) or DiT's DDPM sampler; both parts are denoised together, each step calling the same transformer [Stated, §4.1]. When classifier-free guidance (CFG) is used, ReDi applies it only to the 4 latent channels (w = 2.4 for the main results); guiding the semantic channels as well is worse (FID 2.86 vs 2.39) [Stated, §4.1, §4.4, Fig. 6]. At the end only the 4 latent channels go through the VAE decoder; the 8 generated semantic channels are discarded (or visualised, Fig. 5) [Stated, §4.1]; [Assumed, `sample_ddp.py:L238–239`]. So the extra cost at inference is nothing with merged tokens, or one extra network pass per step when RG is used."
+   },
+   {
+    "md": "Why it matters. ReDi is part of a line of work that brings representation learning into latent diffusion training: REPA (alignment loss), REPA-E (end-to-end VAE tuning with REPA), and ReDi (joint generation). The paper shows that joint generation and alignment are complementary rather than alternatives [Stated, §4.2, Table 5]."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| SiT-XL/2, ImageNet 256², no CFG, 400K steps | FID ↓ | 17.2 (SiT); 7.9 (REPA) | 7.5 (ReDi) | [Stated, Table 1] |\n| SiT-XL/2, no CFG, longer training | FID ↓ | 8.3 (SiT, 7M steps); 5.9 (REPA, 4M) | 5.6 (ReDi, 700K); 3.3 (ReDi, 4M) | [Stated, Table 1] |\n| DiT-XL/2, no CFG | FID ↓ | 19.5 (DiT, 400K); 9.6 (DiT, 7M); 12.3 (REPA, 400K); 9.6 (REPA, 850K) | 8.7 (ReDi, 400K) | [Stated, Table 1] |\n| DiT-L/2, no CFG, 400K | FID ↓ | 23.2 (DiT); 15.6 (REPA) | 10.5 (ReDi) | [Stated, Table 1] |\n| SiT-L/2, no CFG, 400K | FID ↓ | 18.5 (SiT); 9.7 (REPA) | 9.4 (ReDi) | [Stated, Table 1] |\n| SiT-XL/2 with CFG | FID ↓ / IS ↑ | 2.06 / 270.3 (SiT, 1,400 epochs); 1.80 / 284.0 (REPA, 800 epochs) | 1.72 / 278.7 (350 epochs); 1.61 / 295.1 (800 epochs) | [Stated, Table 2] |\n| Convergence speed (iterations to the baseline's final FID, no CFG) | speed-up | DiT-XL/2, SiT-XL/2; REPA | ≈ ×23 vs DiT/SiT; ≈ ×6 vs REPA; REPA + ReDi ≈ ×11 vs REPA | [Stated, Fig. 2, §4.2] |\n| On top of REPA, SiT-XL/2, no CFG | FID ↓ | 5.9 (REPA, 4M steps) | 5.9 (REPA + ReDi, 350K); 3.5 (REPA + ReDi, 1M) | [Stated, Table 5] |\n| Unconditional DiT-XL/2, 400K | FID ↓ | 44.6 (DiT); conditional DiT 19.5 | 25.1 (ReDi); 22.6 (ReDi + RG) | [Stated, Table 3] |\n| Unconditional DiT-B/2, 400K | FID ↓ | 69.3 (DiT) | 51.7 (ReDi); 47.3 (ReDi + RG) | [Stated, Table 3] |\n| Ablation: Representation Guidance, conditional, 400K | FID ↓ | 25.7 (DiT-B/2 + ReDi); 8.7 (DiT-XL/2 + ReDi) | 20.2 (+ RG, w_r = 1.5); 5.9 (+ RG, w_r = 1.1) | [Stated, Table 4, §4.1] |\n| Ablation: number of principal components r (DiT-B/2, 400K, no CFG) | FID ↓ | 43 (no DINOv2) | 31.9 (r = 1), 29.2 (2), 27 (4), 25.7 (8), 27.5 (12), 29.1 (16), 36.9 (32) | [Stated, Fig. 7] values read from the plot |\n| Ablation: token fusion (DiT-B/2, 400K, no CFG) | FID ↓ / throughput ↑ | 43.5 / 4.52 img/s (DiT-B/2) | merged: 25.7 / 4.51; separate: 24.7 / 2.26 | [Stated, Table 6] |\n| Ablation: where CFG is applied (SiT-XL/2 + ReDi, 400K) | best FID ↓ | 2.86 (CFG on VAE and DINOv2 channels) | 2.39 (CFG on VAE channels only) | [Stated, Fig. 6, §4.4] |\n| Model size | parameters | 675M (SiT-XL/2) | 675M (+ 55,312 = +0.008% for the extra input/output channels) | [Stated, Table 1]; [Derived] official classes |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. Generating the semantics jointly is a stronger use of DINOv2 than aligning to it: at equal steps ReDi beats REPA for every backbone and size, most strongly for DiT, and it reaches REPA's converged quality with about 6× fewer steps (5.6 at 700K vs 5.9 at 4M) [Stated, Table 1, Fig. 2]. The gains do not depend on class labels (unconditional FID roughly halves for XL), and RG adds a further large improvement in both settings, bringing unconditional DiT-XL/2 (22.6) close to conditional DiT-XL/2 (19.5) [Stated, Table 3]. The ablations show that the amount of semantics matters: a single principal component already gives most of the benefit (43 → 31.9), 8 is best, and 32 components overwhelm the model (36.9); merged tokens give almost the gain of separate tokens at half the cost [Stated, Fig. 7, Table 6]. Costs and limitations: training needs a DINOv2 forward pass and a PCA projection per image (frozen, but extra compute and a second preprocessing pipeline; the code runs DINOv2 on the fly in every step) [Assumed, `train_redi.py:L296–311`]; RG doubles the network evaluations per sampling step, as CFG does, and the released sampler does not combine RG with CFG [Assumed, `sample_ddp.py:L210–233`]; the sFID and precision of ReDi with CFG are slightly worse than REPA's (sFID 4.68 at 350 and 4.66 at 800 epochs vs 4.50; precision 0.77 and 0.78 vs 0.81) [Stated, Table 2]. The paper lists as open questions the use of several representations at once and better compression than PCA (e.g. a learned autoencoder) [Stated, App. E]."
+   },
+   {
+    "md": "Which model this page describes. Shapes and parameter counts follow the released SiT implementation (zelaki/ReDi, commit `58c65a8`): SiT-XL/2 with merged tokens, r = 8 principal components, velocity prediction on the linear interpolant, no learned variance [Assumed, `train_redi.py:L189–197`]. The sidebar switches between the B/2, L/2 and XL/2 backbones of Table 7, which ReDi leaves unchanged. The DiT (DDPM, learned variance) version and the separate-token variant are described from the paper; neither is in the released code. The official `SiT` class was instantiated on CPU without weights to check every parameter count; nothing was trained and no checkpoint, VAE or DINOv2 weight was downloaded."
+   },
+   {
+    "md": "How this page reads. Section 2 fixes notation. Section 3 follows one batch through the frozen encoders and the PCA (3.1–3.3), the joint noising (3.4), the transformer (3.5–3.7) and the loss (3.8), then sampling with VAE-only CFG (3.9), Representation Guidance (3.10) and decoding (3.11). Section 4 gives the training and inference flows and the parameter budget; section 6 a runnable skeleton and every paper-vs-code difference."
+   }
+  ],
+  "catalog_no": "309",
+  "focus": "Latent diffusion timeline",
+  "venue": "NeurIPS 2025",
+  "tags": {
+   "task": [
+    "class-conditional image generation",
+    "unconditional image generation"
+   ],
+   "family": [
+    "latent diffusion",
+    "diffusion",
+    "flow matching",
+    "DiT",
+    "transformer"
+   ],
+   "modality": [
+    "class label → image",
+    "noise → image"
+   ],
+   "representation": [
+    "VAE latent",
+    "patch tokens",
+    "DINOv2 features"
+   ]
+  },
+  "takeaways": [
+   "**Generate the semantics, don't distill them**: ReDi noises the SD-VAE latent and an 8-channel PCA projection of DINOv2-B features with the same time step and trains one DiT/SiT to denoise both (L = L_x + λ_z L_z, λ_z = 1) [Stated, §3.2, Eq. 6, Eq. 18].",
+   "**Almost no architecture change**: merged tokens add x_t W^x_emb + z_t W^z_emb per patch, so SiT-XL/2 keeps 256 tokens and 675M parameters; separate tokens double the sequence for a small extra gain (DiT-B/2 FID 24.7 vs 25.7 at half the throughput) [Stated, §3.3, Table 6].",
+   "**Faster convergence**: SiT-XL/2 without CFG reaches FID 7.5 at 400K steps (SiT 17.2, REPA 7.9), ≈ 23× faster than SiT/DiT and ≈ 6× faster than REPA; with CFG 1.72 at 350 epochs vs 2.06 (SiT, 1,400) and 1.80 (REPA, 800) [Stated, Tables 1–2, Fig. 2].",
+   "**Representation Guidance**: training with p_drop = 0.2 lets sampling contrast predictions with and without the representation (Eq. 13), improving DiT-XL/2 + ReDi from 8.7 to 5.9 and unconditional DiT-XL/2 + ReDi from 25.1 to 22.6 [Stated, §3.5, Tables 3–4]."
+  ],
+  "bibtex": "@inproceedings{kouzelis2025boosting,\n  title={Boosting Generative Image Modeling via Joint Image-Feature Synthesis},\n  author={Kouzelis, Theodoros and Karypidis, Efstathios and Kakogeorgiou, Ioannis and Gidaris, Spyros and Komodakis, Nikos},\n  booktitle={Advances in Neural Information Processing Systems (NeurIPS)},\n  year={2025}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1200 640\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs>\n    <marker id=\"rd1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">ReDi on SiT-XL/2: one transformer denoises VAE latents and PCA-reduced DINOv2 features together (256 × 256, per image)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Top: training (frozen encoders build the joint target, the transformer learns both velocities). Bottom: sampling (both modalities generated from noise, only the VAE part is decoded). [n] = walkthrough stage.</text>\n\n  <g data-claude-anchor=\"image\">\n    <rect x=\"20\" y=\"120\" width=\"110\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"75\" y=\"148\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image I</text>\n    <text x=\"75\" y=\"166\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 × 256 × 3</text>\n  </g>\n  <g data-claude-anchor=\"vae-encoder\">\n    <rect x=\"170\" y=\"70\" width=\"180\" height=\"76\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"260\" y=\"92\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SD-VAE encoder [3.1]</text>\n    <text x=\"260\" y=\"110\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frozen, ↓8, × 0.18215</text>\n    <text x=\"260\" y=\"128\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x₀: 4 × 32 × 32</text>\n  </g>\n  <g data-claude-anchor=\"dinov2\">\n    <rect x=\"170\" y=\"170\" width=\"180\" height=\"76\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"260\" y=\"192\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">DINOv2-B/14 + reg [3.2]</text>\n    <text x=\"260\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">frozen, input 224 × 224</text>\n    <text x=\"260\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 patch tokens × 768</text>\n  </g>\n  <g data-claude-anchor=\"pca\">\n    <rect x=\"390\" y=\"170\" width=\"170\" height=\"76\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"475\" y=\"192\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">PCA r = 8 + resize [3.3]</text>\n    <text x=\"475\" y=\"210\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">768 → 8, 16² → 32² bilinear</text>\n    <text x=\"475\" y=\"228\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z₀: 8 × 32 × 32</text>\n  </g>\n  <g data-claude-anchor=\"noising\">\n    <rect x=\"600\" y=\"90\" width=\"170\" height=\"130\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"685\" y=\"112\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Joint noising [3.4]</text>\n    <text x=\"685\" y=\"132\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">stack → 12 × 32 × 32</text>\n    <text x=\"685\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">same t for both parts</text>\n    <text x=\"685\" y=\"168\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x_t = t·x₀ + (1−t)·ε_x</text>\n    <text x=\"685\" y=\"186\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">z_t = t·z₀ + (1−t)·ε_z</text>\n    <text x=\"685\" y=\"206\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">p_drop 0.2: z₀ := 0, λ_z := 0</text>\n  </g>\n  <g data-claude-anchor=\"fusion\">\n    <rect x=\"810\" y=\"90\" width=\"170\" height=\"130\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"895\" y=\"112\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Token fusion [3.5]</text>\n    <text x=\"895\" y=\"132\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">2 × 2 patches</text>\n    <text x=\"895\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">x W^x + z W^z (merged)</text>\n    <text x=\"895\" y=\"168\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">+ sin-cos positions</text>\n    <text x=\"895\" y=\"186\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">c = emb(t) + emb(y)</text>\n    <text x=\"895\" y=\"206\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">h: 256 × 1152</text>\n  </g>\n  <g data-claude-anchor=\"blocks\">\n    <rect x=\"1020\" y=\"90\" width=\"160\" height=\"130\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"1100\" y=\"112\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SiT blocks × 28 [3.6]</text>\n    <text x=\"1100\" y=\"132\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">adaLN-Zero (c)</text>\n    <text x=\"1100\" y=\"150\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">self-attention 16 heads</text>\n    <text x=\"1100\" y=\"168\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">MLP 1152 → 4608</text>\n    <text x=\"1100\" y=\"188\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">unchanged backbone</text>\n    <text x=\"1100\" y=\"206\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 × 1152</text>\n  </g>\n  <g data-claude-anchor=\"final-layer\">\n    <rect x=\"1020\" y=\"260\" width=\"160\" height=\"86\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"1100\" y=\"282\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Final layer + split [3.7]</text>\n    <text x=\"1100\" y=\"300\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1152 → 2·2·12, unpatchify</text>\n    <text x=\"1100\" y=\"318\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">v^x: 4 × 32 × 32</text>\n    <text x=\"1100\" y=\"336\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">v^z: 8 × 32 × 32</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"770\" y=\"266\" width=\"210\" height=\"74\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"875\" y=\"288\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Joint loss [3.8] (train)</text>\n    <text x=\"875\" y=\"306\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">‖v^x − u^x‖² + λ_z ‖v^z − u^z‖²</text>\n    <text x=\"875\" y=\"324\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">λ_z = 1 (Eq. 18); + REPA optional</text>\n  </g>\n\n  <text x=\"20\" y=\"392\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">Sampling (inference only)</text>\n  <g data-claude-anchor=\"noise-init\">\n    <rect x=\"20\" y=\"410\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"85\" y=\"436\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Noise</text>\n    <text x=\"85\" y=\"454\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">12 × 32 × 32</text>\n  </g>\n  <g data-claude-anchor=\"sampler\">\n    <rect x=\"190\" y=\"400\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"300\" y=\"422\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Joint SDE sampler [3.9]</text>\n    <text x=\"300\" y=\"440\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">Euler–Maruyama, 250 steps</text>\n    <text x=\"300\" y=\"458\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">CFG on VAE channels only</text>\n    <text x=\"300\" y=\"476\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">w = 2.4 (Table 2)</text>\n  </g>\n  <g data-claude-anchor=\"rep-guidance\">\n    <rect x=\"450\" y=\"400\" width=\"220\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"560\" y=\"422\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Representation Guidance [3.10]</text>\n    <text x=\"560\" y=\"440\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">v(x,0) + w_r (v(x,z) − v(x,0))</text>\n    <text x=\"560\" y=\"458\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">w_r = 1.1 (XL), 1.5 (B)</text>\n    <text x=\"560\" y=\"476\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">alternative to CFG (Eq. 13)</text>\n  </g>\n  <g data-claude-anchor=\"vae-decoder\">\n    <rect x=\"710\" y=\"400\" width=\"180\" height=\"90\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"800\" y=\"422\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">SD-VAE decoder [3.11]</text>\n    <text x=\"800\" y=\"440\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">first 4 channels / 0.18215</text>\n    <text x=\"800\" y=\"458\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">8 DINOv2 channels kept</text>\n    <text x=\"800\" y=\"476\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">only for visualisation</text>\n  </g>\n  <g data-claude-anchor=\"output\">\n    <rect x=\"930\" y=\"410\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"995\" y=\"436\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Image</text>\n    <text x=\"995\" y=\"454\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 × 256 × 3</text>\n  </g>\n\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.5\">\n    <path d=\"M130,145 L168,110\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M130,165 L168,205\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M350,208 L388,208\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M350,108 L598,130\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M560,208 L598,185\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M770,155 L808,155\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M980,155 L1018,155\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M1100,220 L1100,258\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M1020,303 L982,303\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M685,220 L685,303 L768,303\" stroke-dasharray=\"5,4\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M150,445 L188,445\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M410,445 L448,445\" marker-end=\"url(#rd1)\" stroke-dasharray=\"2,3\"/>\n    <path d=\"M670,445 L708,445\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M890,445 L928,445\" marker-end=\"url(#rd1)\"/>\n    <path d=\"M300,400 L300,372 L1100,372 L1100,348\" stroke-dasharray=\"2,3\" marker-start=\"url(#rd1)\" marker-end=\"url(#rd1)\"/>\n  </g>\n  <g font-size=\"10.5\" fill=\"var(--cds-text-secondary)\">\n    <text x=\"440\" y=\"104\">x₀ (4, 32, 32)</text>\n    <text x=\"566\" y=\"238\">z₀ (8, 32, 32)</text>\n    <text x=\"236\" y=\"262\">patch tokens (256, 768)</text>\n    <text x=\"1106\" y=\"244\">(256, 1152)</text>\n    <text x=\"692\" y=\"262\">targets u = data − noise (12, 32, 32)</text>\n    <text x=\"560\" y=\"366\">each of the 250 steps calls the same transformer (stages 3.5–3.7) on the 12-channel state</text>\n    <text x=\"880\" y=\"508\">latent (4, 32, 32)</text>\n  </g>\n\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"520\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\"/>\n    <text x=\"42\" y=\"530\" fill=\"var(--cds-text-secondary)\">attention / semantic features (transformer, DINOv2, guidance)</text>\n    <rect x=\"20\" y=\"540\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\"/>\n    <text x=\"42\" y=\"550\" fill=\"var(--cds-text-secondary)\">conv / linear layers (VAE, patch embedding, output head)</text>\n    <rect x=\"20\" y=\"560\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.35\"/>\n    <text x=\"42\" y=\"570\" fill=\"var(--cds-text-secondary)\">diffusion process (noising, sampler)</text>\n    <rect x=\"20\" y=\"580\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"42\" y=\"590\" fill=\"var(--cds-text-secondary)\">data, PCA and losses</text>\n    <text x=\"470\" y=\"530\" fill=\"var(--cds-text-secondary)\">What ReDi changes in SiT/DiT: 8 more input channels and 8 more output channels per latent pixel</text>\n    <text x=\"470\" y=\"548\" fill=\"var(--cds-text-secondary)\">(+55,312 parameters on 675M), a second loss term, a dropout of the features for guidance.</text>\n    <text x=\"470\" y=\"566\" fill=\"var(--cds-text-secondary)\">Token count stays 256 with merged tokens; separate tokens (paper Fig. 4b) would double it to 512.</text>\n    <text x=\"470\" y=\"590\" fill=\"var(--cds-text-secondary)\">Solid: data flow; dashed: training targets; dotted: sampler ↔ transformer calls and guidance.</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end ReDi on SiT-XL/2 (cf. paper Fig. 3 and Fig. 1). Training: frozen SD-VAE encoder (3.1) and DINOv2 (3.2) with PCA + resize (3.3) build the 12-channel joint target, which is noised (3.4), fused into 256 tokens (3.5), denoised by the unchanged SiT blocks (3.6) and split into two predictions (3.7) for the joint loss (3.8). Sampling: the joint state is integrated from noise with VAE-only CFG (3.9) or Representation Guidance (3.10), and only the latent part is decoded (3.11).",
+   "number": "1",
+   "anchors": {
+    "image": "s3-1",
+    "vae-encoder": "s3-1",
+    "dinov2": "s3-2",
+    "pca": "s3-3",
+    "noising": "s3-4",
+    "fusion": "s3-5",
+    "blocks": "s3-6",
+    "final-layer": "s3-7",
+    "loss": "s3-8",
+    "noise-init": "s3-9",
+    "sampler": "s3-9",
+    "rep-guidance": "s3-10",
+    "vae-decoder": "s3-11",
+    "output": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  I[\"image (B, 3, 256, 256)\"] -->|\"/255, ImageNet norm\"| R[\"bicubic resize (B, 3, 224, 224)\"]\n  R --> V[\"DINOv2-B/14 + registers (frozen)\"]\n  V -->|\"x_norm_patchtokens\"| F[\"F (B, 256, 768)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class V attn\n  class I,R,F norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "I",
+      "label": "image (B, 3, 256, 256)",
+      "type": "io",
+      "stage": "s3-2"
+     },
+     {
+      "id": "R",
+      "label": "bicubic resize (B, 3, 224, 224)",
+      "type": "preprocess",
+      "stage": "s3-2"
+     },
+     {
+      "id": "V",
+      "label": "DINOv2-B/14 + registers (frozen)",
+      "type": "attention",
+      "stage": "s3-2"
+     },
+     {
+      "id": "F",
+      "label": "F (B, 256, 768)",
+      "type": "repr",
+      "stage": "s3-2"
+     }
+    ],
+    "edges": [
+     {
+      "from": "I",
+      "to": "R",
+      "kind": "main",
+      "label": "/255, ImageNet norm"
+     },
+     {
+      "from": "R",
+      "to": "V",
+      "kind": "main"
+     },
+     {
+      "from": "V",
+      "to": "F",
+      "kind": "main",
+      "label": "x_norm_patchtokens"
+     }
+    ]
+   },
+   "caption": "Figure 2. DINOv2 feature extraction (cf. paper Fig. 3, left). 256 patch tokens of width 768 per image.",
+   "number": "2",
+   "paper_ref": "cf. paper Fig. 3"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  F[\"F (B, 256, 768)\"] -->|\"standardise, minus PCA mean\"| S[\"(B, 256, 768)\"]\n  S -->|\"x U_r^T, r = 8\"| P[\"(B, 256, 8)\"]\n  P -->|\"grid 16x16, permute\"| G[\"(B, 8, 16, 16)\"]\n  G -->|\"bilinear\"| Z[\"z0 (B, 8, 32, 32)\"]\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  class F,S,G,Z norm\n  class P mlp",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "F",
+      "label": "F (B, 256, 768)",
+      "type": "repr",
+      "stage": "s3-3"
+     },
+     {
+      "id": "S",
+      "label": "(B, 256, 768)",
+      "type": "norm",
+      "stage": "s3-3"
+     },
+     {
+      "id": "P",
+      "label": "(B, 256, 8)",
+      "type": "mlp",
+      "stage": "s3-3"
+     },
+     {
+      "id": "G",
+      "label": "(B, 8, 16, 16)",
+      "type": "other",
+      "stage": "s3-3"
+     },
+     {
+      "id": "Z",
+      "label": "z0 (B, 8, 32, 32)",
+      "type": "upsample",
+      "stage": "s3-3"
+     }
+    ],
+    "edges": [
+     {
+      "from": "F",
+      "to": "S",
+      "kind": "main",
+      "label": "standardise, minus PCA mean"
+     },
+     {
+      "from": "S",
+      "to": "P",
+      "kind": "main",
+      "label": "x U_r^T, r = 8"
+     },
+     {
+      "from": "P",
+      "to": "G",
+      "kind": "main",
+      "label": "grid 16x16, permute"
+     },
+     {
+      "from": "G",
+      "to": "Z",
+      "kind": "main",
+      "label": "bilinear"
+     }
+    ]
+   },
+   "caption": "Figure 3. PCA projection and spatial alignment of the DINOv2 features (cf. paper §3.4 and Fig. 7).",
+   "number": "3",
+   "paper_ref": "cf. paper §3.4, Fig. 7"
+  },
+  {
+   "id": "fig-4",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X0[\"x0 (B, 4, 32, 32)\"] --> CAT[\"concat (B, 12, 32, 32)\"]\n  Z0[\"z0 (B, 8, 32, 32)\"] --> CAT\n  CAT -->|\"p_drop: z0 = 0, lambda = 0\"| DR[\"dropout (per batch)\"]\n  DR -->|\"t U(0,1), eps N(0,I)\"| XT[\"x_t, z_t = t*data + (1-t)*eps\"]\n  DR --> U[\"target u = data - eps\"]\n  classDef diffusion fill:#ede9fe,stroke:#6d28d9,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class XT,U,DR diffusion\n  class X0,Z0,CAT norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X0",
+      "label": "x0 (B, 4, 32, 32)",
+      "type": "vae",
+      "stage": "s3-1"
+     },
+     {
+      "id": "CAT",
+      "label": "concat (B, 12, 32, 32)",
+      "type": "concat",
+      "stage": "s3-4"
+     },
+     {
+      "id": "Z0",
+      "label": "z0 (B, 8, 32, 32)",
+      "type": "repr",
+      "stage": "s3-3"
+     },
+     {
+      "id": "DR",
+      "label": "dropout (per batch)",
+      "type": "other",
+      "stage": "s3-4"
+     },
+     {
+      "id": "XT",
+      "label": "x_t, z_t = t*data + (1-t)*eps",
+      "type": "diffusion",
+      "stage": "s3-4"
+     },
+     {
+      "id": "U",
+      "label": "target u = data - eps",
+      "type": "diffusion",
+      "stage": "s3-4"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X0",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "Z0",
+      "to": "CAT",
+      "kind": "main"
+     },
+     {
+      "from": "CAT",
+      "to": "DR",
+      "kind": "main",
+      "label": "p_drop: z0 = 0, lambda = 0"
+     },
+     {
+      "from": "DR",
+      "to": "XT",
+      "kind": "main",
+      "label": "t U(0,1), eps N(0,I)"
+     },
+     {
+      "from": "DR",
+      "to": "U",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 4. Joint noising with a shared time step and representation dropout (cf. paper Eq. 5, Eq. 17, §3.5).",
+   "number": "4",
+   "paper_ref": "cf. paper Eq. 5, Eq. 17, §3.5"
+  },
+  {
+   "id": "fig-5",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 470\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs>\n    <marker id=\"rd2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Two ways to feed both modalities to the transformer (SiT-XL/2, D = 1152, one image)</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">Each latent position (2 × 2 patch) carries C_x = 16 VAE numbers and C_z = 32 PCA-DINOv2 numbers. [3.5] = fusion stage, [3.7] = output heads.</text>\n\n  <text x=\"20\" y=\"76\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(a) Merged tokens — default (Eq. 7–8)</text>\n  <g data-claude-anchor=\"merged\">\n    <rect x=\"20\" y=\"90\" width=\"120\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"80\" y=\"110\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">x_t patches</text>\n    <text x=\"80\" y=\"126\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(256, 16)</text>\n    <rect x=\"20\" y=\"150\" width=\"120\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"80\" y=\"170\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">z_t patches</text>\n    <text x=\"80\" y=\"186\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(256, 32)</text>\n    <rect x=\"180\" y=\"90\" width=\"130\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"245\" y=\"116\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_emb^x 16 → 1152</text>\n    <rect x=\"180\" y=\"150\" width=\"130\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"245\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_emb^z 32 → 1152</text>\n    <circle cx=\"350\" cy=\"142\" r=\"14\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"350\" y=\"147\" text-anchor=\"middle\" font-size=\"14\" fill=\"var(--cds-text-primary)\">+</text>\n    <rect x=\"395\" y=\"112\" width=\"150\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"470\" y=\"136\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">transformer</text>\n    <text x=\"470\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">256 tokens × 1152</text>\n    <rect x=\"585\" y=\"90\" width=\"140\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"655\" y=\"116\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_dec^x 1152 → 16</text>\n    <rect x=\"585\" y=\"150\" width=\"140\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"655\" y=\"176\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_dec^z 1152 → 32</text>\n    <text x=\"760\" y=\"108\" fill=\"var(--cds-text-secondary)\">v^x (256, 16)</text>\n    <text x=\"760\" y=\"176\" fill=\"var(--cds-text-secondary)\">v^z (256, 32)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\">\n    <path d=\"M140,112 L178,112\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M140,172 L178,172\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M310,112 L338,134\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M310,172 L338,150\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M364,142 L393,142\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M545,135 L583,112\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M545,150 L583,172\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M725,112 L756,104\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M725,172 L756,172\" marker-end=\"url(#rd2)\"/>\n  </g>\n  <text x=\"850\" y=\"110\" fill=\"var(--cds-text-secondary)\">Code: one Conv2d(12 → 1152, k = 2, s = 2)</text>\n  <text x=\"850\" y=\"126\" fill=\"var(--cds-text-secondary)\">on the stacked 4 + 8 channels = the sum of</text>\n  <text x=\"850\" y=\"142\" fill=\"var(--cds-text-secondary)\">the two maps (one shared bias); one head</text>\n  <text x=\"850\" y=\"158\" fill=\"var(--cds-text-secondary)\">1152 → 48 split 16 / 32.</text>\n  <text x=\"850\" y=\"182\" fill=\"var(--cds-text-secondary)\">DiT-B/2: 4.51 img/s, FID 25.7 (Table 6)</text>\n\n  <text x=\"20\" y=\"246\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">(b) Separate tokens (Eq. 9–10)</text>\n  <g data-claude-anchor=\"separate\">\n    <rect x=\"20\" y=\"260\" width=\"120\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"80\" y=\"280\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">x_t patches</text>\n    <text x=\"80\" y=\"296\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(256, 16)</text>\n    <rect x=\"20\" y=\"320\" width=\"120\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"80\" y=\"340\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">z_t patches</text>\n    <text x=\"80\" y=\"356\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(256, 32)</text>\n    <rect x=\"180\" y=\"260\" width=\"130\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"245\" y=\"286\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_emb^x 16 → 1152</text>\n    <rect x=\"180\" y=\"320\" width=\"130\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"245\" y=\"346\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">W_emb^z 32 → 1152</text>\n    <rect x=\"335\" y=\"270\" width=\"34\" height=\"84\" rx=\"4\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"352\" y=\"316\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">[ , ]</text>\n    <rect x=\"395\" y=\"282\" width=\"150\" height=\"60\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"470\" y=\"306\" text-anchor=\"middle\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">transformer</text>\n    <text x=\"470\" y=\"324\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 tokens × 1152</text>\n    <rect x=\"585\" y=\"260\" width=\"140\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"655\" y=\"286\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">o^x W_dec^x</text>\n    <rect x=\"585\" y=\"320\" width=\"140\" height=\"44\" rx=\"6\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"655\" y=\"346\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">o^z W_dec^z</text>\n    <text x=\"760\" y=\"278\" fill=\"var(--cds-text-secondary)\">v^x (256, 16)</text>\n    <text x=\"760\" y=\"346\" fill=\"var(--cds-text-secondary)\">v^z (256, 32)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\">\n    <path d=\"M140,282 L178,282\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M140,342 L178,342\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M310,282 L333,295\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M310,342 L333,330\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M369,312 L393,312\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M545,300 L583,282\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M545,325 L583,342\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M725,282 L756,274\" marker-end=\"url(#rd2)\"/>\n    <path d=\"M725,342 L756,342\" marker-end=\"url(#rd2)\"/>\n  </g>\n  <text x=\"850\" y=\"280\" fill=\"var(--cds-text-secondary)\">Not in the released code. Attention cost</text>\n  <text x=\"850\" y=\"296\" fill=\"var(--cds-text-secondary)\">× 4 (512² vs 256² scores), all other</text>\n  <text x=\"850\" y=\"312\" fill=\"var(--cds-text-secondary)\">layers × 2; ≈ 2× compute overall.</text>\n  <text x=\"850\" y=\"336\" fill=\"var(--cds-text-secondary)\">DiT-B/2: 2.26 img/s, FID 24.7 (Table 6)</text>\n\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"400\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.35\"/>\n    <text x=\"42\" y=\"410\" fill=\"var(--cds-text-secondary)\">noisy VAE latent tokens</text>\n    <rect x=\"220\" y=\"400\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\"/>\n    <text x=\"242\" y=\"410\" fill=\"var(--cds-text-secondary)\">noisy DINOv2-PCA tokens / transformer</text>\n    <rect x=\"500\" y=\"400\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.35\"/>\n    <text x=\"522\" y=\"410\" fill=\"var(--cds-text-secondary)\">linear maps (embeddings, heads)</text>\n    <text x=\"20\" y=\"440\" fill=\"var(--cds-text-secondary)\">Merged tokens mix the two modalities before the first block (early fusion) at no extra token cost; separate tokens keep them apart and let attention relate them, at twice the sequence length.</text>\n  </g>\n</svg>",
+   "caption": "Figure 5. Merged vs separate tokens (cf. paper Fig. 4 and Table 6). Merged tokens add the two embeddings of each patch; separate tokens concatenate them along the sequence.",
+   "number": "5",
+   "anchors": {
+    "merged": "s3-5",
+    "separate": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 4, Table 6"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  H[\"h (B, 256, 1152)\"] --> N1[\"LN + modulate (s1, b1)\"]\n  C[\"c (B, 1152)\"] --> ADA[\"adaLN: SiLU, Linear to 6D\"]\n  ADA --> N1\n  N1 --> AT[\"MHSA 16 heads x 72\"]\n  AT -->|\"x g1, + residual\"| R1[\"(B, 256, 1152)\"]\n  R1 --> N2[\"LN + modulate (s2, b2)\"]\n  ADA --> N2\n  N2 --> M[\"MLP 1152 to 4608 to 1152\"]\n  M -->|\"x g2, + residual\"| R2[\"(B, 256, 1152)\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class AT attn\n  class M,ADA mlp\n  class N1,N2,H,C,R1,R2 norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "H",
+      "label": "h (B, 256, 1152)",
+      "type": "io",
+      "stage": "s3-6"
+     },
+     {
+      "id": "N1",
+      "label": "LN + modulate (s1, b1)",
+      "type": "norm",
+      "stage": "s3-6"
+     },
+     {
+      "id": "C",
+      "label": "c (B, 1152)",
+      "type": "embed",
+      "stage": "s3-5"
+     },
+     {
+      "id": "ADA",
+      "label": "adaLN: SiLU, Linear to 6D",
+      "type": "mlp",
+      "stage": "s3-6"
+     },
+     {
+      "id": "AT",
+      "label": "MHSA 16 heads x 72",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "R1",
+      "label": "(B, 256, 1152)",
+      "type": "add",
+      "stage": "s3-6"
+     },
+     {
+      "id": "N2",
+      "label": "LN + modulate (s2, b2)",
+      "type": "norm",
+      "stage": "s3-6"
+     },
+     {
+      "id": "M",
+      "label": "MLP 1152 to 4608 to 1152",
+      "type": "mlp",
+      "stage": "s3-6"
+     },
+     {
+      "id": "R2",
+      "label": "(B, 256, 1152)",
+      "type": "add",
+      "stage": "s3-6"
+     }
+    ],
+    "edges": [
+     {
+      "from": "H",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "ADA",
+      "kind": "main"
+     },
+     {
+      "from": "ADA",
+      "to": "N1",
+      "kind": "main"
+     },
+     {
+      "from": "N1",
+      "to": "AT",
+      "kind": "main"
+     },
+     {
+      "from": "AT",
+      "to": "R1",
+      "kind": "main",
+      "label": "x g1, + residual"
+     },
+     {
+      "from": "R1",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "ADA",
+      "to": "N2",
+      "kind": "main"
+     },
+     {
+      "from": "N2",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "R2",
+      "kind": "main",
+      "label": "x g2, + residual"
+     }
+    ]
+   },
+   "caption": "Figure 6. One SiT/DiT block with adaLN-Zero (cf. paper §3.1 and Table 7; unchanged by ReDi).",
+   "number": "6",
+   "paper_ref": "cf. paper §3.1, Table 7"
+  },
+  {
+   "id": "fig-7",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  O[\"o (B, 256, 1152)\"] --> M[\"LN + adaLN (shift, scale from c)\"]\n  M --> LIN[\"Linear 1152 to 48\"]\n  LIN -->|\"(B, 256, 48)\"| UP[\"unpatchify (B, 12, 32, 32)\"]\n  UP -->|\"channels 0-3\"| VX[\"v_x (B, 4, 32, 32)\"]\n  UP -->|\"channels 4-11\"| VZ[\"v_z (B, 8, 32, 32)\"]\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class LIN mlp\n  class O,M,UP,VX,VZ norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "O",
+      "label": "o (B, 256, 1152)",
+      "type": "io",
+      "stage": "s3-7"
+     },
+     {
+      "id": "M",
+      "label": "LN + adaLN (shift, scale from c)",
+      "type": "norm",
+      "stage": "s3-7"
+     },
+     {
+      "id": "LIN",
+      "label": "Linear 1152 to 48",
+      "type": "head",
+      "stage": "s3-7"
+     },
+     {
+      "id": "UP",
+      "label": "unpatchify (B, 12, 32, 32)",
+      "type": "other",
+      "stage": "s3-7"
+     },
+     {
+      "id": "VX",
+      "label": "v_x (B, 4, 32, 32)",
+      "type": "head",
+      "stage": "s3-7"
+     },
+     {
+      "id": "VZ",
+      "label": "v_z (B, 8, 32, 32)",
+      "type": "head",
+      "stage": "s3-7"
+     }
+    ],
+    "edges": [
+     {
+      "from": "O",
+      "to": "M",
+      "kind": "main"
+     },
+     {
+      "from": "M",
+      "to": "LIN",
+      "kind": "main"
+     },
+     {
+      "from": "LIN",
+      "to": "UP",
+      "kind": "main",
+      "label": "(B, 256, 48)"
+     },
+     {
+      "from": "UP",
+      "to": "VX",
+      "kind": "main",
+      "label": "channels 0-3"
+     },
+     {
+      "from": "UP",
+      "to": "VZ",
+      "kind": "main",
+      "label": "channels 4-11"
+     }
+    ]
+   },
+   "caption": "Figure 7. Joint output head and channel split (cf. paper Eq. 8 and Fig. 4).",
+   "number": "7",
+   "paper_ref": "cf. paper Eq. 8, Fig. 4"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  VX[\"v_x (B, 4, 32, 32)\"] -->|\"MSE vs u_x\"| LX[\"L_x (B,)\"]\n  VZ[\"v_z (B, 8, 32, 32)\"] -->|\"MSE vs u_z\"| LZ[\"L_z (B,)\"]\n  LX --> S[\"L_x + lambda_z L_z, batch mean\"]\n  LZ --> S\n  B8[\"block-8 tokens (B, 256, 1152)\"] -->|\"MLP 1152-2048-2048-768\"| RP[\"REPA: -cos with DINOv2 (optional)\"]\n  RP -->|\"x 0.5\"| S\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef mlp fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class LX,LZ,S,RP loss\n  class B8,VX,VZ norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "VX",
+      "label": "v_x (B, 4, 32, 32)",
+      "type": "head",
+      "stage": "s3-7"
+     },
+     {
+      "id": "LX",
+      "label": "L_x (B,)",
+      "type": "loss",
+      "stage": "s3-8"
+     },
+     {
+      "id": "VZ",
+      "label": "v_z (B, 8, 32, 32)",
+      "type": "head",
+      "stage": "s3-7"
+     },
+     {
+      "id": "LZ",
+      "label": "L_z (B,)",
+      "type": "loss",
+      "stage": "s3-8"
+     },
+     {
+      "id": "S",
+      "label": "L_x + lambda_z L_z, batch mean",
+      "type": "loss",
+      "stage": "s3-8"
+     },
+     {
+      "id": "B8",
+      "label": "block-8 tokens (B, 256, 1152)",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "RP",
+      "label": "REPA: -cos with DINOv2 (optional)",
+      "type": "mlp",
+      "stage": "s3-8"
+     }
+    ],
+    "edges": [
+     {
+      "from": "VX",
+      "to": "LX",
+      "kind": "main",
+      "label": "MSE vs u_x"
+     },
+     {
+      "from": "VZ",
+      "to": "LZ",
+      "kind": "main",
+      "label": "MSE vs u_z"
+     },
+     {
+      "from": "LX",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "LZ",
+      "to": "S",
+      "kind": "main"
+     },
+     {
+      "from": "B8",
+      "to": "RP",
+      "kind": "main",
+      "label": "MLP 1152-2048-2048-768"
+     },
+     {
+      "from": "RP",
+      "to": "S",
+      "kind": "main",
+      "label": "x 0.5"
+     }
+    ]
+   },
+   "caption": "Figure 8. Joint loss with the optional REPA term (cf. paper Eq. 6, Eq. 18, App. B.3).",
+   "number": "8",
+   "paper_ref": "cf. paper Eq. 6, Eq. 18, App. B.3"
+  },
+  {
+   "id": "fig-9",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1100 430\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"11.5\">\n  <defs>\n    <marker id=\"rd3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">One sampling step with guidance: two network passes on a doubled batch, then a mix of the two velocities</text>\n  <text x=\"20\" y=\"44\" fill=\"var(--cds-text-secondary)\">State: 12 channels (4 VAE + 8 DINOv2-PCA) on a 32 × 32 grid. The released sampler uses either CFG or Representation Guidance in one run, not both.</text>\n\n  <text x=\"20\" y=\"78\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VAE-only classifier-free guidance [3.9]</text>\n  <g data-claude-anchor=\"cfg-vae\">\n    <rect x=\"20\" y=\"92\" width=\"150\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"95\" y=\"114\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">[x_t, z_t] twice</text>\n    <text x=\"95\" y=\"132\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(2B, 12, 32, 32)</text>\n    <rect x=\"210\" y=\"92\" width=\"170\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"295\" y=\"114\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SiT, labels [y, ∅]</text>\n    <text x=\"295\" y=\"132\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">∅ = null class 1000</text>\n    <rect x=\"420\" y=\"80\" width=\"250\" height=\"36\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"545\" y=\"103\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">VAE ch.: v_∅ + w (v_y − v_∅), w = 2.4</text>\n    <rect x=\"420\" y=\"126\" width=\"250\" height=\"36\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"545\" y=\"149\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">DINOv2 ch.: conditional v_y, no guidance</text>\n    <text x=\"700\" y=\"104\" fill=\"var(--cds-text-secondary)\">FID 2.39 (VAE-only) vs 2.86 when the DINOv2</text>\n    <text x=\"700\" y=\"120\" fill=\"var(--cds-text-secondary)\">channels are guided too, and flatter in w</text>\n    <text x=\"700\" y=\"136\" fill=\"var(--cds-text-secondary)\">(SiT-XL/2 + ReDi, 400K steps, Fig. 6)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\">\n    <path d=\"M170,120 L208,120\" marker-end=\"url(#rd3)\"/>\n    <path d=\"M380,112 L418,98\" marker-end=\"url(#rd3)\"/>\n    <path d=\"M380,128 L418,144\" marker-end=\"url(#rd3)\"/>\n  </g>\n\n  <text x=\"20\" y=\"208\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Representation Guidance [3.10] (Eq. 13, written for velocities)</text>\n  <g data-claude-anchor=\"rg\">\n    <rect x=\"20\" y=\"222\" width=\"150\" height=\"40\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"95\" y=\"246\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">[x_t, z_t]</text>\n    <rect x=\"20\" y=\"276\" width=\"150\" height=\"40\" rx=\"6\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.18\" stroke=\"var(--cds-chart-categorical-4)\"/>\n    <text x=\"95\" y=\"300\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">[x_t, 0]: z_t zeroed</text>\n    <rect x=\"210\" y=\"240\" width=\"170\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.2\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"295\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">SiT, labels [y, y]</text>\n    <text x=\"295\" y=\"280\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(2B, 12, 32, 32)</text>\n    <rect x=\"420\" y=\"240\" width=\"250\" height=\"56\" rx=\"6\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"545\" y=\"262\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\">all 12 ch.: v(x_t) + w_r (v(x_t, z_t) − v(x_t))</text>\n    <text x=\"545\" y=\"280\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">w_r = 1.1 (XL), 1.5 (B); w_r = 1 = off</text>\n    <text x=\"700\" y=\"252\" fill=\"var(--cds-text-secondary)\">Needs training with p_drop = 0.2 so that the network</text>\n    <text x=\"700\" y=\"268\" fill=\"var(--cds-text-secondary)\">also learns v(x_t) without features.</text>\n    <text x=\"700\" y=\"284\" fill=\"var(--cds-text-secondary)\">DiT-XL/2 + ReDi: FID 8.7 → 5.9; unconditional</text>\n    <text x=\"700\" y=\"300\" fill=\"var(--cds-text-secondary)\">DiT-XL/2: 25.1 → 22.6 (Tables 3–4)</text>\n  </g>\n  <g fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\">\n    <path d=\"M170,242 L208,258\" marker-end=\"url(#rd3)\"/>\n    <path d=\"M170,296 L208,280\" marker-end=\"url(#rd3)\"/>\n    <path d=\"M380,268 L418,268\" marker-end=\"url(#rd3)\"/>\n  </g>\n\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"350\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-4)\" fill-opacity=\"0.35\"/>\n    <text x=\"42\" y=\"360\" fill=\"var(--cds-text-secondary)\">noisy joint state</text>\n    <rect x=\"180\" y=\"350\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\"/>\n    <text x=\"202\" y=\"360\" fill=\"var(--cds-text-secondary)\">the trained transformer (stages 3.5–3.7)</text>\n    <rect x=\"460\" y=\"350\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"482\" y=\"360\" fill=\"var(--cds-text-secondary)\">guidance arithmetic on the predicted velocities</text>\n    <text x=\"20\" y=\"392\" fill=\"var(--cds-text-secondary)\">CFG pushes the image towards the class; Representation Guidance pushes it towards agreeing with the features the model is generating at the same time,</text>\n    <text x=\"20\" y=\"410\" fill=\"var(--cds-text-secondary)\">so it also works without any class label. Both cost one extra network pass per step (2× sampling compute).</text>\n  </g>\n</svg>",
+   "caption": "Figure 9. Guidance at one sampling step (cf. paper Fig. 6 and Eq. 13): VAE-only CFG (top) guides only the latent channels; Representation Guidance (bottom) contrasts the prediction with and without the representation channels.",
+   "number": "9",
+   "anchors": {
+    "cfg-vae": "s3-9",
+    "rg": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 6, Eq. 13"
+  },
+  {
+   "id": "fig-10",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"joint state (B, 12, 32, 32)\"] --> D2[\"[X, X with z zeroed] (2B, 12, 32, 32)\"]\n  D2 --> NET[\"SiT 3.5-3.7, labels [y, y]\"]\n  NET -->|\"v(x, z)\"| MIX[\"v(x,0) + w_r (v(x,z) - v(x,0))\"]\n  NET -->|\"v(x, 0)\"| MIX\n  MIX -->|\"(B, 12, 32, 32)\"| STEP[\"sampler step 3.9\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef diffusion fill:#ede9fe,stroke:#6d28d9,color:#111\n  classDef norm fill:#f3f4f6,stroke:#6b7280,color:#111\n  class NET attn\n  class STEP,MIX diffusion\n  class X,D2 norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "joint state (B, 12, 32, 32)",
+      "type": "io",
+      "stage": "s3-10"
+     },
+     {
+      "id": "D2",
+      "label": "[X, X with z zeroed] (2B, 12, 32, 32)",
+      "type": "concat",
+      "stage": "s3-10"
+     },
+     {
+      "id": "NET",
+      "label": "SiT 3.5-3.7, labels [y, y]",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "MIX",
+      "label": "v(x,0) + w_r (v(x,z) - v(x,0))",
+      "type": "sample",
+      "stage": "s3-10"
+     },
+     {
+      "id": "STEP",
+      "label": "sampler step 3.9",
+      "type": "diffusion",
+      "stage": "s3-9"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "D2",
+      "kind": "main"
+     },
+     {
+      "from": "D2",
+      "to": "NET",
+      "kind": "main"
+     },
+     {
+      "from": "NET",
+      "to": "MIX",
+      "kind": "main",
+      "label": "v(x, z)"
+     },
+     {
+      "from": "NET",
+      "to": "MIX",
+      "kind": "main",
+      "label": "v(x, 0)"
+     },
+     {
+      "from": "MIX",
+      "to": "STEP",
+      "kind": "main",
+      "label": "(B, 12, 32, 32)"
+     }
+    ]
+   },
+   "caption": "Figure 10. Representation Guidance (cf. paper Eq. 13 and Fig. 8).",
+   "number": "10",
+   "paper_ref": "cf. paper Eq. 13, Fig. 8"
+  },
+  {
+   "id": "fig-11",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  IMG[\"image (B, 3, 256, 256)\"] --> VAE[\"SD-VAE encoder 3.1\"]\n  IMG --> DINO[\"DINOv2 + PCA 3.2-3.3\"]\n  VAE -->|\"x0 (B, 4, 32, 32)\"| NZ[\"joint noising 3.4\"]\n  DINO -->|\"z0 (B, 8, 32, 32)\"| NZ\n  NZ -->|\"(B, 12, 32, 32)\"| EMB[\"token fusion 3.5\"]\n  EMB -->|\"(B, 256, D)\"| BLK[\"SiT blocks x L 3.6\"]\n  BLK --> FIN[\"final layer + split 3.7\"]\n  FIN --> LOSS[\"joint loss 3.8\"]\n  NOISE[\"noise (B, 12, 32, 32)\"] --> SMP[\"sampler + CFG / RG 3.9-3.10\"]\n  SMP -->|\"calls\"| EMB\n  FIN -->|\"velocity\"| SMP\n  SMP -->|\"(B, 4, 32, 32)\"| DEC[\"VAE decoder 3.11\"]\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef loss fill:#fee2e2,stroke:#b91c1c,color:#111\n  classDef diffusion fill:#ede9fe,stroke:#6d28d9,color:#111\n  class BLK,DINO attn\n  class VAE,DEC,EMB,FIN conv\n  class LOSS loss\n  class NZ,SMP,NOISE diffusion",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "IMG",
+      "label": "image (B, 3, 256, 256)",
+      "type": "io",
+      "stage": "s3-1"
+     },
+     {
+      "id": "VAE",
+      "label": "SD-VAE encoder 3.1",
+      "type": "vae",
+      "stage": "s3-1"
+     },
+     {
+      "id": "DINO",
+      "label": "DINOv2 + PCA 3.2-3.3",
+      "type": "attention",
+      "stage": "s3-3"
+     },
+     {
+      "id": "NZ",
+      "label": "joint noising 3.4",
+      "type": "diffusion",
+      "stage": "s3-4"
+     },
+     {
+      "id": "EMB",
+      "label": "token fusion 3.5",
+      "type": "embed",
+      "stage": "s3-5"
+     },
+     {
+      "id": "BLK",
+      "label": "SiT blocks x L 3.6",
+      "type": "attention",
+      "stage": "s3-6"
+     },
+     {
+      "id": "FIN",
+      "label": "final layer + split 3.7",
+      "type": "head",
+      "stage": "s3-7"
+     },
+     {
+      "id": "LOSS",
+      "label": "joint loss 3.8",
+      "type": "loss",
+      "stage": "s3-8"
+     },
+     {
+      "id": "NOISE",
+      "label": "noise (B, 12, 32, 32)",
+      "type": "io",
+      "stage": "s3-9"
+     },
+     {
+      "id": "SMP",
+      "label": "sampler + CFG / RG 3.9-3.10",
+      "type": "sample",
+      "stage": "s3-9"
+     },
+     {
+      "id": "DEC",
+      "label": "VAE decoder 3.11",
+      "type": "vae",
+      "stage": "s3-11"
+     }
+    ],
+    "edges": [
+     {
+      "from": "IMG",
+      "to": "VAE",
+      "kind": "main"
+     },
+     {
+      "from": "IMG",
+      "to": "DINO",
+      "kind": "main"
+     },
+     {
+      "from": "VAE",
+      "to": "NZ",
+      "kind": "main",
+      "label": "x0 (B, 4, 32, 32)"
+     },
+     {
+      "from": "DINO",
+      "to": "NZ",
+      "kind": "main",
+      "label": "z0 (B, 8, 32, 32)"
+     },
+     {
+      "from": "NZ",
+      "to": "EMB",
+      "kind": "main",
+      "label": "(B, 12, 32, 32)"
+     },
+     {
+      "from": "EMB",
+      "to": "BLK",
+      "kind": "main",
+      "label": "(B, 256, D)"
+     },
+     {
+      "from": "BLK",
+      "to": "FIN",
+      "kind": "main"
+     },
+     {
+      "from": "FIN",
+      "to": "LOSS",
+      "kind": "main"
+     },
+     {
+      "from": "NOISE",
+      "to": "SMP",
+      "kind": "main"
+     },
+     {
+      "from": "SMP",
+      "to": "EMB",
+      "kind": "main",
+      "label": "calls"
+     },
+     {
+      "from": "FIN",
+      "to": "SMP",
+      "kind": "main",
+      "label": "velocity"
+     },
+     {
+      "from": "SMP",
+      "to": "DEC",
+      "kind": "main",
+      "label": "(B, 4, 32, 32)"
+     }
+    ]
+   },
+   "caption": "Figure 11. Information flow in training (top) and sampling (bottom) (cf. paper Fig. 3).",
+   "number": "11",
+   "paper_ref": "cf. paper Fig. 3"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "batch size (global, training)",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, §4.1, Table 8]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Table 8"
+   },
+   "min": 1,
+   "max": 1024,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, §4.1]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "min": 256,
+   "max": 512,
+   "step": 256
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "expr": "H"
+  },
+  {
+   "id": "f",
+   "latex": "f",
+   "name": "VAE spatial downsampling factor",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, §4.1]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "VAE latent channels",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §4.1]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "h_l",
+   "latex": "h_{\\text{l}}",
+   "name": "latent height H/f",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 256/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f"
+  },
+  {
+   "id": "w_l",
+   "latex": "w_{\\text{l}}",
+   "name": "latent width W/f",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 256/8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f"
+  },
+  {
+   "id": "p",
+   "latex": "p",
+   "name": "patch size",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, §4.1, Table 7]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Table 7"
+   }
+  },
+  {
+   "id": "N",
+   "latex": "N",
+   "name": "tokens per image (h_l/p)·(w_l/p) (paper: L)",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Stated, §4.1]; [Derived] 16 · 16",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "expr": "(h_l/p)*(w_l/p)"
+  },
+  {
+   "id": "C_x",
+   "latex": "C_{\\text{x}}",
+   "name": "latent numbers per token p²·C",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "expr": "p^2*C"
+  },
+  {
+   "id": "D_e",
+   "latex": "D_{\\text{e}}",
+   "name": "DINOv2-B feature width",
+   "kind": "const",
+   "display": "768",
+   "prov_text": "[Stated, §4.1]",
+   "value": 768,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "P_e",
+   "latex": "P_{\\text{e}}",
+   "name": "DINOv2 patch size",
+   "kind": "const",
+   "display": "14",
+   "prov_text": "[Assumed, `train_redi.py:L67`] (dinov2_vitb14_reg)",
+   "value": 14,
+   "prov": {
+    "label": "assumed",
+    "cite": "`train_redi.py:L67`"
+   }
+  },
+  {
+   "id": "H_e",
+   "latex": "H_{\\text{e}}",
+   "name": "DINOv2 input side 224·H/256",
+   "kind": "derived",
+   "display": "224",
+   "prov_text": "[Assumed, `train_redi.py:L55–61`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train_redi.py:L55–61`"
+   },
+   "expr": "224*H/256"
+  },
+  {
+   "id": "g_e",
+   "latex": "g_{\\text{e}}",
+   "name": "DINOv2 token grid side H_e/P_e",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 224/14",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_e/P_e"
+  },
+  {
+   "id": "N_e",
+   "latex": "N_{\\text{e}}",
+   "name": "DINOv2 patch tokens g_e²",
+   "kind": "derived",
+   "display": "256",
+   "prov_text": "[Derived] 16 · 16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "g_e^2"
+  },
+  {
+   "id": "r",
+   "latex": "r",
+   "name": "principal components kept (paper C_z′, code pca_rank)",
+   "kind": "input",
+   "display": "8",
+   "prov_text": "[Stated, §4.1, Fig. 7]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Fig. 7"
+   },
+   "min": 1,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "C_z",
+   "latex": "C_{\\text{z}}",
+   "name": "representation numbers per token p²·r",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "expr": "p^2*r"
+  },
+  {
+   "id": "C_j",
+   "latex": "C_{\\text{j}}",
+   "name": "joint channels per latent pixel C + r",
+   "kind": "derived",
+   "display": "12",
+   "prov_text": "[Assumed, `train_redi.py:L192`, `L320`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train_redi.py:L192`, `L320`"
+   },
+   "expr": "C + r"
+  },
+  {
+   "id": "N_sep",
+   "latex": "N_{\\text{sep}}",
+   "name": "tokens per image with separate tokens 2N",
+   "kind": "derived",
+   "display": "512",
+   "prov_text": "[Stated, §3.3, Table 6]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Table 6"
+   },
+   "expr": "2*N"
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "transformer width (hidden dim.)",
+   "kind": "config",
+   "display": "1152",
+   "prov_text": "[Stated, Table 7] (XL/2)",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 7"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "number of transformer blocks",
+   "kind": "config",
+   "display": "28",
+   "prov_text": "[Stated, Table 7] (XL/2)",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 7"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "config",
+   "display": "16",
+   "prov_text": "[Stated, Table 7] (XL/2)",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 7"
+   }
+  },
+  {
+   "id": "d_k",
+   "latex": "d_{\\text{k}}",
+   "name": "head width D/n_h",
+   "kind": "derived",
+   "display": "72",
+   "prov_text": "[Derived] 1152/16",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "D/n_h"
+  },
+  {
+   "id": "D_mlp",
+   "latex": "D_{\\text{mlp}}",
+   "name": "MLP hidden width 4D",
+   "kind": "derived",
+   "display": "4608",
+   "prov_text": "[Assumed, `models.py:L113–120`] (mlp_ratio 4)",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L113–120`"
+   },
+   "expr": "4*D"
+  },
+  {
+   "id": "d_freq",
+   "latex": "d_{\\text{freq}}",
+   "name": "sinusoidal timestep feature size",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Assumed, `models.py:L39`]",
+   "value": 256,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L39`"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "number of classes",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §4.1] (ImageNet); 1 for unconditional",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "T_s",
+   "latex": "T_{\\text{s}}",
+   "name": "sampling steps",
+   "kind": "const",
+   "display": "250",
+   "prov_text": "[Stated, §4.1]",
+   "value": 250,
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "id": "D_proj",
+   "latex": "D_{\\text{proj}}",
+   "name": "REPA projector hidden width (ReDi + REPA only)",
+   "kind": "const",
+   "display": "2048",
+   "prov_text": "[Assumed, `models.py:L192–193`]",
+   "value": 2048,
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L192–193`"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "xl2",
+   "name": "SiT-XL/2 + ReDi (28 blocks, width 1152, 16 heads)",
+   "values": {
+    "D": {
+     "value": 1152,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "L": {
+     "value": 28,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "n_h": {
+     "value": 16,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 675000000,
+    "display": "675M",
+    "prov": {
+     "label": "stated",
+     "cite": "Table 1"
+    },
+    "tolerance": 0.005
+   }
+  },
+  {
+   "id": "l2",
+   "name": "SiT-L/2 + ReDi (24 blocks, width 1024, 16 heads)",
+   "values": {
+    "D": {
+     "value": 1024,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "L": {
+     "value": 24,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "n_h": {
+     "value": 16,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 458000000,
+    "display": "458M",
+    "prov": {
+     "label": "stated",
+     "cite": "Table 1"
+    },
+    "tolerance": 0.005
+   }
+  },
+  {
+   "id": "b2",
+   "name": "SiT-B/2 + ReDi (12 blocks, width 768, 12 heads)",
+   "values": {
+    "D": {
+     "value": 768,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "L": {
+     "value": 12,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    },
+    "n_h": {
+     "value": 12,
+     "prov": {
+      "label": "stated",
+      "cite": "Table 7"
+     }
+    }
+   },
+   "reported_params": {
+    "value": 130000000,
+    "display": "130M",
+    "prov": {
+     "label": "stated",
+     "cite": "Tables 3–4"
+    },
+    "tolerance": 0.005
+   }
+  }
+ ],
+ "default_config": "xl2",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Image I",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "256 × 256 × 3",
+    "phase": "train"
+   },
+   {
+    "id": "vae",
+    "label": "SD-VAE encoder (frozen)",
+    "type": "vae",
+    "stage": "s3-1",
+    "sublabel": "×8 down, × 0.18215",
+    "phase": "train"
+   },
+   {
+    "id": "dino",
+    "label": "DINOv2-B/14 + reg (frozen)",
+    "type": "attention",
+    "stage": "s3-2",
+    "sublabel": "224², 256 patch tokens",
+    "phase": "train"
+   },
+   {
+    "id": "pca",
+    "label": "PCA r + bilinear resize",
+    "type": "preprocess",
+    "stage": "s3-3",
+    "sublabel": "768 → r, 16² → 32²",
+    "phase": "train"
+   },
+   {
+    "id": "noise",
+    "label": "Joint noising + dropout",
+    "type": "diffusion",
+    "stage": "s3-4",
+    "sublabel": "shared t, p_drop 0.2",
+    "phase": "train"
+   },
+   {
+    "id": "init",
+    "label": "Noise X (12 ch.)",
+    "type": "io",
+    "stage": "s3-9",
+    "sublabel": "N(0, I)",
+    "phase": "infer"
+   },
+   {
+    "id": "embed",
+    "label": "Joint patch embedding",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "x W^x + z W^z, + sin-cos pos."
+   },
+   {
+    "id": "cond",
+    "label": "t + class embedding",
+    "type": "embed",
+    "stage": "s3-5",
+    "sublabel": "c = emb(t) + emb(y)"
+   },
+   {
+    "id": "blocks",
+    "label": "SiT block (adaLN-Zero)",
+    "type": "attention",
+    "stage": "s3-6",
+    "sublabel": "MHSA + MLP, unchanged"
+   },
+   {
+    "id": "final",
+    "label": "Final layer + split",
+    "type": "head",
+    "stage": "s3-7",
+    "sublabel": "D → p²(C + r), v^x | v^z"
+   },
+   {
+    "id": "loss",
+    "label": "Joint loss",
+    "type": "loss",
+    "stage": "s3-8",
+    "sublabel": "MSE_x + λ_z MSE_z (+ REPA)",
+    "phase": "train"
+   },
+   {
+    "id": "rg",
+    "label": "CFG (VAE only) / Rep. Guidance",
+    "type": "sample",
+    "stage": "s3-10",
+    "sublabel": "2 passes, w = 2.4 / w_r 1.1",
+    "phase": "infer"
+   },
+   {
+    "id": "sampler",
+    "label": "SDE sampler, 250 steps",
+    "type": "sample",
+    "stage": "s3-9",
+    "sublabel": "Euler–Maruyama (SiT)",
+    "phase": "infer"
+   },
+   {
+    "id": "dec",
+    "label": "SD-VAE decoder (frozen)",
+    "type": "vae",
+    "stage": "s3-11",
+    "sublabel": "channels 0–3 / 0.18215",
+    "phase": "infer"
+   },
+   {
+    "id": "out",
+    "label": "Image",
+    "type": "io",
+    "stage": "s3-11",
+    "sublabel": "256 × 256 × 3",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "vae",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "img",
+    "to": "dino",
+    "label": "same image",
+    "phase": "train"
+   },
+   {
+    "from": "dino",
+    "to": "pca",
+    "shape": [
+     "B",
+     "N_e",
+     "D_e"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "vae",
+    "to": "noise",
+    "shape": [
+     "B",
+     "C",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "pca",
+    "to": "noise",
+    "shape": [
+     "B",
+     "r",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "noise",
+    "to": "embed",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "init",
+    "to": "embed",
+    "label": "each step",
+    "phase": "infer"
+   },
+   {
+    "from": "embed",
+    "to": "blocks",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "cond",
+    "to": "blocks",
+    "label": "c",
+    "kind": "cross"
+   },
+   {
+    "from": "blocks",
+    "to": "final",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   {
+    "from": "final",
+    "to": "loss",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "final",
+    "to": "rg",
+    "label": "v",
+    "phase": "infer"
+   },
+   {
+    "from": "rg",
+    "to": "sampler",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "sampler",
+    "to": "dec",
+    "shape": [
+     "B",
+     "C",
+     "h_l",
+     "w_l"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "dec",
+    "to": "out",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ],
+    "phase": "infer"
+   }
+  ],
+  "groups": [
+   {
+    "id": "blk",
+    "label": "SiT block",
+    "nodes": [
+     "blocks"
+    ],
+    "repeat": "L"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Frozen VAE encoder: image latent x₀",
+   "purpose": "The Stable Diffusion VAE encoder (SD-VAE-FT-EMA) compresses each image into the latent x₀ that the diffusion model generates; it is the \"low-level\" half of ReDi's data and is identical to the latent used by LDM, DiT, SiT and REPA [Stated, §4.1].",
+   "input": {
+    "md": "Images `(B, 3, H, W) = (256, 3, 256, 256)`, centre-cropped (ADM preprocessing), values in [−1, 1] [Stated, §4.1].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "The convolutional VAE encoder (frozen) outputs a mean and a standard deviation per latent element; a sample is drawn from this Gaussian and multiplied by 0.18215 [Assumed, `train_redi.py:L38–45`, `L268–273`, `L318`]. In the released code the VAE moments are precomputed with REPA's preprocessing script and stored on disk, so only the sampling and scaling run in the training loop [Assumed, `train_redi.py:L235`, `L314–318`; README].",
+   "output": {
+    "md": "x₀ of shape `(B, C, h_l, w_l) = (256, 4, 32, 32)`: 4,096 numbers per image instead of 196,608 pixels (48× compression).",
+    "shape": [
+     "B",
+     "C",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "connections": "Fed by the image; goes to the joint noising (3.4) as the first 4 channels of the joint target. At sampling time the matching decoder turns the generated latent back into pixels (3.11).",
+   "plain": "Diffusion on raw pixels is expensive, so, like every latent diffusion model, ReDi first squeezes each image into a small grid that still holds enough information to rebuild it: a 32 × 32 grid with 4 numbers per cell, each cell standing for an 8 × 8 block of pixels. This grid is what the generator has to produce in the end; the VAE decoder will later turn it back into a picture. Nothing about this step is new in ReDi, and the VAE is never trained here.",
+   "why": "Keeping the standard SD-VAE latent makes ReDi a drop-in change to DiT/SiT: the baselines, REPA and ReDi all generate exactly the same latent, so every FID difference in Tables 1–6 comes from the diffusion model and its training signal, not from a better autoencoder [Stated, §4.1]. The paper argues that the VAE latent is good at \"precise low-level reconstruction\" but not semantically organised, which is the gap the second modality (3.2–3.3) fills [Stated, §1]. There is no ablation of the VAE in the paper; the trade-off is the usual one of latent diffusion (48× fewer numbers to model, at the price of the VAE's reconstruction error).",
+   "example": "One batch: `(256, 3, 256, 256)` = 50.3M pixel values (201 MB in fp32) → moments `(256, 8, 32, 32)` → sample and scale → x₀ `(256, 4, 32, 32)` = 1.05M values (4.2 MB) [Derived].",
+   "pitfalls": [
+    "- Forgetting the 0.18215 factor (or using it twice at decoding) changes the signal-to-noise ratio of the latent channels relative to the representation channels and breaks the joint schedule.\n- The code samples from the VAE posterior on every step (a fresh ξ), not just the mean; precomputing x₀ once would remove this small augmentation.\n- The latent must be computed from the same crop (and the same horizontal flip, if any) as the DINOv2 input of 3.2, otherwise the two modalities do not describe the same image; in the released code both come from the preprocessed dataset item [Assumed, `train_redi.py:L291–318`]."
+   ],
+   "equations": [
+    {
+     "latex": "x_0 = 0.18215\\,\\big(\\mu_\\phi(I) + \\sigma_\\phi(I)\\odot\\xi\\big),\\qquad \\xi\\sim\\mathcal N(0,\\mathbf I),\\qquad x_0\\in\\mathbb R^{C\\times h_l\\times w_l}",
+     "where": "`I` is the image, `μ_φ` and `σ_φ` the mean and standard deviation predicted by the frozen VAE encoder with weights `φ`, `ξ` a fresh standard normal sample, and 0.18215 the fixed scale factor of the SD-VAE that brings the latent to roughly unit variance. In the paper's notation x₀ = E_x(I) also includes the 2 × 2 patchification (footnote 1), which this page does in 3.5."
+    }
+   ],
+   "code": "import torch\n\ndef vae_latent(moments, scale=0.18215):            # moments: (B, 2C, h_l, w_l) from the frozen SD-VAE encoder\n    B, C2, h, w = moments.shape\n    mean, std = moments.chunk(2, dim=1)\n    x0 = (mean + std * torch.randn_like(mean)) * scale\n    assert x0.shape == (B, C2 // 2, h, w)\n    return x0",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "img",
+    "vae"
+   ],
+   "phase": "train",
+   "links": {
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "C",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "SD-VAE encoder → posterior moments",
+     "shape": [
+      "B",
+      "2*C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "vae"
+    },
+    {
+     "label": "sample μ + σ·ξ",
+     "shape": [
+      "B",
+      "C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "× 0.18215",
+     "shape": [
+      "B",
+      "C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "norm"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Frozen DINOv2 encoder: patch features",
+   "purpose": "A frozen DINOv2-B/14 with registers produces one 768-dimensional semantic feature per 14 × 14-pixel patch; these features are the \"high-level\" half of ReDi's data and the same features REPA aligns to [Stated, §4.1, App. D].",
+   "input": {
+    "md": "The same images, `(B, 3, H, W) = (256, 3, 256, 256)` with raw pixel values 0–255 [Assumed, `train_redi.py:L55–61`, `L294–298`].",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Divide by 255, normalise with the ImageNet mean and standard deviation, resize bicubically to H_e = 224, run the ViT-B/14 (with 4 register tokens) and keep its final, layer-normalised patch tokens (`x_norm_patchtokens`), dropping the class and register tokens [Assumed, `train_redi.py:L55–73`, `L300`].",
+   "output": {
+    "md": "F of shape `(B, N_e, D_e) = (256, 256, 768)`.",
+    "shape": [
+     "B",
+     "N_e",
+     "D_e"
+    ]
+   },
+   "connections": "Fed by the image; goes to the PCA projection (3.3). With the optional REPA loss, the unreduced F is also the alignment target of 3.8 [Assumed, `train_redi.py:L301–304`].",
+   "plain": "DINOv2 is a vision network trained without labels to give similar features to similar image content. Its patch features are known to group pixels of the same object or part together and to separate different objects. ReDi uses it as a teacher that \"knows\" what is in each part of the image, and asks the generator to reproduce that knowledge alongside the pixels.",
+   "why": "The paper's starting point is REPA's finding that the quality of a diffusion model's internal representation correlates with its generation quality, and that DINOv2 is a particularly good target [Stated, §1, §2]. ReDi reuses the same encoder so that the comparison with REPA isolates how the representation is used (generated vs aligned) [Stated, §4.2]. The paper does not ablate the choice of encoder (it suggests combining several as future work, App. E); the cost is one frozen ViT-B forward pass per training image (the code runs it inside the training loop) and a dependency on the DINOv2 weights.",
+   "example": "`(256, 3, 256, 256)` → normalise → bicubic to `(256, 3, 224, 224)` → 16 × 16 = 256 patches of 14 × 14 → ViT-B/14 (12 blocks, width 768, + 1 class + 4 register tokens, 261 tokens in total) → keep patch tokens `(256, 256, 768)` = 50.3M values (201 MB) [Derived]; DINOv2 architecture details beyond the patch grid are those of the public model, not of this paper.",
+   "pitfalls": [
+    "- The DINOv2 grid (16 × 16) is coarser than the latent grid (32 × 32); the mismatch is fixed by upsampling in 3.3, not by feeding 256 × 256 images to DINOv2 (which would not divide by 14).\n- Use the normalised patch tokens of the last layer, without class or register tokens; the PCA of 3.3 was fitted on exactly these.\n- The image must be the same crop and flip as for the VAE latent."
+   ],
+   "equations": [
+    {
+     "latex": "F = \\mathrm{DINOv2}\\big(\\mathrm{resize}_{224}(\\mathrm{norm}(I))\\big)\\in\\mathbb R^{N_e\\times D_e},\\qquad N_e = (H_e/P_e)^2 = 256",
+     "where": "`F` holds one feature vector of width `D_e` = 768 for each of the `N_e` = 256 image patches; `H_e` = 224 is the DINOv2 input side and `P_e` = 14 its patch size, so the token grid is 16 × 16. `norm` is the ImageNet mean/std normalisation."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\nMEAN, STD = torch.tensor([0.485, 0.456, 0.406]), torch.tensor([0.229, 0.224, 0.225])\n\ndef dino_features(dino, img_uint8):                 # img_uint8: (B, 3, H, W) in [0, 255]\n    B, _, H, _ = img_uint8.shape\n    x = (img_uint8 / 255. - MEAN.view(1, 3, 1, 1)) / STD.view(1, 3, 1, 1)\n    x = F.interpolate(x, 224 * (H // 256), mode=\"bicubic\")\n    feats = dino.forward_features(x)[\"x_norm_patchtokens\"]\n    assert feats.shape == (B, (224 * (H // 256) // 14) ** 2, 768)\n    return feats",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, App. D"
+   },
+   "nodes": [
+    "dino"
+   ],
+   "phase": "train",
+   "links": {
+    "to": [
+     "s3-3",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N_e",
+    "width": "D_e",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "/255, ImageNet mean/std",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "W"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "bicubic resize to 224",
+     "shape": [
+      "B",
+      "3",
+      "H_e",
+      "H_e"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "ViT-B/14 + registers (frozen)",
+     "shape": [
+      "B",
+      "N_e",
+      "D_e"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "keep x_norm_patchtokens",
+     "shape": [
+      "B",
+      "N_e",
+      "D_e"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "PCA reduction and spatial alignment: representation z₀",
+   "purpose": "Reduces each 768-dimensional DINOv2 feature to its top r = 8 principal components and resizes the 16 × 16 map to the 32 × 32 latent grid, giving z₀, the representation the model will generate [Stated, §3.4, §4.1].",
+   "input": {
+    "md": "F `(B, N_e, D_e) = (256, 256, 768)`; precomputed statistics: per-dimension mean and standard deviation (768 each), PCA mean (768) and components (768 × 768, the first r used) [Assumed, `train_redi.py:L276–283`, `calc_pca.py:L161–177`].",
+    "shape": [
+     "B",
+     "N_e",
+     "D_e"
+    ]
+   },
+   "operations": "Standardise every dimension, subtract the PCA mean, project onto the first r components, reshape the 256 tokens to a 16 × 16 grid with r channels, and upsample bilinearly to 32 × 32 [Assumed, `train_redi.py:L306–311`]. The PCA is fitted once, offline, on DINOv2 tokens of 76,800 ImageNet training images (300 batches of 256), every patch token being one sample [Stated, §4.1]; [Assumed, `calc_pca.py:L141–171`].",
+   "output": {
+    "md": "z₀ of shape `(B, r, h_l, w_l) = (256, 8, 32, 32)`, 8,192 numbers per image, half again as many as the latent (4,096).",
+    "shape": [
+     "B",
+     "r",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "connections": "Fed by 3.2; goes to the joint noising (3.4) as channels 5–12 of the joint target. At sampling time the model generates a z of this shape alongside the latent (3.9).",
+   "plain": "768 numbers per location are too many: the generator would spend most of its effort on them and neglect the image. PCA finds the few directions along which DINOv2 features differ most between image regions and keeps only those, like describing a colour by its 3 most important components instead of a full spectrum. Eight such numbers already separate objects and parts well (paper Fig. 5 visualises them). Upsampling then gives every latent cell its own semantic description.",
+   "why": "The paper observed that the raw 768-channel features \"dominate\" the model: with C_z ≫ C_x the network allocates its capacity to the representation at the expense of the latent [Stated, §3.4]. The ablation in Fig. 7 (DiT-B/2, 400K steps, no CFG) shows the trade-off clearly: no DINOv2 43; one component 31.9 — most of the gain comes from the first, coarsest semantic direction —; 2 → 29.2; 4 → 27; 8 → 25.7 (best); 12 → 27.5; 16 → 29.1; 32 → 36.9 [Stated, Fig. 7]. The paper concludes there is an optimal intermediate subspace that guides generation \"without dominating model capacity\" [Stated, §4.4]. PCA is the simplest linear compressor; the paper names a learned autoencoder as a possible improvement (App. E). The cost is negligible (one 768 × 8 matrix product per token), but the PCA is fixed and data-dependent, so the representation cannot adapt during training. Bilinear upsampling is a choice of convenience; no alternative is ablated.",
+   "example": "F `(256, 256, 768)` → standardise and centre `(256, 256, 768)` → project `(256, 256, 8)` (0.52M values) → reshape and permute `(256, 8, 16, 16)` → bilinear `(256, 8, 32, 32)` = 2.1M values (8.4 MB) [Derived]. After the 2 × 2 patchification of 3.5 each token carries C_z = 2 · 2 · 8 = 32 representation numbers, against C_x = 16 latent numbers [Stated, §4.1].",
+   "pitfalls": [
+    "- The PCA scores are not whitened: the first component has the largest variance (its eigenvalue), so the r channels have different, generally non-unit scales while the noise added in 3.4 is unit-variance. The paper does not discuss this; it affects the effective noise level of each channel (§6.3).\n- The token-to-grid reshape must be row-major `(B, 16, 16, r)` followed by a permute to `(B, r, 16, 16)`; reshaping directly to `(B, r, 16, 16)` scrambles the spatial layout.\n- The released PCA file is a pickled scikit-learn object; the projection needs only its `components_` and `mean_` arrays plus the stored per-dimension mean and std."
+   ],
+   "equations": [
+    {
+     "latex": "\\tilde F = \\frac{F-\\mu_F}{s_F},\\qquad z^{16} = (\\tilde F-\\mu_{\\mathrm{pca}})\\,U_r^{\\top}\\in\\mathbb R^{N_e\\times r},\\qquad z_0=\\mathrm{bilinear}_{32\\times 32}\\big(\\mathrm{grid}_{16\\times16}(z^{16})\\big)\\in\\mathbb R^{r\\times h_l\\times w_l}",
+     "where": "`μ_F` and `s_F` are the mean and standard deviation of each of the 768 feature dimensions over the PCA fitting set; `μ_pca` the mean that the PCA subtracts (≈ 0 after standardisation); `U_r` the r × 768 matrix whose rows are the top-r principal directions (eigenvectors of the feature covariance with the largest eigenvalues). `z^16` holds r coordinates per DINOv2 patch; reshaping to a 16 × 16 grid and bilinear upsampling give one r-vector per latent pixel. The paper writes this as z₀ = E_z(I) ∈ ℝ^(L×C_z), with E_z including PCA, resize and 2 × 2 patchification [Stated, §3.2, footnote 1]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef pca_representation(feats, mean, std, pca_mean, components, r=8, out_hw=(32, 32)):\n    B, N_e, D_e = feats.shape                       # (B, 256, 768)\n    g = int(N_e ** 0.5)\n    z = ((feats - mean) / std - pca_mean) @ components[:r].T                       # (B, 256, r)\n    z = z.reshape(B, g, g, r).permute(0, 3, 1, 2)                                   # (B, r, 16, 16)\n    z0 = F.interpolate(z, size=out_hw, mode=\"bilinear\")\n    assert z0.shape == (B, r, *out_hw)\n    return z0",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.4, §4.1"
+   },
+   "nodes": [
+    "pca"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "r",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "standardise, minus PCA mean",
+     "shape": [
+      "B",
+      "N_e",
+      "D_e"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "project on top-r components",
+     "shape": [
+      "B",
+      "N_e",
+      "r"
+     ],
+     "op": "× U_rᵀ",
+     "type": "mlp"
+    },
+    {
+     "label": "grid 16 × 16, permute",
+     "shape": [
+      "B",
+      "r",
+      "g_e",
+      "g_e"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "bilinear to latent grid",
+     "shape": [
+      "B",
+      "r",
+      "h_l",
+      "w_l"
+     ],
+     "op": "↑2",
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Joint forward process and representation dropout",
+   "purpose": "Stacks latent and representation into one target and corrupts both with the same time step and independent Gaussian noise; with probability p_drop it removes the representation so the model also learns the image-only prediction needed by Representation Guidance [Stated, §3.2, §3.5, App. A.2].",
+   "input": {
+    "md": "x₀ `(B, C, h_l, w_l) = (256, 4, 32, 32)` and z₀ `(B, r, h_l, w_l) = (256, 8, 32, 32)`.",
+    "shape": [
+     "B",
+     "C",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "z₀",
+      "shape": [
+       "B",
+       "r",
+       "h_l",
+       "w_l"
+      ]
+     }
+    ]
+   },
+   "operations": "Concatenate along channels to x₁ (the code calls clean data x1 and noise x0) of shape `(B, C_j, 32, 32)`; draw t ~ U(0, 1) per sample and one noise tensor of the same shape; with probability p_drop (one draw per batch in the code) set the representation channels of the clean target to zero and the representation loss weight λ to 0; form the noisy state and the velocity target with the linear interpolant [Assumed, `train_redi.py:L320`, `transport/transport.py:L103–139`, `transport/path.py:L114–136`].",
+   "output": {
+    "md": "The noisy joint state `(B, C_j, h_l, w_l) = (256, 12, 32, 32)`, the target velocity of the same shape, t `(B,)` = `(256,)`, and the loss weight λ ∈ {0, 1}.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "velocity target u",
+      "shape": [
+       "B",
+       "C_j",
+       "h_l",
+       "w_l"
+      ]
+     },
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "connections": "Fed by 3.1 and 3.3; the noisy state goes into the token fusion (3.5); the targets and λ go to the joint loss (3.8). At sampling time the same 12-channel state is initialised as pure noise (3.9).",
+   "plain": "Diffusion training shows the network a partly destroyed example and asks it how to undo the damage. ReDi destroys the image latent and its semantic map by exactly the same amount at the same time, so early in sampling (lots of noise) the network has to invent both, and later (little noise) both are mostly visible. Once in five steps it hides the semantics entirely and does not grade their prediction; this teaches the same network to work without them, which is needed later for guidance.",
+   "why": "Sharing the noise level makes the reverse process a model of the joint distribution p(x, z), the paper's definition of ReDi (forward q(x_t, z_t | x_{t−1}, z_{t−1}), reverse p_θ(x_{t−1}, z_{t−1} | x_t, z_t)) [Stated, §1]. This is the main difference from REPA, where the clean DINOv2 features are only a target for an intermediate layer and never enter the diffusion process [Stated, §1]. The paper does not test different time steps for the two modalities. The dropout follows the classifier-free guidance recipe of training a conditional and an unconditional model in one network (Ho & Salimans) [Stated, §3.5]; p_drop = 0.2 is used only for the RG experiments, and its effect on FID without RG is not reported [Stated, §4.1]. The trade-off: one fifth of the steps do not train the representation prediction.",
+   "example": "x₀ `(256, 4, 32, 32)` and z₀ `(256, 8, 32, 32)` → concat `(256, 12, 32, 32)` (3.1M values, 12.6 MB) → t `(256,)`, noise `(256, 12, 32, 32)` → with t = 0.25 for one sample: x_t = 0.25·x₀ + 0.75·ε_x, target u = x₀ − ε_x [Derived]. Over a batch, about 20% of steps have λ = 0 and z₀ = 0.",
+   "pitfalls": [
+    "- In the released code the dropout zeros the clean representation before noising, so the network then sees (1 − t)·ε_z in the representation channels, not zeros; at sampling, Representation Guidance instead zeros the noisy input itself (3.10). The paper says \"zero out z_t\". The page follows the code; see §6.3.\n- The drop is one Bernoulli draw for the whole batch (Python `random.random()`), not one per sample; a per-sample mask would be the more common implementation and is what the paper's wording suggests.\n- The code's time convention (t = 1 is data) is the reverse of the paper's Eq. 14 (α₀ = 1); A.2's α_t = t, σ_t = 1 − t matches the code."
+   ],
+   "equations": [
+    {
+     "latex": "x_t = \\alpha_t x_0 + \\sigma_t \\epsilon_x,\\qquad z_t = \\alpha_t z_0 + \\sigma_t \\epsilon_z,\\qquad \\alpha_t = t,\\;\\sigma_t = 1-t\\quad\\text{(SiT, Eq. 17)}"
+    },
+    {
+     "latex": "x_t=\\sqrt{\\bar\\alpha_t}\\,x_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon_x,\\qquad z_t=\\sqrt{\\bar\\alpha_t}\\,z_0+\\sqrt{1-\\bar\\alpha_t}\\,\\epsilon_z\\quad\\text{(DiT / DDPM, Eq. 5)}",
+     "where": "`x_t` and `z_t` are the noisy latent and the noisy representation at time `t`; `ε_x` and `ε_z` independent standard normal noise of their shapes; `α_t` and `σ_t` the signal and noise weights. In the SiT version used by the code, `t` runs from 0 (pure noise) to 1 (clean data), and the regression target for both parts is the velocity `α̇_t·data + σ̇_t·noise = data − noise`. In the DiT version, `ᾱ_t` is the cumulative DDPM noise schedule over T steps and the target is the noise itself. The key design is that both modalities share `t`: at every training step the network sees an image and its semantics that are equally corrupted."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "import random, torch\n\ndef joint_noising(x0, z0, p_drop=0.2):\n    data = torch.cat([x0, z0], dim=1)                  # (B, C + r, 32, 32)\n    B, Cj, h, w = data.shape\n    lam = 1.0\n    if random.random() < p_drop:                       # released code: one draw per batch\n        data[:, x0.shape[1]:] = 0; lam = 0.0\n    noise, t = torch.randn_like(data), torch.rand(B)\n    tt = t.view(B, 1, 1, 1)\n    xt, ut = tt * data + (1 - tt) * noise, data - noise\n    assert xt.shape == ut.shape == (B, Cj, h, w)\n    return xt, ut, t, lam",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §3.5, App. A.2"
+   },
+   "nodes": [
+    "noise"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-1",
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "C_j",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "concat [x₀, z₀]",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "p_drop: z₀ := 0, λ := 0 (per batch)",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "t ~ U(0,1), ε ~ N(0, I)",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "diffusion"
+    },
+    {
+     "label": "x_t = t·data + (1 − t)·ε",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "op": "Eq. 17",
+     "type": "diffusion"
+    },
+    {
+     "label": "target u = data − ε",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "op": "Eq. 18",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Token fusion, patch embedding and conditioning",
+   "purpose": "Turns the noisy 12-channel state into transformer tokens that carry both modalities, adds positions, and embeds the time step and class label; this is where ReDi's two fusion variants differ [Stated, §3.3, Fig. 4].",
+   "input": {
+    "md": "Noisy state `(B, C_j, h_l, w_l) = (256, 12, 32, 32)`, t `(256,)`, class labels y `(256,)`.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "t",
+      "shape": [
+       "B"
+      ]
+     },
+     {
+      "name": "y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Merged tokens (default): cut into 2 × 2 patches and project the latent part (16 numbers) and the representation part (32 numbers) of each patch to width D with two linear maps, then add them (Eq. 7). The released code does this as one strided 2 × 2 convolution over all 12 channels, which equals the sum of the two maps with a single shared bias [Assumed, `models.py:L180`, `L264`]. Add the fixed 2D sin-cos position table (N × D, not trained). The conditioning vector c is the sum of the time-step embedding (256 sinusoidal frequencies, then a 2-layer MLP with SiLU) and the class embedding (1,001 rows, the last for \"no class\", dropped with probability 0.1 for CFG) [Assumed, `models.py:L35–102`, `L264–270`]. Separate tokens: embed the two parts with their own maps and concatenate along the sequence (Eq. 9), giving 2N tokens [Stated, §3.3].",
+   "output": {
+    "md": "Tokens h `(B, N, D) = (256, 256, 1152)` (merged) or `(B, N_sep, D) = (256, 512, 1152)` (separate), and the condition c `(B, D) = (256, 1152)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     },
+     {
+      "name": "separate tokens",
+      "shape": [
+       "B",
+       "N_sep",
+       "D"
+      ]
+     }
+    ]
+   },
+   "connections": "Fed by 3.4 (training) or by the sampler state (3.9, 3.10); h goes into the first transformer block (3.6); c modulates every block and the final layer (3.6–3.7).",
+   "plain": "The transformer works on a sequence of vectors, one per image patch. ReDi has two descriptions per patch — the noisy latent and the noisy semantics — and the simplest way to give both to the network is to turn each into a vector of the transformer's width and add them, so the network receives one token per patch exactly as before. The other option keeps them as two separate tokens per patch, so the network sees 512 tokens and must use attention to relate each image token to its semantic token.",
+   "why": "Merged tokens are \"early fusion\": the two modalities interact from the first layer and the token count, and hence the compute, is unchanged [Stated, §3.3]. Separate tokens are more expressive, keeping modality-specific information apart throughout, but double the sequence [Stated, §3.3]. Table 6 (DiT-B/2, 400K, no CFG) measures the trade-off: merged 25.7 FID at 4.51 images/s, separate 24.7 at 2.26, plain DiT-B/2 43.5 at 4.52 — separate tokens are slightly better but half as fast, so the paper uses merged tokens by default [Stated, Table 6, §4.4]. Merging is possible because the two maps are on the same 32 × 32 grid, which is why 3.3 upsamples the DINOv2 features. The extra cost of merged tokens is p²·r·D = 36,864 parameters in the embedding [Derived].",
+   "example": "Merged: `(256, 12, 32, 32)` → conv 2 × 2 stride 2, 12 → 1152 `(256, 1152, 16, 16)` → flatten `(256, 256, 1152)` (75.5M values, 302 MB) → + positions `(1, 256, 1152)`. Equivalently, per token, a 48-vector (16 latent + 32 representation numbers) times a 48 × 1152 matrix; the embedding has 12 · 4 · 1152 + 1152 = 56,448 parameters [Derived; equals the official class]. Separate: two embeddings 16 → 1152 and 32 → 1152, concatenated to `(256, 512, 1152)` (151M values). Condition: t `(256,)` → sinusoid `(256, 256)` → MLP `(256, 1152)`; y → table `(1001, 1152)` → `(256, 1152)`; c = sum.",
+   "pitfalls": [
+    "- Channel order matters: the code puts the 4 latent channels first and the r representation channels after them; guidance (3.9–3.10) and decoding (3.11) slice by this order.\n- With separate tokens the representation tokens need positions too; the paper does not say whether they reuse the latent's sin-cos table or add a modality embedding (§6.3).\n- Weight initialisation of the patch embedding follows DiT (Xavier-uniform on the flattened conv weight, zero bias), now over 48 inputs instead of 16."
+   ],
+   "equations": [
+    {
+     "latex": "h_t = x_t W^{x}_{\\mathrm{emb}} + z_t W^{z}_{\\mathrm{emb}}\\in\\mathbb R^{N\\times D}\\quad\\text{(merged, Eq. 7)},\\qquad h_t=[\\,x_t W^{x}_{\\mathrm{emb}},\\; z_t W^{z}_{\\mathrm{emb}}\\,]\\in\\mathbb R^{2N\\times D}\\quad\\text{(separate, Eq. 9)}",
+     "where": "Here `x_t ∈ ℝ^(N×C_x)` and `z_t ∈ ℝ^(N×C_z)` are the patchified noisy latent and representation (C_x = 16, C_z = 32); `W^x_emb ∈ ℝ^(C_x×D)` and `W^z_emb ∈ ℝ^(C_z×D)` the two embedding matrices; `[·, ·]` is concatenation along the token axis. The merged sum means every token is a single vector that already mixes \"what the noisy pixels look like\" with \"what the noisy semantics say\" for the same 16 × 16-pixel region. In plain DiT/SiT the first term alone is the embedding (Eq. 3)."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass JointPatchEmbed(nn.Module):                   # merged tokens: one conv over C + r channels == x W^x + z W^z\n    def __init__(self, C=4, r=8, D=1152, p=2):\n        super().__init__(); self.proj = nn.Conv2d(C + r, D, p, p)\n    def forward(self, xz, pos):                     # xz: (B, C + r, 32, 32); pos: (1, N, D) fixed sin-cos\n        B = xz.shape[0]\n        h = self.proj(xz).flatten(2).transpose(1, 2) + pos\n        assert h.shape == (B, pos.shape[1], self.proj.out_channels)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Fig. 4"
+   },
+   "nodes": [
+    "embed",
+    "cond"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-9",
+     "s3-10"
+    ],
+    "to": [
+     "s3-6"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "steps": [
+    {
+     "label": "patchify 2 × 2 (C_x + C_z per token)",
+     "shape": [
+      "B",
+      "N",
+      "C_x + C_z"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "x W^x + z W^z (conv 2×2, s 2)",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "op": "Eq. 7",
+     "type": "embed"
+    },
+    {
+     "label": "+ fixed 2D sin-cos positions",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "t → sinusoid → MLP",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "c = emb(t) + emb(y)",
+     "shape": [
+      "B",
+      "D"
+     ],
+     "type": "add"
+    },
+    {
+     "label": "alt.: separate tokens [x W^x, z W^z]",
+     "shape": [
+      "B",
+      "N_sep",
+      "D"
+     ],
+     "op": "Eq. 9",
+     "type": "concat"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "SiT / DiT transformer blocks (unchanged backbone)",
+   "purpose": "L blocks of multi-head self-attention and MLP, each modulated by the condition c through adaLN-Zero, process the fused tokens; ReDi leaves this backbone exactly as in DiT/SiT [Stated, §3.1, §3.3, Table 7].",
+   "input": {
+    "md": "Tokens `(B, N, D) = (256, 256, 1152)`, condition c `(B, D) = (256, 1152)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ],
+    "extra": [
+     {
+      "name": "c",
+      "shape": [
+       "B",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Per block: a SiLU + linear layer maps c to six D-vectors (shift, scale and gate for attention and for the MLP); LayerNorm without affine parameters, modulation x·(1 + scale) + shift, multi-head self-attention (n_h = 16 heads of width d_k = 72, with qkv bias), gated residual; the same with an MLP D → 4D → D (tanh-GELU); the gate and modulation layers start at zero, so every block starts as the identity [Assumed, `models.py:L109–130`, `L223–226`].",
+   "output": {
+    "md": "`(B, N, D) = (256, 256, 1152)` after L = 28 blocks; separate tokens `(256, 512, 1152)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "connections": "Fed by 3.5 (tokens and c); its output goes to the final layer (3.7). With the optional REPA loss, the output of block 8 also goes through the REPA projector (3.8) [Stated, App. B.3]; [Assumed, `models.py:L271–275`].",
+   "plain": "This is the standard DiT/SiT network, the \"engine\" that turns noisy tokens into predictions. Each block lets all patches exchange information (attention) and then processes each patch on its own (MLP), with the time step and class deciding how strongly each part acts. ReDi does not touch it; what changes is what the tokens contain — every token now also carries the noisy semantic map — and what the network is asked to predict.",
+   "why": "Keeping the backbone fixed is deliberate: it makes ReDi applicable to any DiT/SiT checkpoint recipe and makes the comparison with the baselines and REPA (which use the same B/2, L/2, XL/2 configurations) exact [Stated, §1, §4.1]. Because merged tokens keep N = 256, the attention cost and the FLOPs per step are those of the baseline; Table 6 confirms the throughput (4.51 vs 4.52 images/s for B/2) [Stated, Table 6]. The evidence that the same backbone learns much faster with the joint target is Table 1 (e.g. SiT-XL/2: 17.2 → 7.5 at 400K steps) [Stated, Table 1]. There is no ablation of the backbone itself.",
+   "example": "Per block (XL/2): qkv `(256, 256, 3456)` → 16 heads × `(256, 72)` → attention scores 16 × 256 × 256 = 1.05M per image (268M per batch, 1.07 GB in fp32) → output `(256, 256, 1152)` → MLP hidden `(256, 256, 4608)` (302M values, 1.2 GB) → `(256, 256, 1152)` [Derived]. Parameters per block: attention 4D² + 4D = 5,313,024; MLP 8D² + 5D = 10,622,592; adaLN 6D² + 6D = 7,969,536; 28 blocks: 669,344,256 [Derived; equals the official class]. With separate tokens the scores are 512 × 512 per head, 4× more.",
+   "pitfalls": [
+    "- The released code wraps every block in `torch.utils.checkpoint` (activation checkpointing) to save memory; this changes speed, not results.\n- With the REPA loss on top, the hidden tokens at block 8 (counting from 1) feed the projector; an off-by-one in the layer index changes REPA's behaviour.\n- With separate tokens, the attention is over 512 tokens; the paper does not mention any attention mask between the two halves, so full attention is assumed."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Attn}(Q,K,V)=\\mathrm{softmax}\\!\\Big(\\frac{QK^{\\top}}{\\sqrt{d_k}}\\Big)V,\\qquad h \\leftarrow h + g_1\\odot \\mathrm{Attn}\\big(\\mathrm{LN}(h)(1+s_1)+b_1\\big),\\qquad h \\leftarrow h + g_2\\odot \\mathrm{MLP}\\big(\\mathrm{LN}(h)(1+s_2)+b_2\\big)",
+     "where": "`Q`, `K`, `V` are linear projections of the modulated tokens, split into `n_h` heads of width `d_k`; `(b_1, s_1, g_1, b_2, s_2, g_2)` are the shift, scale and gate vectors predicted from `c`, broadcast over all tokens; `LN` is LayerNorm without learned affine parameters. Each attention layer lets every token (patch) look at every other one, so the latent and semantic content of one region can inform all others."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass SiTBlock(nn.Module):\n    def __init__(self, D=1152, n_h=16):\n        super().__init__(); self.n_h = n_h\n        self.n1, self.n2 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6), nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj = nn.Linear(D, 3 * D), nn.Linear(D, D)\n        self.mlp = nn.Sequential(nn.Linear(D, 4 * D), nn.GELU(approximate=\"tanh\"), nn.Linear(4 * D, D))\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n    def forward(self, h, c):\n        B, N, D = h.shape\n        b1, s1, g1, b2, s2, g2 = self.ada(c).unsqueeze(1).chunk(6, dim=-1)\n        q, k, v = self.qkv(self.n1(h) * (1 + s1) + b1).reshape(B, N, 3, self.n_h, D // self.n_h).permute(2, 0, 3, 1, 4)\n        h = h + g1 * self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, N, D))\n        h = h + g2 * self.mlp(self.n2(h) * (1 + s2) + b2)\n        assert h.shape == (B, N, D)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, §3.3, Table 7"
+   },
+   "nodes": [
+    "blocks"
+   ],
+   "repeat": "L",
+   "links": {
+    "from": [
+     "s3-5"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N",
+    "width": "D",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N",
+    "keys": "N",
+    "toy_tokens": 8,
+    "note": "Full self-attention over the N = 256 merged tokens; each token carries the noisy latent and the noisy DINOv2-PCA values of one 2 × 2 latent patch, so attention relates image and semantics of all regions at once. With separate tokens N becomes 512 (illustrative)."
+   },
+   "steps": [
+    {
+     "label": "adaLN: c → 6 vectors",
+     "shape": [
+      "B",
+      "6*D"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "LN + modulate",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "q, k, v per head",
+     "shape": [
+      "B",
+      "n_h",
+      "N",
+      "d_k"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(QKᵀ/√d_k)V, proj, gate, + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "LN + modulate, MLP hidden",
+     "shape": [
+      "B",
+      "N",
+      "D_mlp"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "proj back, gate, + residual",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Final layer, unpatchify and modality split",
+   "purpose": "Maps every output token back to its 2 × 2 patch of predictions for both modalities and splits the result into the latent prediction and the representation prediction [Stated, §3.3, Eq. 8, Eq. 10].",
+   "input": {
+    "md": "Tokens `(B, N, D) = (256, 256, 1152)` and condition c `(256, 1152)`.",
+    "shape": [
+     "B",
+     "N",
+     "D"
+    ]
+   },
+   "operations": "adaLN modulation (shift and scale from c) after a LayerNorm without affine parameters, then one linear layer D → p²·C_j = 48 per token, reshape to `(B, C_j, h_l, w_l)` and slice channels 0–3 (latent velocity v^x) and 4–11 (representation velocity v^z) [Assumed, `models.py:L133–150`, `L234–247`, `L278–281`, `transport/transport.py:L154–155`]. The training script uses `learn_sigma=False`, so there is no variance output in the SiT version [Assumed, `train_redi.py:L195`].",
+   "output": {
+    "md": "v^x `(B, C, h_l, w_l) = (256, 4, 32, 32)` and v^z `(B, r, h_l, w_l) = (256, 8, 32, 32)`, together the 12-channel prediction.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "v^x",
+      "shape": [
+       "B",
+       "C",
+       "h_l",
+       "w_l"
+      ]
+     },
+     {
+      "name": "v^z",
+      "shape": [
+       "B",
+       "r",
+       "h_l",
+       "w_l"
+      ]
+     }
+    ]
+   },
+   "connections": "Fed by 3.6; during training both parts go to the joint loss (3.8); during sampling the 12-channel prediction drives the sampler (3.9) and guidance (3.10).",
+   "plain": "The network's last layer turns each patch token into 48 numbers: the predicted change for the 2 × 2 × 4 latent values of that patch and for its 2 × 2 × 8 semantic values. Putting these back on the 32 × 32 grid and splitting the channels gives two predictions, one for each modality, so the network has to commit to both the image and its semantics at every step.",
+   "why": "A second linear head is the cheapest possible output change (p²·r·(D + 1) = 36,896 extra parameters here) and keeps everything else of DiT/SiT [Stated, §3.3]; [Derived]. Predicting the representation is the whole point of ReDi: it is what replaces REPA's alignment loss as the semantic training signal, and its ablation is the comparison with the baseline (no representation) in Tables 1, 3 and 6 [Stated, Tables 1, 3, 6]. In the DiT version the network also learns the variance of the reverse process (Nichol & Dhariwal), whose exact extension to the representation channels is not described [Stated, §3.1]; Not specified.",
+   "example": "`(256, 256, 1152)` → modulate `(256, 256, 1152)` → linear 1152 → 48 `(256, 256, 48)` → reshape `(256, 16, 16, 2, 2, 12)` → einsum to `(256, 12, 32, 32)` → v^x `(256, 4, 32, 32)`, v^z `(256, 8, 32, 32)` [Derived]. Final-layer parameters: 2D² + 2D + 48D + 48 = 2,711,856 [Derived; equals the official class].",
+   "pitfalls": [
+    "- The unpatchify order (h, w, p, q, c → c, h·p, w·q) must invert the patch embedding's order exactly, or predictions land on the wrong pixels.\n- `sample.py` builds the model with `learn_sigma=True` (head 1152 → 96, the variance half discarded) while `train_redi.py` and `sample_ddp.py` use `learn_sigma=False` (1152 → 48); a checkpoint fits only one of them (§6.3).\n- The final linear layer and its modulation start at zero (DiT init), so the initial prediction is zero for both modalities."
+   ],
+   "equations": [
+    {
+     "latex": "\\epsilon^{x}_{\\theta}= o_t W^{x}_{\\mathrm{dec}},\\quad \\epsilon^{z}_{\\theta}= o_t W^{z}_{\\mathrm{dec}}\\ \\ \\text{(merged, Eq. 8)};\\qquad \\epsilon^{x}_{\\theta}= o^{x}_t W^{x}_{\\mathrm{dec}},\\quad \\epsilon^{z}_{\\theta}= o^{z}_t W^{z}_{\\mathrm{dec}}\\ \\ \\text{(separate, Eq. 10)}",
+     "where": "`o_t` are the final tokens after the adaLN-modulated LayerNorm; `W^x_dec ∈ ℝ^(D×C_x)` and `W^z_dec ∈ ℝ^(D×C_z)` the two prediction heads. With merged tokens both heads read the same token; with separate tokens `o^x_t` (first N tokens) and `o^z_t` (last N tokens) are read by their own head. For SiT the outputs are velocities v^x_θ and v^z_θ instead of noises (App. A.2)."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "import torch, torch.nn as nn\n\nclass JointFinalLayer(nn.Module):\n    def __init__(self, D=1152, C=4, r=8, p=2):\n        super().__init__(); self.C, self.r, self.p = C, r, p\n        self.norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n        self.linear = nn.Linear(D, p * p * (C + r))          # [W_dec^x | W_dec^z]\n    def forward(self, o, c):\n        B, N, D = o.shape; g, p, Cj = int(N ** 0.5), self.p, self.C + self.r\n        shift, scale = self.ada(c).chunk(2, dim=1)\n        y = self.linear(self.norm(o) * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1))\n        y = torch.einsum(\"nhwpqc->nchpwq\", y.reshape(B, g, g, p, p, Cj)).reshape(B, Cj, g * p, g * p)\n        vx, vz = y[:, :self.C], y[:, self.C:]\n        assert vx.shape == (B, self.C, g * p, g * p) and vz.shape == (B, self.r, g * p, g * p)\n        return vx, vz",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, Eq. 8, Eq. 10"
+   },
+   "nodes": [
+    "final"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8",
+     "s3-9",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "C_j",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "LN + adaLN (shift, scale)",
+     "shape": [
+      "B",
+      "N",
+      "D"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Linear D → p²(C + r)",
+     "shape": [
+      "B",
+      "N",
+      "p^2*C_j"
+     ],
+     "op": "Eq. 8",
+     "type": "head"
+    },
+    {
+     "label": "unpatchify",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "v^x = channels 0–3",
+     "shape": [
+      "B",
+      "C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "v^z = channels 4–11",
+     "shape": [
+      "B",
+      "r",
+      "h_l",
+      "w_l"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Joint training loss (and optional REPA term)",
+   "purpose": "Scores both predictions against their targets and sums them with weight λ_z; ReDi needs no other objective. Optionally the REPA alignment loss can be added on top [Stated, §3.2, App. A.2, App. B.3].",
+   "input": {
+    "md": "v^x `(256, 4, 32, 32)`, v^z `(256, 8, 32, 32)`, targets u of shape `(256, 12, 32, 32)` from 3.4, λ from 3.4; for REPA: block-8 tokens `(256, 256, 1152)` and the unreduced DINOv2 features `(256, 256, 768)`.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "target u",
+      "shape": [
+       "B",
+       "C_j",
+       "h_l",
+       "w_l"
+      ]
+     },
+     {
+      "name": "block-8 tokens (REPA)",
+      "shape": [
+       "B",
+       "N",
+       "D"
+      ]
+     }
+    ]
+   },
+   "operations": "Mean squared error per sample over the latent channels and, separately, over the representation channels; sum with λ (1, or 0 for a dropped batch); average over the batch [Assumed, `transport/transport.py:L152–161`]. REPA option: a 3-layer MLP (1152 → 2048 → 2048 → 768, SiLU) maps the block-8 tokens to DINOv2 width, and the negative cosine similarity with the DINOv2 tokens is averaged over tokens and samples and added with weight 0.5 [Stated, App. B.3]; [Assumed, `models.py:L16–23`, `transport/transport.py:L165–173`, `train_redi.py:L329–334`].",
+   "output": {
+    "md": "A scalar loss per batch (and, for REPA, the alignment term).",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Fed by 3.7 (predictions) and 3.4 (targets, λ); its gradient trains the embeddings, blocks and heads of 3.5–3.7 (and the REPA projector). It is the training-only end of the pipeline.",
+   "plain": "The network is graded on two things: how well it predicts the clean-up direction for the image latent, and how well it does the same for the semantic map. Both count equally. Because the semantic map is easier to predict (smooth, only 8 numbers per location), the network learns it quickly, and to keep both predictions consistent it is pushed to organise its internal features around the semantic layout, which is what makes the image part converge faster.",
+   "why": "REPA obtains the semantic signal through an auxiliary loss on hidden features; ReDi gets it from the data itself, so the objective is just the diffusion loss on a richer target [Stated, §1, §5]. The paper's evidence that this is the more effective use of DINOv2 is the comparison at equal steps (Table 1; e.g. DiT-L/2 15.6 with REPA vs 10.5 with ReDi) and the convergence speed (≈ 6× faster than REPA, Fig. 2) [Stated, Table 1, Fig. 2]. The two signals are complementary: adding REPA's loss to ReDi reaches 5.9 at 350K steps and 3.5 at 1M (Table 5) [Stated, Table 5]. λ_z = 1 is the only value used; there is no ablation of λ_z [Stated, §3.2]. The cost is negligible (a second MSE term); the risk is the capacity imbalance discussed in 3.3 if the representation has too many channels.",
+   "example": "Per sample, MSE over 4 · 32 · 32 = 4,096 latent values plus MSE over 8 · 32 · 32 = 8,192 representation values; λ = 1; batch mean over 256 [Derived]. Since each term is a mean, the 8-channel representation does not get twice the weight of the 4-channel latent. REPA option: block-8 tokens `(256, 256, 1152)` → projector `(256, 256, 768)` → cosine with DINOv2 tokens `(256, 256, 768)` → scalar; the projector has 8,131,328 parameters [Derived; equals the official class].",
+   "pitfalls": [
+    "- Eq. 6 and 18 are written with squared norms (sums), the code with per-modality means; with sums the representation term would weigh 2× (8 vs 4 channels) at λ_z = 1 (§6.3). The page follows the code.\n- REPA aligns with the raw DINOv2 tokens (768-d, before PCA), not with z₀ [Assumed, `train_redi.py:L301–304`].\n- When λ = 0 (dropped step), the representation head receives no gradient from that step; the latent head still learns from the image-only input."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal L_{\\mathrm{joint}} = \\mathbb E_{x_0,z_0,t}\\Big[\\big\\|v^{x}_{\\theta}(x_t,z_t,t)-\\dot\\alpha_t x_0-\\dot\\sigma_t\\epsilon_x\\big\\|^2+\\lambda_z\\big\\|v^{z}_{\\theta}(x_t,z_t,t)-\\dot\\alpha_t z_0-\\dot\\sigma_t\\epsilon_z\\big\\|^2\\Big]\\quad\\text{(Eq. 18)}"
+    },
+    {
+     "latex": "\\mathcal L_{\\mathrm{joint}} = \\mathbb E_{x_0,z_0,t}\\Big[\\big\\|\\epsilon^{x}_{\\theta}(x_t,z_t,t)-\\epsilon_x\\big\\|^2+\\lambda_z\\big\\|\\epsilon^{z}_{\\theta}(x_t,z_t,t)-\\epsilon_z\\big\\|^2\\Big]\\quad\\text{(DiT, Eq. 6)}",
+     "where": "The first term is the usual SiT (or DiT) loss on the image latent; the second is the same loss on the representation; `λ_z` = 1 balances them and is set to 0 when the representation was dropped. `α̇_t` and `σ̇_t` are the time derivatives of the interpolant weights (1 and −1 for the linear path), so the velocity target is data − noise. The DiT version also keeps the variational-bound term for the learned variance, omitted in Eq. 6 for brevity [Stated, §3.1]. With REPA, the total is L_joint + 0.5 · L_REPA."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "import torch\n\ndef joint_loss(vx, vz, ut, lam=1.0):\n    B, C = vx.shape[:2]\n    assert ut.shape == (B, C + vz.shape[1], *vx.shape[2:])\n    l_x = ((vx - ut[:, :C]) ** 2).mean(dim=(1, 2, 3))\n    l_z = ((vz - ut[:, C:]) ** 2).mean(dim=(1, 2, 3))\n    loss = (l_x + lam * l_z).mean()\n    assert loss.dim() == 0\n    return loss",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, App. A.2, App. B.3"
+   },
+   "nodes": [
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-4",
+     "s3-2"
+    ]
+   },
+   "steps": [
+    {
+     "label": "MSE over latent channels",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "MSE over representation channels",
+     "shape": [
+      "B"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "L_x + λ_z·L_z, batch mean",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 18",
+     "type": "loss"
+    },
+    {
+     "label": "opt.: REPA projector at block 8",
+     "shape": [
+      "B",
+      "N",
+      "D_e"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "opt.: + 0.5 · (−cos)",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Joint sampling with VAE-only classifier-free guidance",
+   "purpose": "Generates a latent and its representation together by integrating the learned dynamics from pure noise; classifier-free guidance, if used, is applied only to the latent channels [Stated, §4.1, §4.4].",
+   "input": {
+    "md": "Noise `(B, C_j, h_l, w_l)` (e.g. `(256, 12, 32, 32)` for one batch of samples), class labels y `(B,)`, guidance scale w.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ],
+    "extra": [
+     {
+      "name": "y",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "SiT: the Euler–Maruyama SDE solver of SiT with 250 steps on a uniform time grid from 0 to 1 − 0.04, diffusion coefficient w(t) = σ_t = 1 − t, drift = velocity + w(t)·score (the score obtained from the velocity), and a final deterministic \"Mean\" step of size 0.04 [Stated, §4.1]; [Assumed, `transport/transport.py:L263–355`, `transport/integrators.py:L29–37`, `transport/path.py:L45–83`, `train_utils.py:L24–31`]. DiT: 250-step DDPM sampling [Stated, §4.1]. With CFG, the batch is doubled with the null label, and the latent velocity is v_∅ + w·(v_y − v_∅) while the representation channels take the conditional prediction unchanged [Assumed, `models.py:L309–327`, `sample_ddp.py:L210–218`].",
+   "output": {
+    "md": "Clean joint sample `(B, C_j, h_l, w_l) = (256, 12, 32, 32)`: latent channels for decoding (3.11) and generated representation channels.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "connections": "Calls the network (3.5–3.7) at every step; alternatively uses Representation Guidance (3.10) instead of CFG; hands the latent channels to the VAE decoder (3.11).",
+   "plain": "Sampling starts from random numbers in all 12 channels and repeatedly asks the network which way to move, taking 250 small steps from noise to data. The image and its semantic map emerge together, each step refining both. Classifier-free guidance compares the network's prediction with and without the class label and exaggerates the difference to make the image more typical of its class; ReDi does this only for the image channels and lets the semantic map follow the class-conditional prediction as it is.",
+   "why": "The sampler is the one of the backbone (SDE for SiT, DDPM for DiT), so speed and settings match the baselines [Stated, §4.1]. Guiding only the latent channels is an empirical choice: in Fig. 6 (SiT-XL/2 + ReDi, 400K) VAE-only CFG gives the best FID of 2.39 against 2.86 when the DINOv2 channels are guided too, and is more robust to the choice of w [Stated, Fig. 6, §4.4]. A plausible reading is that over-sharpening the representation distribution pushes the semantics off their training distribution; the paper does not analyse why. Costs: CFG doubles the network evaluations per step (2 × 250); the 8 extra channels add nothing measurable.",
+   "example": "`(256, 12, 32, 32)` noise → per step: doubled batch `(512, 12, 32, 32)` → network → `(512, 12, 32, 32)` → guided latent `(256, 4, 32, 32)` and conditional representation `(256, 8, 32, 32)` → SDE update → after 249 SDE steps and the final Mean step: `(256, 12, 32, 32)` [Derived]. 50,000 FID samples with CFG need 50,000 × 250 × 2 = 25M image-forward passes of SiT-XL/2 [Derived].",
+   "pitfalls": [
+    "- In the code's CFG function the first 4 channels are guided and the remaining channels are passed through per half of the doubled batch, so the kept (first) half carries the conditional representation; slicing by the wrong half silently gives unconditional semantics.\n- `sample_ddp.py` chooses CFG or RG, never both (an if/elif chain); Table 2 uses CFG, Tables 3–4 use RG without CFG.\n- The SDE needs an extra stochastic noise draw each step; the \"Mean\" last step avoids the singular score at t = 1."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat v^{x} = v^{x}_{\\theta}(x_t,z_t,t,\\varnothing) + w\\,\\big(v^{x}_{\\theta}(x_t,z_t,t,y) - v^{x}_{\\theta}(x_t,z_t,t,\\varnothing)\\big),\\qquad \\hat v^{z} = v^{z}_{\\theta}(x_t,z_t,t,y)"
+    },
+    {
+     "latex": "X_{t+\\Delta t} = X_t + \\big[\\hat v(X_t,t) + \\sigma_t\\, s(X_t,t)\\big]\\Delta t + \\sqrt{2\\sigma_t\\,\\Delta t}\\;\\xi,\\qquad s = \\frac{t\\,\\hat v - X_t}{1-t}",
+     "where": "`X_t` is the joint 12-channel state; `v̂` the (guided) predicted velocity; `y` the class and `∅` the null label; `w` the CFG scale (2.4 in Table 2, 4.0 in the sample figures). In the SDE step, `s` is the score of the noisy distribution recovered from the velocity for the linear path, `σ_t = 1 − t` sets how much fresh noise `ξ ~ N(0, I)` is injected, and `Δt` ≈ 0.96/249. Both modalities move together: the latent is always updated in the light of the current semantic estimate and vice versa."
+    }
+   ],
+   "figures": [
+    "fig-9"
+   ],
+   "code": "import torch\n\ndef cfg_vae_only(model, X, t, y, w=2.4, C=4, null=1000):\n    B = X.shape[0]\n    v = model(torch.cat([X, X]), torch.cat([t, t]), torch.cat([y, torch.full_like(y, null)]))\n    v_y, v_0 = v.chunk(2)\n    out = torch.cat([v_0[:, :C] + w * (v_y[:, :C] - v_0[:, :C]), v_y[:, C:]], dim=1)\n    assert out.shape == X.shape and B == y.shape[0]\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, §4.4"
+   },
+   "nodes": [
+    "init",
+    "sampler"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-10"
+    ],
+    "to": [
+     "s3-5",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "C_j",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "X ~ N(0, I), 12 channels",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "double batch [y, ∅]",
+     "shape": [
+      "2*B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "transformer 3.5–3.7",
+     "shape": [
+      "2*B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "CFG on latent channels (w = 2.4)",
+     "shape": [
+      "B",
+      "C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "representation: conditional v",
+     "shape": [
+      "B",
+      "r",
+      "h_l",
+      "w_l"
+     ],
+     "type": "sample"
+    },
+    {
+     "label": "Euler–Maruyama step; ×T_s",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "op": "T_s",
+     "type": "diffusion"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Representation Guidance",
+   "purpose": "A guidance rule that strengthens the influence of the jointly generated representation on the image, by contrasting the model's prediction with and without the representation channels; it needs training with representation dropout (3.4) and works with or without class labels [Stated, §3.5].",
+   "input": {
+    "md": "Joint state `(B, C_j, h_l, w_l) = (256, 12, 32, 32)`, t, y, guidance weight w_r.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "operations": "Double the batch: the first copy is the joint state, the second the same state with the representation channels set to zero; run the network once on the doubled batch; combine the two velocity predictions for all 12 channels as v(x_t, 0) + w_r·(v(x_t, z_t) − v(x_t, 0)) [Stated, Eq. 13]; [Assumed, `models.py:L332–350`, `sample_ddp.py:L224–230`]. The paper sets w_r = 1.5 for B models and 1.1 for XL models; w_r = 1 turns guidance off [Stated, §4.1].",
+   "output": {
+    "md": "Guided velocity `(B, C_j, h_l, w_l) = (256, 12, 32, 32)` for the sampler step.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "connections": "Replaces the CFG rule inside the sampler (3.9); calls the network (3.5–3.7) on a doubled batch; relies on the dropout trained in 3.4.",
+   "plain": "Because the network was sometimes trained without the semantic channels, it can say both \"what I would do to this noisy image if I ignored the semantics\" and \"what I would do given the semantics I am also generating\". Representation Guidance takes the second answer and pushes a little further away from the first. The effect is that the image follows its own semantic layout more faithfully: object shapes and parts become more coherent (paper Fig. 8 shows samples for w_r from 1.1 to 1.6).",
+   "why": "It is classifier-free guidance with the representation playing the role of the condition, inspired by VideoJAM's motion guidance [Stated, §2, §3.5]. Its main advantage is that it needs no class label: in unconditional generation, where CFG is impossible, it is the only guidance available [Stated, §4.3]. Evidence: conditional DiT-B/2 + ReDi 25.7 → 20.2 and DiT-XL/2 + ReDi 8.7 → 5.9; unconditional DiT-B/2 + ReDi 51.7 → 47.3 and DiT-XL/2 + ReDi 25.1 → 22.6, approaching conditional DiT-XL/2 (19.5) [Stated, Tables 3–4]. Cost: a second network evaluation per step, and a dropout that must be planned at training time; too large a w_r over-sharpens (the paper picks small values, 1.1 for XL) [Stated, §4.1, Fig. 8].",
+   "example": "State `(256, 12, 32, 32)` → copy with channels 4–11 zeroed → doubled `(512, 12, 32, 32)` → network → v_joint, v_img `(256, 12, 32, 32)` each → v_img + 1.1·(v_joint − v_img) → `(256, 12, 32, 32)` [Derived]. The guided velocity is copied to both halves of the doubled batch, and only the first half is fed back at the next step.",
+   "pitfalls": [
+    "- At sampling the code zeros the noisy representation input; during dropout training it zeroed the clean representation, so the \"unconditional\" branch was trained on noise-only channels, not zeros (§6.3).\n- The code guides all 12 channels (latent and representation), whereas its CFG guides only the 4 latent channels.\n- RG only works for checkpoints trained with `--dino-drop-prob 0.2`; with a model trained without dropout the zeroed branch is out of distribution."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat p_\\theta(x_t,z_t)\\propto p_\\theta(x_t)\\,p_\\theta(z_t\\mid x_t)^{w_r}\\;\\Rightarrow\\;\\nabla_{x_t}\\log\\hat p_\\theta = \\nabla_{x_t}\\log p_\\theta(x_t) + w_r\\big(\\nabla_{x_t}\\log p_\\theta(x_t,z_t) - \\nabla_{x_t}\\log p_\\theta(x_t)\\big)\\quad\\text{(Eq. 11–12)}"
+    },
+    {
+     "latex": "\\hat\\epsilon_\\theta(x_t,z_t,t) = \\epsilon_\\theta(x_t,t) + w_r\\big(\\epsilon_\\theta(x_t,z_t,t) - \\epsilon_\\theta(x_t,t)\\big),\\qquad \\epsilon_\\theta(x_t,t) := \\epsilon_\\theta(x_t,0,t)\\quad\\text{(Eq. 13)}",
+     "where": "The guided distribution multiplies the image-only density `p_θ(x_t)` by the probability of the current representation given the image, raised to the power `w_r`; values above 1 favour images that make the generated representation more likely, i.e. images that agree with the semantics. Taking the gradient of the log gives Eq. 12; because a denoiser's prediction is proportional to the score (Vincent, 2011), the same mix can be done on network outputs (Eq. 13). `ε_θ(x_t, t)` is the prediction with the representation input zeroed — the \"unconditional\" branch learned through dropout — and `ε_θ(x_t, z_t, t)` the joint prediction. The code applies the same formula to velocities."
+    }
+   ],
+   "figures": [
+    "fig-10"
+   ],
+   "code": "import torch\n\ndef representation_guidance(model, X, t, y, w_r=1.1, C=4):\n    X0 = X.clone(); X0[:, C:] = 0                   # representation channels zeroed\n    v = model(torch.cat([X, X0]), torch.cat([t, t]), torch.cat([y, y]))\n    v_joint, v_img = v.chunk(2)\n    out = v_img + w_r * (v_joint - v_img)\n    assert out.shape == X.shape\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.5"
+   },
+   "nodes": [
+    "rg"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-4"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "h_l*w_l",
+    "width": "C_j",
+    "length_label": "latent pixels"
+   },
+   "steps": [
+    {
+     "label": "copy with z channels zeroed",
+     "shape": [
+      "2*B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "transformer 3.5–3.7 (labels y, y)",
+     "shape": [
+      "2*B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "v(x,0) + w_r·(v(x,z) − v(x,0))",
+     "shape": [
+      "B",
+      "C_j",
+      "h_l",
+      "w_l"
+     ],
+     "op": "Eq. 13",
+     "type": "sample"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "VAE decoding of the generated latent",
+   "purpose": "Turns the generated latent channels into an image with the frozen SD-VAE decoder; the generated representation channels are not needed for the image [Stated, §4.1].",
+   "input": {
+    "md": "Final joint sample `(B, C_j, h_l, w_l) = (256, 12, 32, 32)`.",
+    "shape": [
+     "B",
+     "C_j",
+     "h_l",
+     "w_l"
+    ]
+   },
+   "operations": "Keep channels 0–3, divide by 0.18215, decode with the SD-VAE decoder, clamp and convert to 8-bit images [Assumed, `sample_ddp.py:L238–242`]. For visualisation (paper Fig. 5) the 8 representation channels can be reduced to 3 with a per-image PCA and shown as colours [Assumed, `sample.py:L117–150`].",
+   "output": {
+    "md": "Images `(B, 3, H, W) = (256, 3, 256, 256)`; optionally the semantic map `(256, 8, 32, 32)`.",
+    "shape": [
+     "B",
+     "3",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "generated DINOv2-PCA map",
+      "shape": [
+       "B",
+       "r",
+       "h_l",
+       "w_l"
+      ]
+     }
+    ]
+   },
+   "connections": "Fed by the sampler (3.9 or 3.10); end of the inference pipeline. Evaluation uses 50K such images with the ADM TensorFlow suite (FID, sFID, IS, precision, recall) [Stated, §4.1].",
+   "plain": "Once sampling has finished, the first four channels are an ordinary Stable Diffusion latent, so the ordinary VAE decoder turns them into a 256 × 256 picture. The eight semantic channels were scaffolding: they helped produce a coherent latent but are not needed for the picture, though they can be displayed as a false-colour map of the generated scene.",
+   "why": "Decoding only the latent keeps ReDi a pure training-and-sampling change: the output pipeline, the VAE and the evaluation are those of DiT/SiT and REPA [Stated, §4.1]. The generated representation is consistent with the image (paper Fig. 5 shows matching semantic maps), which the paper presents as a qualitative result; it is not used further [Stated, Fig. 5]. No ablation applies.",
+   "example": "`(256, 12, 32, 32)` → slice `(256, 4, 32, 32)` → / 0.18215 → SD-VAE decoder → `(256, 3, 256, 256)` in [−1, 1] → uint8 `(256, 256, 256, 3)` [Derived].",
+   "pitfalls": [
+    "- Decoding all 12 channels (or forgetting the slice) fails or produces garbage; the decoder expects 4 channels.\n- `sample.py` uses the \"mse\" VAE decoder by default, `sample_ddp.py` and training the \"ema\" one; the paper states SD-VAE-FT-EMA."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat I = \\mathcal D_\\phi\\big(X^{[0:C]}/0.18215\\big),\\qquad X^{[C:C+r]}\\ \\text{(generated PCA-DINOv2 map, optional output)}",
+     "where": "`X^[0:C]` are the first C = 4 channels of the final sample, `D_φ` the frozen VAE decoder, and `Î` the generated image; `X^[C:C+r]` is the generated 8-channel semantic map, which is a by-product."
+    }
+   ],
+   "code": "import torch\n\ndef decode(vae_decoder, X, C=4, scale=0.18215):\n    B = X.shape[0]\n    img = vae_decoder(X[:, :C] / scale)\n    assert img.shape == (B, 3, X.shape[-2] * 8, X.shape[-1] * 8)\n    return img, X[:, C:]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "dec",
+    "out"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "slice channels 0–3",
+     "shape": [
+      "B",
+      "C",
+      "h_l",
+      "w_l"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "/ 0.18215, SD-VAE decoder",
+     "shape": [
+      "B",
+      "3",
+      "H",
+      "W"
+     ],
+     "op": "↑8",
+     "type": "vae"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "B/2 · L/2 · XL/2 (layers, heads, width)",
+   "value": "12, 12, 768 · 24, 16, 1024 · 28, 16, 1152",
+   "group": "Backbones",
+   "prov_text": "[Stated, Table 7]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 7"
+   }
+  },
+  {
+   "name": "ImageNet 256 × 256, ADM centre crop",
+   "value": "1.28M images",
+   "group": "Data",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "SD-VAE-FT-EMA, latent scale",
+   "value": "×8 down, 4 channels; 0.18215",
+   "group": "VAE",
+   "prov_text": "[Stated, §4.1]; [Assumed, `train_redi.py:L268–273`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "encoder, layer",
+   "value": "DINOv2-B/14 with registers, final normalised patch tokens",
+   "group": "Representation",
+   "prov_text": "[Stated, §4.1]; [Assumed, `train_redi.py:L67`, `L300`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "PCA fit",
+   "value": "76,800 ImageNet images; per-dimension standardisation, not whitened",
+   "group": "Representation",
+   "prov_text": "[Stated, §4.1]; [Assumed, `calc_pca.py:L161–167`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "resize",
+   "value": "16 × 16 → 32 × 32 bilinear",
+   "group": "Representation",
+   "prov_text": "[Stated, §3.2, §4.1]; [Assumed, `train_redi.py:L310–311`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, §4.1"
+   }
+  },
+  {
+   "name": "λ_z (representation loss weight)",
+   "value": "1",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.2, App. A.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, App. A.2"
+   }
+  },
+  {
+   "name": "interpolant (SiT)",
+   "value": "linear, α_t = t, σ_t = 1 − t, velocity target",
+   "group": "Loss",
+   "prov_text": "[Stated, App. A.2]; [Assumed, `transport/path.py:L23–29`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A.2"
+   }
+  },
+  {
+   "name": "DiT version",
+   "value": "DDPM noise prediction + learned variance (VLB term)",
+   "group": "Loss",
+   "prov_text": "[Stated, §3.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "name": "p_drop (representation dropout)",
+   "value": "0.2",
+   "group": "Guidance training",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "class-label dropout (CFG)",
+   "value": "0.1",
+   "group": "Guidance training",
+   "prov_text": "[Assumed, `models.py:L166`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`models.py:L166`"
+   }
+  },
+  {
+   "name": "AdamW, lr, (β₁, β₂), weight decay",
+   "value": "1e−4 constant, (0.9, 0.999), 0",
+   "group": "Optimiser",
+   "prov_text": "[Stated, Table 8]; [Assumed, `train_redi.py:L224–225`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 8"
+   }
+  },
+  {
+   "name": "batch size, EMA",
+   "value": "256; EMA decay 0.9999",
+   "group": "Optimiser",
+   "prov_text": "[Stated, Table 8]; [Assumed, `train_redi.py:L77–86`, `L340`]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 8"
+   }
+  },
+  {
+   "name": "iterations",
+   "value": "400K (Tables 1, 3, 4, 6), up to 4M; 350 and 800 epochs with CFG",
+   "group": "Schedule",
+   "prov_text": "[Stated, Tables 1–2]",
+   "prov": {
+    "label": "stated",
+    "cite": "Tables 1–2"
+   }
+  },
+  {
+   "name": "layer, projector, weight",
+   "value": "block 8, 3-layer MLP with SiLU, λ_REPA = 0.5",
+   "group": "REPA on top (optional)",
+   "prov_text": "[Stated, App. B.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.3"
+   }
+  },
+  {
+   "name": "DiT / SiT sampler",
+   "value": "DDPM / SDE Euler–Maruyama, 250 steps",
+   "group": "Sampling",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "SDE details",
+   "value": "diffusion w(t) = σ_t, last step \"Mean\" of size 0.04",
+   "group": "Sampling",
+   "prov_text": "[Assumed, `train_utils.py:L24–31`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`train_utils.py:L24–31`"
+   }
+  },
+  {
+   "name": "CFG",
+   "value": "VAE channels only, w = 2.4 (Table 2); w = 4.0 for figures",
+   "group": "Sampling",
+   "prov_text": "[Stated, §4.1, Fig. 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1, Fig. 5"
+   }
+  },
+  {
+   "name": "Representation Guidance w_r",
+   "value": "1.5 (B), 1.1 (XL)",
+   "group": "Sampling",
+   "prov_text": "[Stated, §4.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   }
+  },
+  {
+   "name": "hardware",
+   "value": "8 × A100 40 GB (training and sampling)",
+   "group": "Compute",
+   "prov_text": "[Stated, App. B.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B.2"
+   }
+  }
+ ],
+ "config_note": "Tensors are channel-first, `(B, C, H, W)`, as in the code. The paper writes the patchified latent as x₀ ∈ ℝ^(L×C_x) and the representation as z₀ ∈ ℝ^(L×C_z) with L = 256 tokens; this page calls the token count N (and keeps L for the number of transformer blocks, as on the DiT, SiT and REPA pages), and writes the PCA rank C_z′ as r [Stated, §3.2, §3.4, §4.1].",
+ "notation_extra": [
+  {
+   "heading": "2.2 Hyperparameters",
+   "md": "The page's default configuration is SiT-XL/2 (D = 1,152, L = 28, n_h = 16) with merged tokens and r = 8 [Stated, Table 7, §4.1]. B/2 and L/2 are the other two backbones of Table 7, with 130M and 458M parameters [Stated, Tables 1, 3]."
+  }
+ ],
+ "stages_intro": "Stages 3.1–3.3 build the two clean targets with frozen networks; 3.4–3.8 are one training step of the joint diffusion model; 3.9–3.11 are sampling. Worked examples use the training batch B = 256 of 256 × 256 images and SiT-XL/2 with r = 8, in fp32 (4 bytes per value) unless stated.",
+ "interactions": {
+  "intro": "ReDi has one trainable network, the DiT/SiT transformer with a joint patch embedding and a joint output head, and three frozen helpers: the SD-VAE encoder and decoder and DINOv2 with a fixed PCA. Training (3.1–3.8) builds a 12-channel target from every image and teaches the transformer to denoise latent and semantics together; sampling (3.9–3.11) runs the same transformer from noise, optionally with VAE-only CFG or Representation Guidance, and decodes the latent part.",
+  "roles": [
+   {
+    "component": "SD-VAE encoder (3.1)",
+    "text": "frozen; image → 4 × 32 × 32 latent x₀, scaled by 0.18215."
+   },
+   {
+    "component": "DINOv2-B/14 with registers (3.2)",
+    "text": "frozen; 224 × 224 image → 256 × 768 semantic patch features."
+   },
+   {
+    "component": "PCA + resize (3.3)",
+    "text": "fixed; 768 → r = 8 components, 16² → 32² bilinear; gives z₀."
+   },
+   {
+    "component": "Joint noising (3.4)",
+    "text": "shared t, independent noise, representation dropout p_drop = 0.2."
+   },
+   {
+    "component": "Token fusion and conditioning (3.5)",
+    "text": "joint patch embedding (merged tokens, 256 tokens; or separate tokens, 512), sin-cos positions, time and class embeddings."
+   },
+   {
+    "component": "Transformer blocks (3.6)",
+    "text": "L unchanged SiT/DiT blocks with adaLN-Zero."
+   },
+   {
+    "component": "Final layer (3.7)",
+    "text": "adaLN, linear head D → p²(C + r), unpatchify, split latent / representation."
+   },
+   {
+    "component": "Joint loss (3.8)",
+    "text": "MSE on both parts with λ_z = 1; optional REPA alignment at block 8."
+   },
+   {
+    "component": "Sampler with VAE-only CFG (3.9)",
+    "text": "SDE Euler–Maruyama (SiT) or DDPM (DiT), 250 steps."
+   },
+   {
+    "component": "Representation Guidance (3.10)",
+    "text": "contrast with the representation-free prediction, w_r = 1.1–1.5."
+   },
+   {
+    "component": "VAE decoder (3.11)",
+    "text": "frozen; latent channels → image."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Load a batch of 256 images with labels; take the precomputed VAE moments and sample x₀ = 0.18215 · (μ + σ ξ) (3.1)."
+     },
+     {
+      "md": "Run DINOv2 on the 224 × 224 resized images, standardise, project with the precomputed PCA to r = 8 and upsample to 32 × 32: z₀ (3.2–3.3)."
+     },
+     {
+      "md": "Stack [x₀, z₀] to 12 channels; with probability 0.2 zero z₀ and set λ = 0; draw t ~ U(0, 1) and noise; x_t = t·data + (1 − t)·ε, target u = data − ε (3.4)."
+     },
+     {
+      "md": "Embed: joint 2 × 2 patch embedding + positions; c = emb(t) + emb(y) with 10% label dropout (3.5)."
+     },
+     {
+      "md": "Run the L blocks (3.6) and the final layer; split the 12-channel output into v^x and v^z (3.7)."
+     },
+     {
+      "md": "Loss = MSE(v^x, u^x) + λ · MSE(v^z, u^z) (+ 0.5 · REPA if enabled) (3.8); AdamW step at lr 1e−4; EMA update with decay 0.9999."
+     },
+     {
+      "md": "Repeat for 400K steps (ablations) up to 4M steps (≈ 800 epochs) [Stated, Tables 1–2]; [Derived] 4M × 256 / 1.28M ≈ 800 epochs."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Draw X ~ N(0, I) of shape `(B, 12, 32, 32)`; choose labels y (or the single class for unconditional models)."
+     },
+     {
+      "md": "For each of the 250 sampler steps, evaluate the transformer on X (3.5–3.7): plain, with VAE-only CFG on a doubled batch (3.9), or with Representation Guidance on a doubled batch (3.10)."
+     },
+     {
+      "md": "Update X with the SDE (SiT) or DDPM (DiT) rule; finish with the \"Mean\" step for the SDE."
+     },
+     {
+      "md": "Decode X[:, 0:4] / 0.18215 with the SD-VAE decoder (3.11); optionally visualise X[:, 4:12]."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-11"
+  ]
+ },
+ "params": [
+  {
+   "name": "Joint patch embedding (merged tokens)",
+   "value": 56448,
+   "how": "p²·(C + r)·D + D = 48 · 1152 + 1152",
+   "expr": "p^2*(C + r)*D + D",
+   "nodes": [
+    "embed"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "p²·(C + r)·D + D = 48 · 1152 + 1152"
+   }
+  },
+  {
+   "name": "Position table (fixed sin-cos, not trained)",
+   "value": 294912,
+   "how": "N · D",
+   "expr": "N*D",
+   "nodes": [
+    "embed"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "N · D"
+   }
+  },
+  {
+   "name": "Timestep embedder",
+   "value": 1624320,
+   "how": "d_freq·D + D + D² + D",
+   "expr": "d_freq*D + D + D^2 + D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "d_freq·D + D + D² + D"
+   }
+  },
+  {
+   "name": "Class embedder (with null class)",
+   "value": 1153152,
+   "how": "(K + 1) · D",
+   "expr": "(K + 1)*D",
+   "nodes": [
+    "cond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(K + 1) · D"
+   }
+  },
+  {
+   "name": "Attention, 28 blocks",
+   "value": 148764672,
+   "how": "L · (4D² + 4D): qkv 3D² + 3D, proj D² + D",
+   "expr": "L*(4*D^2 + 4*D)",
+   "nodes": [
+    "blocks"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L · (4D² + 4D): qkv 3D² + 3D, proj D² + D"
+   }
+  },
+  {
+   "name": "MLP, 28 blocks",
+   "value": 297432576,
+   "how": "L · (8D² + 5D): D → 4D → D with biases",
+   "expr": "L*(8*D^2 + 5*D)",
+   "nodes": [
+    "blocks"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L · (8D² + 5D): D → 4D → D with biases"
+   }
+  },
+  {
+   "name": "adaLN-Zero modulation, 28 blocks",
+   "value": 223147008,
+   "how": "L · (6D² + 6D)",
+   "expr": "L*(6*D^2 + 6*D)",
+   "nodes": [
+    "blocks"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "L · (6D² + 6D)"
+   }
+  },
+  {
+   "name": "Final layer (adaLN + joint head)",
+   "value": 2711856,
+   "how": "2D² + 2D + p²·(C + r)·D + p²·(C + r)",
+   "expr": "2*D^2 + 2*D + p^2*(C + r)*D + p^2*(C + r)",
+   "nodes": [
+    "final"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2D² + 2D + p²·(C + r)·D + p²·(C + r)"
+   }
+  },
+  {
+   "name": "REPA projector (ReDi + REPA only, training only)",
+   "value": 8131328,
+   "how": "(D·D_proj + D_proj) + (D_proj² + D_proj) + (D_proj·D_e + D_e)",
+   "expr": "(D*D_proj + D_proj) + (D_proj^2 + D_proj) + (D_proj*D_e + D_e)",
+   "nodes": [
+    "loss"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(D·D_proj + D_proj) + (D_proj² + D_proj) + (D_proj·D_e + D_e)"
+   },
+   "in_total": false
+  }
+ ],
+ "params_note": "The paper reports 130M (B/2), 458M (L/2) and 675M (XL/2) for both the baselines and the ReDi models [Stated, Tables 1, 3, 4]. The counts below are for SiT-XL/2 with merged tokens and r = 8 as trained by `train_redi.py` (`learn_sigma=False`), computed by instantiating the §6.1 skeleton; every row equals the corresponding module of the official `SiT` class instantiated on CPU (work/redi/official_check.py). The frozen sin-cos position table is stored as a non-trainable parameter in the official class and is included, as on the SiT, DiT and REPA pages; the frozen SD-VAE and DINOv2 are not counted.\n\nWithout the fixed position table, 674,890,032 parameters are trained. ReDi adds 36,864 parameters to the patch embedding (p²·r·D) and changes the head from DiT/SiT's p²·2C = 32 outputs (learned variance) to p²·(C + r) = 48, a net +55,312 parameters over the official SiT-XL/2 class with 4 channels and learned variance (675,129,632) [Derived; official classes]. The same counts for the other backbones are 130,549,296 (B/2) and 458,151,984 (L/2), within 0.5% of the reported 130M and 458M [Derived; Stated, Tables 1, 3]. Separate tokens would add one more bias vector (D) and replace the joint head by two heads with the same total size [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Frozen SD-VAE encoder",
+    "input": "`(256, 3, 256, 256)`",
+    "ops": "VAE posterior sample, × 0.18215",
+    "output": "`(256, 4, 32, 32)`",
+    "prov": "[Stated, §4.1]; scale [Assumed, code]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Frozen DINOv2-B/14 + registers",
+    "input": "`(256, 3, 256, 256)`",
+    "ops": "ImageNet norm, bicubic to 224, ViT-B/14, patch tokens",
+    "output": "`(256, 256, 768)`",
+    "prov": "[Stated, §4.1]; resize [Assumed, code]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "PCA + resize",
+    "input": "`(256, 256, 768)`",
+    "ops": "standardise, project on top r = 8 PCs, grid 16², bilinear to 32²",
+    "output": "`(256, 8, 32, 32)`",
+    "prov": "[Stated, §3.4, §4.1]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Joint noising + dropout",
+    "input": "`(256, 4, 32, 32)` + `(256, 8, 32, 32)`",
+    "ops": "concat, shared t, x_t = t·data + (1 − t)·ε, p_drop 0.2",
+    "output": "`(256, 12, 32, 32)`",
+    "prov": "[Stated, Eq. 5, 17, §3.5]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Token fusion + conditioning",
+    "input": "`(256, 12, 32, 32)`",
+    "ops": "2 × 2 patches, x W^x + z W^z (Eq. 7), sin-cos positions, c = emb(t) + emb(y)",
+    "output": "`(256, 256, 1152)`",
+    "prov": "[Stated, §3.3, Eq. 7]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "SiT blocks × 28",
+    "input": "`(256, 256, 1152)`",
+    "ops": "adaLN-Zero, MHSA 16 × 72, MLP 4D",
+    "output": "`(256, 256, 1152)`",
+    "prov": "[Stated, Table 7]; [Assumed, code]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Final layer + split",
+    "input": "`(256, 256, 1152)`",
+    "ops": "adaLN, Linear 1152 → 48, unpatchify, split 4 / 8",
+    "output": "`(256, 4, 32, 32)` + `(256, 8, 32, 32)`",
+    "prov": "[Stated, Eq. 8]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Joint loss",
+    "input": "predictions + targets",
+    "ops": "MSE_x + λ_z MSE_z (Eq. 18); optional 0.5 · REPA",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 6, 18, App. B.3]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Sampler + VAE-only CFG",
+    "input": "`(256, 12, 32, 32)` noise",
+    "ops": "SDE Euler–Maruyama 250 steps; CFG w = 2.4 on latent channels",
+    "output": "`(256, 12, 32, 32)`",
+    "prov": "[Stated, §4.1, Fig. 6]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Representation Guidance",
+    "input": "`(256, 12, 32, 32)`",
+    "ops": "doubled batch, z zeroed in one half, Eq. 13 with w_r 1.1 / 1.5",
+    "output": "`(256, 12, 32, 32)`",
+    "prov": "[Stated, §3.5, Eq. 13]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "VAE decoding",
+    "input": "`(256, 12, 32, 32)`",
+    "ops": "slice 4 latent channels, / 0.18215, SD-VAE decoder",
+    "output": "`(256, 3, 256, 256)`",
+    "prov": "[Stated, §4.1]; [Assumed, code]",
+    "stage": "s3-11"
+   }
+  ],
+  "intro": "Shapes for one training batch (B = 256), SiT-XL/2, merged tokens, r = 8."
+ },
+ "impl": {
+  "intro": "The official repository (zelaki/ReDi, commit `58c65a8`) contains only the SiT version: the model (`models.py`, the SiT class with `in_channels = 4 + pca_rank`, CFG and RG forward functions and the optional REPA projector), training (`train_redi.py`, with DINOv2 and PCA inside the loop), the interpolant losses and samplers (`transport/`), PCA fitting (`calc_pca.py`), sampling (`sample.py`, `sample_ddp.py`) and a precomputed PCA (`pcs/dino_pca_model.pth`). It builds on the REPA, SiT and fast-DiT code bases (README). The DiT (DDPM) version and the separate-token variant are not released. A released SiT-XL/2 + ReDi checkpoint (600 epochs, FID 1.64 in the README) exists on Hugging Face but was not downloaded.",
+  "full_code": "import math, random, numpy as np, torch, torch.nn as nn, torch.nn.functional as F\n\n# ReDi on a SiT backbone (merged tokens, the paper's default), following zelaki/ReDi models.py / train_redi.py /\n# transport/transport.py. The frozen SD-VAE and DINOv2-B/14-reg are stand-ins with the right shapes only.\n\ndef modulate(x, shift, scale):\n    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)\n\ndef sincos_2d(D, g):                              # fixed 2D sin-cos table (MAE / DiT), (g*g, D)\n    def one(d, pos):\n        om = 1.0 / 10000 ** (np.arange(d // 2) / (d / 2.0))\n        o = np.einsum(\"m,d->md\", pos.reshape(-1), om)\n        return np.concatenate([np.sin(o), np.cos(o)], 1)\n    gw, gh = np.meshgrid(np.arange(g, dtype=np.float32), np.arange(g, dtype=np.float32))\n    return torch.from_numpy(np.concatenate([one(D // 2, gw), one(D // 2, gh)], 1)).float()\n\nclass FrozenVAEStandIn(nn.Module):                # SD-VAE-ft-EMA: (B,3,H,W) -> (B,4,H/8,W/8), times 0.18215\n    def forward(self, img):\n        B, _, H, W = img.shape\n        x0 = F.avg_pool2d(img, 8)[:, :1].repeat(1, 4, 1, 1) * 0.18215\n        assert x0.shape == (B, 4, H // 8, W // 8)\n        return x0\n\nclass FrozenDINOStandIn(nn.Module):               # DINOv2-B/14 with registers: x_norm_patchtokens (B, 256, 768)\n    def forward(self, img):\n        B, _, H, _ = img.shape\n        img = F.interpolate(img, 224 * (H // 256), mode=\"bicubic\")          # 256 -> 224\n        g = img.shape[-1] // 14\n        tok = F.unfold(img, 14, stride=14).transpose(1, 2)                   # (B, g*g, 588)\n        tok = F.pad(tok, (0, 768 - tok.shape[-1]))\n        assert tok.shape == (B, g * g, 768)\n        return tok\n\nclass PCAProjector(nn.Module):                    # standardise, centre, project on the top-r components, resize\n    def __init__(self, D_e=768, r=8):\n        super().__init__()\n        self.register_buffer(\"mean\", torch.zeros(D_e)); self.register_buffer(\"std\", torch.ones(D_e))\n        self.register_buffer(\"pca_mean\", torch.zeros(D_e))\n        self.register_buffer(\"components\", torch.linalg.qr(torch.randn(D_e, r))[0].T)  # (r, D_e), rows orthonormal\n        self.r = r\n    def forward(self, tok, out_hw):               # tok: (B, N_e, D_e)\n        B, N_e, _ = tok.shape\n        g = int(math.isqrt(N_e))\n        z = ((tok - self.mean) / self.std - self.pca_mean) @ self.components.T     # (B, N_e, r)\n        z = z.reshape(B, g, g, self.r).permute(0, 3, 1, 2)                        # (B, r, 16, 16)\n        z = F.interpolate(z, size=out_hw, mode=\"bilinear\")                         # (B, r, 32, 32)\n        assert z.shape == (B, self.r, *out_hw)\n        return z\n\nclass TimestepEmbedder(nn.Module):\n    def __init__(self, D, F_=256):\n        super().__init__(); self.F = F_\n        self.mlp = nn.Sequential(nn.Linear(F_, D), nn.SiLU(), nn.Linear(D, D))\n    def forward(self, t):\n        half = self.F // 2\n        fr = torch.exp(-math.log(10000) * torch.arange(half, dtype=torch.float32) / half)\n        a = t[:, None].float() * fr[None]\n        return self.mlp(torch.cat([torch.cos(a), torch.sin(a)], -1))\n\nclass Block(nn.Module):                           # SiT/DiT block with adaLN-Zero\n    def __init__(self, D, n_h):\n        super().__init__()\n        self.n1 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.qkv, self.proj, self.n_h = nn.Linear(D, 3 * D), nn.Linear(D, D), n_h\n        self.n2 = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.mlp = nn.Sequential(nn.Linear(D, 4 * D), nn.GELU(approximate=\"tanh\"), nn.Linear(4 * D, D))\n        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(D, 6 * D))\n    def attn(self, x):\n        B, N, D = x.shape\n        q, k, v = self.qkv(x).reshape(B, N, 3, self.n_h, D // self.n_h).permute(2, 0, 3, 1, 4)\n        return self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, N, D))\n    def forward(self, x, c):\n        s1, sc1, g1, s2, sc2, g2 = self.ada(c).chunk(6, 1)\n        x = x + g1.unsqueeze(1) * self.attn(modulate(self.n1(x), s1, sc1))\n        return x + g2.unsqueeze(1) * self.mlp(modulate(self.n2(x), s2, sc2))\n\nclass ReDiSiT(nn.Module):\n    \"\"\"Merged tokens (Eq. 7-8): one patch embedding over the C + r stacked channels == x W_emb^x + z W_emb^z.\n    separate=True: Eq. 9-10, two embeddings, 2N tokens (not in the official code; positions assumed shared).\"\"\"\n    def __init__(self, D=1152, L=28, n_h=16, C=4, r=8, p=2, grid=32, K=1000, separate=False):\n        super().__init__()\n        self.C, self.r, self.p, self.separate = C, r, p, separate\n        if separate:\n            self.x_emb, self.z_emb = nn.Conv2d(C, D, p, p), nn.Conv2d(r, D, p, p)\n        else:\n            self.x_emb = nn.Conv2d(C + r, D, p, p)\n        self.t_emb, self.y_emb = TimestepEmbedder(D), nn.Embedding(K + 1, D)       # row K = null class (CFG)\n        self.register_buffer(\"pos\", sincos_2d(D, grid // p)[None])                  # official: frozen nn.Parameter\n        self.blocks = nn.ModuleList([Block(D, n_h) for _ in range(L)])\n        self.norm_f = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)\n        self.ada_f = nn.Sequential(nn.SiLU(), nn.Linear(D, 2 * D))\n        if separate:\n            self.head_x, self.head_z = nn.Linear(D, p * p * C), nn.Linear(D, p * p * r)\n        else:\n            self.head = nn.Linear(D, p * p * (C + r))          # [W_dec^x | W_dec^z], learn_sigma=False\n    def unpatchify(self, o, c):\n        B, N, _ = o.shape; g, p = int(math.isqrt(N)), self.p\n        return torch.einsum(\"nhwpqc->nchpwq\", o.reshape(B, g, g, p, p, c)).reshape(B, c, g * p, g * p)\n    def forward(self, xz, t, y):                  # xz: (B, C + r, 32, 32) noisy joint state\n        B, Cj, Hl, Wl = xz.shape\n        assert Cj == self.C + self.r\n        if self.separate:\n            hx = self.x_emb(xz[:, :self.C]).flatten(2).transpose(1, 2) + self.pos\n            hz = self.z_emb(xz[:, self.C:]).flatten(2).transpose(1, 2) + self.pos\n            h = torch.cat([hx, hz], 1)                                                # (B, 2N, D)\n        else:\n            h = self.x_emb(xz).flatten(2).transpose(1, 2) + self.pos                  # (B, N, D)\n        c = self.t_emb(t) + self.y_emb(y)\n        for blk in self.blocks:\n            h = blk(h, c)\n        sh, sc = self.ada_f(c).chunk(2, 1)\n        h = modulate(self.norm_f(h), sh, sc)\n        if self.separate:\n            N = h.shape[1] // 2\n            out = torch.cat([self.unpatchify(self.head_x(h[:, :N]), self.C), self.unpatchify(self.head_z(h[:, N:]), self.r)], 1)\n        else:\n            out = self.unpatchify(self.head(h), self.C + self.r)\n        assert out.shape == xz.shape\n        return out\n\ndef joint_loss(model, x1, y, p_drop=0.0, lam=1.0, C=4):\n    \"\"\"Eq. 18 (linear interpolant, velocity target), as transport.training_losses: one Bernoulli draw per batch.\"\"\"\n    x1 = x1.clone()\n    x0 = torch.randn_like(x1)                     # noise (code convention: t = 0 noise, t = 1 data)\n    t = torch.rand(x1.shape[0])\n    if random.random() < p_drop:                  # representation dropout for Representation Guidance\n        lam = 0.0; x1[:, C:] = 0\n    tt = t.view(-1, 1, 1, 1)\n    xt, ut = tt * x1 + (1 - tt) * x0, x1 - x0\n    v = model(xt, t, y)\n    l_x = ((v[:, :C] - ut[:, :C]) ** 2).mean(dim=(1, 2, 3))\n    l_z = ((v[:, C:] - ut[:, C:]) ** 2).mean(dim=(1, 2, 3))\n    return (l_x + lam * l_z).mean()\n\ndef guided_velocity(model, xt, t, y, w_cfg=1.0, w_r=1.0, C=4, null=1000):\n    \"\"\"VAE-only CFG (forward_with_cfg_vae) or Representation Guidance (forward_with_rg, Eq. 13).\"\"\"\n    if w_cfg > 1.0:\n        v = model(torch.cat([xt, xt]), torch.cat([t, t]), torch.cat([y, torch.full_like(y, null)]))\n        vc, vu = v.chunk(2)\n        return torch.cat([vu[:, :C] + w_cfg * (vc[:, :C] - vu[:, :C]), vc[:, C:]], 1)\n    if w_r > 1.0:\n        xt0 = xt.clone(); xt0[:, C:] = 0          # \"unconditional\" branch: representation channels zeroed\n        v = model(torch.cat([xt, xt0]), torch.cat([t, t]), torch.cat([y, y]))\n        vj, vx = v.chunk(2)\n        return vx + w_r * (vj - vx)\n    return model(xt, t, y)\n\n@torch.no_grad()\ndef sample_sde(model, y, Cj=12, hw=32, steps=250, last=0.04, **g):\n    \"\"\"SiT Euler-Maruyama SDE, diffusion w(t) = sigma_t = 1 - t, last step 'Mean' of size 0.04.\"\"\"\n    B = y.shape[0]\n    x = torch.randn(B, Cj, hw, hw)\n    ts = torch.linspace(0.0, 1.0 - last, steps)\n    dt = ts[1] - ts[0]\n    def drift(x, t):\n        v = guided_velocity(model, x, t, y, **g)\n        tt = t.view(-1, 1, 1, 1).clamp_min(1e-5)\n        score = (tt * v - x) / (1 - tt)           # ICPlan.get_score_from_velocity: var = sigma^2 + (t) sigma\n        return v + (1 - tt) * score\n    for ti in ts[:-1]:\n        t = torch.full((B,), float(ti))\n        mean = x + drift(x, t) * dt\n        x = mean + torch.sqrt(2 * (1 - t.view(-1, 1, 1, 1))) * torch.randn_like(x) * dt.sqrt()\n    x = x + drift(x, torch.full((B,), float(ts[-1]))) * last\n    assert x.shape == (B, Cj, hw, hw)\n    return x[:, :4] / 0.18215, x[:, 4:]           # VAE latent for the SD-VAE decoder, generated PCA features\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0); random.seed(0)\n    cnt = lambda m: sum(p.numel() for p in m.parameters())\n    for name, (D, L, n_h) in {\"B/2\": (768, 12, 12), \"L/2\": (1024, 24, 16), \"XL/2\": (1152, 28, 16)}.items():\n        m = ReDiSiT(D, L, n_h)\n        print(name, \"trainable\", cnt(m), \"+ frozen pos\", m.pos.numel(), \"=\", cnt(m) + m.pos.numel(),\n              \"| patch_emb\", cnt(m.x_emb), \"t_emb\", cnt(m.t_emb), \"y_emb\", cnt(m.y_emb),\n              \"attn\", sum(cnt(b.qkv) + cnt(b.proj) for b in m.blocks), \"mlp\", sum(cnt(b.mlp) for b in m.blocks),\n              \"adaLN\", sum(cnt(b.ada) for b in m.blocks), \"final\", cnt(m.ada_f) + cnt(m.head))\n    sep = ReDiSiT(768, 12, 12, separate=True)\n    print(\"B/2 separate tokens trainable\", cnt(sep))\n    img = torch.randn(2, 3, 256, 256)\n    x0 = FrozenVAEStandIn()(img)                                       # (2, 4, 32, 32)\n    z0 = PCAProjector()(FrozenDINOStandIn()(img), x0.shape[-2:])      # (2, 8, 32, 32)\n    x1 = torch.cat([x0, z0], 1)\n    assert x1.shape == (2, 12, 32, 32)\n    y = torch.tensor([207, 88])\n    m = ReDiSiT(768, 12, 12)\n    print(\"joint loss\", float(joint_loss(m, x1, y, p_drop=0.2)))\n    v = m(x1, torch.rand(2), y); assert v.shape == (2, 12, 32, 32)\n    vs = sep(x1, torch.rand(2), y); assert vs.shape == (2, 12, 32, 32)\n    tiny = ReDiSiT(64, 2, 4)\n    lat, feat = sample_sde(tiny, y, steps=5, w_cfg=2.4)\n    lat2, _ = sample_sde(tiny, y, steps=5, w_r=1.5)\n    assert lat.shape == (2, 4, 32, 32) and feat.shape == (2, 8, 32, 32) and lat2.shape == lat.shape\n    print(\"shapes ok\", tuple(x1.shape), tuple(v.shape), tuple(lat.shape), tuple(feat.shape))",
+  "notes": [
+   "All linear layers Xavier-uniform with zero bias; the patch embedding conv initialised like a linear layer over its flattened 12 · 2 · 2 = 48 inputs [Assumed, `models.py:L198–214`].",
+   "Label table N(0, 0.02); timestep MLP weights N(0, 0.02) [Assumed, `models.py:L216–221`].",
+   "adaLN-Zero: the modulation layers of every block, of the final layer, and the final linear layer start at zero, so the network starts as the identity on the tokens and predicts zero for both modalities [Assumed, `models.py:L223–232`].",
+   "Normalisation: LayerNorm without learned affine parameters (ε = 1e−6) before attention, MLP and the head; all scale and shift come from c [Assumed, `models.py:L115–117`, `L139`].",
+   "Positional encoding: fixed 2D sin-cos table over the 16 × 16 token grid (MAE recipe), stored as a frozen parameter; with separate tokens the positions of the representation tokens are Not specified (assumed to reuse the same table) [Assumed, `models.py:L185`, `L207–209`, `L362–409`].",
+   "Input scaling: latent × 0.18215; representation channels are raw (unwhitened) PCA scores of standardised DINOv2 features, not rescaled [Assumed, `train_redi.py:L306–311`, `calc_pca.py:L161`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Representation dropout target",
+    "md": "Representation dropout target. Paper: \"with probability p_drop we zero out z_t\" (§3.5). Code: the clean representation z₀ is zeroed before noising, so the network sees (1 − t)·ε_z, i.e. pure noise, in the representation channels; at sampling, RG zeros the noisy input z_t itself [Assumed, `transport/transport.py:L135–139`, `models.py:L338–341`]. Consequence: the \"unconditional\" branch used by RG at inference differs from the one trained. Assumption: the page follows the code. Test: train a small model both ways and compare RG FID."
+   },
+   {
+    "title": "Dropout granularity",
+    "md": "Dropout granularity. Paper: \"with probability p_drop\". Code: one `random.random()` per batch, so a whole batch is either dropped or not [Assumed, `transport/transport.py:L135`]. Consequence: higher gradient variance than a per-sample mask, same expected rate. Assumption: code."
+   },
+   {
+    "title": "Loss normalisation",
+    "md": "Loss normalisation. Eq. 6/18 use squared norms; the code uses per-sample means over each modality separately [Assumed, `transport/transport.py:L157–161`]. With sums the representation term (8,192 values) would weigh 2× the latent term (4,096) at λ_z = 1. Assumption: code (equal weight per modality)."
+   },
+   {
+    "title": "Time convention",
+    "md": "Time convention. Paper Eq. 14 has α₀ = σ₁ = 1 (t = 0 data), but A.2 states α_t = t, σ_t = 1 − t (t = 1 data). The code uses α_t = t, σ_t = 1 − t [Assumed, `transport/path.py:L23–29`]. Assumption: code; only the direction of time differs."
+   },
+   {
+    "title": "Learned variance",
+    "md": "Learned variance. `train_redi.py` and `sample_ddp.py` build the SiT with `learn_sigma=False` (head 1152 → 48), `sample.py` with `learn_sigma=True` (1152 → 96, half discarded) [Assumed, `train_redi.py:L195`, `sample_ddp.py:L103`, `sample.py:L47`]. A checkpoint loads only with the matching setting; the released Hugging Face checkpoint was not inspected. The page follows `train_redi.py`. For the DiT version the paper keeps the learned variance and the VLB term, but whether the variance is also predicted for the representation channels is Not specified."
+   },
+   {
+    "title": "PCA scale",
+    "md": "PCA scale. The PCA is not whitened (`whiten=False`), so the 8 channels have variances equal to their eigenvalues on standardised features, not 1 [Assumed, `calc_pca.py:L161`, `L192–193`]. The paper does not mention any scaling. Consequence: the representation channels have a different signal-to-noise ratio than the latent at the same t, which may be part of why they are learned early. Test: rescale to unit variance and compare convergence."
+   },
+   {
+    "title": "PCA fitting set size",
+    "md": "PCA fitting set size. Paper: 76,800 images (300 × 256). Code: the loop stops after `c > num_batches`, i.e. 302 batches (77,312 images) [Assumed, `calc_pca.py:L152–156`]. Negligible."
+   },
+   {
+    "title": "Merged-token bias",
+    "md": "Merged-token bias. Eq. 7 has two linear maps; the code uses one 12-channel convolution, i.e. the same maps with one shared bias instead of two [Assumed, `models.py:L180`]. Mathematically equivalent up to a reparametrisation of the bias."
+   },
+   {
+    "title": "CFG and RG together",
+    "md": "CFG and RG together. `sample_ddp.py` uses CFG or RG, not both [Assumed, `sample_ddp.py:L210–233`]; the paper reports RG only without CFG (Tables 3–4). How to combine them is Not specified."
+   },
+   {
+    "title": "Separate tokens",
+    "md": "Separate tokens. Not in the code; positional and modality embeddings for the 256 representation tokens, and whether attention is masked between modalities, are Not specified. The page assumes shared sin-cos positions and full attention."
+   },
+   {
+    "title": "Reported numbers",
+    "md": "Reported numbers. Text §4.2 says REPA + ReDi reaches 3.6 at 1M steps while Table 5 and Table 10 give 3.5; text says ReDi reaches FID 1.64 at 800 epochs while Table 2 gives 1.61, and the README lists FID 1.64 for a 600-epoch checkpoint (with IS 289.3, precision 0.65, recall 0.77). The page quotes the tables."
+   },
+   {
+    "title": "DiT sampling details (DDPM schedule, learned-variance sampling for the representation channels) are not in the released code and only summarised in the paper (§",
+    "md": "DiT sampling details (DDPM schedule, learned-variance sampling for the representation channels) are not in the released code and only summarised in the paper (§4.1); Not specified beyond \"DDPM, 250 steps\"."
+   }
+  ],
+  "checklist": [
+   "Dummy forward of the §6.1 skeleton: joint state `(2, 12, 32, 32)` → prediction `(2, 12, 32, 32)`; separate-token variant gives the same output shape with 512 internal tokens.",
+   "Parameter counts equal the official `SiT` class (in_channels 12, learn_sigma False): XL/2 675,184,944 (674,890,032 trainable), L/2 458,151,984, B/2 130,549,296 (paper: 675M, 458M, 130M); REPA projector 8,131,328.",
+   "PCA path: `(B, 256, 768)` → `(B, 8, 32, 32)`; the reshape is row-major (check by projecting a feature map whose value encodes the token index).",
+   "Loss: with λ = 0 the gradient of the representation head is zero for that step.",
+   "VAE-only CFG: the representation channels of the guided output equal the conditional prediction.",
+   "RG with w_r = 1 equals the plain joint prediction.",
+   "Sampler: 249 Euler–Maruyama steps plus the Mean step give a `(B, 12, 32, 32)` sample; only channels 0–3 are decoded.",
+   "With released weights: SiT-XL/2 + ReDi FID ≈ 1.64 with CFG 2.4 on VAE channels (README, 600 epochs); paper Table 2: 1.72 (350 epochs), 1.61 (800 epochs)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

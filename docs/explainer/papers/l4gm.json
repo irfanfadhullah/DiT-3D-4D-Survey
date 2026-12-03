@@ -1,0 +1,3142 @@
+{
+ "schema_version": 1,
+ "id": "l4gm",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv 2406.10324v1, incl. appendix A–I) and the official code nv-tlabs/L4GM-official pinned at b857d67 (found via the project page; the tracker lists no code). No weights were downloaded; the official UNet was instantiated on CPU (work/l4gm/official_check.py).",
+   "Completion added: symbol kinds/expressions (r1–r3 = H_in/8…/32, N_v, N_t, N_g, H_out), 4 extra derived symbols (BTV, K_ar, L_out, T_i), main graph with two repeated attention groups (D3–D5 × 6 and U0–U2 × 9 Res → cross-view → temporal layers) and two skip edges, stage shapes/steps/attention/track/links, parameter expressions per block (reproduce the per-block counts of the official module exactly: total 466,464,544), figure anchors for Fig. 1–4.",
+   "Meta from tracker row #111 (title verbatim, 'Ren et al., NeurIPS 2024'); focus set to the Part 6 label '4D generation' as on the other Part 6 pages.",
+   "Paper vs code (page follows the paper unless noted): interpolation fine-tuning 100 epochs (paper) vs 200 (readme); released reconstruction checkpoint trained 500 epochs vs 200 in the paper; P_init built by 'the 3D LGM' (paper) vs the L4GM checkpoint run with T = 1 (infer_3d.py); Eq. 4 sums vs code means (page follows code for λ = 1); training input cameras are 4 random distinct fixed cameras, not necessarily orthogonal (code, followed). See doc §6.3.",
+   "Fig. 6 ablation PSNRs in §1.4 and stage texts were read from the PDF's vector curves (work/l4gm/tools/fig6_extract.py), labelled Derived with ±0.05 dB; the paper gives no table for them.",
+   "No reported parameter count in the paper, so configs[].reported_params is not set; the parameter check compares each row's formula with the counted value.",
+   "Skip edges in the main graph carry no label (fan-in at the decoder); their shapes are in the stage cards. The autoregressive feedback (renders of P_T → next grid) is shown in Figure 5 and stage 3.12 rather than as a graph cycle."
+  ],
+  "paper_url": "https://arxiv.org/pdf/2406.10324"
+ },
+ "meta": {
+  "title": "L4GM — Large 4D Gaussian Reconstruction Model (Decoder)",
+  "catalog_no": "111",
+  "focus": "4D generation",
+  "short_name": "L4GM",
+  "byline": "Ren et al., NeurIPS 2024 · Paper: https://arxiv.org/abs/2406.10324 · Code: https://github.com/nv-tlabs/L4GM-official · Project: https://research.nvidia.com/labs/toronto-ai/l4gm/",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/2406.10324",
+   "pdf": "https://arxiv.org/pdf/2406.10324",
+   "code": "https://github.com/nv-tlabs/L4GM-official/tree/b857d670bda83a569e2bad774afe56483d7a8674",
+   "project": "https://research.nvidia.com/labs/toronto-ai/l4gm/"
+  },
+  "authors": [
+   "Ren et al."
+  ],
+  "summary": "L4GM turns an ordinary single-camera video of a moving object into an animated 3D object, one full 3D reconstruction per video frame, in a single pass of a neural network that takes about a second. Earlier ways to do this either needed many synchronized cameras, or slowly optimized a 3D model against a video generator for ten minutes to two hours per video, and the results were often blurry or fragile. The key idea is to reuse a large network that already knows how to build a 3D object from four pictures (LGM), feed it the video together with three extra side views of the first frame only, and add new attention layers that let every frame look at the other frames so the side views can be carried forward in time. Trained only on rendered animated objects, it beats the best optimization-based methods on the standard benchmark (perceptual error 0.12 against 0.13, video quality score 692 against 992) while taking 3 seconds instead of 6 minutes to 2 hours.",
+  "overview": [
+   {
+    "md": "The task is video-to-4D reconstruction: given a monocular video of one dynamic object (for example a generated clip of a T-Rex walking, or a real clip of a person lifting weights), produce a 3D representation for every time step that can be rendered from any camera angle [Stated, §1, §4]. Animated 3D assets are expensive to make by hand because they need rigging, skinning and keyframing, so getting them directly from video or from text-to-video output is valuable [Stated, §1].",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "Earlier approaches and their limitations:"
+   },
+   {
+    "md": "- Multiview dynamic reconstruction (dynamic NeRF / Gaussian methods such as [28, 29], HexPlane [5], D-NeRF [36]) fits a 4D model to many synchronized views. With only one view the problem is ill-posed, and multiview video capture is expensive [Stated, §1, §2.2]. On the Consistent4D benchmark, D-NeRF and K-planes reach LPIPS 0.51 and 0.38 from a single view [Stated, Table 4].\n- Score-distillation 4D generation (Consistent4D [21], DreamGaussian4D (DG4D) [39], 4DGen [64], STAG4D [67], GaussianFlow [15]) optimizes a deformable 3D representation per video using feedback from image or video diffusion models. It is fragile (sensitive to prompts) and slow: 10 minutes to 2 hours per video [Stated, §1, Table 1]. To stay tractable these methods use only thousands of Gaussians, which limits detail [Stated, §6.2].\n- Two-stage methods (Efficient4D [33], Diffusion² [63]) first sample multiview videos and then run optimization-based reconstruction; this still takes on the order of tens of minutes [Stated, §2.3]; Efficient4D needs 6 minutes on the benchmark [Stated, Table 1].\n- Feed-forward 3D reconstruction models (LRM [20], OpenLRM [19], LGM [49]) build a 3D object from one or a few images in one forward pass, but they are static. Running them frame by frame (the OpenLRM baseline) gives no temporal consistency and flickers [Stated, §6.2].\n- Feed-forward dynamic view synthesis (DYST [43], PGDVS [70]) either has no explicit 3D representation or still needs per-scene optimized depth or test-time fine-tuning [Stated, §2.2]."
+   },
+   {
+    "md": "The gap: there was no feed-forward model that maps a monocular video to an explicit, renderable 3D representation per frame, and no large 4D training set to train one [Stated, §1, §4]."
+   },
+   {
+    "md": "Core insight: a pretrained static 3D reconstruction model (LGM) already solves \"multiview images → 3D Gaussians\"; turning it into a 4D model only requires (a) giving it a full multiview set at the first time step, which a multiview image diffusion model can produce, and (b) letting frames exchange information through new temporal self-attention layers, the way video diffusion models are built by adding temporal layers to image models [Stated, §4].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. Objaverse-4D dataset: all 44K animated Objaverse objects (110K animations) rendered from 48 viewpoints in 1-second clips, filtered by motion to 12M multiview videos (about 300M frames) [Stated, Abstract, §5, App. B]. Addresses the lack of 4D training data that blocked feed-forward 4D models."
+   },
+   {
+    "md": "2. L4GM architecture: LGM's asymmetric U-Net with one temporal self-attention layer inserted after every cross-view self-attention layer (16 new layers, 51.4 M parameters [Derived, §4.4]), initialized from pretrained LGM and fine-tuned end to end [Stated, §4.2, App. B]. Addresses both the slowness of score distillation (one forward pass, 0.3 s) and the flicker of per-frame 3D reconstruction (frames attend to each other)."
+   },
+   {
+    "md": "3. Single multiview set at t = 1: only the first frame is expanded to four views (ImageDream + LGM + azimuth alignment); the other views are copied to all later time steps and the network learns to move them [Stated, §4, §4.1–4.2]. Addresses the cost and difficulty of generating consistent multiview videos, which two-stage methods depend on."
+   },
+   {
+    "md": "4. Long, smooth outputs: autoregressive chunking with a one-frame overlap for videos longer than T frames, and a learned 4D interpolation model (a fine-tuned copy of L4GM) that triples the frame rate [Stated, §4.3, App. A]. Addresses fixed input length and the fact that per-frame Gaussians have no correspondences, so they cannot be interpolated directly."
+   },
+   {
+    "md": "Think of LGM as a sculptor that receives four photographs of a statue taken from the front, the left, the back and the right, and immediately produces a cloud of small coloured, semi-transparent ellipsoids (\"3D Gaussians\") that look like the statue from any direction. L4GM asks the same sculptor to work on a moving statue while seeing only the front camera's video.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Step 1, side views for the first frame (stage 3.1). The first video frame, I₁ (\"I\" for input frame, subscript for time), goes into ImageDream, a diffusion model that imagines how the object looks from four directions. Those four imagined views rarely line up with the camera of the video, so LGM first builds a static 3D object from them, the system renders that object from 360 candidate angles, keeps the angle whose picture best matches I₁, and renders the object from that angle plus 90°, 180° and 270°. The result is J₁, a set of V = 4 consistent views of frame 1 (V counts views)."
+   },
+   {
+    "md": "Step 2, the input grid (stage 3.2). For each of T time steps (T = 8 frames in training, 16 at test time), the network receives four images: the real video frame in view 1 and the three side views of J₁, copied unchanged for every time step. Every pixel also gets a 6-number description of the camera ray that passes through it (Plücker coordinates), so the network knows where each camera stands. This gives T × V images with 9 channels each (3 colour + 6 ray), exactly the input format LGM was trained on."
+   },
+   {
+    "md": "Step 3, the U-Net with two kinds of attention (stages 3.3–3.9). All T × V images go through LGM's U-Net: convolutions shrink each image from 256 × 256 to 8 × 8 and grow it back to 128 × 128. Convolutions see one image at a time. At the three coarsest resolutions, two attention layers let images talk to each other. Cross-view attention (inherited from LGM) gathers the four views of the same time step into one sequence, so they agree on one 3D shape. Temporal attention (new) gathers all time steps of the same view into one sequence, so each view can see how it looked at other moments. Together they carry the motion seen in view 1 into the frozen side views: cross-view attention at time t tells the side views what the front looks like at time t, and temporal attention lets them compare with their own state at other times and stay consistent."
+   },
+   {
+    "md": "Step 4, one Gaussian per output pixel (stage 3.10). Each of the 128 × 128 output pixels of each view holds 14 numbers: a 3D position, an opacity, three scales, a four-number rotation and a colour. The four views of one time step are pooled into one set Pₜ of 4 × 128 × 128 = 65,536 Gaussians. There is no link between Gaussian number k at time t and at time t + 1; each frame is a fresh reconstruction."
+   },
+   {
+    "md": "Step 5, training (stage 3.11). Each predicted set Pₜ is rendered from the four input cameras and four random cameras and compared with the true renders of the animated object at that time, using a pixel error and a perceptual error on colour and a pixel error on the silhouette. Because the side views in the input are frozen at t = 1 but the targets move, the network is forced to learn how the unseen sides move."
+   },
+   {
+    "md": "Step 6, long and smooth videos (stages 3.12–3.13). A video longer than T frames is cut into chunks that share one frame; the last Gaussian set of a chunk is rendered from four angles to provide the side views for the next chunk. To raise the frame rate, a second copy of the network, fine-tuned with T = 4, takes two neighbouring reconstructed frames plus two blended in-between images and outputs four Gaussian sets, tripling the frame rate."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| Consistent4D video-to-4D benchmark (8 objects, 4 s at 8 FPS) | LPIPS ↓ | 0.13 (STAG4D, 4DGen); 0.16 (Consistent4D, DG4D) | 0.12 | [Stated, Table 1] |\n| same | CLIP similarity ↑ | 0.92 (Efficient4D); 0.91 (STAG4D, GaussianFlow) | 0.94 | [Stated, Table 1] |\n| same | FVD ↓ | 992.21 (STAG4D); 1133.44 (Consistent4D) | 691.87 | [Stated, Table 1] |\n| same | Time per video ↓ | 6 min (Efficient4D), 10 min (DG4D), 1–2 hr (4DGen, STAG4D, Consistent4D) | 3 s | [Stated, Table 1] |\n| 24 in-the-wild videos (Emu, Sora, Veo, ActivityNet), user study | Overall quality, % preferring L4GM / baseline | DG4D 25.0, OpenLRM 33.3, STAG4D 35.0 | 65.4, 57.9, 54.2 | [Stated, Table 2] |\n| Gaussians per frame | count | thousands (optimization-based methods) | 65,536 | [Stated, §6.2, App. B] |\n| Ablation: initialize from pretrained LGM (25% data subset, 200 epochs) | training PSNR, dB | ≈ 15.0 from scratch (does not converge); ≈ 21.5 small LGM from scratch | ≈ 25.3 | [Stated, §6.3]; values [Derived, read from the vector curves of Fig. 6a] |\n| Ablation: training data | training PSNR, dB | ≈ 25.3 (25% GObjaverse subset) | ≈ 26.3 (all data) | [Derived, Fig. 6a curves] |\n| Ablation: temporal attention | training PSNR, dB | ≈ 24.85 without (visible flicker) | ≈ 25.3 with | [Stated, §6.3]; values [Derived, Fig. 6b curves] |\n| Ablation: fine-tune all layers vs freeze LGM | training PSNR, dB | ≈ 24.7 with LGM frozen (only temporal layers trained) | ≈ 25.3 fully fine-tuned | [Stated, §6.3]; values [Derived, Fig. 6b curves] |\n| Ablation: per-frame Gaussians vs canonical Gaussians + HexPlane deformation | training PSNR, dB | ≈ 21.9 with HexPlane (output stays static) | ≈ 25.3 | [Stated, §6.3, App. F]; values [Derived, Fig. 6b curves] |\n| Ablation: sinusoidal time embedding | training PSNR, dB | ≈ 25.3 without | ≈ 25.4 with (no real gain, so not used) | [Stated, §6.3]; values [Derived, Fig. 6b curves] |\n| Long video, 200 frames, T = 16 | per-frame PSNR first → last frame, dB | ≈ 34.5 → 33.2 with ground-truth multiviews per chunk | ≈ 33.3 → 29.3 autoregressive | [Derived, Fig. 6c curves] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On the benchmark, L4GM is better on every quality metric than the best optimization method while being 100 to 1,000 times faster [Stated, §6.2]; the largest gap is in video quality (FVD −30% against STAG4D), which reflects temporal consistency. The ablations show that almost all of the quality comes from reusing LGM: training the same network from scratch fails, and freezing LGM is worse than fine-tuning it. Temporal attention adds about 0.4 dB on the training curve and, more visibly, removes flicker [Stated, §6.3]. A deformation-field output, the standard choice of optimization methods, does not train at all in the feed-forward setting [Stated, §6.3]. Costs and limitations: one forward pass takes 0.3 s and the side-view generation 2 s on an RTX 4080 Super; training used 128 A100 80 GB GPUs for about one day [Stated, App. B]; autoregressive chunks lose quality (about 4 dB over 200 frames in Fig. 6c); the model assumes a static camera at 0° elevation, fails on ego-centric views and on several occluding objects, and can produce unnatural motion in unseen views when the motion is ambiguous (for example leg motion while walking) [Stated, §4.2, App. I]."
+   }
+  ],
+  "venue": "NeurIPS 2024",
+  "year": 2024,
+  "tags": {
+   "task": [
+    "4D object generation",
+    "4D reconstruction"
+   ],
+   "family": [
+    "U-Net",
+    "LRM"
+   ],
+   "modality": [
+    "video → 4D"
+   ],
+   "representation": [
+    "Gaussian splats",
+    "camera trajectory"
+   ]
+  },
+  "takeaways": [
+   "**LGM + temporal attention**: one temporal self-attention layer after each of LGM's 16 cross-view attention layers (51.4 M new parameters, 466.5 M total) turns a 3D reconstruction model into a feed-forward 4D one [Stated, §4.2, App. B; Derived, §4.4].",
+   "**One multiview set is enough**: only frame 1 is expanded to four views (ImageDream + LGM + azimuth alignment); the side views are copied over time and the network learns to move them [Stated, §4, §4.1–4.2].",
+   "**3 s instead of minutes to hours**: on Consistent4D L4GM reaches LPIPS 0.12, CLIP 0.94, FVD 691.87 against 0.13 / 0.92 / 992.21 for the best optimization methods [Stated, Table 1].",
+   "**Pretraining is essential**: from scratch the model does not converge, and freezing LGM or removing temporal attention ends at lower PSNR [Stated, §6.3, Fig. 6]."
+  ],
+  "bibtex": "@inproceedings{ren2024l4gm,\n  title={L4GM: Large 4D Gaussian Reconstruction Model},\n  author={Jiawei Ren and Kevin Xie and Ashkan Mirzaei and Hanxue Liang and Xiaohui Zeng and Karsten Kreis and Ziwei Liu and Antonio Torralba and Sanja Fidler and Seung Wook Kim and Huan Ling},\n  booktitle={Proceedings of Neural Information Processing Systems (NeurIPS)},\n  year={2024}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1180 760\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\" role=\"img\" aria-label=\"L4GM architecture\">\n<defs><marker id=\"l4f1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">L4GM: monocular video + one multiview set → LGM U-Net with temporal attention → one 3D Gaussian set per frame</text>\n<g data-claude-anchor=\"legend\">\n<rect x=\"20\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.5\"/>\n<text x=\"42\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">input / preprocessing</text>\n<rect x=\"182.29999999999998\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"204.29999999999998\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">convolution / ResBlock</text>\n<rect x=\"350.9\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\"/>\n<text x=\"372.9\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">cross-view attention (from LGM)</text>\n<rect x=\"576.1999999999999\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"598.1999999999999\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">temporal attention (new)</text>\n<rect x=\"757.3999999999999\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"1.5\"/>\n<text x=\"779.3999999999999\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Gaussians</text>\n<rect x=\"844.0999999999999\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-bad)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-bad)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>\n<text x=\"866.0999999999999\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">training only</text>\n<rect x=\"955.9999999999999\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"977.9999999999999\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">inference only</text>\n</g>\n<g data-claude-anchor=\"video\">\n<rect x=\"30\" y=\"75\" width=\"220\" height=\"62\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"94\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Monocular video [3.2]</text>\n<text x=\"140.0\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">frames I_1 … I_T, 256 × 256</text>\n<text x=\"140.0\" y=\"126\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(T, 3, 256, 256)</text>\n</g>\n<g data-claude-anchor=\"mvinit\">\n<rect x=\"330\" y=\"75\" width=\"250\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"455.0\" y=\"94\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Multiview init of frame 1 [3.1]</text>\n<text x=\"455.0\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">ImageDream → LGM → azimuth align</text>\n<text x=\"455.0\" y=\"126\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">J_1: 4 views at 0°, 90°, 180°, 270°</text>\n</g>\n<line x1=\"250\" y1=\"106\" x2=\"328\" y2=\"106\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"289\" y=\"99\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">I_1</text>\n<g data-claude-anchor=\"grid\">\n<rect x=\"30\" y=\"190\" width=\"220\" height=\"74\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"209\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">T × V grid + Plücker [3.2]</text>\n<text x=\"140.0\" y=\"226\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">view 1 = video, views 2–4 = J_1 copied</text>\n<text x=\"140.0\" y=\"241\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">RGB (3) + rays (6) = 9 channels</text>\n</g>\n<line x1=\"140\" y1=\"137\" x2=\"140\" y2=\"188\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"148\" y=\"168\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(T, 3, 256, 256)</text>\n<line x1=\"430\" y1=\"137\" x2=\"252\" y2=\"214\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"350\" y=\"186\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">J_1 views 2–4</text>\n<g data-claude-anchor=\"enc-conv\">\n<rect x=\"30\" y=\"315\" width=\"220\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"334\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">conv_in + D0–D2 [3.3]</text>\n<text x=\"140.0\" y=\"351\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">conv only, per image</text>\n<text x=\"140.0\" y=\"366\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">256² → 32², 9 → 256 ch</text>\n</g>\n<line x1=\"140\" y1=\"264\" x2=\"140\" y2=\"313\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"148\" y=\"294\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 9, 256, 256)</text>\n<g data-claude-anchor=\"enc-attn\">\n<rect x=\"30\" y=\"428\" width=\"220\" height=\"182\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"447\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">D3–D5 [3.6]</text>\n</g>\n<g>\n<rect x=\"50\" y=\"456\" width=\"180\" height=\"30\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"475\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">2 × ResBlock per block</text>\n</g>\n<g data-claude-anchor=\"mv-attn\">\n<rect x=\"50\" y=\"494\" width=\"180\" height=\"34\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"513\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">cross-view attn [3.4]</text>\n</g>\n<g data-claude-anchor=\"temp-attn\">\n<rect x=\"50\" y=\"536\" width=\"180\" height=\"34\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"140.0\" y=\"555\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">temporal attn [3.5]</text>\n</g>\n<text x=\"140\" y=\"595\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">at 32², 16², 8²; ↓ after D3, D4</text>\n<line x1=\"140\" y1=\"377\" x2=\"140\" y2=\"426\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"148\" y=\"406\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 256, 32, 32)</text>\n<g data-claude-anchor=\"mid\">\n<rect x=\"330\" y=\"650\" width=\"250\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"455.0\" y=\"669\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Mid block [3.7]</text>\n<text x=\"455.0\" y=\"686\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">Res → cross-view → temporal → Res</text>\n<text x=\"455.0\" y=\"701\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">8 × 8, 1024 ch</text>\n</g>\n<line x1=\"140\" y1=\"610\" x2=\"328\" y2=\"680\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"150\" y=\"650\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 1024, 8, 8)</text>\n<g data-claude-anchor=\"dec-attn\">\n<rect x=\"640\" y=\"428\" width=\"220\" height=\"182\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"447\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">U0–U2 [3.8]</text>\n</g>\n<g>\n<rect x=\"660\" y=\"456\" width=\"180\" height=\"30\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"475\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">3 × (concat skip, Res)</text>\n</g>\n<g data-claude-anchor=\"mv-attn-up\">\n<rect x=\"660\" y=\"494\" width=\"180\" height=\"34\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"513\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">cross-view attn [3.4]</text>\n</g>\n<g data-claude-anchor=\"temp-attn-up\">\n<rect x=\"660\" y=\"536\" width=\"180\" height=\"34\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"555\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"11\">temporal attn [3.5]</text>\n</g>\n<text x=\"750\" y=\"595\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">8² → 16² → 32² → 64²</text>\n<line x1=\"580\" y1=\"680\" x2=\"748\" y2=\"612\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"672\" y=\"668\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 1024, 8, 8)</text>\n<g data-claude-anchor=\"dec-head\">\n<rect x=\"640\" y=\"315\" width=\"220\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-good)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"334\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">U3–U4 + head [3.9]</text>\n<text x=\"750.0\" y=\"351\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">conv only; stops at 128²</text>\n<text x=\"750.0\" y=\"366\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">GN, SiLU, conv → 14, 1×1</text>\n</g>\n<line x1=\"750\" y1=\"428\" x2=\"750\" y2=\"379\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"758\" y=\"408\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 512, 64, 64)</text>\n<line x1=\"250\" y1=\"346\" x2=\"638\" y2=\"346\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"444\" y=\"338\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">skip features (concat)</text>\n<line x1=\"250\" y1=\"470\" x2=\"638\" y2=\"470\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"444\" y=\"462\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">skip features (concat)</text>\n<g data-claude-anchor=\"gaussians\">\n<rect x=\"640\" y=\"190\" width=\"220\" height=\"74\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"1.5\"/>\n<text x=\"750.0\" y=\"209\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Per-frame Gaussians [3.10]</text>\n<text x=\"750.0\" y=\"226\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">activate 14 channels; concat 4 views</text>\n<text x=\"750.0\" y=\"241\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">T sets × 65,536 Gaussians</text>\n</g>\n<line x1=\"750\" y1=\"315\" x2=\"750\" y2=\"266\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"758\" y=\"296\" text-anchor=\"start\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 14, 128, 128)</text>\n<g data-claude-anchor=\"loss\">\n<rect x=\"930\" y=\"160\" width=\"230\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-bad)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-bad)\" stroke-width=\"1.5\" stroke-dasharray=\"6 4\"/>\n<text x=\"1045.0\" y=\"179\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Render + loss [3.11]</text>\n<text x=\"1045.0\" y=\"196\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">8 cameras × T frames at 512²</text>\n<text x=\"1045.0\" y=\"211\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">MSE + LPIPS (RGB), MSE (alpha)</text>\n</g>\n<g data-claude-anchor=\"ar\">\n<rect x=\"930\" y=\"262\" width=\"230\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"1045.0\" y=\"281\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">Autoregressive chunks [3.12]</text>\n<text x=\"1045.0\" y=\"298\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">render P_T → next chunk's J</text>\n<text x=\"1045.0\" y=\"313\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">1-frame overlap, T = 16</text>\n</g>\n<g data-claude-anchor=\"interp\">\n<rect x=\"930\" y=\"364\" width=\"230\" height=\"62\" rx=\"8\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"1045.0\" y=\"383\" text-anchor=\"middle\" font-weight=\"600\" fill=\"var(--cds-text-primary)\" font-size=\"12\">4D interpolation [3.13]</text>\n<text x=\"1045.0\" y=\"400\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">same net, T = 4; lerp RGB</text>\n<text x=\"1045.0\" y=\"415\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">3 × frame rate</text>\n</g>\n<line x1=\"860\" y1=\"214\" x2=\"928\" y2=\"192\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<line x1=\"860\" y1=\"232\" x2=\"928\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<line x1=\"860\" y1=\"250\" x2=\"928\" y2=\"392\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f1)\"/>\n<text x=\"894\" y=\"150\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B, T, 65536, 14)</text>\n<text x=\"20\" y=\"745\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Shapes for the training configuration: B·T·V = 1·8·4 = 32 images per forward pass. All blocks process the 32 images as a batch; only the two attention types mix information across images.</text>\n</svg>",
+   "caption": "Figure 1. End-to-end L4GM architecture (cf. paper Fig. 2 and Fig. 3). Purple-grey boxes are inputs, orange boxes run only at inference, red dashed only in training. The U-Net is LGM's asymmetric U-Net [Stated, App. B]; every block that has cross-view attention (blue) also gets a new temporal attention layer (teal) [Stated, §4.2, App. B]. Dashed horizontal arrows are U-Net skip connections. Shapes are for the training setting B = 1, T = 8, V = 4.",
+   "number": "1",
+   "anchors": {
+    "video": "s3-2",
+    "mvinit": "s3-1",
+    "grid": "s3-2",
+    "enc-conv": "s3-3",
+    "enc-attn": "s3-6",
+    "mv-attn": "s3-4",
+    "temp-attn": "s3-5",
+    "mid": "s3-7",
+    "dec-attn": "s3-8",
+    "mv-attn-up": "s3-4",
+    "temp-attn-up": "s3-5",
+    "dec-head": "s3-9",
+    "gaussians": "s3-10",
+    "loss": "s3-11",
+    "ar": "s3-12",
+    "interp": "s3-13"
+   },
+   "paper_ref": "cf. paper Fig. 2, Fig. 3"
+  },
+  {
+   "id": "fig-2",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 420\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\" role=\"img\" aria-label=\"L4GM input grid\">\n<defs><marker id=\"l4f2\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">The T × V input grid [3.2]: one real view per time step, three views frozen at t = 1</text>\n<g data-claude-anchor=\"legend\">\n<rect x=\"20\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.5\"/>\n<text x=\"42\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">video frame I_t (changes over time)</text>\n<rect x=\"270.5\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"292.5\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">multiview image of frame 1 (copied)</text>\n<rect x=\"521.0\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-bad)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-bad)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>\n<text x=\"543.0\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">supervision only (never input)</text>\n</g>\n<g data-claude-anchor=\"grid\">\n<text x=\"130\" y=\"121\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">view 1 (ref, 0°)</text>\n<text x=\"130\" y=\"181\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">view 2 (90°)</text>\n<text x=\"130\" y=\"241\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">view 3 (180°)</text>\n<text x=\"130\" y=\"301\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">view 4 (270°)</text>\n<text x=\"190.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 1</text>\n<rect x=\"140\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"190.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_1</text>\n<rect x=\"140\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"190.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2</text>\n<rect x=\"140\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"190.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3</text>\n<rect x=\"140\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"190.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4</text>\n<text x=\"298.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 2</text>\n<rect x=\"248\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"298.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_2</text>\n<rect x=\"248\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"298.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2 (copy)</text>\n<rect x=\"248\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"298.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3 (copy)</text>\n<rect x=\"248\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"298.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4 (copy)</text>\n<text x=\"406.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 3</text>\n<rect x=\"356\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"406.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_3</text>\n<rect x=\"356\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"406.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2 (copy)</text>\n<rect x=\"356\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"406.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3 (copy)</text>\n<rect x=\"356\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"406.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4 (copy)</text>\n<text x=\"514.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 4</text>\n<rect x=\"464\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"514.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_4</text>\n<rect x=\"464\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"514.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2 (copy)</text>\n<rect x=\"464\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"514.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3 (copy)</text>\n<rect x=\"464\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"514.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4 (copy)</text>\n<text x=\"622.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = 5</text>\n<rect x=\"572\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"622.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_5</text>\n<rect x=\"572\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"622.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2 (copy)</text>\n<rect x=\"572\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"622.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3 (copy)</text>\n<rect x=\"572\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"622.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4 (copy)</text>\n<text x=\"730.0\" y=\"82\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">t = T</text>\n<rect x=\"680\" y=\"90\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.13\" stroke=\"var(--cds-text-secondary)\" stroke-width=\"1.3\"/>\n<text x=\"730.0\" y=\"120\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">I_T</text>\n<rect x=\"680\" y=\"150\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"730.0\" y=\"180\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 2 (copy)</text>\n<rect x=\"680\" y=\"210\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"730.0\" y=\"240\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 3 (copy)</text>\n<rect x=\"680\" y=\"270\" width=\"100\" height=\"52\" rx=\"5\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.3\"/>\n<text x=\"730.0\" y=\"300\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">J_1 view 4 (copy)</text>\n</g>\n<g data-claude-anchor=\"supervision\">\n<rect x=\"140\" y=\"340\" width=\"640\" height=\"40\" rx=\"5\" fill=\"var(--cds-chart-status-bad)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-status-bad)\" stroke-dasharray=\"5 4\"/>\n<text x=\"460.0\" y=\"364\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">training targets [3.11]: true renders of all 4 input cameras + 4 random cameras at every t (512 × 512)</text>\n</g>\n<line x1=\"788\" y1=\"210\" x2=\"848\" y2=\"210\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f2)\"/>\n<text x=\"854\" y=\"206\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">+ Plücker rays</text>\n<text x=\"854\" y=\"222\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(B·T·V, 9, 256, 256)</text>\n<text x=\"20\" y=\"405\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Inference: view 1 is the input video; views 2–4 are the azimuth-aligned renders J_1 of stage [3.1]. Training: views 2–4 at t &gt; 1 are overwritten with the t = 1 images, so the network must infer how they move.</text>\n</svg>",
+   "caption": "Figure 2. The T × V input grid (cf. paper Fig. 2 left and App. Fig. 7). Only view 1 changes over time; views 2–4 hold the t = 1 multiview images at every time step. Supervision uses the true renders at every time step, including the four input cameras.",
+   "number": "2",
+   "anchors": {
+    "grid": "s3-2",
+    "supervision": "s3-11"
+   },
+   "paper_ref": "cf. paper Fig. 2 (left), App. Fig. 7"
+  },
+  {
+   "id": "fig-3",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 960 400\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\" role=\"img\" aria-label=\"Cross-view versus temporal token grouping\">\n<defs><marker id=\"l4f3\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Same feature tensor, two token groupings (at 32 × 32, C = 512, T = 8, V = 4)</text>\n<g data-claude-anchor=\"legend\">\n<rect x=\"20\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\"/>\n<text x=\"42\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">one cross-view sequence [3.4]</text>\n<rect x=\"232.7\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"254.7\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">one temporal sequence [3.5]</text>\n</g>\n<text x=\"196.0\" y=\"88\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">time t = 1 … 8 →</text>\n<text x=\"50\" y=\"168.0\" text-anchor=\"end\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">views ↓</text>\n<rect x=\"60\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"60\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"60\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"60\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"94\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"94\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"94\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"94\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"128\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"128\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"128\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"128\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"162\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"162\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"162\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"162\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"196\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"196\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"196\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"196\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"230\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"230\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"230\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"230\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"264\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"264\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"264\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"264\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"298\" y=\"100\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"298\" y=\"134\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"298\" y=\"168\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<rect x=\"298\" y=\"202\" width=\"30\" height=\"30\" rx=\"3\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"0.8\"/>\n<g data-claude-anchor=\"xview\"><rect x=\"125\" y=\"97\" width=\"36\" height=\"138\" rx=\"5\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"2.5\"/><text x=\"145.0\" y=\"256\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-chart-categorical-1)\">cross-view [3.4]</text></g>\n<g data-claude-anchor=\"temporal\"><rect x=\"57\" y=\"165\" width=\"274\" height=\"36\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.08\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"2.5\"/><text x=\"340\" y=\"189.0\" font-size=\"11\" fill=\"var(--cds-chart-categorical-3)\">temporal [3.5]</text></g>\n<text x=\"60\" y=\"282\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">each cell = one 32 × 32 × 512 feature map (one image of the grid)</text>\n<g data-claude-anchor=\"xview-seq\">\n<rect x=\"470\" y=\"85\" width=\"470\" height=\"120\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-1)\" stroke-width=\"1.5\"/>\n<text x=\"484\" y=\"107\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Cross-view self-attention (LGM) [3.4]</text>\n<text x=\"484\" y=\"129\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B·T·V, C, H, W) → (B·T, V·H·W, C)</text>\n<text x=\"484\" y=\"147\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">B·T = 8 sequences of 4 · 1024 = 4,096 tokens</text>\n<text x=\"484\" y=\"165\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">mixes the 4 views of one time step</text>\n<text x=\"484\" y=\"183\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">score cost ∝ T · (V·H·W)²: 137 GMAC per layer</text>\n</g>\n<g data-claude-anchor=\"temporal-seq\">\n<rect x=\"470\" y=\"230\" width=\"470\" height=\"120\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.12\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"484\" y=\"252\" font-weight=\"600\" fill=\"var(--cds-text-primary)\">Temporal self-attention (new) [3.5]</text>\n<text x=\"484\" y=\"274\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">(B·T·V, C, H, W) → (B·V, T·H·W, C)</text>\n<text x=\"484\" y=\"292\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">B·V = 4 sequences of 8 · 1024 = 8,192 tokens</text>\n<text x=\"484\" y=\"310\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">mixes all frames of one view (all pixels)</text>\n<text x=\"484\" y=\"328\" font-size=\"11.5\" fill=\"var(--cds-text-secondary)\">score cost ∝ V · (T·H·W)²: 275 GMAC per layer</text>\n</g>\n<line x1=\"145.0\" y1=\"96\" x2=\"466\" y2=\"140\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#l4f3)\"/>\n<line x1=\"336\" y1=\"199.0\" x2=\"466\" y2=\"290\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" stroke-dasharray=\"5 4\" marker-end=\"url(#l4f3)\"/>\n<text x=\"20\" y=\"385\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Both are GroupNorm → 16-head self-attention → projection → residual, scaled by 1/√2; only the reshape differs (paper Eq. 1–3). Neither adds a time or view position encoding.</text>\n</svg>",
+   "caption": "Figure 3. The two attention groupings on the same `(B·T·V, C, H, W)` tensor (cf. paper Fig. 2 middle, Eq. 1–3). Cross-view attention (blue) forms one sequence per time step from all views; temporal attention (teal) forms one sequence per view from all time steps. Costs are attention-score multiply-adds at D3 (32², C = 512) for T = 8.",
+   "number": "3",
+   "anchors": {
+    "xview": "s3-4",
+    "temporal": "s3-5",
+    "xview-seq": "s3-4",
+    "temporal-seq": "s3-5"
+   },
+   "paper_ref": "cf. paper Fig. 2 (middle), Eq. 1–3"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 980 360\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\" role=\"img\" aria-label=\"Autoregressive reconstruction and 4D interpolation\">\n<defs><marker id=\"l4f4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/></marker></defs>\n<text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Long videos: chunks of T = 16 frames with one shared frame, then 3× interpolation</text>\n<g data-claude-anchor=\"legend\">\n<rect x=\"20\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.5\"/>\n<text x=\"42\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">L4GM chunk [3.12]</text>\n<rect x=\"157.1\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.5\"/>\n<text x=\"179.1\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">multiview images rendered from the last Gaussians</text>\n<rect x=\"495.79999999999995\" y=\"40\" width=\"16\" height=\"12\" rx=\"3\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"1.5\"/>\n<text x=\"517.8\" y=\"50\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">interpolation window [3.13]</text>\n</g>\n<text x=\"40\" y=\"85\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">input frames at 15 FPS (one tick = one frame)</text>\n<line x1=\"40.0\" y1=\"95\" x2=\"40.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"58.2\" y1=\"95\" x2=\"58.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"76.4\" y1=\"95\" x2=\"76.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"94.6\" y1=\"95\" x2=\"94.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"112.8\" y1=\"95\" x2=\"112.8\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"131.0\" y1=\"95\" x2=\"131.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"149.2\" y1=\"95\" x2=\"149.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"167.4\" y1=\"95\" x2=\"167.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"185.6\" y1=\"95\" x2=\"185.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"203.8\" y1=\"95\" x2=\"203.8\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"222.0\" y1=\"95\" x2=\"222.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"240.20000000000002\" y1=\"95\" x2=\"240.20000000000002\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"258.4\" y1=\"95\" x2=\"258.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"276.6\" y1=\"95\" x2=\"276.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"294.8\" y1=\"95\" x2=\"294.8\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"313.0\" y1=\"95\" x2=\"313.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"331.2\" y1=\"95\" x2=\"331.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"349.40000000000003\" y1=\"95\" x2=\"349.40000000000003\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"367.6\" y1=\"95\" x2=\"367.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"385.8\" y1=\"95\" x2=\"385.8\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"404.0\" y1=\"95\" x2=\"404.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"422.2\" y1=\"95\" x2=\"422.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"440.40000000000003\" y1=\"95\" x2=\"440.40000000000003\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"458.6\" y1=\"95\" x2=\"458.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"476.8\" y1=\"95\" x2=\"476.8\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"495.0\" y1=\"95\" x2=\"495.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"513.2\" y1=\"95\" x2=\"513.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"531.4000000000001\" y1=\"95\" x2=\"531.4000000000001\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"549.6\" y1=\"95\" x2=\"549.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"567.8000000000001\" y1=\"95\" x2=\"567.8000000000001\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"586.0\" y1=\"95\" x2=\"586.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"604.2\" y1=\"95\" x2=\"604.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"622.4\" y1=\"95\" x2=\"622.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"640.6\" y1=\"95\" x2=\"640.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"658.8000000000001\" y1=\"95\" x2=\"658.8000000000001\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"677.0\" y1=\"95\" x2=\"677.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"695.2\" y1=\"95\" x2=\"695.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"713.4\" y1=\"95\" x2=\"713.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"731.6\" y1=\"95\" x2=\"731.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"749.8000000000001\" y1=\"95\" x2=\"749.8000000000001\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"768.0\" y1=\"95\" x2=\"768.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"786.2\" y1=\"95\" x2=\"786.2\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"804.4\" y1=\"95\" x2=\"804.4\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"822.6\" y1=\"95\" x2=\"822.6\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"840.8000000000001\" y1=\"95\" x2=\"840.8000000000001\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<line x1=\"859.0\" y1=\"95\" x2=\"859.0\" y2=\"103\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1\"/>\n<g data-claude-anchor=\"chunk1\"><rect x=\"40.0\" y=\"117\" width=\"273.0\" height=\"26\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.4\"/><text x=\"176.5\" y=\"134\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">chunk 1: frames 1–16, J from [3.1]</text></g>\n<g data-claude-anchor=\"chunk2\"><rect x=\"313.0\" y=\"157\" width=\"273.0\" height=\"26\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.4\"/><text x=\"449.5\" y=\"174\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">chunk 2: frames 16–31</text></g>\n<rect x=\"307.0\" y=\"143\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-warn)\"/>\n<line x1=\"313.0\" y1=\"137\" x2=\"313.0\" y2=\"155\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f4)\"/>\n<g data-claude-anchor=\"chunk3\"><rect x=\"586.0\" y=\"197\" width=\"273.0\" height=\"26\" rx=\"5\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\" stroke-width=\"1.4\"/><text x=\"722.5\" y=\"214\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-primary)\">chunk 3: frames 31–46</text></g>\n<rect x=\"580.0\" y=\"183\" width=\"12\" height=\"12\" rx=\"2\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-warn)\"/>\n<line x1=\"586.0\" y1=\"177\" x2=\"586.0\" y2=\"195\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f4)\"/>\n<text x=\"881.2\" y=\"157\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">overlap frame:</text>\n<text x=\"881.2\" y=\"172\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">render P at 4 azimuths</text>\n<g data-claude-anchor=\"interp-window\">\n<text x=\"40\" y=\"238\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">4D interpolation of one frame pair (t, t+1) → 4 Gaussian sets, the first shared with the previous window:</text>\n<rect x=\"40\" y=\"250\" width=\"180\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.4\"/>\n<text x=\"130\" y=\"271\" text-anchor=\"middle\" font-weight=\"600\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">frame t</text>\n<text x=\"130\" y=\"289\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">I_t + renders of P_t</text>\n<rect x=\"240\" y=\"250\" width=\"180\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"1.4\"/>\n<text x=\"330\" y=\"271\" text-anchor=\"middle\" font-weight=\"600\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">t + 1/3</text>\n<text x=\"330\" y=\"289\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">lerp, weight 1/3</text>\n<rect x=\"440\" y=\"250\" width=\"180\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-categorical-2)\" stroke-width=\"1.4\"/>\n<text x=\"530\" y=\"271\" text-anchor=\"middle\" font-weight=\"600\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">t + 2/3</text>\n<text x=\"530\" y=\"289\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">lerp, weight 2/3</text>\n<rect x=\"640\" y=\"250\" width=\"180\" height=\"52\" rx=\"6\" fill=\"var(--cds-chart-status-warn)\" fill-opacity=\"0.13\" stroke=\"var(--cds-chart-status-warn)\" stroke-width=\"1.4\"/>\n<text x=\"730\" y=\"271\" text-anchor=\"middle\" font-weight=\"600\" font-size=\"11.5\" fill=\"var(--cds-text-primary)\">frame t+1</text>\n<text x=\"730\" y=\"289\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">I_t+1 + renders of P_t+1</text>\n</g>\n<line x1=\"830\" y1=\"276\" x2=\"890\" y2=\"276\" stroke=\"var(--cds-chart-axis)\" stroke-width=\"1.4\" marker-end=\"url(#l4f4)\"/>\n<text x=\"896\" y=\"272\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">interp. model</text>\n<text x=\"896\" y=\"287\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">(T = 4) → 4 sets</text>\n<text x=\"20\" y=\"345\" font-size=\"11\" fill=\"var(--cds-text-secondary)\">Chunks advance by T − 1 = 15 frames; each new chunk starts from the reference frame plus renders of the previous chunk's last Gaussian set at 0°, 90°, 180°, 270°.</text>\n</svg>",
+   "caption": "Figure 4. Autoregressive chunks with one shared frame (top) and one 4D interpolation window (bottom) (cf. paper Fig. 3, App. A). Each chunk after the first takes its side views from renders of the previous chunk's last Gaussian set.",
+   "number": "4",
+   "anchors": {
+    "chunk1": "s3-12",
+    "chunk2": "s3-12",
+    "chunk3": "s3-12",
+    "interp-window": "s3-13"
+   },
+   "paper_ref": "cf. paper Fig. 3, App. A"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n    V[\"Video (L frames)\"]:::io --> MV[\"ImageDream + LGM + align [3.1]\"]:::diff\n    V -->|\"(T,3,256,256)\"| G[\"T x V grid + Pluecker [3.2]\"]:::io\n    MV -->|\"J1 (4,3,256,256)\"| G\n    G -->|\"(B·T·V,9,256,256)\"| U[\"L4GM U-Net [3.3-3.9]\"]:::attn\n    U -->|\"(B·T·V,14,128,128)\"| P[\"Gaussians per frame [3.10]\"]:::repr\n    P -->|\"(B,T,65536,14)\"| LS[\"Render + loss [3.11]\"]:::loss\n    P --> AR[\"Render P_T, next chunk [3.12]\"]:::render\n    AR --> G\n    P --> IP[\"Interpolation model T=4 [3.13]\"]:::attn\n    classDef io fill:#eee\n    classDef attn fill:#dde\n    classDef repr fill:#dfd\n    classDef loss fill:#fdd\n    classDef render fill:#ffd\n    classDef diff fill:#fed",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "V",
+      "label": "Video (L frames)",
+      "type": "io"
+     },
+     {
+      "id": "MV",
+      "label": "ImageDream + LGM + align [3.1]",
+      "type": "diffusion"
+     },
+     {
+      "id": "G",
+      "label": "T x V grid + Pluecker [3.2]",
+      "type": "io"
+     },
+     {
+      "id": "U",
+      "label": "L4GM U-Net [3.3-3.9]",
+      "type": "attention"
+     },
+     {
+      "id": "P",
+      "label": "Gaussians per frame [3.10]",
+      "type": "repr"
+     },
+     {
+      "id": "LS",
+      "label": "Render + loss [3.11]",
+      "type": "loss"
+     },
+     {
+      "id": "AR",
+      "label": "Render P_T, next chunk [3.12]",
+      "type": "render"
+     },
+     {
+      "id": "IP",
+      "label": "Interpolation model T=4 [3.13]",
+      "type": "attention"
+     }
+    ],
+    "edges": [
+     {
+      "from": "V",
+      "to": "MV",
+      "kind": "main"
+     },
+     {
+      "from": "V",
+      "to": "G",
+      "kind": "main",
+      "label": "(T,3,256,256)"
+     },
+     {
+      "from": "MV",
+      "to": "G",
+      "kind": "main",
+      "label": "J1 (4,3,256,256)"
+     },
+     {
+      "from": "G",
+      "to": "U",
+      "kind": "main",
+      "label": "(B·T·V,9,256,256)"
+     },
+     {
+      "from": "U",
+      "to": "P",
+      "kind": "main",
+      "label": "(B·T·V,14,128,128)"
+     },
+     {
+      "from": "P",
+      "to": "LS",
+      "kind": "main",
+      "label": "(B,T,65536,14)"
+     },
+     {
+      "from": "P",
+      "to": "AR",
+      "kind": "main"
+     },
+     {
+      "from": "AR",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "P",
+      "to": "IP",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 5. Information flow in training (loss branch) and inference (chunk loop and interpolation) (cf. paper Fig. 2–3). The chunk loop returns to the input grid with rendered side views.",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 2–3"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "videos per batch (per GPU)",
+   "kind": "input",
+   "display": "1",
+   "prov_text": "[Stated, App. B] one clip per GPU; [Assumed, `core/options.py:L120`]",
+   "value": 1,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "min": 1,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "id": "T",
+   "latex": "T",
+   "name": "frames per forward pass",
+   "kind": "input",
+   "display": "8 (training); 16 (inference); 4 (interpolation model)",
+   "prov_text": "[Stated, §6.1, App. A–B]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1, App. A–B"
+   },
+   "min": 1,
+   "max": 32,
+   "step": 1
+  },
+  {
+   "id": "V",
+   "latex": "V",
+   "name": "input views per frame",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §6.1, App. B]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1, App. B"
+   }
+  },
+  {
+   "id": "V_sup",
+   "latex": "V_{\\text{sup}}",
+   "name": "extra supervision cameras per frame",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §6.1]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1"
+   }
+  },
+  {
+   "id": "V_all",
+   "latex": "V_{\\text{all}}",
+   "name": "rendered cameras per frame in training",
+   "kind": "derived",
+   "display": "8",
+   "prov_text": "[Derived] V + V_sup = 4 + 4; [Assumed, `core/options.py:L121`] num_views = 8",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "V + V_sup"
+  },
+  {
+   "id": "H_in",
+   "latex": "H_{\\text{in}}",
+   "name": "input image side",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, App. B]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "min": 64,
+   "max": 512,
+   "step": 64
+  },
+  {
+   "id": "C_in",
+   "latex": "C_{\\text{in}}",
+   "name": "input channels (RGB + Plücker)",
+   "kind": "const",
+   "display": "9",
+   "prov_text": "[Stated, §3, §4.2] 3 + 6",
+   "value": 9,
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.2"
+   }
+  },
+  {
+   "id": "C0",
+   "latex": "C0",
+   "name": "width of D0 and stem",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Stated, App. B]",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "C1",
+   "latex": "C1",
+   "name": "width of D1 / U4",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, App. B]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "C2",
+   "latex": "C2",
+   "name": "width of D2 / U3",
+   "kind": "const",
+   "display": "256",
+   "prov_text": "[Stated, App. B]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "C3",
+   "latex": "C3",
+   "name": "width of D3 / U2",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, App. B]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "C4",
+   "latex": "C4",
+   "name": "width of D4",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Stated, App. B]",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "C5",
+   "latex": "C5",
+   "name": "width of D5, mid, U0, U1",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Stated, App. B]",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "r1",
+   "latex": "r1",
+   "name": "finest attention resolution (D3, U2)",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 256 / 2³; attention flags [Assumed, `core/options.py:L28, L117`]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_in/8"
+  },
+  {
+   "id": "r2",
+   "latex": "r2",
+   "name": "middle attention resolution (D4, U1)",
+   "kind": "derived",
+   "display": "16",
+   "prov_text": "[Derived] 256 / 2⁴",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_in/16"
+  },
+  {
+   "id": "r3",
+   "latex": "r3",
+   "name": "coarsest resolution (D5, mid, U0)",
+   "kind": "derived",
+   "display": "8",
+   "prov_text": "[Derived] 256 / 2⁵",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_in/32"
+  },
+  {
+   "id": "h",
+   "latex": "h",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "16",
+   "prov_text": "[Assumed, `core/unet.py:L182`] attention_heads = 16",
+   "value": 16,
+   "prov": {
+    "label": "assumed",
+    "cite": "`core/unet.py:L182`"
+   }
+  },
+  {
+   "id": "N_v",
+   "latex": "N_{\\text{v}}",
+   "name": "cross-view tokens per sequence at r1",
+   "kind": "derived",
+   "display": "4,096",
+   "prov_text": "[Derived] V · 32²",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "V*r1^2"
+  },
+  {
+   "id": "N_t",
+   "latex": "N_{\\text{t}}",
+   "name": "temporal tokens per sequence at r1",
+   "kind": "derived",
+   "display": "8,192",
+   "prov_text": "[Derived] T · 32² = 8 · 1024",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "T*r1^2"
+  },
+  {
+   "id": "H_out",
+   "latex": "H_{\\text{out}}",
+   "name": "output Gaussian map side",
+   "kind": "derived",
+   "display": "128",
+   "prov_text": "[Stated, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "expr": "H_in/2"
+  },
+  {
+   "id": "C_out",
+   "latex": "C_{\\text{out}}",
+   "name": "Gaussian attributes per pixel",
+   "kind": "const",
+   "display": "14",
+   "prov_text": "[Stated, §3] 3 + 1 + 3 + 4 + 3",
+   "value": 14,
+   "prov": {
+    "label": "stated",
+    "cite": "§3"
+   }
+  },
+  {
+   "id": "N_g",
+   "latex": "N_{\\text{g}}",
+   "name": "Gaussians per frame",
+   "kind": "derived",
+   "display": "65,536",
+   "prov_text": "[Stated, App. B] 128 × 128 × 4",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "expr": "V*H_out^2"
+  },
+  {
+   "id": "H_r",
+   "latex": "H_{\\text{r}}",
+   "name": "render / supervision resolution",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, App. B]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "id": "L",
+   "latex": "L",
+   "name": "frames of a long input video",
+   "kind": "input",
+   "display": "150 (10 s at 15 FPS, App. B example)",
+   "prov_text": "[Stated, App. B]",
+   "value": 150,
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "min": 16,
+   "max": 600,
+   "step": 1
+  },
+  {
+   "id": "R",
+   "latex": "R",
+   "name": "interpolation factor",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Stated, App. A] two inserted frames; [Assumed, `core/options.py:L102`]",
+   "value": 3,
+   "prov": {
+    "label": "stated",
+    "cite": "App. A"
+   }
+  },
+  {
+   "id": "BTV",
+   "latex": "B T V",
+   "name": "images per forward pass (batch of the U-Net)",
+   "kind": "derived",
+   "expr": "B*T*V",
+   "display": "32",
+   "prov": {
+    "label": "derived",
+    "formula": "B · T · V = 1 · 8 · 4 (Doc §2, §4.2 of the paper)"
+   }
+  },
+  {
+   "id": "K_ar",
+   "latex": "K_{\\text{AR}}",
+   "name": "autoregressive chunks for a video of L frames",
+   "kind": "derived",
+   "expr": "floor((L - 2)/(T - 1)) + 1",
+   "display": "10 at T = 16, L = 150",
+   "prov": {
+    "label": "derived",
+    "formula": "1 + ⌈(L − T)/(T − 1)⌉ (chunks advance by T − 1 frames, Doc §3.12)"
+   }
+  },
+  {
+   "id": "L_out",
+   "latex": "L_{\\text{out}}",
+   "name": "Gaussian sets after 4D interpolation",
+   "kind": "derived",
+   "expr": "R*(L - 1) + 1",
+   "display": "448",
+   "prov": {
+    "label": "derived",
+    "formula": "3 · (150 − 1) + 1 (Doc §3.13)"
+   }
+  },
+  {
+   "id": "T_i",
+   "latex": "T_{\\text{i}}",
+   "name": "frames per pass of the interpolation model",
+   "kind": "derived",
+   "expr": "R + 1",
+   "display": "4",
+   "prov": {
+    "label": "stated",
+    "cite": "App. A; T = 4"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "L4GM reconstruction model, training setting (T = 8, V = 4, 256² input, 128² Gaussian maps); inference uses T = 16",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "mvinit",
+    "label": "ImageDream + LGM + azimuth align",
+    "type": "diffusion",
+    "stage": "s3-1",
+    "sublabel": "from frame I₁ → J₁ (4 views)",
+    "phase": "infer"
+   },
+   {
+    "id": "video",
+    "label": "Monocular video",
+    "type": "io",
+    "stage": "s3-2",
+    "sublabel": "T frames, 256²"
+   },
+   {
+    "id": "grid",
+    "label": "T × V grid + Plücker rays",
+    "type": "preprocess",
+    "stage": "s3-2",
+    "sublabel": "views 2–4 copied over time"
+   },
+   {
+    "id": "stem",
+    "label": "conv_in + D0–D2",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "256² → 32², per image"
+   },
+   {
+    "id": "d_res",
+    "label": "D3–D5 ResBlocks (+ ↓)",
+    "type": "conv",
+    "stage": "s3-6",
+    "sublabel": "32² → 8²"
+   },
+   {
+    "id": "d_va",
+    "label": "Cross-view attention",
+    "type": "attention",
+    "stage": "s3-4",
+    "sublabel": "(B·T)(V·H·W) C"
+   },
+   {
+    "id": "d_ta",
+    "label": "Temporal attention (new)",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "(B·V)(T·H·W) C"
+   },
+   {
+    "id": "mid",
+    "label": "Mid block",
+    "type": "conv",
+    "stage": "s3-7",
+    "sublabel": "Res, VA, TA, Res at 8²"
+   },
+   {
+    "id": "u_res",
+    "label": "U0–U2 concat skip + ResBlocks (+ ↑)",
+    "type": "conv",
+    "stage": "s3-8",
+    "sublabel": "8² → 64²"
+   },
+   {
+    "id": "u_va",
+    "label": "Cross-view attention",
+    "type": "attention",
+    "stage": "s3-4",
+    "sublabel": "(B·T)(V·H·W) C"
+   },
+   {
+    "id": "u_ta",
+    "label": "Temporal attention (new)",
+    "type": "attention",
+    "stage": "s3-5",
+    "sublabel": "(B·V)(T·H·W) C"
+   },
+   {
+    "id": "u34",
+    "label": "U3–U4 (conv only)",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "64² → 128²"
+   },
+   {
+    "id": "head",
+    "label": "Output head",
+    "type": "head",
+    "stage": "s3-9",
+    "sublabel": "GN, SiLU, conv → 14, 1×1"
+   },
+   {
+    "id": "gauss",
+    "label": "Per-frame Gaussian sets",
+    "type": "repr",
+    "stage": "s3-10",
+    "sublabel": "T × 65,536 Gaussians"
+   },
+   {
+    "id": "render",
+    "label": "Rasterize 8 cameras per frame",
+    "type": "render",
+    "stage": "s3-11",
+    "sublabel": "512², white bg",
+    "phase": "train"
+   },
+   {
+    "id": "loss",
+    "label": "MSE + LPIPS + mask MSE",
+    "type": "loss",
+    "stage": "s3-11",
+    "sublabel": "Eq. 4–6",
+    "phase": "train"
+   },
+   {
+    "id": "ar",
+    "label": "Autoregressive chunks",
+    "type": "render",
+    "stage": "s3-12",
+    "sublabel": "render P_T → next J",
+    "phase": "infer"
+   },
+   {
+    "id": "interp",
+    "label": "4D interpolation model",
+    "type": "other",
+    "stage": "s3-13",
+    "sublabel": "same net, T = 4, 3× fps",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "video",
+    "to": "grid",
+    "shape": [
+     "T",
+     "3",
+     "H_in",
+     "H_in"
+    ]
+   },
+   {
+    "from": "mvinit",
+    "to": "grid",
+    "shape": [
+     "V",
+     "3",
+     "H_in",
+     "H_in"
+    ],
+    "phase": "infer"
+   },
+   {
+    "from": "grid",
+    "to": "stem",
+    "shape": [
+     "BTV",
+     "C_in",
+     "H_in",
+     "H_in"
+    ]
+   },
+   {
+    "from": "stem",
+    "to": "d_res",
+    "shape": [
+     "BTV",
+     "C2",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "from": "d_res",
+    "to": "d_va",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "from": "d_va",
+    "to": "d_ta",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   {
+    "from": "d_ta",
+    "to": "mid",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   {
+    "from": "mid",
+    "to": "u_res",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   {
+    "from": "u_res",
+    "to": "u_va",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   {
+    "from": "u_va",
+    "to": "u_ta",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   {
+    "from": "u_ta",
+    "to": "u34",
+    "shape": [
+     "BTV",
+     "C3",
+     "2*r1",
+     "2*r1"
+    ]
+   },
+   {
+    "from": "u34",
+    "to": "head",
+    "shape": [
+     "BTV",
+     "C1",
+     "H_out",
+     "H_out"
+    ]
+   },
+   {
+    "from": "head",
+    "to": "gauss",
+    "shape": [
+     "BTV",
+     "C_out",
+     "H_out",
+     "H_out"
+    ]
+   },
+   {
+    "from": "gauss",
+    "to": "render",
+    "phase": "train"
+   },
+   {
+    "from": "render",
+    "to": "loss",
+    "shape": [
+     "B*T",
+     "V_all",
+     "3",
+     "H_r",
+     "H_r"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "loss",
+    "to": "d_ta",
+    "kind": "grad",
+    "phase": "train"
+   },
+   {
+    "from": "gauss",
+    "to": "ar",
+    "phase": "infer"
+   },
+   {
+    "from": "gauss",
+    "to": "interp",
+    "phase": "infer"
+   },
+   {
+    "from": "stem",
+    "to": "u34",
+    "kind": "skip"
+   },
+   {
+    "from": "d_res",
+    "to": "u_res",
+    "kind": "skip"
+   }
+  ],
+  "groups": [
+   {
+    "id": "enc_attn",
+    "label": "D3–D5 layers",
+    "nodes": [
+     "d_res",
+     "d_va",
+     "d_ta"
+    ],
+    "repeat": "6"
+   },
+   {
+    "id": "dec_attn",
+    "label": "U0–U2 layers",
+    "nodes": [
+     "u_res",
+     "u_va",
+     "u_ta"
+    ],
+    "repeat": "9"
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Multiview initialization of the first frame (ImageDream, LGM, azimuth alignment)",
+   "purpose": "Produces J₁, four consistent 256 × 256 views of the object at time 1 whose first view matches the video's camera. L4GM needs a full multiview set at one time step because LGM was trained on four orthogonal views [Stated, §4.1].",
+   "input": {
+    "md": "The first video frame I₁, background removed and cropped: `(1, 3, 256, 256)`.",
+    "shape": [
+     "1",
+     "3",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "operations": "ImageDream generates four orthogonal views conditioned on I₁ [Stated, §4.1] (guidance 5, 30 sampling steps, elevation 0 [Assumed, `infer_3d.py:L119`]). LGM reconstructs a static Gaussian set P_init from those views [Stated, §4.1] (the released script uses the L4GM checkpoint with T = 1 [Assumed, `infer_3d.py:L46–62`, readme]). P_init is rendered at azimuths −180° … 179° in 1° steps at elevation 0, and the azimuth whose render is closest to I₁ in mean squared error is selected [Stated, App. E]; [Assumed, `infer_3d.py:L139–167`]. Finally P_init is rendered at that azimuth plus 0°, 90°, 180° and 270° to give J₁ [Stated, App. E].",
+   "output": {
+    "md": "J₁: `(V, 3, 256, 256) = (4, 3, 256, 256)`. View 1 of J₁ is replaced by the real frame I₁ in stage 3.2; views 2–4 are used.",
+    "shape": [
+     "V",
+     "3",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "connections": "Feeds the side-view slots of the input grid (3.2) at every time step. In training this stage is skipped: the dataset's true renders at t = 1 are used [Assumed, `core/provider_objaverse_4d.py:L204–211`]. In autoregressive mode (3.12) later chunks replace it by renders of the previous chunk.",
+   "plain": "The video shows the object from one side only, but the reconstruction network was built to look at four sides. So before anything else, the system imagines the three missing sides for the first frame. An image diffusion model does the imagining, but its four pictures come from arbitrary angles, so the system first turns them into a quick 3D model, spins that model until it looks like the video frame, and photographs it from the front, left, back and right. Those photographs become the side views for the whole video.",
+   "why": "Two-stage methods such as Efficient4D and Diffusion² generate full multiview videos before reconstructing, which is slow and hard to keep consistent [Stated, §2.3, §4]. L4GM generates multiview images for a single frame and relies on the network to propagate them, which the paper calls one of its two key insights [Stated, §4]. The alignment step exists because ImageDream \"often\" generates views whose angles do not match the input frame (Fig. 8), so the input frame and the generated side views would describe different cameras [Stated, §4.1, App. E]. The paper gives no ablation of the alignment step. Cost: about 2 s per video, including ImageDream, LGM and the angle search [Stated, App. B]; it is the slowest part of a short reconstruction.",
+   "example": "I₁ is a 256 × 256 RGB crop. ImageDream returns four 256 × 256 views; LGM turns them into P_init with 4 × 128² = 65,536 Gaussians. The search renders 360 images at 512 × 512 (resized to 256 for the comparison) and picks, say, θ_align = −37°; J₁ is then rendered at −37°, 53°, 143° and 233° [Derived]. P_init occupies 65,536 × 14 × 4 B = 3.7 MB in fp32 [Derived].",
+   "pitfalls": [
+    "The renders, not the ImageDream images, are used as J₁. Feeding ImageDream's raw views gives side views whose cameras do not match the Plücker rays of stage 3.2.",
+    "The alignment search only covers azimuth at 0° elevation; a video filmed from above breaks the assumption (App. I).",
+    "Background removal and cropping are done by third-party tools (SAM-Track in the paper's evaluation) [Stated, App. G.1]; the network expects a white background."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}\\theta_{\\text{align}} = \\arg\\min_{\\theta}\\, \\big\\lVert f(P_{\\text{init}}, \\theta) - I_1 \\big\\rVert_2^2 \\\\ J_1 = \\{ f(P_{\\text{init}}, \\theta_{\\text{align}} + \\Delta\\theta) \\}_{\\Delta\\theta \\in \\{0^\\circ, 90^\\circ, 180^\\circ, 270^\\circ\\}}\\end{gathered}",
+     "where": "f is the Gaussian renderer, f(P, θ) the image of Gaussian set P seen by a camera at azimuth θ on the 0°-elevation orbit of radius 1.5. The first equation searches for the camera angle under which the reconstructed object looks most like the input frame; the second renders the four views that L4GM expects, starting from that angle."
+    }
+   ],
+   "code": "import torch\n\ndef align_azimuth(render, P_init, I1, step_deg=1):\n    \"\"\"render(P, azimuth_deg) -> (3, 256, 256); I1: (3, 256, 256). Returns J1 (4, 3, 256, 256).\"\"\"\n    assert I1.shape == (3, 256, 256)\n    angles = torch.arange(-180, 180, step_deg)\n    errs = torch.stack([((render(P_init, float(a)) - I1) ** 2).mean() for a in angles])\n    best = float(angles[errs.argmin()])\n    J1 = torch.stack([render(P_init, best + d) for d in (0.0, 90.0, 180.0, 270.0)])\n    assert J1.shape == (4, 3, 256, 256)\n    return J1, best",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.1"
+   },
+   "nodes": [
+    "mvinit"
+   ],
+   "phase": "infer",
+   "links": {
+    "to": [
+     "s3-2"
+    ]
+   },
+   "track": {
+    "length": "V*H_in^2",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "first frame I₁ (segmented)",
+     "shape": [
+      "1",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "ImageDream, 4 orthogonal views",
+     "shape": [
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "op": "guidance 5, 30 steps",
+     "type": "diffusion"
+    },
+    {
+     "label": "LGM → P_init",
+     "shape": [
+      "1",
+      "N_g",
+      "C_out"
+     ],
+     "op": "static 3D Gaussians",
+     "type": "repr"
+    },
+    {
+     "label": "render 360 azimuths",
+     "shape": [
+      "360",
+      "3",
+      "H_r",
+      "H_r"
+     ],
+     "op": "−180° … 179°",
+     "type": "render"
+    },
+    {
+     "label": "θ_align = argmin MSE to I₁",
+     "shape": [
+      "1"
+     ],
+     "op": "App. E",
+     "type": "other"
+    },
+    {
+     "label": "render θ_align + 0/90/180/270°",
+     "shape": [
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "op": "J₁",
+     "type": "render"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Input grid and Plücker ray embedding",
+   "purpose": "Builds the network input: a T × V grid of images (view 1 = video frames, views 2–4 = J₁ copied over time), each with a per-pixel camera-ray embedding, in exactly the 9-channel format of LGM [Stated, §4.2].",
+   "input": {
+    "md": "Video frames I₁ … I_T `(T, 3, 256, 256)`; side views J₁ views 2–4 `(3, 3, 256, 256)`; camera poses O (4 cameras).",
+    "shape": [
+     "T",
+     "3",
+     "H_in",
+     "H_in"
+    ],
+    "extra": [
+     {
+      "name": "J₁ (side views)",
+      "shape": [
+       "V",
+       "3",
+       "H_in",
+       "H_in"
+      ]
+     }
+    ]
+   },
+   "operations": "Images are composited on white and normalized with ImageNet mean and std [Assumed, `core/provider_objaverse_4d.py:L158, L213`]. The grid copies J₁ (except view 1) and its poses to every time step [Stated, §4.2]; the camera is assumed static [Stated, §4.2]. Inference cameras sit at azimuth 0°, 90°, 180°, 270°, elevation 0, radius 1.5 [Assumed, `core/models.py:L80–104`]. In training, four of the 16 fixed cameras are drawn at random, and all poses are transformed so that camera 1 is at the canonical position [Assumed, `core/provider_objaverse_4d.py:L108–111, L180–182`]; views 2–4 then get grid distortion with probability 0.5 [Stated, App. B]; [Assumed, `core/options.py:L76`], and are overwritten at t > 1 by their t = 1 images and cameras (paper App. Fig. 7: \"masked input views will not be visible\") [Assumed, `core/provider_objaverse_4d.py:L204–211`]. For each pixel the ray origin o and unit direction d give the Plücker embedding (o × d, d) [Stated, §3, §4.2]; it is concatenated to RGB and the grid is flattened to `(B·T·V, 9, H, W)` [Stated, §4.2].",
+   "output": {
+    "md": "`(B·T·V, C_in, H_in, H_in) = (32, 9, 256, 256)` in training, `(64, 9, 256, 256)` at T = 16.",
+    "shape": [
+     "BTV",
+     "C_in",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "connections": "Goes to the stem (3.3). The same grid layout, with blended frames, feeds the interpolation model (3.13).",
+   "plain": "The network receives a table of pictures: one row per view, one column per moment. Only the first row moves; the other rows show the same side views again and again. Each pixel is tagged with the line of sight of its camera so that the network can tell which pixels in different pictures could show the same 3D point. In training the side rows are also deliberately frozen at the first moment, even though the true side views are available, so that training looks like testing: the network must work out how the sides move from the front view alone.",
+   "why": "Keeping LGM's exact input format is what allows the pretrained weights to be used; the paper shows that training without this initialization fails (training PSNR stuck near 15 dB against about 25.3 dB, Fig. 6a) [Stated, §6.3]. Copying the side views instead of generating multiview videos avoids the most expensive and least reliable step of two-stage methods [Stated, §4]. Grid distortion on the side views, inherited from LGM, simulates the small inconsistencies of generated views so the model does not trust them blindly [Stated, App. B]. No time index is added: a sinusoidal time embedding did not improve PSNR and was dropped to keep flexibility over T at inference [Stated, §6.3]. The paper does not ablate the copy-and-mask scheme itself.",
+   "example": "T = 8, V = 4: 32 images, each `(9, 256, 256)`. In fp32 the input is 32 × 9 × 256² × 4 B = 75.5 MB [Derived]. Of the 32 RGB slots, 8 hold video frames and 24 hold copies of three J₁ images; only the 8 frames differ over time [Derived]. At T = 16 the input doubles to 64 images (151 MB fp32) [Derived].",
+   "pitfalls": [
+    "Order matters: the flattening is (B, T, V) with V fastest. Temporal attention (3.5) relies on it to regroup views.",
+    "The camera normalization makes camera 1 canonical; at inference the default rays put view 1 at azimuth 0°. Mixing the two conventions rotates the output.",
+    "Ray directions must be unit length and origins in the same world frame as the renderer (radius 1.5, FOV 49.1°), otherwise the pretrained LGM features no longer match."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}x_{t,v}(u) = \\big[\\, \\hat I_{t,v}(u)\\,;\\; o_v \\times d_v(u)\\,;\\; d_v(u) \\,\\big] \\in \\mathbb{R}^{9} \\\\ \\hat I_{t,1} = I_t,\\quad \\hat I_{t,v} = J_{1,v}\\ (v = 2,\\dots,V)\\end{gathered}",
+     "where": "u is a pixel, o_v the centre of camera v, d_v(u) the unit direction of the ray from that camera through u, and × the cross product. The equation says: every pixel carries its colour plus a camera-independent description of the 3D line it sees, so the network can relate pixels of different views geometrically. Î_{t,v} is the image placed in grid cell (t, v): the real frame for view 1, the copied side view otherwise."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch\n\ndef build_grid(frames, J1, rays):\n    \"\"\"frames: (T, 3, H, W) video; J1: (V, 3, H, W) multiview of frame 1; rays: (V, 6, H, W) Plücker (o x d, d).\"\"\"\n    T, _, H, W = frames.shape\n    V = J1.shape[0]\n    rgb = J1.unsqueeze(0).repeat(T, 1, 1, 1, 1).clone()       # (T, V, 3, H, W): side views copied\n    rgb[:, 0] = frames                                          # view 1 = video\n    x = torch.cat([rgb, rays.unsqueeze(0).expand(T, -1, -1, -1, -1)], dim=2)\n    assert x.shape == (T, V, 9, H, W)\n    return x.reshape(T * V, 9, H, W)                            # (B*T*V, 9, H, W) for B = 1\n\nx = build_grid(torch.rand(8, 3, 256, 256), torch.rand(4, 3, 256, 256), torch.rand(4, 6, 256, 256))\nassert x.shape == (32, 9, 256, 256)",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "nodes": [
+    "video",
+    "grid"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3"
+    ]
+   },
+   "track": {
+    "length": "T*V*H_in^2",
+    "width": "C_in",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "video frames, white bg, ImageNet norm",
+     "shape": [
+      "B",
+      "T",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "grid: view 1 = frame, views 2–4 = J₁ copies",
+     "shape": [
+      "B",
+      "T",
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "Plücker rays (o × d, d)",
+     "shape": [
+      "B",
+      "T",
+      "V",
+      "6",
+      "H_in",
+      "H_in"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "concat RGB + rays",
+     "shape": [
+      "B",
+      "T",
+      "V",
+      "C_in",
+      "H_in",
+      "H_in"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "flatten (B T V)",
+     "shape": [
+      "BTV",
+      "C_in",
+      "H_in",
+      "H_in"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Stem and convolution-only down blocks D0–D2",
+   "purpose": "Extracts local features from each of the B·T·V images independently and reduces resolution from 256² to 32² before any attention, unchanged from LGM [Stated, App. B].",
+   "input": {
+    "md": "`(B·T·V, 9, 256, 256) = (32, 9, 256, 256)`.",
+    "shape": [
+     "BTV",
+     "C_in",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "operations": "conv_in: 3 × 3 convolution 9 → 64 [Assumed, `core/unet.py:L349`]. Each down block Dk has two ResBlocks (GroupNorm(32) → SiLU → 3 × 3 conv, twice; 1 × 1 shortcut when widths differ; sum scaled by 1/√2) and a stride-2 3 × 3 convolution [Assumed, `core/unet.py:L120–172, L174–225, L341`]. Widths 64, 128, 256 [Stated, App. B]. Every intermediate output is stored as a skip tensor for the decoder.",
+   "output": {
+    "md": "`(B·T·V, C2, r1, r1) = (32, 256, 32, 32)`, plus 10 skip tensors (64 ch at 256², 64/128 ch at 128², 128/256 ch at 64², 256 ch at 32²).",
+    "shape": [
+     "BTV",
+     "C2",
+     "r1",
+     "r1"
+    ]
+   },
+   "connections": "Feeds D3 (3.6); skips go to U3, U4 (3.9) and the last ResBlock of U2 (3.8).",
+   "plain": "Each picture is processed on its own, like in any image network: edges, textures and the ray pattern are turned into features while the picture shrinks eightfold. Nothing is shared between views or frames yet, because at high resolution attention would be too expensive.",
+   "why": "This part is a standard convolutional U-Net encoder taken as-is from LGM, whose design avoided attention at high resolution for cost reasons. L4GM adds nothing here: temporal attention is only inserted where LGM already had cross-view attention [Stated, App. B]. No ablation in the paper. Cost: these blocks hold only 3.55 M parameters (0.76%) but run at the highest resolutions [Derived, §4.4].",
+   "example": "conv_in: 9 · 64 · 9 + 64 = 5,248 parameters; output `(32, 64, 256, 256)` = 537 MB of activations in fp32 [Derived]. D0 → `(32, 64, 128, 128)`, D1 → `(32, 128, 64, 64)`, D2 → `(32, 256, 32, 32)`; parameters 185,152 + 673,408 + 2,690,304 = 3,548,864 [Derived, counted].",
+   "pitfalls": [
+    "The down-sampler is a learned stride-2 convolution, not pooling; the ResBlock's own `resample` option is unused.",
+    "The 1/√2 residual scale must match LGM exactly, or the pretrained weights produce mis-scaled activations."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Res}(x) = \\tfrac{1}{\\sqrt2}\\Big( \\mathrm{Conv}_{3}\\big(\\mathrm{SiLU}(\\mathrm{GN}(\\mathrm{Conv}_{3}(\\mathrm{SiLU}(\\mathrm{GN}(x)))))\\big) + S(x) \\Big)",
+     "where": "GN is GroupNorm with 32 groups, SiLU the activation, Conv₃ a 3 × 3 convolution and S the shortcut (identity or 1 × 1 convolution). The block learns a correction to its input; the 1/√2 factor keeps the variance of the sum close to that of each branch."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass ResBlock(nn.Module):\n    def __init__(self, cin, cout):\n        super().__init__()\n        self.norm1, self.conv1 = nn.GroupNorm(32, cin), nn.Conv2d(cin, cout, 3, 1, 1)\n        self.norm2, self.conv2 = nn.GroupNorm(32, cout), nn.Conv2d(cout, cout, 3, 1, 1)\n        self.shortcut = nn.Conv2d(cin, cout, 1) if cin != cout else nn.Identity()\n    def forward(self, x):\n        h = self.conv2(F.silu(self.norm2(self.conv1(F.silu(self.norm1(x))))))\n        return (h + self.shortcut(x)) * 2 ** -0.5\n\nstem = nn.Conv2d(9, 64, 3, 1, 1)\nx = stem(torch.randn(2, 9, 64, 64)); assert x.shape == (2, 64, 64, 64)\ny = nn.Conv2d(64, 64, 3, 2, 1)(ResBlock(64, 64)(x)); assert y.shape == (2, 64, 32, 32)",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "nodes": [
+    "stem"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-6",
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T*V*r1^2",
+    "width": "C2",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "conv_in 3×3",
+     "shape": [
+      "BTV",
+      "C0",
+      "H_in",
+      "H_in"
+     ],
+     "op": "9 → 64",
+     "type": "conv"
+    },
+    {
+     "label": "D0: 2 Res + stride-2 conv",
+     "shape": [
+      "BTV",
+      "C0",
+      "H_in/2",
+      "H_in/2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "D1: 2 Res + stride-2 conv",
+     "shape": [
+      "BTV",
+      "C1",
+      "H_in/4",
+      "H_in/4"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "D2: 2 Res + stride-2 conv",
+     "shape": [
+      "BTV",
+      "C2",
+      "r1",
+      "r1"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Cross-view self-attention (unit inherited from LGM)",
+   "purpose": "Lets the V views of the same time step exchange information so that they describe one consistent 3D object [Stated, §3, §4.2]. Used at every ResBlock of D3–D5, the mid block and U0–U2.",
+   "input": {
+    "md": "`(B·T·V, C, r, r)`, e.g. `(32, 512, 32, 32)` in D3.",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   "operations": "GroupNorm(32); reshape `(B T V) C H W → (B T) (V H W) C`, i.e. all pixels of the four views of one frame form one sequence; multi-head self-attention with 16 heads, qkv projection without bias, output projection with bias; reshape back; residual sum scaled by 1/√2 [Stated, Fig. 2]; details [Assumed, `core/unet.py:L27–67`, `core/attention.py:L31–64`].",
+   "output": {
+    "md": "Same shape as the input, `(32, 512, 32, 32)`.",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   "connections": "Always directly followed by the temporal attention unit (3.5) in L4GM [Stated, §4.2].",
+   "plain": "The four photographs of one moment are laid side by side and every pixel may look at every pixel of the other three photographs. This is what turns four separate images into one 3D object. It does not look across time: the views of frame 3 never see frame 5 in this layer.",
+   "why": "LGM introduced this layer because the views must agree on one geometry and convolutions only see one image [Stated, §3]. In L4GM it is kept as is and fine-tuned. The L4GM paper has no ablation for it; the relevant L4GM evidence is that freezing LGM's layers (this unit included) and training only temporal attention converges to a lower PSNR (about 24.7 against 25.3 dB, Fig. 6b) [Stated, §6.3]. Cost: sequence length V·r², so 4,096 tokens at 32²; the score matrices cost T·2·(V·r²)²·C multiply-adds per layer, linear in T [Derived].",
+   "example": "D3, C = 512, r = 32: 8 sequences (one per frame) of 4 · 1024 = 4,096 tokens, 16 heads of width 32. Scores: 2 · 4,096² · 512 = 17.2 GMAC per sequence, 137 GMAC per layer for T = 8 [Derived]. Parameters: GN 2C + qkv 3C² + proj C² + C = 4C² + 3C = 1,050,112 at C = 512 and 4,197,376 at C = 1024 [Derived, counted].",
+   "pitfalls": [
+    "The reshape must group by (B, T), not by B alone, or views from different frames would be mixed (that would be a different model).",
+    "There is no positional encoding on the tokens; the Plücker rays in the input carry the geometry.",
+    "Use memory-efficient attention: a dense 4,096² score matrix per head is 1 GB per frame in fp32 at D3 [Derived]; the code uses xFormers when available [Assumed, `core/attention.py:L67–85`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}\\mathrm{Attn}(X) = \\mathrm{softmax}\\!\\Big(\\frac{(XW_Q)(XW_K)^\\top}{\\sqrt{d_h}}\\Big) XW_V\\, W_O \\\\ x \\leftarrow \\tfrac{1}{\\sqrt2}\\big(x + \\mathrm{unfold}^{-1}_{\\text{view}}\\,\\mathrm{Attn}(\\mathrm{unfold}_{\\text{view}}(\\mathrm{GN}(x)))\\big)\\end{gathered}",
+     "where": "X is one sequence of tokens (one per pixel of each of the 4 views), W_Q, W_K, W_V the per-head query, key and value projections, d_h = C / 16 the head width and W_O the output projection. unfold_view is the reshape that puts the views of one frame into one sequence. Each pixel builds a weighted average of features from all pixels of all four views, with weights given by feature similarity; this is how a pixel in the back view finds the pixels in the front view that show the same part of the object."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass ViewAttention(nn.Module):\n    def __init__(self, C, V, T, heads=16):\n        super().__init__()\n        self.V, self.T, self.h = V, T, heads\n        self.norm, self.qkv, self.proj = nn.GroupNorm(32, C), nn.Linear(C, 3 * C, bias=False), nn.Linear(C, C)\n    def forward(self, x):                                        # (B*T*V, C, H, W)\n        BTV, C, H, W = x.shape\n        y = self.norm(x).view(BTV // self.V, self.V, C, H, W).permute(0, 1, 3, 4, 2).reshape(BTV // self.V, -1, C)\n        q, k, v = self.qkv(y).view(y.shape[0], y.shape[1], 3, self.h, C // self.h).permute(2, 0, 3, 1, 4)\n        y = self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(y.shape))\n        y = y.view(BTV // self.V, self.V, H, W, C).permute(0, 1, 4, 2, 3).reshape(BTV, C, H, W)\n        return (x + y) * 2 ** -0.5\n\na = ViewAttention(64, V=4, T=2); x = torch.randn(8, 64, 8, 8); assert a(x).shape == x.shape",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.2"
+   },
+   "nodes": [
+    "d_va",
+    "u_va"
+   ],
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-8"
+    ],
+    "to": [
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "N_v",
+    "width": "C3",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "h",
+    "queries": "N_v",
+    "keys": "N_v",
+    "toy_tokens": 8,
+    "note": "Cross-view: one sequence per time step = all pixels of the V views (shown at 32², C = 512). Illustrative weights."
+   },
+   "steps": [
+    {
+     "label": "GroupNorm(32)",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "(B T V) C H W → (B T)(V H W) C",
+     "shape": [
+      "B*T",
+      "N_v",
+      "C3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "qkv (no bias), 16 heads",
+     "shape": [
+      "B*T",
+      "h",
+      "N_v",
+      "C3/h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "softmax(QKᵀ/√d)V, proj",
+     "shape": [
+      "B*T",
+      "N_v",
+      "C3"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "reshape back, (x + y)/√2",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Temporal self-attention (new in L4GM)",
+   "purpose": "Lets the T time steps of the same view exchange information, giving the model temporal consistency [Stated, §4.2]. It is the only new layer type in L4GM; one is inserted after every cross-view attention layer (16 in total) [Stated, §4.2, App. B]; count [Derived, §4.4].",
+   "input": {
+    "md": "`(B·T·V, C, r, r)` from the preceding cross-view attention, e.g. `(32, 512, 32, 32)`.",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   "operations": "Transfer the view axis into the batch axis and lay all pixels of all frames of one view in one sequence (Eq. 1), run self-attention with a residual (Eq. 2), and reshape back (Eq. 3) [Stated, §4.2]. The layer is \"the same as the cross-view attention layers\" [Stated, App. B]: GroupNorm(32), 16 heads, qkv without bias, residual scaled by 1/√2 [Assumed, `core/unet.py:L70–117`]. No time embedding is added [Stated, §6.3].",
+   "output": {
+    "md": "Same shape as the input.",
+    "shape": [
+     "BTV",
+     "C3",
+     "r1",
+     "r1"
+    ]
+   },
+   "connections": "Follows every cross-view attention (3.4) in D3–D5 (3.6), the mid block (3.7) and U0–U2 (3.8); the next ResBlock or up-sampler follows it.",
+   "plain": "Now the table of pictures is read along the rows: every pixel of the front view at time 3 may look at every pixel of the front view at all other times, and likewise for each side view. For the front view this links the moving frames to each other. For the side views it is more subtle: their input pictures are identical copies, but after the cross-view layer they already carry information about the front view at their own time step, so the side-view features at different times differ, and temporal attention lets them line up with each other into one smooth motion. The attention covers whole frames, not only the same pixel over time, so a feature can follow a part of the object that has moved.",
+   "why": "Video diffusion models are built from image models by inserting temporal layers and fine-tuning on video; L4GM transfers that recipe to a 3D reconstruction model because 4D data is scarce [Stated, §4]. Without these layers the network becomes a 3D reconstruction model applied to asynchronous views; it does \"a surprisingly good job\" but converges to a lower PSNR (about 24.85 against 25.3 dB at 200 epochs, Fig. 6b) and its renders flicker [Stated, §6.3]; values [Derived, Fig. 6b curves]. Training only these layers with LGM frozen learns faster at first but ends lower (about 24.7 dB), so all layers are fine-tuned [Stated, §6.3]. A sinusoidal time embedding added to the camera embedding gave no gain (about 25.4 dB), so the layer has no notion of frame order and the model can be run with any T at inference [Stated, §6.3]. Full spatio-temporal attention rather than per-pixel attention over time (as in many video diffusion models) is a design choice the paper does not ablate. Trade-off: the sequence length T·r² makes the score cost grow with T²: at T = 8 temporal attention scores cost 1.56 TMAC per pass, twice the cross-view scores (0.78 TMAC); at T = 16 they cost 6.24 TMAC [Derived].",
+   "example": "D3, C = 512, r = 32, T = 8: B·V = 4 sequences of 8 · 1,024 = 8,192 tokens; scores 2 · 8,192² · 512 = 68.7 GMAC per sequence, 275 GMAC per layer [Derived]. At T = 16: 16,384 tokens, 1.10 TMAC per layer [Derived]. Across the 16 temporal layers (5 at 32², 5 at 16², 6 at 8²) the score cost is 1.56 TMAC at T = 8 and 6.24 TMAC at T = 16, plus 0.40 / 0.79 TMAC for the qkv and output projections [Derived]. Parameters per layer 4C² + 3C: 1,050,112 (C = 512) or 4,197,376 (C = 1024); 51,421,696 in total, 11.0% of L4GM [Derived, counted].",
+   "pitfalls": [
+    "The layer is not zero-initialized in the official code (default PyTorch init, loaded with a tolerant state-dict copy) [Assumed, `main.py:L57–74`]; at step 0 it perturbs the pretrained LGM features. Zero-initializing the output projection is a common alternative but was not what the authors trained.",
+    "The batch must contain whole videos: B·T·V must be divisible by T·V and ordered (B, T, V); the module infers B from num_frames, so running it with a different T than it was built for silently mixes videos [Assumed, `core/unet.py:L96–100`].",
+    "With T = 1 (used by the release's 3D script) the layer degenerates to self-attention within one view.",
+    "Memory: 16,384-token sequences at T = 16 need a memory-efficient kernel; dense scores would need about 17 GB per sequence (16 heads × 16,384² × 4 B) in fp32 [Derived]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}x = \\mathrm{rearrange}\\big(x,\\ (B\\,T\\,V)\\,H\\,W\\,C \\rightarrow (B\\,V)\\,(T\\,H\\,W)\\,C\\big)\\quad(1) \\\\ x = x + \\mathrm{TempSelfAttn}(x)\\quad(2) \\\\ x = \\mathrm{rearrange}\\big(x,\\ (B\\,V)\\,(T\\,H\\,W)\\,C \\rightarrow (B\\,T\\,V)\\,H\\,W\\,C\\big)\\quad(3)\\end{gathered}",
+     "where": "Eq. 1 regroups the features so that each sequence contains every pixel of every frame seen from one view: B·V sequences of T·H·W tokens with C channels. Eq. 2 is ordinary self-attention (as in 3.4) on those sequences, added back to its input, so the layer only adds a correction to LGM's features. Eq. 3 undoes the regrouping so that the next ResBlock sees ordinary images again. In the code Eq. 2 is (x + Attn(GN(x)))/√2 [Assumed, `core/unet.py:L103–117`]."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass TemporalAttention(nn.Module):\n    def __init__(self, C, V, T, heads=16):\n        super().__init__()\n        self.V, self.T, self.h = V, T, heads\n        self.norm, self.qkv, self.proj = nn.GroupNorm(32, C), nn.Linear(C, 3 * C, bias=False), nn.Linear(C, C)\n    def forward(self, x):                                        # (B*T*V, C, H, W)\n        BTV, C, H, W = x.shape\n        B = BTV // (self.T * self.V)\n        y = self.norm(x).view(B, self.T, self.V, C, H, W).permute(0, 2, 1, 4, 5, 3)   # (B, V, T, H, W, C)\n        y = y.reshape(B * self.V, self.T * H * W, C)                                    # Eq. 1\n        q, k, v = self.qkv(y).view(y.shape[0], y.shape[1], 3, self.h, C // self.h).permute(2, 0, 3, 1, 4)\n        y = self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(y.shape))  # Eq. 2\n        y = y.view(B, self.V, self.T, H, W, C).permute(0, 2, 1, 5, 3, 4).reshape(BTV, C, H, W)   # Eq. 3\n        return (x + y) * 2 ** -0.5\n\nt = TemporalAttention(64, V=4, T=2); x = torch.randn(8, 64, 8, 8); assert t(x).shape == x.shape",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2"
+   },
+   "nodes": [
+    "d_ta",
+    "u_ta"
+   ],
+   "links": {
+    "from": [
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N_t",
+    "width": "C3",
+    "length_label": "tokens"
+   },
+   "attention": {
+    "heads": "h",
+    "queries": "N_t",
+    "keys": "N_t",
+    "toy_tokens": 8,
+    "note": "Temporal: one sequence per view = all pixels of all T frames (Eq. 1), no time embedding (shown at 32², C = 512). Illustrative weights."
+   },
+   "steps": [
+    {
+     "label": "GroupNorm(32)",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "Eq. 1: (B T V) H W C → (B V)(T H W) C",
+     "shape": [
+      "B*V",
+      "N_t",
+      "C3"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "qkv (no bias), 16 heads",
+     "shape": [
+      "B*V",
+      "h",
+      "N_t",
+      "C3/h"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "Eq. 2: self-attention + proj",
+     "shape": [
+      "B*V",
+      "N_t",
+      "C3"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "Eq. 3: back to (B T V) C H W, (x + y)/√2",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Down blocks D3–D5 with cross-view and temporal attention",
+   "purpose": "Continues the encoder at 32², 16² and 8², where every ResBlock is followed by cross-view attention (3.4) and temporal attention (3.5) [Stated, §4.2, App. B].",
+   "input": {
+    "md": "`(B·T·V, C2, r1, r1) = (32, 256, 32, 32)`.",
+    "shape": [
+     "BTV",
+     "C2",
+     "r1",
+     "r1"
+    ]
+   },
+   "operations": "Each block: 2 × (ResBlock → cross-view attention → temporal attention), each output kept as a skip, then a stride-2 3 × 3 convolution for D3 and D4 (D5 has none) [Assumed, `core/unet.py:L174–225, L351–368`]. Widths 512, 1024, 1024 [Stated, App. B].",
+   "output": {
+    "md": "`(B·T·V, C5, r3, r3) = (32, 1024, 8, 8)` plus 8 skip tensors (512 ch at 32² and 16², 1024 ch at 16² and 8²).",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   "connections": "From D2 (3.3) to the mid block (3.7); skips go to U0–U2 (3.8).",
+   "plain": "As the pictures get smaller, each feature summarizes a bigger part of the object, and attention becomes affordable. At each of these three scales the network alternates: think about each picture, compare the four views of the same moment, compare the same view across moments.",
+   "why": "LGM places attention only at the three lowest resolutions because attention cost grows with the square of the number of pixels; L4GM inserts temporal attention exactly at the same places to reuse that budget and the pretrained structure [Stated, App. B]. No separate ablation of the placement. Cost: D3–D5 hold 129.3 M parameters, 18.9 M of them in the six new temporal layers [Derived, §4.4].",
+   "example": "D3: `(32, 256, 32, 32)` → 2 × (Res, VA, TA) at 512 ch → `(32, 512, 32, 32)` → stride 2 → `(32, 512, 16, 16)`. D4: → `(32, 1024, 16, 16)` → `(32, 1024, 8, 8)`. D5: two layers at 8², no down-sampling. Parameters: D3 14,955,008 (temporal 2,100,224), D4 59,794,432 (8,394,752), D5 54,550,528 (8,394,752) [Derived, counted; matches the official module].",
+   "pitfalls": [
+    "Keep the order ResBlock → cross-view → temporal. LGM checkpoints load by module name (`nets`, `attns`); the new `t_attns` list has no pretrained weights.",
+    "D5 must not down-sample (6 blocks, 5 halvings: 256 → 8)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}x \\leftarrow \\mathrm{TA}\\big(\\mathrm{VA}(\\mathrm{Res}(x))\\big)\\ \\text{(twice)} \\\\ x \\leftarrow \\mathrm{Conv}_{3,\\ \\text{stride } 2}(x)\\ \\text{(D3, D4)}\\end{gathered}",
+     "where": "Res is the ResBlock of 3.3, VA the cross-view attention of 3.4 and TA the temporal attention of 3.5. Each layer first refines features within an image, then aligns views, then aligns time steps."
+    }
+   ],
+   "code": "import torch.nn as nn\n\nclass AttnDown(nn.Module):\n    def __init__(self, cin, cout, V, T, down=True, attn_cls=None, tattn_cls=None, res_cls=None):\n        super().__init__()\n        self.nets = nn.ModuleList([res_cls(cin if i == 0 else cout, cout) for i in range(2)])\n        self.attns = nn.ModuleList([attn_cls(cout, V, T) for _ in range(2)])\n        self.t_attns = nn.ModuleList([tattn_cls(cout, V, T) for _ in range(2)])\n        self.down = nn.Conv2d(cout, cout, 3, 2, 1) if down else None\n    def forward(self, x):\n        skips = []\n        for net, a, t in zip(self.nets, self.attns, self.t_attns):\n            x = t(a(net(x))); skips.append(x)\n        if self.down is not None:\n            x = self.down(x); skips.append(x)\n        return x, skips",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, App. B"
+   },
+   "nodes": [
+    "d_res"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-7",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "T*V*r3^2",
+    "width": "C5",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "D3: 2 × (Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "D3 stride-2 conv",
+     "shape": [
+      "BTV",
+      "C3",
+      "r2",
+      "r2"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "D4: 2 × (Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C4",
+      "r2",
+      "r2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "D4 stride-2 conv",
+     "shape": [
+      "BTV",
+      "C4",
+      "r3",
+      "r3"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "D5: 2 × (Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C5",
+      "r3",
+      "r3"
+     ],
+     "type": "attention"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Mid block",
+   "purpose": "Bottleneck at 8 × 8 with the widest features; mixes views and time once more at the coarsest scale.",
+   "input": {
+    "md": "`(B·T·V, C5, r3, r3) = (32, 1024, 8, 8)`.",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   "operations": "ResBlock → cross-view attention → temporal attention → ResBlock [Stated, App. B] channel 1024; order [Assumed, `core/unet.py:L228–268`].",
+   "output": {
+    "md": "`(32, 1024, 8, 8)`.",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ]
+   },
+   "connections": "From D5 (3.6) to U0 (3.8). In the HexPlane ablation an extra decoder branches off here [Stated, §6.3, App. F].",
+   "plain": "At the smallest scale each feature sees roughly a 32 × 32 pixel patch of the input. The network takes one more look across views and across time before it starts to rebuild detail.",
+   "why": "Standard U-Net bottleneck inherited from LGM. The only L4GM-specific evidence attached to this point is the HexPlane ablation, which branched a deformation-field decoder from the mid block and failed to learn motion (output static, about 21.9 dB) [Stated, §6.3]; values [Derived, Fig. 6b].",
+   "example": "Sequences: cross-view 8 × 256 tokens, temporal 4 × (8 · 64 = 512) tokens. Parameters 46,155,776, of which 4,197,376 temporal [Derived, counted].",
+   "pitfalls": [
+    "The mid block applies attention between two ResBlocks, not after both; swapping the order changes nothing in shape but breaks checkpoint compatibility."
+   ],
+   "equations": [
+    {
+     "latex": "x \\leftarrow \\mathrm{Res}_2\\big(\\mathrm{TA}(\\mathrm{VA}(\\mathrm{Res}_1(x)))\\big)",
+     "where": "The two ResBlocks refine per image; between them the 4 views of a frame (256 tokens) and the T frames of a view (T · 64 tokens) are mixed once each."
+    }
+   ],
+   "code": "import torch.nn as nn\n\nclass MidBlock(nn.Module):\n    def __init__(self, C, V, T, attn_cls, tattn_cls, res_cls):\n        super().__init__()\n        self.nets = nn.ModuleList([res_cls(C, C), res_cls(C, C)])\n        self.attn, self.t_attn = attn_cls(C, V, T), tattn_cls(C, V, T)\n    def forward(self, x):\n        y = self.nets[1](self.t_attn(self.attn(self.nets[0](x))))\n        assert y.shape == x.shape\n        return y",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "nodes": [
+    "mid"
+   ],
+   "links": {
+    "from": [
+     "s3-6"
+    ],
+    "to": [
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "T*V*r3^2",
+    "width": "C5",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "ResBlock",
+     "shape": [
+      "BTV",
+      "C5",
+      "r3",
+      "r3"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "cross-view attention",
+     "shape": [
+      "B*T",
+      "V*r3^2",
+      "C5"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "temporal attention",
+     "shape": [
+      "B*V",
+      "T*r3^2",
+      "C5"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "ResBlock",
+     "shape": [
+      "BTV",
+      "C5",
+      "r3",
+      "r3"
+     ],
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Up blocks U0–U2 with skip concatenation and both attentions",
+   "purpose": "Decoder at 8², 16², 32²: rebuilds resolution with skip connections, still aligning views and time [Stated, App. B].",
+   "input": {
+    "md": "`(B·T·V, C5, r3, r3) = (32, 1024, 8, 8)` and the 8 deepest skip tensors (plus one from D2 for U2's last layer).",
+    "shape": [
+     "BTV",
+     "C5",
+     "r3",
+     "r3"
+    ],
+    "extra": [
+     {
+      "name": "deepest skip",
+      "shape": [
+       "BTV",
+       "C5",
+       "r3",
+       "r3"
+      ]
+     }
+    ]
+   },
+   "operations": "Each block: 3 × (concatenate one skip tensor on channels → ResBlock → cross-view attention → temporal attention), then nearest-neighbour ×2 up-sampling and a 3 × 3 convolution [Assumed, `core/unet.py:L271–326, L373–391`]. Widths 1024, 1024, 512 [Stated, App. B].",
+   "output": {
+    "md": "`(B·T·V, C3, 2·r1, 2·r1) = (32, 512, 64, 64)`.",
+    "shape": [
+     "BTV",
+     "C3",
+     "2*r1",
+     "2*r1"
+    ]
+   },
+   "connections": "From the mid block (3.7) to U3 (3.9).",
+   "plain": "The network grows the pictures back, at each step pasting in the matching high-detail features saved on the way down, and at every step it again lets the views of one moment and the moments of one view agree.",
+   "why": "Same U-Net decoder as LGM, with temporal attention after each of its nine attention layers [Stated, App. B]. These blocks are where most weights live (U0–U2: 279.3 M, 59.9% of L4GM) [Derived, §4.4]. No separate ablation.",
+   "example": "U0: `(32, 1024, 8, 8)` + skips 1024 ch → 3 layers at 8² → up → `(32, 1024, 16, 16)`. U1 → `(32, 1024, 32, 32)`. U2: last ResBlock input 512 + 256 = 768 channels → `(32, 512, 32, 32)` → up → `(32, 512, 64, 64)`. Parameters U0 125,876,224 (temporal 12,592,128), U1 120,632,320 (12,592,128), U2 32,792,064 (3,150,336) [Derived, counted]. U2's temporal attention at 32² with T = 16 handles 16,384-token sequences, the largest of the network [Derived].",
+   "pitfalls": [
+    "Each up block has three ResBlocks (one more than the down blocks), and skips are popped from the end of the list; the last ResBlock of each block takes the skip from the next-shallower level.",
+    "The up-sampler is interpolate-then-conv (not transposed convolution)."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}x \\leftarrow \\mathrm{TA}\\big(\\mathrm{VA}(\\mathrm{Res}([x;\\ s_j]))\\big)\\ \\text{(3 times)} \\\\ x \\leftarrow \\mathrm{Conv}_3(\\mathrm{Up}_{\\times2}(x))\\end{gathered}",
+     "where": "[x; s_j] concatenates the decoder feature with the matching encoder skip s_j along channels; Up×2 is nearest-neighbour up-sampling. Skips bring back the fine detail lost in the encoder."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass AttnUp(nn.Module):\n    def __init__(self, cin, cskip_last, cout, V, T, attn_cls, tattn_cls, res_cls, up=True):\n        super().__init__()\n        self.nets = nn.ModuleList([res_cls((cin if i == 0 else cout) + (cskip_last if i == 2 else cout), cout) for i in range(3)])\n        self.attns = nn.ModuleList([attn_cls(cout, V, T) for _ in range(3)])\n        self.t_attns = nn.ModuleList([tattn_cls(cout, V, T) for _ in range(3)])\n        self.up = nn.Conv2d(cout, cout, 3, 1, 1) if up else None\n    def forward(self, x, skips):\n        for net, a, t in zip(self.nets, self.attns, self.t_attns):\n            x = t(a(net(torch.cat([x, skips.pop()], 1))))\n        if self.up is not None:\n            x = self.up(F.interpolate(x, scale_factor=2.0, mode=\"nearest\"))\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   },
+   "nodes": [
+    "u_res"
+   ],
+   "links": {
+    "from": [
+     "s3-7",
+     "s3-6"
+    ],
+    "to": [
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "T*V*(2*r1)^2",
+    "width": "C3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "U0: 3 × (cat, Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C5",
+      "r3",
+      "r3"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "U0 nearest ×2 + conv",
+     "shape": [
+      "BTV",
+      "C5",
+      "r2",
+      "r2"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "U1: 3 × (cat, Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C5",
+      "r2",
+      "r2"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "U1 nearest ×2 + conv",
+     "shape": [
+      "BTV",
+      "C5",
+      "r1",
+      "r1"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "U2: cat skip (C5 + C3)",
+     "shape": [
+      "BTV",
+      "C5 + C3",
+      "r1",
+      "r1"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "U2: 3 × (Res, VA, TA)",
+     "shape": [
+      "BTV",
+      "C3",
+      "r1",
+      "r1"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "U2 nearest ×2 + conv",
+     "shape": [
+      "BTV",
+      "C3",
+      "2*r1",
+      "2*r1"
+     ],
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Up blocks U3–U4 and output head (asymmetric stop at 128²)",
+   "purpose": "Finishes decoding with convolution-only blocks and stops at half the input resolution, then maps features to 14 Gaussian channels per pixel [Stated, §3, App. B].",
+   "input": {
+    "md": "`(B·T·V, C3, 64, 64) = (32, 512, 64, 64)` plus skips at 64² and 128².",
+    "shape": [
+     "BTV",
+     "C3",
+     "2*r1",
+     "2*r1"
+    ]
+   },
+   "operations": "U3: 3 × (concat skip, ResBlock) at 256 ch, then up-sample to 128²; U4: 3 × (concat skip, ResBlock) at 128 ch, no up-sampling [Stated, App. B]; [Assumed, `core/unet.py:L373–391`]. Head: GroupNorm(32) → SiLU → 3 × 3 conv 128 → 14 → 1 × 1 conv 14 → 14 [Assumed, `core/unet.py:L394–395, L421–423`, `core/models.py:L53`].",
+   "output": {
+    "md": "`(B·T·V, C_out, H_out, H_out) = (32, 14, 128, 128)`.",
+    "shape": [
+     "BTV",
+     "C_out",
+     "H_out",
+     "H_out"
+    ]
+   },
+   "connections": "From U2 (3.8) to Gaussian activation (3.10). The three skip tensors at 256² are not used.",
+   "plain": "The last two decoder blocks add back fine detail with plain convolutions and stop when the pictures are 128 × 128, a quarter of the input pixel count. Each remaining pixel becomes the recipe for one 3D Gaussian.",
+   "why": "LGM's asymmetric design keeps 256² input detail but caps the Gaussian count at 4 × 128² = 65,536 per object, which keeps rasterization and memory manageable; L4GM inherits it unchanged [Stated, §3, App. B]. The extra 1 × 1 convolution is a leftover of LGM's code [Assumed, `core/models.py:L53` comment]. No L4GM ablation.",
+   "example": "U3: `(32, 512, 64, 64)` → `(32, 256, 64, 64)` → up → `(32, 256, 128, 128)`; U4 → `(32, 128, 128, 128)`; head → `(32, 14, 128, 128)`. Parameters U3 6,626,560, U4 1,510,912, head 256 + 16,142 + 210 = 16,608 [Derived, counted].",
+   "pitfalls": [
+    "No attention here (up_attention False for U3, U4), so no temporal layers either; 2 of the 5 up blocks are pure convolution.",
+    "Do not add a final up-sample to 256²; that would quadruple the Gaussian count and break the pretrained head."
+   ],
+   "equations": [
+    {
+     "latex": "G = \\mathrm{Conv}_{1}\\big(\\mathrm{Conv}_{3}(\\mathrm{SiLU}(\\mathrm{GN}(x)))\\big) \\in \\mathbb{R}^{(B T V) \\times 14 \\times 128 \\times 128}",
+     "where": "G holds, for every output pixel of every image, the 14 raw (not yet activated) Gaussian parameters."
+    }
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass Head(nn.Module):\n    def __init__(self, C=128, out=14):\n        super().__init__()\n        self.norm, self.conv_out, self.conv = nn.GroupNorm(32, C), nn.Conv2d(C, out, 3, 1, 1), nn.Conv2d(out, out, 1)\n    def forward(self, x):\n        y = self.conv(self.conv_out(F.silu(self.norm(x))))\n        assert y.shape == (x.shape[0], 14, x.shape[2], x.shape[3])\n        return y\n\nassert Head()(torch.randn(2, 128, 16, 16)).shape == (2, 14, 16, 16)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, App. B"
+   },
+   "nodes": [
+    "u34",
+    "head"
+   ],
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-3"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T*V*H_out^2",
+    "width": "C_out",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "U3: 3 × (cat, Res)",
+     "shape": [
+      "BTV",
+      "C2",
+      "2*r1",
+      "2*r1"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "U3 nearest ×2 + conv",
+     "shape": [
+      "BTV",
+      "C2",
+      "H_out",
+      "H_out"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "U4: 3 × (cat, Res), no ↑",
+     "shape": [
+      "BTV",
+      "C1",
+      "H_out",
+      "H_out"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "GN + SiLU",
+     "shape": [
+      "BTV",
+      "C1",
+      "H_out",
+      "H_out"
+     ],
+     "type": "norm"
+    },
+    {
+     "label": "conv 3×3 → 14, conv 1×1",
+     "shape": [
+      "BTV",
+      "C_out",
+      "H_out",
+      "H_out"
+     ],
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Per-pixel Gaussians and per-frame fusion",
+   "purpose": "Turns the 14 raw channels into valid Gaussian parameters and merges the V views of each time step into one Gaussian set Pₜ, giving the 4D output {Pₜ} [Stated, §3, §4.2].",
+   "input": {
+    "md": "`(B·T·V, 14, 128, 128) = (32, 14, 128, 128)`.",
+    "shape": [
+     "BTV",
+     "C_out",
+     "H_out",
+     "H_out"
+    ]
+   },
+   "operations": "Reshape to `(B·T, V, 14, 128, 128)`, move channels last and flatten views and pixels: `(B, T, V·128², 14)` [Stated, §4.2]; [Assumed, `core/models.py:L120–122`]. Activations per channel group: position clamp to [−1, 1], opacity sigmoid, scale 0.1 · softplus, rotation quaternion normalized, colour 0.5 · tanh + 0.5 [Assumed, `core/models.py:L59–63, L124–130`].",
+   "output": {
+    "md": "`(B, T, N_g, C_out) = (1, 8, 65536, 14)`: T sets of 65,536 Gaussians.",
+    "shape": [
+     "B",
+     "T",
+     "N_g",
+     "C_out"
+    ]
+   },
+   "connections": "To rendering and loss (3.11) in training; at inference to the output, to autoregressive chunking (3.12) and to the interpolation model (3.13).",
+   "plain": "Every output pixel becomes one small coloured blob in 3D, with its position squashed into the object box, its transparency and size kept positive and its colour kept between black and white. The blobs from all four views of the same moment are thrown into one bag, which is the 3D object at that moment. Doing this for every frame gives a sequence of 3D objects.",
+   "why": "Per-frame Gaussian sets are the simplest 4D representation that keeps LGM's output head unchanged. The paper tried the representation used by optimization-based 4D methods instead (one canonical Gaussian set plus a HexPlane deformation field): it overfits single samples but fails to learn motion at scale, with output that stays static and PSNR near 21.9 dB against 25.3 dB [Stated, §6.3, App. F]; values [Derived, Fig. 6b]. The authors suggest that optimization methods need the smoothness of implicit deformation fields as a regularizer, while the feed-forward model learns smoothness from data [Stated, §6.3]. Trade-off: Gaussians are not tracked across frames, so frames cannot be interpolated by blending Gaussian parameters (hence 3.13) and the output is not directly an animated rig [Stated, §4.3].",
+   "example": "One frame: 4 × 128 × 128 = 65,536 Gaussians × 14 floats × 4 B = 3.67 MB fp32; a 16-frame chunk 58.7 MB [Derived]. Optimization-based baselines use \"thousands\" of Gaussians per frame [Stated, §6.2].",
+   "pitfalls": [
+    "The channel order is (position, opacity, scale, rotation, RGB) = (3, 1, 3, 4, 3); LGM's paper lists the attributes in a different order (centre, scale, rotation, opacity, colour).",
+    "Positions are clamped, not squashed: gradients vanish for Gaussians that leave the box.",
+    "Gaussian k at time t and k at t + 1 are unrelated; do not compute motion by subtracting them."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}P_t = \\bigcup_{v=1}^{V} \\{ (z, \\alpha, s, q, c)_{t,v,u} \\}_{u} \\\\ z = \\mathrm{clamp}(g_{0:3}, -1, 1),\\ \\alpha = \\sigma(g_3),\\ s = 0.1\\,\\mathrm{softplus}(g_{4:7}) \\\\ q = \\tfrac{g_{7:11}}{\\lVert g_{7:11}\\rVert},\\ c = \\tfrac12\\tanh(g_{11:14}) + \\tfrac12\\end{gathered}",
+     "where": "g is the 14-vector of one output pixel u. z is the Gaussian centre in the [−1, 1]³ object box, α the opacity, s the three axis scales, q the unit quaternion of its orientation and c its RGB colour [Stated, §3]. The union over views says that the Gaussians predicted from all four views of time t together form one object."
+    }
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef to_gaussians(G, B, T, V):\n    BTV, C, h, w = G.shape\n    assert BTV == B * T * V and C == 14\n    g = G.view(B * T, V, 14, h, w).permute(0, 1, 3, 4, 2).reshape(B, T, V * h * w, 14)\n    out = torch.cat([g[..., 0:3].clamp(-1, 1), torch.sigmoid(g[..., 3:4]), 0.1 * F.softplus(g[..., 4:7]),\n                     F.normalize(g[..., 7:11], dim=-1), 0.5 * torch.tanh(g[..., 11:14]) + 0.5], -1)\n    assert out.shape == (B, T, V * h * w, 14)\n    return out\n\nassert to_gaussians(torch.randn(8, 14, 16, 16), 1, 2, 4).shape == (1, 2, 1024, 14)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3, §4.2"
+   },
+   "nodes": [
+    "gauss"
+   ],
+   "links": {
+    "from": [
+     "s3-9"
+    ],
+    "to": [
+     "s3-11",
+     "s3-12",
+     "s3-13"
+    ]
+   },
+   "track": {
+    "length": "T*N_g",
+    "width": "C_out",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "split (B T) and V",
+     "shape": [
+      "B*T",
+      "V",
+      "C_out",
+      "H_out",
+      "H_out"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "channels last",
+     "shape": [
+      "B*T",
+      "V",
+      "H_out",
+      "H_out",
+      "C_out"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "concat views → P_t",
+     "shape": [
+      "B",
+      "T",
+      "N_g",
+      "C_out"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "activations (clamp, σ, softplus, normalize, tanh)",
+     "shape": [
+      "B",
+      "T",
+      "N_g",
+      "C_out"
+     ],
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Rendering and per-timestep multiview loss (training only)",
+   "purpose": "Supervises every predicted Pₜ with renders from the input cameras and extra cameras at the same time step [Stated, §4.2, App. B].",
+   "input": {
+    "md": "Gaussians `(B, T, N_g, 14)`; for each t, V_all = 8 cameras (4 input + 4 random) and ground-truth images and masks at 512² [Stated, §6.1, App. B].",
+    "shape": [
+     "B",
+     "T",
+     "N_g",
+     "C_out"
+    ]
+   },
+   "operations": "Rasterize each Pₜ from its 8 cameras at 512 × 512 on a white background (gsplat rasterizer) [Stated, App. B]; renderer [Assumed, `core/gs.py:L28, L46–107`]. Losses: MSE and LPIPS on RGB, MSE on the alpha mask (Eq. 4–6) [Stated, App. B]. The code averages over all pixels, computes LPIPS-VGG on 256² down-sampled images, and uses λ = 1 [Assumed, `core/models.py:L174–186`, `core/options.py:L68`].",
+   "output": {
+    "md": "A scalar loss; renders `(B·T, V_all, 3, 512, 512)` and `(B·T, V_all, 1, 512, 512)`.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "Back-propagates through 3.10 → 3.3 into all layers, LGM layers included [Stated, §6.3].",
+   "plain": "For each moment of the clip, the predicted 3D object is photographed from the four input directions and four random ones, and the photos are compared with the real renders of the animated object at that moment. Because the network was shown the side views only at the first moment, getting the side photos right at later moments is only possible if it has learned how the object moves.",
+   "why": "This is LGM's 3D loss applied per time step; no 4D-specific regularizer is used, because the model learns smooth outputs from data [Stated, §4.2, §6.3]. Random supervision cameras at elevations from −5° to 60° cover views that the 0°-elevation inputs never show [Stated, §5, App. B]. Ablations on training choices: full fine-tuning beats freezing LGM (about 25.3 vs 24.7 dB), and all data beats the 25% subset (about 26.3 vs 25.3 dB) [Stated, §6.3]; values [Derived, Fig. 6a–b]. Cost: 8 × 8 = 64 renders at 512² per clip, plus LPIPS on 64 images; training took 128 A100 80 GB GPUs about one day for 200 epochs [Stated, App. B].",
+   "example": "B = 1, T = 8: 64 RGB renders `(64, 3, 512, 512)` = 201 MB in fp32, plus 64 masks (67 MB) [Derived]; LPIPS runs on `(64, 3, 256, 256)` [Assumed, `core/models.py:L180–184`].",
+   "pitfalls": [
+    "Supervise the input cameras at every t with the true time-t images, not the copied t = 1 images that were fed in.",
+    "Ground-truth images are composited on white with their masks before the loss, matching the white rendering background.",
+    "Mean versus sum (code vs Eq. 4) only rescales the loss and the effective λ."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}\\mathcal{L}_{\\text{RGB}} = \\sum_{t=1}^{T} \\sum_{O \\in \\mathcal{O} \\cup \\mathcal{O}_{\\text{sup}}} \\lVert I_t^O - f(P_t, O)\\rVert_2^2 + \\lambda\\, \\mathcal{L}_{\\text{LPIPS}}\\big(I_t^O, f(P_t, O)\\big) \\\\ \\mathcal{L}_{\\text{Mask}} = \\sum_{t}\\sum_{O} \\lVert \\alpha_t^O - g(P_t, O)\\rVert_2^2 \\\\ \\mathcal{L} = \\mathcal{L}_{\\text{RGB}} + \\mathcal{L}_{\\text{Mask}}\\end{gathered}",
+     "where": "I_t^O and α_t^O are the true image and silhouette of the animated object at time t from camera O; f and g render colour and opacity of the predicted Gaussian set Pₜ; 𝒪 are the 4 input cameras and 𝒪_sup the 4 random supervision cameras. The loss asks every frame's reconstruction to look right from eight directions at that exact moment, including directions never shown to the network."
+    }
+   ],
+   "code": "import torch, torch.nn.functional as F\n\ndef l4gm_loss(pred_rgb, pred_a, gt_rgb, gt_a, lpips, lam=1.0):\n    \"\"\"pred/gt rgb: (B*T, V_all, 3, R, R); alpha: (B*T, V_all, 1, R, R).\"\"\"\n    assert pred_rgb.shape == gt_rgb.shape and pred_a.shape == gt_a.shape\n    gt_rgb = gt_rgb * gt_a + (1 - gt_a)                             # white background\n    loss = F.mse_loss(pred_rgb, gt_rgb) + F.mse_loss(pred_a, gt_a)\n    p = F.interpolate(pred_rgb.flatten(0, 1) * 2 - 1, (256, 256), mode=\"bilinear\", align_corners=False)\n    g = F.interpolate(gt_rgb.flatten(0, 1) * 2 - 1, (256, 256), mode=\"bilinear\", align_corners=False)\n    return loss + lam * lpips(g, p).mean()",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, App. B"
+   },
+   "nodes": [
+    "render",
+    "loss"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "T*V_all*H_r^2",
+    "width": "3",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "rasterize RGB, 8 cameras per frame",
+     "shape": [
+      "B*T",
+      "V_all",
+      "3",
+      "H_r",
+      "H_r"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "rasterize alpha",
+     "shape": [
+      "B*T",
+      "V_all",
+      "1",
+      "H_r",
+      "H_r"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "MSE RGB + MSE alpha",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 4–5",
+     "type": "loss"
+    },
+    {
+     "label": "LPIPS-VGG at 256²",
+     "shape": [
+      "B*T*V_all",
+      "3",
+      "256",
+      "256"
+     ],
+     "op": "λ = 1",
+     "type": "loss"
+    },
+    {
+     "label": "L = L_RGB + L_Mask",
+     "shape": [
+      "1"
+     ],
+     "op": "Eq. 6",
+     "type": "loss"
+    }
+   ]
+  },
+  {
+   "id": "s3-12",
+   "number": "3.12",
+   "title": "Autoregressive reconstruction of long videos",
+   "purpose": "Reconstructs videos longer than T by processing chunks of T frames in sequence, with the last frame of a chunk shared with the next [Stated, §4.3, App. A].",
+   "input": {
+    "md": "A long video `(L, 3, 256, 256)`, e.g. L = 150 frames at 15 FPS, and J₁ from 3.1.",
+    "shape": [
+     "L",
+     "3",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "operations": "Run L4GM on frames 1 … T with J₁. Render the last Gaussian set P_T from four orthogonal azimuths to get J_T; run L4GM on frames T … 2T − 1 with J_T as side views; keep the new frames T + 1 … 2T − 1; repeat [Stated, App. A]. With T = 16 each chunk adds 15 frames [Assumed, `infer_4d.py:L184–295`, `L272`].",
+   "output": {
+    "md": "Gaussian sets for all L frames: `(1, L, N_g, 14)`.",
+    "shape": [
+     "1",
+     "L",
+     "N_g",
+     "C_out"
+    ]
+   },
+   "connections": "Uses the core network (3.2–3.10) repeatedly; its outputs feed the interpolation model (3.13).",
+   "plain": "The network can only look at 16 frames at once. For a longer video it reconstructs 16 frames, takes a 3D snapshot of the last one from four sides, and uses those snapshots as the side views for the next 16 frames, which start with that same last frame. Errors can accumulate, because each chunk's side views come from the previous reconstruction rather than from the diffusion model.",
+   "why": "Re-running ImageDream for every chunk would be slower and would not be consistent with the previous chunk; rendering the last reconstruction is free and keeps the identity of the object [Stated, §4.3]. Evidence: the procedure can be repeated more than 10 times without a significant drop in quality [Stated, §4.3]; in Fig. 6c the per-frame PSNR over 200 frames falls from about 33.3 to 29.3 dB with T = 16 autoregressive chunks, versus about 34.5 to 33.2 dB when ground-truth multiviews are supplied at every chunk [Derived, Fig. 6c curves]. Shorter chunks start higher but degrade faster; T = 16 is the chosen balance [Stated, §6.3]. The model was trained with T = 8 but is run with T = 16, which works because temporal attention has no fixed length or time embedding [Stated, §6.1, §6.3].",
+   "example": "A 10-second 30-FPS video is subsampled to 15 FPS: L = 150 frames [Stated, App. B]. Chunks: 1 + ⌈(150 − 16) / 15⌉ = 10 passes at 0.3 s each = 3 s, matching the paper's \"3 seconds for reconstruction\" [Derived; Stated, App. B]. Each pass processes 16 × 4 = 64 images.",
+   "pitfalls": [
+    "Drop the first output of every chunk after the first; it duplicates the previous chunk's last frame.",
+    "View 1 of every chunk is always the real video frame; only views 2–4 come from renders.",
+    "The released script caps the number of chunks at 100 [Assumed, `infer_4d.py:L48`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}J_T = \\{ f(P_T, \\Delta\\theta) \\}_{\\Delta\\theta \\in \\{0^\\circ, 90^\\circ, 180^\\circ, 270^\\circ\\}} \\\\ \\{P_t\\}_{t=T+1}^{2T-1} = \\mathrm{L4GM}\\big(\\{I_t\\}_{t=T}^{2T-1},\\ J_T\\big)\\end{gathered}",
+     "where": "The first equation creates the side views for the next chunk by photographing the last reconstructed object; the second reconstructs the next chunk from those side views and the next T video frames, starting at the shared frame T."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "def reconstruct_long(l4gm, render4, frames, J1, T=16):\n    \"\"\"frames: (L, 3, H, W); l4gm(frames_chunk, J) -> (n, N_g, 14); render4(P) -> (4, 3, H, W).\"\"\"\n    L = frames.shape[0]\n    out, start, J = [], 0, J1\n    while True:\n        chunk = frames[start:start + T]\n        P = l4gm(chunk, J)\n        assert P.shape[0] == chunk.shape[0]\n        out.append(P if start == 0 else P[1:])              # first frame shared with previous chunk\n        if start + T >= L:\n            break\n        J, start = render4(P[-1]), start + T - 1\n    return out",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, App. A"
+   },
+   "nodes": [
+    "ar"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-10"
+    ],
+    "to": [
+     "s3-2",
+     "s3-13"
+    ]
+   },
+   "track": {
+    "length": "L*N_g",
+    "width": "C_out",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "chunk 1: frames 1…T with J₁",
+     "shape": [
+      "T",
+      "V",
+      "C_in",
+      "H_in",
+      "H_in"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "L4GM → T Gaussian sets",
+     "shape": [
+      "1",
+      "T",
+      "N_g",
+      "C_out"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "render P_T at 0/90/180/270° → J_T",
+     "shape": [
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "render"
+    },
+    {
+     "label": "next chunk: frames T…2T−1 with J_T",
+     "shape": [
+      "1",
+      "T - 1",
+      "N_g",
+      "C_out"
+     ],
+     "op": "drop shared frame",
+     "type": "repr"
+    },
+    {
+     "label": "repeat K_AR times",
+     "shape": [
+      "1",
+      "L",
+      "N_g",
+      "C_out"
+     ],
+     "op": "K_ar passes",
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-13",
+   "number": "3.13",
+   "title": "4D interpolation model",
+   "purpose": "Raises the frame rate of the 4D output by predicting two Gaussian sets between every pair of reconstructed frames [Stated, §4.3, App. A].",
+   "input": {
+    "md": "For a pair (t, t + 1): the reference frames I_t, I_{t+1} and four-view renders of P_t and P_{t+1}, arranged as a T = 4 grid `(4·V, 9, 256, 256) = (16, 9, 256, 256)` [Stated, App. A].",
+    "shape": [
+     "T_i*V",
+     "C_in",
+     "H_in",
+     "H_in"
+    ]
+   },
+   "operations": "The two middle time steps are filled with the weighted average of the RGB pixels of the two end frames (weights 1/3 and 2/3), for all views [Stated, App. A]; [Assumed, `infer_4d.py:L110–126, L232–255`]. A copy of L4GM fine-tuned with T = 4 maps the grid to four Gaussian sets [Stated, App. A]. Training uses 24-FPS clips: frames i and i + 3 are given (all views real), frames i + 1 and i + 2 are blends, and all four are supervised with 24-FPS ground truth [Stated, App. A]; [Assumed, `core/provider_objaverse_4d_interp.py:L142–149, L233–235`].",
+   "output": {
+    "md": "Four Gaussian sets per pair, `(1, 4, N_g, 14)`; consecutive windows share one set, so L frames become 3(L − 1) + 1.",
+    "shape": [
+     "1",
+     "T_i",
+     "N_g",
+     "C_out"
+    ]
+   },
+   "connections": "Takes the outputs of 3.10 / 3.12 and is the final output stage.",
+   "plain": "Because the Gaussians of neighbouring frames are not matched, the system cannot simply slide each blob halfway. Instead it makes a crude in-between picture by cross-fading the two frames, and a version of L4GM trained for exactly this job converts the crude in-betweens into proper 3D objects. Two in-betweens per pair triple the frame rate.",
+   "why": "Interpolating Gaussian trajectories requires tracking, which L4GM does not have [Stated, §4.3]; learned interpolation models of this kind are used in video generation (e.g. Stable Video Diffusion) [Stated, §4.3]. Reusing L4GM's architecture and weights means no new module is needed; only fine-tuning for 100 epochs on 24-FPS data [Stated, §6.1]. Evidence: only a qualitative comparison in the supplementary video, which shows a frame rate above the input frame rate [Stated, §6.3]; the paper gives no number. Cost: 0.065 s per frame pair [Stated, §6.1]. Trade-off: a second full set of 466 M weights [Derived].",
+   "example": "150 reconstructed frames at 15 FPS → 149 pairs × 0.065 s = 9.7 s, matching the paper's \"10 seconds for interpolation\", and 3 × 149 + 1 = 448 frames at 45 FPS [Derived; Stated, App. B]. Each pass processes 4 × 4 = 16 images.",
+   "pitfalls": [
+    "The interpolation network is built with num_frames = 4; its temporal attention infers the batch from that value, so it cannot share a module instance with the T = 16 reconstruction model.",
+    "In training no grid distortion is applied for this model (readme command `--prob_grid_distortion 0`) [Assumed, `readme.md` L69].",
+    "Drop the first set of every window after the first, as in 3.12."
+   ],
+   "equations": [
+    {
+     "latex": "\\begin{gathered}\\tilde J_{t + k/3} = \\big(1 - \\tfrac{k}{3}\\big) J_t + \\tfrac{k}{3} J_{t+1}\\ (k = 1, 2) \\\\ \\{P_{t}, P_{t+1/3}, P_{t+2/3}, P_{t+1}\\} = \\mathrm{L4GM}_{\\text{interp}}\\big(J_t, \\tilde J_{t+1/3}, \\tilde J_{t+2/3}, J_{t+1}\\big)\\end{gathered}",
+     "where": "J_t is the four-view image set at time t (real frame in view 1, renders of P_t in views 2–4), J̃ the cross-faded images, which are blurry double exposures rather than true in-between views. The network has learned to turn such double exposures into sharp intermediate 3D states."
+    }
+   ],
+   "code": "import torch\n\ndef interp_inputs(J_t, J_t1, R=3):\n    \"\"\"J_t, J_t1: (V, 3, H, W) four-view images at t and t+1 -> (R+1, V, 3, H, W) with blended middles.\"\"\"\n    w = torch.arange(R + 1, dtype=J_t.dtype).view(-1, 1, 1, 1, 1) / R\n    grid = torch.lerp(J_t.unsqueeze(0), J_t1.unsqueeze(0), w)\n    assert grid.shape == (R + 1,) + J_t.shape\n    return grid\n\ng = interp_inputs(torch.zeros(4, 3, 8, 8), torch.ones(4, 3, 8, 8))\nassert torch.allclose(g[1], torch.full_like(g[1], 1 / 3))",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.3, App. A"
+   },
+   "nodes": [
+    "interp"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-10",
+     "s3-12"
+    ]
+   },
+   "track": {
+    "length": "T_i*N_g",
+    "width": "C_out",
+    "length_label": "Gaussians"
+   },
+   "steps": [
+    {
+     "label": "end frames J_t, J_t+1 (frame + renders)",
+     "shape": [
+      "2",
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "io"
+    },
+    {
+     "label": "lerp middles (1/3, 2/3)",
+     "shape": [
+      "T_i",
+      "V",
+      "3",
+      "H_in",
+      "H_in"
+     ],
+     "type": "preprocess"
+    },
+    {
+     "label": "+ Plücker rays",
+     "shape": [
+      "T_i*V",
+      "C_in",
+      "H_in",
+      "H_in"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "L4GM (T = 4) U-Net",
+     "shape": [
+      "T_i*V",
+      "C_out",
+      "H_out",
+      "H_out"
+     ],
+     "type": "attention"
+    },
+    {
+     "label": "4 Gaussian sets",
+     "shape": [
+      "1",
+      "T_i",
+      "N_g",
+      "C_out"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "whole video, 3× frame rate",
+     "shape": [
+      "1",
+      "L_out",
+      "N_g",
+      "C_out"
+     ],
+     "type": "repr"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "Objaverse-4D",
+   "value": "44K objects, 110K animations (24 FPS) → after motion filter 51K animations of 28K objects, 246K 1-s clips, 12M videos",
+   "group": "Data",
+   "prov_text": "[Stated, §5, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5, App. B"
+   }
+  },
+  {
+   "name": "cameras per clip",
+   "value": "16 fixed (0° elevation, uniform azimuth) + 32 random (elevation in [−5°, 60°]), radius 1.5, FOV 49.1°",
+   "group": "Data",
+   "prov_text": "[Stated, §5, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5, App. B"
+   }
+  },
+  {
+   "name": "input / supervision cameras",
+   "value": "4 sampled from the 16 fixed / 4 sampled from the 32 random",
+   "group": "Data",
+   "prov_text": "[Stated, §5]; 4 distinct random fixed cameras per sample [Assumed, `core/provider_objaverse_4d.py:L108–111`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5"
+   }
+  },
+  {
+   "name": "training frame rate",
+   "value": "8 FPS (reconstruction), 24 FPS (interpolation)",
+   "group": "Data",
+   "prov_text": "[Stated, §6.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1"
+   }
+  },
+  {
+   "name": "augmentation",
+   "value": "grid distortion on views 2–4 with probability 0.5; camera jitter off",
+   "group": "Data",
+   "prov_text": "[Stated, App. B] grid distortion; probability [Assumed, `core/options.py:L76`]; jitter off [Assumed, `readme.md` training command `--prob_cam_jitter 0`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "name": "initialization",
+   "value": "pretrained LGM (`model_fixrot.safetensors`); temporal layers default PyTorch init",
+   "group": "Model",
+   "prov_text": "[Stated, §4.2, App. B]; init [Assumed, `main.py:L57–74`]",
+   "prov": {
+    "label": "stated",
+    "cite": "§4.2, App. B"
+   }
+  },
+  {
+   "name": "time embedding",
+   "value": "none",
+   "group": "Model",
+   "prov_text": "[Stated, §6.3]",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.3"
+   }
+  },
+  {
+   "name": "λ (LPIPS weight)",
+   "value": "1.0, LPIPS-VGG at 256 × 256",
+   "group": "Loss",
+   "prov_text": "[Assumed, `core/options.py:L68`, `core/models.py:L179–186`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`core/options.py:L68`, `core/models.py:L179–186`"
+   }
+  },
+  {
+   "name": "optimizer",
+   "value": "AdamW, lr 4 × 10⁻⁴, weight decay 0.05, betas (0.9, 0.95)",
+   "group": "Optim",
+   "prov_text": "[Assumed, `core/options.py:L74`, `main.py:L105`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`core/options.py:L74`, `main.py:L105`"
+   }
+  },
+  {
+   "name": "schedule",
+   "value": "OneCycle, 3,000 warm-up steps",
+   "group": "Optim",
+   "prov_text": "[Assumed, `main.py:L108–110`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`main.py:L108–110`"
+   }
+  },
+  {
+   "name": "gradient clip, precision",
+   "value": "1.0, bf16",
+   "group": "Optim",
+   "prov_text": "[Assumed, `core/options.py:L70, L72`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`core/options.py:L70, L72`"
+   }
+  },
+  {
+   "name": "reconstruction model",
+   "value": "200 epochs, 128 × A100 80 GB, about 1 day (released checkpoint: 500 epochs)",
+   "group": "Training",
+   "prov_text": "[Stated, §6.1, App. B]; 500 [Assumed, `readme.md` L56]",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1, App. B"
+   }
+  },
+  {
+   "name": "interpolation model",
+   "value": "fine-tune L4GM, T = 4, 100 epochs, 64 × A100",
+   "group": "Training",
+   "prov_text": "[Stated, §6.1, App. B]; readme command uses 200 epochs (see §6.3)",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1, App. B"
+   }
+  },
+  {
+   "name": "ablations",
+   "value": "25% GObjaverse subset, 32 GPUs",
+   "group": "Training",
+   "prov_text": "[Stated, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "name": "ImageDream",
+   "value": "guidance 5, 30 steps, elevation 0",
+   "group": "Inference",
+   "prov_text": "[Assumed, `infer_3d.py:L119`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "`infer_3d.py:L119`"
+   }
+  },
+  {
+   "name": "input frame rate",
+   "value": "15 FPS (videos above 15 FPS are subsampled)",
+   "group": "Inference",
+   "prov_text": "[Stated, App. B] example; [Assumed, `infer_4d.py:L175`]",
+   "prov": {
+    "label": "stated",
+    "cite": "App. B"
+   }
+  },
+  {
+   "name": "timing",
+   "value": "0.3 s per L4GM pass (T = 16), 2 s sparse views, 0.065 s per interpolated pair, RTX 4080 Super 16 GB",
+   "group": "Inference",
+   "prov_text": "[Stated, §6.1, App. B]",
+   "prov": {
+    "label": "stated",
+    "cite": "§6.1, App. B"
+   }
+  }
+ ],
+ "config_note": "Shapes are channels first, as in the code: images in the U-Net are a batch of `B·T·V` feature maps `(B·T·V, C, H, W)`. B counts videos per batch, T frames per forward pass, V views per frame. The main configuration is the reconstruction model in training (T = 8); the inference setting (T = 16) and the interpolation model (T = 4) reuse the same weights layout. Code facts are [Assumed] with file and line at commit `b857d67` of nv-tlabs/L4GM-official.",
+ "stages_intro": "L4GM runs in 13 stages. Stage 3.1 runs once per video at inference only. Stages 3.2–3.10 are the reconstruction network itself (the LGM U-Net plus temporal attention); 3.4 and 3.5 describe the two attention units that 3.6–3.8 repeat. Stage 3.11 exists only in training, and 3.12–3.13 are the inference procedures for long and high-frame-rate output. Worked examples use the training setting B = 1, T = 8, V = 4 (32 images per pass) unless they say T = 16.",
+ "interactions": {
+  "intro": "L4GM is LGM plus 16 temporal attention layers, an input convention (one real view, three frozen side views) and two inference procedures. The pieces interact in one direction at inference: side views of frame 1 → per-chunk reconstruction → optional interpolation. In training only the reconstruction network and its rendering loss are used, on rendered data with ground-truth side views at t = 1.",
+  "roles": [
+   {
+    "component": "Multiview initialization (3.1)",
+    "text": "supplies the three unseen views of frame 1, aligned to the video camera; the only use of a generative model."
+   },
+   {
+    "component": "Input grid (3.2)",
+    "text": "presents a video as LGM-format input; the frozen side views make the network infer their motion."
+   },
+   {
+    "component": "Convolution blocks (3.3, 3.9)",
+    "text": "per-image feature extraction and decoding; unchanged from LGM."
+   },
+   {
+    "component": "Cross-view attention (3.4)",
+    "text": "makes the four views of one time step agree on one 3D object; from LGM."
+   },
+   {
+    "component": "Temporal attention (3.5)",
+    "text": "makes each view agree with itself across time and carries motion from the real view into the side views; new."
+   },
+   {
+    "component": "Attention blocks (3.6–3.8)",
+    "text": "where both attentions run, at 32², 16² and 8²."
+   },
+   {
+    "component": "Gaussian fusion (3.10)",
+    "text": "turns pixels into one 65,536-Gaussian set per frame."
+   },
+   {
+    "component": "Rendering loss (3.11)",
+    "text": "the only training signal, applied per frame from eight cameras."
+   },
+   {
+    "component": "Autoregressive chunks (3.12)",
+    "text": "extends the fixed window to any video length."
+   },
+   {
+    "component": "Interpolation model (3.13)",
+    "text": "raises the frame rate; a fine-tuned copy of the whole network."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Sample an animation, a 1-second clip at 8 FPS (T = 8), 4 input cameras from the 16 fixed ones and 4 supervision cameras from the 32 random ones [Stated, §5, §6.1]."
+     },
+     {
+      "md": "Build the input grid: real frames in all four input views at t = 1, view 1 only at t > 1, the t = 1 side views copied forward; grid distortion on views 2–4 with probability 0.5 [Stated, App. B]; [Assumed, `core/provider_objaverse_4d.py`]."
+     },
+     {
+      "md": "Forward through the U-Net with both attentions → (1, 8, 65,536, 14) Gaussians."
+     },
+     {
+      "md": "Render each frame's Gaussians from its 8 cameras at 512² and compute Eq. 4–6.",
+      "equations": [
+       {
+        "latex": "\\begin{gathered}\\mathcal{L} = \\sum_{t=1}^{T}\\sum_{O \\in \\mathcal{O}\\cup\\mathcal{O}_{\\text{sup}}} \\ell_{t,O} \\\\ \\ell_{t,O} = \\lVert I_t^O - f(P_t,O)\\rVert^2 + \\lambda\\,\\mathcal{L}_{\\text{LPIPS}} \\\\ + \\lVert \\alpha_t^O - g(P_t,O)\\rVert^2\\end{gathered}"
+       }
+      ]
+     },
+     {
+      "md": "Update all parameters with AdamW (lr 4 × 10⁻⁴, OneCycle, clip 1.0, bf16) [Assumed, `main.py`]; 200 epochs on 128 A100 GPUs, about one day [Stated, App. B]."
+     },
+     {
+      "md": "Interpolation model: initialize from the trained L4GM, set T = 4, train on 24-FPS clips with blended middle frames for 100 epochs on 64 GPUs [Stated, App. A–B]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Segment the object and crop the video to 256 × 256; subsample to 15 FPS if faster [Stated, App. B, App. G]."
+     },
+     {
+      "md": "Generate J₁ with ImageDream, reconstruct with LGM, align the azimuth, render four views (about 2 s) [Stated, §4.1, App. E]."
+     },
+     {
+      "md": "Run L4GM on chunks of T = 16 frames with one-frame overlap (0.3 s each) [Stated, §6.1, App. A]."
+     },
+     {
+      "md": "Optionally run the interpolation model on every frame pair (0.065 s each) for 3× frame rate [Stated, §6.1]."
+     },
+     {
+      "md": "Render the Gaussian sequence from any camera, or export it."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-5"
+  ]
+ },
+ "params": [
+  {
+   "name": "conv_in (3 × 3, 9 → 64)",
+   "value": 5248,
+   "how": "9 · 64 · 9 + 64",
+   "expr": "9*C_in*C0 + C0",
+   "nodes": [
+    "stem"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "9 · 64 · 9 + 64"
+   }
+  },
+  {
+   "name": "D0–D2 (conv only)",
+   "value": 3548864,
+   "how": "185,152 + 673,408 + 2,690,304 (ResBlocks + stride-2 convs, §3.3)",
+   "expr": "(9*(C0)*(C0) + C0 + 9*C0^2 + C0 + 2*(C0) + 2*C0) + (9*(C0)*(C0) + C0 + 9*C0^2 + C0 + 2*(C0) + 2*C0) + (9*C0^2 + C0) + (9*(C0)*(C1) + C1 + 9*C1^2 + C1 + 2*(C0) + 2*C1 + (C0)*C1 + C1) + (9*(C1)*(C1) + C1 + 9*C1^2 + C1 + 2*(C1) + 2*C1) + (9*C1^2 + C1) + (9*(C1)*(C2) + C2 + 9*C2^2 + C2 + 2*(C1) + 2*C2 + (C1)*C2 + C2) + (9*(C2)*(C2) + C2 + 9*C2^2 + C2 + 2*(C2) + 2*C2) + (9*C2^2 + C2)",
+   "nodes": [
+    "stem"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "185,152 + 673,408 + 2,690,304 (ResBlocks + stride-2 convs, §3.3)"
+   }
+  },
+  {
+   "name": "D3–D5 LGM weights (ResBlocks, cross-view attention, down-samplers)",
+   "value": 110410240,
+   "how": "12,854,784 + 51,399,680 + 46,155,776",
+   "expr": "(9*(C2)*(C3) + C3 + 9*C3^2 + C3 + 2*(C2) + 2*C3 + (C2)*C3 + C3) + (9*(C3)*(C3) + C3 + 9*C3^2 + C3 + 2*(C3) + 2*C3) + (4*C3^2 + 3*C3) + (4*C3^2 + 3*C3) + (9*C3^2 + C3) + (9*(C3)*(C4) + C4 + 9*C4^2 + C4 + 2*(C3) + 2*C4 + (C3)*C4 + C4) + (9*(C4)*(C4) + C4 + 9*C4^2 + C4 + 2*(C4) + 2*C4) + (4*C4^2 + 3*C4) + (4*C4^2 + 3*C4) + (9*C4^2 + C4) + (9*(C4)*(C5) + C5 + 9*C5^2 + C5 + 2*(C4) + 2*C5) + (9*(C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5) + 2*C5) + (4*C5^2 + 3*C5) + (4*C5^2 + 3*C5)",
+   "nodes": [
+    "d_res",
+    "d_va"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "12,854,784 + 51,399,680 + 46,155,776"
+   }
+  },
+  {
+   "name": "D3–D5 temporal attention (6 layers, new)",
+   "value": 18889728,
+   "how": "2 · (4 · 512² + 3 · 512) + 4 · (4 · 1024² + 3 · 1024) = 2 · 1,050,112 + 4 · 4,197,376",
+   "expr": "2*(4*C3^2 + 3*C3) + 2*(4*C4^2 + 3*C4) + 2*(4*C5^2 + 3*C5)",
+   "nodes": [
+    "d_ta"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2 · (4 · 512² + 3 · 512) + 4 · (4 · 1024² + 3 · 1024) = 2 · 1,050,112 + 4 · 4,197,376"
+   }
+  },
+  {
+   "name": "Mid block LGM weights (2 ResBlocks + cross-view attention)",
+   "value": 41958400,
+   "how": "2 · 18,880,512 + 4,197,376",
+   "expr": "(9*(C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5) + 2*C5) + (9*(C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5) + 2*C5) + (4*C5^2 + 3*C5)",
+   "nodes": [
+    "mid"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2 · 18,880,512 + 4,197,376"
+   }
+  },
+  {
+   "name": "Mid temporal attention (1 layer, new)",
+   "value": 4197376,
+   "how": "4 · 1024² + 3 · 1024",
+   "expr": "(4*C5^2 + 3*C5)",
+   "nodes": [
+    "mid"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4 · 1024² + 3 · 1024"
+   }
+  },
+  {
+   "name": "U0–U2 LGM weights (9 ResBlocks, 9 cross-view attentions, up-samplers)",
+   "value": 250966016,
+   "how": "113,284,096 + 108,040,192 + 29,641,728",
+   "expr": "(9*(C5 + C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C5) + 2*C5 + (C5 + C5)*C5 + C5) + (9*(C5 + C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C5) + 2*C5 + (C5 + C5)*C5 + C5) + (9*(C5 + C4)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C4) + 2*C5 + (C5 + C4)*C5 + C5) + (4*C5^2 + 3*C5) + (4*C5^2 + 3*C5) + (4*C5^2 + 3*C5) + (9*C5^2 + C5) + (9*(C5 + C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C5) + 2*C5 + (C5 + C5)*C5 + C5) + (9*(C5 + C5)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C5) + 2*C5 + (C5 + C5)*C5 + C5) + (9*(C5 + C3)*(C5) + C5 + 9*C5^2 + C5 + 2*(C5 + C3) + 2*C5 + (C5 + C3)*C5 + C5) + (4*C5^2 + 3*C5) + (4*C5^2 + 3*C5) + (4*C5^2 + 3*C5) + (9*C5^2 + C5) + (9*(C5 + C3)*(C3) + C3 + 9*C3^2 + C3 + 2*(C5 + C3) + 2*C3 + (C5 + C3)*C3 + C3) + (9*(C3 + C3)*(C3) + C3 + 9*C3^2 + C3 + 2*(C3 + C3) + 2*C3 + (C3 + C3)*C3 + C3) + (9*(C3 + C2)*(C3) + C3 + 9*C3^2 + C3 + 2*(C3 + C2) + 2*C3 + (C3 + C2)*C3 + C3) + (4*C3^2 + 3*C3) + (4*C3^2 + 3*C3) + (4*C3^2 + 3*C3) + (9*C3^2 + C3)",
+   "nodes": [
+    "u_res",
+    "u_va"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "113,284,096 + 108,040,192 + 29,641,728"
+   }
+  },
+  {
+   "name": "U0–U2 temporal attention (9 layers, new)",
+   "value": 28334592,
+   "how": "6 · 4,197,376 + 3 · 1,050,112",
+   "expr": "6*(4*C5^2 + 3*C5) + 3*(4*C3^2 + 3*C3)",
+   "nodes": [
+    "u_ta"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "6 · 4,197,376 + 3 · 1,050,112"
+   }
+  },
+  {
+   "name": "U3–U4 (conv only)",
+   "value": 8137472,
+   "how": "6,626,560 + 1,510,912",
+   "expr": "(9*(C3 + C2)*(C2) + C2 + 9*C2^2 + C2 + 2*(C3 + C2) + 2*C2 + (C3 + C2)*C2 + C2) + (9*(C2 + C2)*(C2) + C2 + 9*C2^2 + C2 + 2*(C2 + C2) + 2*C2 + (C2 + C2)*C2 + C2) + (9*(C2 + C1)*(C2) + C2 + 9*C2^2 + C2 + 2*(C2 + C1) + 2*C2 + (C2 + C1)*C2 + C2) + (9*C2^2 + C2) + (9*(C2 + C1)*(C1) + C1 + 9*C1^2 + C1 + 2*(C2 + C1) + 2*C1 + (C2 + C1)*C1 + C1) + (9*(C1 + C1)*(C1) + C1 + 9*C1^2 + C1 + 2*(C1 + C1) + 2*C1 + (C1 + C1)*C1 + C1) + (9*(C1 + C0)*(C1) + C1 + 9*C1^2 + C1 + 2*(C1 + C0) + 2*C1 + (C1 + C0)*C1 + C1)",
+   "nodes": [
+    "u34"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "6,626,560 + 1,510,912"
+   }
+  },
+  {
+   "name": "Output head (GN, 3 × 3 → 14, 1 × 1 14 → 14)",
+   "value": 16608,
+   "how": "2 · 128 + (128 · 14 · 9 + 14) + (14 · 14 + 14)",
+   "expr": "2*C1 + 9*C1*C_out + C_out + C_out^2 + C_out",
+   "nodes": [
+    "head"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2 · 128 + (128 · 14 · 9 + 14) + (14 · 14 + 14)"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter count. Counts are [Derived] by counting the §6.1 skeleton and were checked against the official `core/unet.py` instantiated with the `big` configuration (`official_check.py`): identical per block, total 466,464,544 including the 1 × 1 head convolution of `core/models.py:L53`. \"LGM weights\" are the layers initialized from the pretrained LGM; \"temporal\" rows are the new layers; in total 415,042,848 LGM + 51,421,696 temporal (+12.4%). The interpolation model has the same architecture and count.\n\nCompute is distributed differently from weights. Per forward pass at T = 8 the attention score products cost about 0.78 TMAC for cross-view and 1.56 TMAC for temporal attention; at T = 16 they cost 1.56 and 6.24 TMAC, because cross-view cost grows linearly and temporal cost quadratically with T [Derived]. The convolution part grows linearly with the number of images (B·T·V).",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Multiview init (inference)",
+    "input": "I₁ `(1, 3, 256, 256)`",
+    "ops": "ImageDream → LGM → 360 azimuth renders, argmin MSE → 4 renders",
+    "output": "J₁ `(4, 3, 256, 256)`",
+    "prov": "[Stated, §4.1, App. E]; sampler settings [Assumed, `infer_3d.py`]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Input grid + Plücker",
+    "input": "frames `(8, 3, 256, 256)`, J₁",
+    "ops": "copy side views over time; rays (o × d, d); concat",
+    "output": "`(32, 9, 256, 256)`",
+    "prov": "[Stated, §4.2]; normalization, masking [Assumed, provider]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Stem + D0–D2",
+    "input": "`(32, 9, 256, 256)`",
+    "ops": "conv 9 → 64; 3 × (2 Res + stride-2 conv)",
+    "output": "`(32, 256, 32, 32)`",
+    "prov": "widths [Stated, App. B]; layers [Assumed, `core/unet.py`]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Cross-view attention (unit)",
+    "input": "`(32, C, r, r)`",
+    "ops": "GN; (B T)(V H W) C; 16 heads; residual / √2",
+    "output": "`(32, C, r, r)`",
+    "prov": "[Stated, Fig. 2]; heads, scale [Assumed]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Temporal attention (unit, new)",
+    "input": "`(32, C, r, r)`",
+    "ops": "GN; (B V)(T H W) C; 16 heads; residual / √2",
+    "output": "`(32, C, r, r)`",
+    "prov": "[Stated, Eq. 1–3, App. B]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "D3–D5",
+    "input": "`(32, 256, 32, 32)`",
+    "ops": "3 × [2 × (Res, VA, TA)] + 2 stride-2 convs",
+    "output": "`(32, 1024, 8, 8)`",
+    "prov": "[Stated, App. B]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Mid block",
+    "input": "`(32, 1024, 8, 8)`",
+    "ops": "Res, VA, TA, Res",
+    "output": "`(32, 1024, 8, 8)`",
+    "prov": "[Stated, App. B]; order [Assumed]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "U0–U2",
+    "input": "`(32, 1024, 8, 8)` + skips",
+    "ops": "3 × [3 × (cat, Res, VA, TA) + up]",
+    "output": "`(32, 512, 64, 64)`",
+    "prov": "[Stated, App. B]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "U3–U4 + head",
+    "input": "`(32, 512, 64, 64)` + skips",
+    "ops": "2 × [3 × (cat, Res)], 1 up; GN, SiLU, conv → 14, 1 × 1",
+    "output": "`(32, 14, 128, 128)`",
+    "prov": "[Stated, App. B]; head [Assumed, code]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Gaussians + fusion",
+    "input": "`(32, 14, 128, 128)`",
+    "ops": "activations; concat 4 views per frame",
+    "output": "`(1, 8, 65536, 14)`",
+    "prov": "[Stated, §3, §4.2]; activations [Assumed, `core/models.py`]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Render + loss (training)",
+    "input": "`(1, 8, 65536, 14)` + 8 cams per frame",
+    "ops": "gsplat 512²; MSE + λ LPIPS (RGB), MSE (alpha)",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 4–6, App. B]; λ = 1 [Assumed]",
+    "stage": "s3-11"
+   },
+   {
+    "number": "3.12",
+    "module": "Autoregressive chunks",
+    "input": "`(150, 3, 256, 256)`",
+    "ops": "chunks of 16, overlap 1, side views from renders of P_T",
+    "output": "`(1, 150, 65536, 14)`",
+    "prov": "[Stated, §4.3, App. A]",
+    "stage": "s3-12"
+   },
+   {
+    "number": "3.13",
+    "module": "4D interpolation",
+    "input": "2 four-view sets",
+    "ops": "lerp middles (1/3, 2/3); L4GM with T = 4",
+    "output": "`(1, 4, 65536, 14)` per pair",
+    "prov": "[Stated, §4.3, App. A]",
+    "stage": "s3-13"
+   }
+  ],
+  "intro": "Shapes for B = 1, T = 8, V = 4 (32 images per pass); at inference T = 16 doubles the first dimension."
+ },
+ "impl": {
+  "intro": "The official repository (nv-tlabs/L4GM-official, commit `b857d67`) contains training (`main.py`), the 4D data providers, the model (`core/unet.py`, `core/models.py`, `core/gs.py`) and inference scripts (`infer_3d.py` for the multiview initialization, `infer_4d.py` for chunked reconstruction and interpolation). The skeleton below re-implements the network with the same module layout; its per-block parameter counts equal the official module's.",
+  "full_code": "import math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n# L4GM = LGM's asymmetric U-Net + one temporal self-attention after every cross-view attention.\n# Channel plan from paper App. B; layer order, heads, skip_scale and head layout follow\n# nv-tlabs/L4GM-official @ b857d67 (core/unet.py, core/models.py).\nDOWN = (64, 128, 256, 512, 1024, 1024)\nDOWN_ATTN = (False, False, False, True, True, True)\nUP = (1024, 1024, 512, 256, 128)\nUP_ATTN = (True, True, True, False, False)\nSKIP = 1 / math.sqrt(2)          # skip_scale = sqrt(0.5)\nHEADS = 16\n\n\nclass ResBlock(nn.Module):\n    def __init__(self, cin, cout):\n        super().__init__()\n        self.norm1, self.conv1 = nn.GroupNorm(32, cin), nn.Conv2d(cin, cout, 3, 1, 1)\n        self.norm2, self.conv2 = nn.GroupNorm(32, cout), nn.Conv2d(cout, cout, 3, 1, 1)\n        self.shortcut = nn.Conv2d(cin, cout, 1) if cin != cout else nn.Identity()\n\n    def forward(self, x):\n        h = self.conv1(F.silu(self.norm1(x)))\n        h = self.conv2(F.silu(self.norm2(h)))\n        return (h + self.shortcut(x)) * SKIP\n\n\nclass Attn(nn.Module):\n    \"\"\"GroupNorm + multi-head self-attention (qkv without bias) + residual, on a token grouping\n    chosen by `mode`: 'view' = LGM cross-view, 'time' = L4GM temporal (paper Eq. 1-3).\"\"\"\n    def __init__(self, dim, mode, V, T):\n        super().__init__()\n        self.mode, self.V, self.T, self.h = mode, V, T, HEADS\n        self.norm = nn.GroupNorm(32, dim)\n        self.qkv = nn.Linear(dim, 3 * dim, bias=False)\n        self.proj = nn.Linear(dim, dim)\n\n    def forward(self, x):                                  # x: (B*T*V, C, H, W)\n        BTV, C, H, W = x.shape\n        V, T = self.V, self.T\n        B = BTV // (T * V)\n        y = self.norm(x).view(B, T, V, C, H, W)\n        if self.mode == \"view\":                            # (B T) (V H W) C\n            y = y.permute(0, 1, 2, 4, 5, 3).reshape(B * T, V * H * W, C)\n        else:                                              # (B V) (T H W) C\n            y = y.permute(0, 2, 1, 4, 5, 3).reshape(B * V, T * H * W, C)\n        S, N, _ = y.shape\n        q, k, v = self.qkv(y).view(S, N, 3, self.h, C // self.h).permute(2, 0, 3, 1, 4)\n        y = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(S, N, C)\n        y = self.proj(y)\n        if self.mode == \"view\":\n            y = y.view(B, T, V, H, W, C).permute(0, 1, 2, 5, 3, 4)\n        else:\n            y = y.view(B, V, T, H, W, C).permute(0, 2, 1, 5, 3, 4)\n        y = y.reshape(BTV, C, H, W)\n        assert y.shape == x.shape\n        return (x + y) * SKIP\n\n\nclass Down(nn.Module):\n    def __init__(self, cin, cout, attn, down, V, T, temporal=True):\n        super().__init__()\n        self.nets = nn.ModuleList([ResBlock(cin if i == 0 else cout, cout) for i in range(2)])\n        self.attns = nn.ModuleList([Attn(cout, \"view\", V, T) if attn else nn.Identity() for _ in range(2)])\n        self.t_attns = nn.ModuleList([Attn(cout, \"time\", V, T) if attn and temporal else nn.Identity() for _ in range(2)])\n        self.down = nn.Conv2d(cout, cout, 3, 2, 1) if down else None\n\n    def forward(self, x):\n        xs = []\n        for net, a, t in zip(self.nets, self.attns, self.t_attns):\n            x = t(a(net(x)))\n            xs.append(x)\n        if self.down is not None:\n            x = self.down(x)\n            xs.append(x)\n        return x, xs\n\n\nclass Mid(nn.Module):\n    def __init__(self, c, V, T, temporal=True):\n        super().__init__()\n        self.nets = nn.ModuleList([ResBlock(c, c), ResBlock(c, c)])\n        self.attn = Attn(c, \"view\", V, T)\n        self.t_attn = Attn(c, \"time\", V, T) if temporal else nn.Identity()\n\n    def forward(self, x):\n        return self.nets[1](self.t_attn(self.attn(self.nets[0](x))))\n\n\nclass Up(nn.Module):\n    def __init__(self, cin, cskip_last, cout, attn, up, V, T, temporal=True):\n        super().__init__()\n        self.nets = nn.ModuleList([ResBlock((cin if i == 0 else cout) + (cskip_last if i == 2 else cout), cout) for i in range(3)])\n        self.attns = nn.ModuleList([Attn(cout, \"view\", V, T) if attn else nn.Identity() for _ in range(3)])\n        self.t_attns = nn.ModuleList([Attn(cout, \"time\", V, T) if attn and temporal else nn.Identity() for _ in range(3)])\n        self.up = nn.Conv2d(cout, cout, 3, 1, 1) if up else None\n\n    def forward(self, x, xs):\n        for net, a, t in zip(self.nets, self.attns, self.t_attns):\n            x = t(a(net(torch.cat([x, xs.pop()], 1))))\n        if self.up is not None:\n            x = self.up(F.interpolate(x, scale_factor=2.0, mode=\"nearest\"))\n        return x\n\n\nclass L4GM(nn.Module):\n    def __init__(self, V=4, T=8, temporal=True):\n        super().__init__()\n        self.V, self.T = V, T\n        self.conv_in = nn.Conv2d(9, DOWN[0], 3, 1, 1)\n        cin, downs = DOWN[0], []\n        for i, c in enumerate(DOWN):\n            downs.append(Down(cin, c, DOWN_ATTN[i], i != len(DOWN) - 1, V, T, temporal)); cin = c\n        self.down_blocks = nn.ModuleList(downs)\n        self.mid_block = Mid(DOWN[-1], V, T, temporal)\n        cin, ups = UP[0], []\n        for i, c in enumerate(UP):\n            cskip = DOWN[max(-2 - i, -len(DOWN))]\n            ups.append(Up(cin, cskip, c, UP_ATTN[i], i != len(UP) - 1, V, T, temporal)); cin = c\n        self.up_blocks = nn.ModuleList(ups)\n        self.norm_out = nn.GroupNorm(32, UP[-1])\n        self.conv_out = nn.Conv2d(UP[-1], 14, 3, 1, 1)\n        self.conv = nn.Conv2d(14, 14, 1)                   # extra 1x1 in core/models.py:L53\n\n    def forward(self, x):                                  # x: (B, T*V, 9, H, W)\n        B, TV, Cin, H, W = x.shape\n        assert TV == self.T * self.V and Cin == 9\n        x = self.conv_in(x.reshape(B * TV, Cin, H, W))\n        xss = [x]\n        for blk in self.down_blocks:\n            x, xs = blk(x); xss += xs\n        assert x.shape == (B * TV, DOWN[-1], H // 32, W // 32)\n        x = self.mid_block(x)\n        for blk in self.up_blocks:\n            n = len(blk.nets)\n            x = blk(x, xss[-n:]); xss = xss[:-n]\n        x = self.conv(self.conv_out(F.silu(self.norm_out(x))))\n        h = H // 2\n        assert x.shape == (B * TV, 14, h, h)\n        # one Gaussian per output pixel; concatenate the V views of each frame (paper §4.2)\n        g = x.view(B * self.T, self.V, 14, h, h).permute(0, 1, 3, 4, 2).reshape(B, self.T, self.V * h * h, 14)\n        pos = g[..., 0:3].clamp(-1, 1)\n        opacity = torch.sigmoid(g[..., 3:4])\n        scale = 0.1 * F.softplus(g[..., 4:7])\n        rot = F.normalize(g[..., 7:11], dim=-1)\n        rgb = 0.5 * torch.tanh(g[..., 11:14]) + 0.5\n        out = torch.cat([pos, opacity, scale, rot, rgb], -1)\n        assert out.shape == (B, self.T, self.V * h * h, 14)\n        return out\n\n\ndef count(m):\n    return sum(p.numel() for p in m.parameters())\n\n\nif __name__ == \"__main__\":\n    torch.manual_seed(0)\n    full = L4GM(V=4, T=8)\n    base = L4GM(V=4, T=8, temporal=False)\n    rows = [(\"conv_in\", full.conv_in)] + [(f\"D{i}\", b) for i, b in enumerate(full.down_blocks)] + \\\n           [(\"mid\", full.mid_block)] + [(f\"U{i}\", b) for i, b in enumerate(full.up_blocks)] + \\\n           [(\"head\", nn.ModuleList([full.norm_out, full.conv_out, full.conv]))]\n    for name, m in rows:\n        t = sum(count(a) for a in getattr(m, \"t_attns\", []))\n        if name == \"mid\": t = count(m.t_attn)\n        print(f\"{name:8s} {count(m):>12,d}  temporal {t:>11,d}\")\n    print(f\"L4GM total {count(full):,d}   LGM (no temporal) {count(base):,d}   added {count(full) - count(base):,d}\")\n    # dummy forward, tiny resolution so it runs on CPU: B=1, T=2, V=4, 64x64 -> 4 x 32 x 32 Gaussians per frame\n    small = L4GM(V=4, T=2).eval()\n    with torch.no_grad():\n        out = small(torch.randn(1, 2 * 4, 9, 64, 64))\n    print(\"dummy forward ->\", tuple(out.shape))\n    # temporal attention mixes frames, cross-view attention does not: perturb frame 1 only\n    a_t, a_v = Attn(64, \"time\", 4, 2).eval(), Attn(64, \"view\", 4, 2).eval()\n    x = torch.randn(8, 64, 4, 4); x2 = x.clone(); x2[4:] += torch.randn(4, 64, 4, 4)   # rows 4..7 = frame t=1 (random, GroupNorm removes constants)\n    with torch.no_grad():\n        dt = (a_t(x2) - a_t(x))[:4].abs().max().item()\n        dv = (a_v(x2) - a_v(x))[:4].abs().max().item()\n    print(f\"frame-0 change after editing frame 1: temporal {dt:.3f}, cross-view {dv:.3f}\")",
+  "notes": [
+   "Initialization: all LGM layers from the pretrained LGM checkpoint [Stated, §4.2, App. B]; temporal layers get PyTorch's default init (no zero-init) and are loaded with a shape-tolerant copy [Assumed, `main.py:L57–74`]. Training from scratch fails to converge [Stated, §6.3].",
+   "Normalization: GroupNorm with 32 groups before every convolution pair and every attention; no LayerNorm [Assumed, `core/unet.py`].",
+   "Residual scaling: every ResBlock and attention output is (x + f(x)) / √2 [Assumed, `core/unet.py:L341`].",
+   "Positional encoding: none inside the network. Geometry enters only through the Plücker ray channels [Stated, §4.2]; there is no time embedding [Stated, §6.3] and no token position embedding in either attention [Assumed, code].",
+   "Input normalization: ImageNet mean and std on RGB; rays unnormalized [Assumed, `core/provider_objaverse_4d.py:L213`]."
+  ],
+  "ambiguities": [
+   {
+    "title": "Interpolation training length",
+    "md": "Interpolation training length. Paper: fine-tune for 100 epochs on 64 GPUs [Stated, §6.1, App. B]; readme command: 200 epochs [Assumed, `readme.md` L67]. Consequence: only training cost. The page follows the paper. Test: compare checkpoints' metadata if released."
+   },
+   {
+    "title": "Reconstruction checkpoint",
+    "md": "Reconstruction checkpoint. Paper trains 200 epochs [Stated, §6.1]; the released checkpoint uses 500 epochs [Assumed, `readme.md` L56]. Results reproduced with the release may be better than the paper's. The page follows the paper for the description."
+   },
+   {
+    "title": "Which model reconstructs P_init in 3.1",
+    "md": "Which model reconstructs P_init in 3.1. Paper: \"the 3D LGM\" [Stated, §4.1]; release: the L4GM checkpoint with T = 1 [Assumed, `infer_3d.py:L46–62`, readme step 1]. With T = 1 temporal attention acts as within-view attention. Test: run both on the same ImageDream views and compare the aligned renders."
+   },
+   {
+    "title": "Loss normalization",
+    "md": "Loss normalization. Eq. 4–5 sum squared errors over t and cameras; the code averages over all pixels, renders and frames and computes LPIPS on 256² down-sampled images [Assumed, `core/models.py:L176–186`]. Only the relative weight of LPIPS changes. The page follows the code for λ = 1."
+   },
+   {
+    "title": "Training camera layout",
+    "md": "Training camera layout. The paper says input cameras are sampled from the 16 fixed ones [Stated, §5]; the code draws 4 distinct cameras at random, not necessarily 90° apart, and re-centres poses on camera 1 [Assumed, `core/provider_objaverse_4d.py:L108–111, L180–182`], while inference always uses 0°, 90°, 180°, 270°. The page follows the code. Test: evaluate with non-orthogonal inference views."
+   },
+   {
+    "title": "Camera jitter",
+    "md": "Camera jitter. The code supports orbit jitter on views 2–4 (default probability 0.5), but the documented training command disables it [Assumed, `core/options.py:L78`, `readme.md`]; the paper mentions only grid distortion. The page assumes no jitter."
+   },
+   {
+    "title": "Fig",
+    "md": "Fig. 6 values. The paper plots ablation PSNR curves without a table; the values on this page are read from the PDF's vector paths with an estimated error of ±0.05 dB, and are training-set PSNRs on the 25% subset."
+   },
+   {
+    "title": "Temporal attention extent",
+    "md": "Temporal attention extent. Eq. 1 makes each sequence cover all T·H·W tokens of a view; the paper does not compare it with per-pixel temporal attention. Not specified whether the choice matters."
+   }
+  ],
+  "checklist": [
+   "Dummy forward of the §6.1 skeleton: input `(1, T·V, 9, H, W)` gives `(1, T, V·(H/2)², 14)`; checked on CPU with T = 2, 64 × 64 → `(1, 2, 4096, 14)`.",
+   "Parameter count: 466,464,544 with temporal attention, 415,042,848 without; per block identical to `core/unet.py` (`official_check.py`).",
+   "Temporal attention mixes frames and cross-view attention does not: editing frame 2 changes frame 1's output of the temporal layer (max |Δ| 0.073) and leaves the cross-view layer's frame-1 output unchanged (0.000).",
+   "Input grid: views 2–4 identical at all t > 1; supervision images are the true time-t renders.",
+   "Gaussian count per frame = 4 × 128² = 65,536; channel order (pos, opacity, scale, rotation, RGB).",
+   "Autoregressive chunking at T = 16 on 150 frames uses 10 passes and keeps 150 Gaussian sets.",
+   "Interpolation on 150 frames returns 448 sets."
+  ]
+ },
+ "overview_figure": "fig-1"
+}

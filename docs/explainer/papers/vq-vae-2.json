@@ -1,0 +1,3332 @@
+{
+ "schema_version": 1,
+ "id": "vq-vae-2",
+ "source": {
+  "kind": "paper",
+  "converted_at": "2026-11-25",
+  "notes": [
+   "Built from the paper (arXiv v1, 2 Jun 2019) only: no official VQ-VAE-2 code exists. Completion added symbol kinds/expressions, main graph, stage shapes/steps/attention/track/links, parameter expressions (equal to the per-module counts of work/vq-vae-2/skeleton.py: 605,924,995 incl. 65,536 codebook buffer values) and anchors for Figures 1, 4 and 7.",
+   "Layer-level stage-1 details follow the Sonnet v1 VQ-VAE example and VectorQuantizerEMA that the paper says it used (footnotes 2–3), read at deepmind/sonnet@cd5b5fa (branch v1); cited as [Assumed, Sonnet v1 file]. Prior block internals (causal conv type, gating, class bias, conditioning injection) are an assumed Gated PixelCNN / PixelSNAIL-style design sized by Table 3.",
+   "No parameter count is reported in the paper, so there is no reported_params check; the prior counts depend on reading Table 3's 'residual units' as the gated block's inner width (doc §6.3 item 4).",
+   "Only the ImageNet 256 config is wired; the FFHQ 1024 three-level config is listed in §2.2 (Tables 4–5). B, H and W are what-if inputs; code-map sizes follow H/4 and H/8.",
+   "Edge labels: fan-outs from the top quantizer (to decoder, top-to-bottom path, top prior), the class label, and the fan-ins at the decoder and sampler carry a short label and no shape; shapes stay in the stage cards.",
+   "Graph: the class label is not a separate node (it would sit inside the VQ-VAE box and cross it); it appears in the prior node labels p(e_top | y), p(e_bot | e_top, y), in the stage cards and in Figure 1. The decoder appears twice (training node and an inference node 'Frozen decoder (same weights)') so the sampling path needs no upward edge.",
+   "Tags: new family values 'VQ-VAE' and 'autoregressive' (no existing value fits); representation 'VQ tokens' reused from OccSora."
+  ],
+  "paper_url": "https://arxiv.org/abs/1906.00446"
+ },
+ "meta": {
+  "title": "#306 VQ-VAE-2 — Generating Diverse High-Fidelity Images with VQ-VAE-2",
+  "catalog_no": "306",
+  "short_name": "VQ-VAE-2",
+  "byline": "Razavi et al., NeurIPS 2019 · Paper: https://arxiv.org/abs/1906.00446",
+  "links": {
+   "arxiv": "https://arxiv.org/abs/1906.00446",
+   "pdf": "https://arxiv.org/pdf/1906.00446"
+  },
+  "authors": [
+   "Razavi et al."
+  ],
+  "summary": "Making large, realistic and varied images with a model that also gives a proper probability for every image is hard: GANs such as BigGAN produce sharp pictures but drop parts of the data (fewer kinds of fish poses, fewer bird views), while likelihood models that predict pixels one by one cover the data but are slow and spend their capacity on invisible detail. The first VQ-VAE already compressed images into a small grid of discrete codes and fitted an autoregressive model on that grid, but with one code map and a modest prior its samples were blurry and lacked global coherence. VQ-VAE-2 splits the codes into two levels, a coarse top map for global shape and a finer bottom map for texture, and fits a much larger autoregressive prior to each level: the top one with self-attention for long-range structure, the bottom one conditioned on the top codes. On ImageNet at 256 × 256, a classifier trained only on its samples reaches 54.83% top-1 accuracy on real test images against 42.65% for BigGAN-deep, a sign of more varied samples, while BigGAN-deep keeps slightly higher precision and a better FID.",
+  "overview": [
+   {
+    "md": "The task is high-resolution image generation (here class-conditional ImageNet at 256 × 256 and unconditional faces at 1024 × 1024) with a model that is both high-fidelity and diverse [Stated, Abstract, §1, §5]. The paper sorts earlier generators into two groups, each with a concrete limitation [Stated, §1]:",
+    "heading": "1.1 Problem and prior work"
+   },
+   {
+    "md": "- GANs (Goodfellow et al. 2014; BigGAN, Brock et al. 2019; StyleGAN, Karras et al. 2019). A generator maps noise to an image and a discriminator supplies the loss. Large GANs give sharp, high-resolution images, but their samples \"do not fully capture the diversity of the true distribution\" (mode collapse), they have no likelihood, and there is no test-set measure of overfitting; they are compared through sample-based scores such as Inception Score and FID [Stated, §1].\n- Likelihood models: VAEs, normalizing flows (NICE, RealNVP, Glow) and autoregressive pixel models (PixelRNN/PixelCNN, van den Oord et al. 2016). They maximize the probability of the training data, so in principle they cover all modes and can be checked on held-out data. But maximizing likelihood directly in pixel space is hard: pixel NLL is a poor measure of visual quality, nothing pushes the model to care about global structure, and sampling a pixel model one value at a time is very slow for large images [Stated, §1]. Multi-scale designs (Reed et al. 2017; Subscale Pixel Networks, Menick & Kalchbrenner 2019) help but trade speed for quality [Stated, §1, §4].\n- VQ-VAE v1 (van den Oord et al. 2017), the starting point. An encoder compresses the image into a grid of discrete codes from a learned codebook, a decoder reconstructs the image, and a PixelCNN prior is then fitted to the code grid, so the slow autoregressive model runs on a small grid instead of on pixels [Stated, §1, §2.1]. In v1 that was a single code map (a 32 × 32 map for 128 × 128 ImageNet [Assumed, from the v1 paper §4.2; not restated in this paper]) and a plain PixelCNN prior; samples were far from GAN quality. The v2 abstract states the aim as samples \"of much higher coherence and fidelity than possible before\" [Stated, Abstract].\n- Hierarchical autoregressive models with autoregressive decoders (Dieleman et al. 2018 for music; De Fauw et al. 2019 for images). They also use code hierarchies, but decode with an autoregressive model in pixel or audio space, which is slow and suffers from \"hierarchy collapse\" that needs special mitigation [Stated, §4]."
+   },
+   {
+    "md": "The gap the paper sets out to close: a likelihood-based model whose samples rival a state-of-the-art GAN in fidelity on ImageNet, keeps the diversity and the held-out likelihood of likelihood models, and samples fast enough for 256 × 256 and 1024 × 1024 images [Stated, Abstract, §1]."
+   },
+   {
+    "md": "Core idea: use lossy compression to throw away detail that the eye does not notice, then spend all the expensive autoregressive modelling on the small grid of discrete codes that remains; organize the codes in a hierarchy so that a global map and a local map can each get a prior suited to them [Stated, §1, §3.1].",
+    "heading": "1.2 Key idea and main contributions"
+   },
+   {
+    "md": "1. A hierarchical VQ-VAE. The 256 × 256 image is encoded into a 64 × 64 bottom code map and a 32 × 32 top code map, each quantized with its own codebook of 512 vectors and updated by exponential moving averages; the bottom encoder sees both the pixels and the top codes, so the two maps hold complementary information (global shape vs local texture) [Stated, §3.1, Fig. 2a, Algorithm 1, Table 5]. This addresses v1's single map, which had to hold every detail at one scale, and keeps the encoder and decoder feed-forward and fast, avoiding the slow autoregressive decoders and hierarchy collapse of Dieleman et al. and De Fauw et al. [Stated, §4]."
+   },
+   {
+    "md": "2. Scaled, level-specific autoregressive priors. The top prior is a large PixelCNN with causal multi-head self-attention every five layers (PixelSNAIL-style) and a deep 1 × 1 residual output stack; the bottom prior has no attention but a deep conditioning stack that reads the top codes [Stated, §3.2, Table 3]. This addresses the weak global coherence of v1 samples: attention gives the top prior a receptive field over the whole image, while the bottom prior stays affordable at 64 × 64. Each prior is trained separately, so each can use a full accelerator [Stated, §3.2]."
+   },
+   {
+    "md": "3. Classifier-based rejection sampling. A pre-trained ImageNet classifier scores each sample by the probability of its intended class, and low-scoring samples are rejected; the rejection rate trades diversity for quality [Stated, §3.3]. This addresses the quality loss from accumulated errors in ancestral sampling, and gives a quality–diversity knob comparable to BigGAN's truncation trick."
+   },
+   {
+    "md": "4. An evaluation beyond FID: train/validation NLL to show the priors do not overfit, precision–recall, and Classification Accuracy Score (CAS) against BigGAN-deep [Stated, §5.2–5.3, Tables 1–2, Fig. 7]. This addresses the lack of an overfitting measure for GANs."
+   },
+   {
+    "md": "VQ-VAE-2 is trained in two stages, and the second stage only sees the discrete codes produced by the first.",
+    "heading": "1.3 How the technique works"
+   },
+   {
+    "md": "Stage 1 is a compressor, the hierarchical VQ-VAE. An encoder made of strided convolutions halves the 256 × 256 image twice, giving a 64 × 64 grid of 128-number feature vectors (the \"bottom\" features). A second, smaller encoder halves that grid once more to 32 × 32 and projects every cell to a 64-number vector. That vector is then quantized: it is replaced by the closest of K = 512 learned prototype vectors stored in a codebook (Eq. 1). Only the index of the chosen prototype, a number between 0 and 511, needs to be kept, so the 32 × 32 top map is a grid of 1,024 small integers. The top codes are decoded back up to 64 × 64 and concatenated with the bottom features; a 1 × 1 convolution mixes the two, and a second codebook quantizes the result into the 64 × 64 bottom map of 4,096 integers. Because the bottom encoder can see what the top codes already describe, it only has to add what is missing, which in practice is local texture and fine detail (paper Fig. 3). The decoder takes both quantized maps, upsamples the top one to 64 × 64, concatenates them and runs a few residual blocks and two strided transposed convolutions back to a 256 × 256 image. Training minimizes the squared reconstruction error plus a \"commitment\" penalty that keeps the encoder's outputs close to their chosen prototypes (Eq. 2). Choosing the nearest prototype has no gradient, so the decoder's gradient is copied straight through to the encoder (the straight-through estimator). The prototypes themselves are not trained by gradient descent: each one is moved towards the running average of the encoder vectors that were assigned to it, with decay γ = 0.99 (EMA updates). In total the image's 196,608 colour values are replaced by 5,120 integers, about 38 times fewer [Derived]."
+   },
+   {
+    "md": "Stage 2 learns which code maps are likely, using autoregressive priors. Every training image is encoded once into its two index maps. The top prior reads the 32 × 32 top map in raster order (row by row, left to right) and predicts a probability over the 512 codes at each position given all earlier positions and the class label: p(code at position i | codes before i, class). It is a PixelCNN, a stack of convolutions masked so that no position can see the future, with gated residual layers, and every five layers a causal self-attention layer that lets each position look at every earlier position in the whole map, which is what keeps far-apart parts of an object consistent. The bottom prior does the same for the 64 × 64 bottom map, but conditioned on the full top map (through a deep non-causal \"conditioning stack\" whose output is upsampled to 64 × 64 and added to every layer) and on the class. It has no attention: at 4,096 positions full attention would be too expensive in memory, and the top codes already supply the global context. Both priors are trained with the ordinary cross-entropy (negative log-likelihood) of the true next code."
+   },
+   {
+    "md": "Generation reverses the pipeline. Sample the top map one code at a time from the top prior given a class (1,024 steps), then sample the bottom map one code at a time from the bottom prior given the class and the top map (4,096 steps), look up the prototype vectors for all indices, and run the feed-forward decoder once. Optionally, draw many samples, score each with a pre-trained ImageNet classifier and keep only those that the classifier assigns most confidently to the requested class. An analogy: stage 1 is like JPEG with a learned two-layer code (a thumbnail sketch plus a detail layer), and stage 2 is a language model that writes new \"sentences\" in that code; the decoder turns them back into pictures."
+   },
+   {
+    "md": "| Setting | Metric | Before (baseline / prior work) | After (this paper) | Source |\n| --- | --- | --- | --- | --- |\n| ImageNet 256², classifier trained on generated samples, tested on real images | CAS top-1 / top-5 (%) | BigGAN-deep 42.65 / 65.92 | VQ-VAE-2 54.83 / 77.59 | [Stated, Table 2] |\n| Same, test images passed through the VQ-VAE first (closes the blur \"domain gap\") | CAS top-1 / top-5 (%) | VQ-VAE-2 on raw test images 54.83 / 77.59 | 58.74 / 80.98 (real-data upper bound 73.09 / 91.47) | [Stated, Table 2] |\n| Classifier-based rejection sampling on/off (§3.3) | FID | without rejection ≈ 30 | with strong rejection ≈ 10 | [Stated, §5.3.1, Fig. 7a] |\n| Rejection (\"critic\") vs truncation for BigGAN-deep | FID vs IS curve | truncation trick | critic rejection gives a better curve than truncation | [Stated, §5.3.1, Fig. 7a] |\n| Diversity vs quality against BigGAN-deep | Precision / Recall (%) | BigGAN-deep: precision up to ≈ 80, recall up to ≈ 15 | VQ-VAE-2: precision ≈ 69–78, recall ≈ 13–17 | [Stated, §5.2.2: \"slightly lower precision, higher recall\"; values read off Fig. 7b, approximate] |\n| FID sensitivity to compression blur | FID of the VQ-VAE's own reconstructions of real images | originals ≈ 2 | reconstructions ≈ 10 | [Stated, §5.3.1] |\n| Overfitting check (no GAN equivalent) | NLL train / validation | — | top prior 3.40 / 3.41, bottom prior 3.45 / 3.45 | [Stated, Table 1] |\n| Reconstruction quality of stage 1 | MSE train / validation | — | 0.0047 / 0.0050 | [Stated, Table 1] |\n| Latent size vs pixels (ImageNet 256²) | values to model autoregressively | 196,608 colour values (pixel PixelCNN) | 1,024 + 4,096 = 5,120 codes, ≈ 38× fewer | [Stated, §1 \"over 30x smaller\"; Derived 196,608 / 5,120 = 38.4] |\n| Sampling cost of the autoregressive model | relative speed | autoregressive model on pixels | about 30× faster in the compressed latent space | [Stated, §1] |\n| Latent hierarchy vs single map (VQ-VAE v1) | reconstruction detail | one map: coarse reconstructions (paper Fig. 3, top-only column) | each extra level adds visible detail (Fig. 3: top / top + middle / all three) | [Stated, Fig. 3, qualitative; no numeric ablation in the paper] |\n| Face images, FFHQ 1024² | qualitative | restricted receptive fields give mismatched eye colours | three-level model keeps matching eyes and symmetric features | [Stated, §5.1, Fig. 6, qualitative] |",
+    "heading": "1.4 Effect: before vs after"
+   },
+   {
+    "md": "What the numbers show. On the diversity-sensitive measures VQ-VAE-2 beats BigGAN-deep: a classifier trained only on VQ-VAE-2 samples generalizes to real ImageNet test images much better (54.83% vs 42.65% top-1), and its recall in the precision–recall plot is higher. On fidelity measures it remains slightly behind: precision is a little lower, and its FID–IS curve (FID ≈ 10 at best) lies above BigGAN-deep's in Fig. 7a. Part of that gap is compression blur: the same FID network scores the VQ-VAE's own reconstructions of real images at about 10 instead of about 2 for the originals, so the paper also reports FID* against reconstructions. Classifier-based rejection is the single strongest lever, taking FID from about 30 to about 10. The paper has no ablation tables for its architectural choices (number of levels, attention in the top prior, conditioning-stack depth, EMA updates); their effect is shown only qualitatively (Fig. 3, Fig. 6) or argued. Costs and limitations: sampling is still sequential, 1,024 + 4,096 prior evaluations per image; the priors are large and trained long (1.6 M and 0.75 M steps, Table 3), and no parameter count, wall-clock time or hardware is reported; MSE training leaves samples slightly blurry and without high-frequency noise, which hurts Inception-based metrics; the paper says measures of quality and diversity are \"in their infancy, and visual inspection is still necessary\" [Stated, §5.3, §5.3.1, §6]."
+   },
+   {
+    "md": "How this doc reads. Section 2 fixes notation. Section 3 walks through 11 stages: the input (3.1); stage 1, the hierarchical VQ-VAE (3.2 bottom encoder, 3.3 top encoder, 3.4 vector quantizer with EMA codebook, 3.5 top-conditioned bottom quantization, 3.6 decoder, 3.7 stage-1 objective); stage 2, the priors (3.8 top prior with attention, 3.9 bottom prior with conditioning stack); and generation (3.10 ancestral sampling and decoding, 3.11 classifier-based rejection). There is no official VQ-VAE-2 code: layer-level details follow the Sonnet v1 VQ-VAE example the paper says it used, and the prior blocks are an assumed PixelSNAIL-style design sized by Table 3; every such choice is tagged [Assumed]."
+   }
+  ],
+  "venue": "NeurIPS 2019",
+  "year": 2019,
+  "focus": "Latent diffusion timeline",
+  "tags": {
+   "task": [
+    "class-conditional image generation",
+    "unconditional image generation"
+   ],
+   "family": [
+    "VQ-VAE",
+    "autoregressive"
+   ],
+   "modality": [
+    "class label → image",
+    "noise → image"
+   ],
+   "representation": [
+    "VQ tokens",
+    "pixels"
+   ]
+  },
+  "takeaways": [
+   "**Two discrete code maps**: a 256² image becomes a 32 × 32 top map (global shape) and a 64 × 64 bottom map (texture), 5,120 codes from two 512-entry codebooks updated by EMA, ≈ 38× fewer values than pixels [Stated, §3.1, Table 5; Derived].",
+   "**All capacity sits in the priors**: a class-conditional PixelCNN with causal self-attention every five layers models the top map, a PixelCNN with a 20-block conditioning stack and no attention models the bottom map; encoder and decoder stay small and feed-forward [Stated, §3.2, Table 3].",
+   "**More diverse than BigGAN-deep**: Classification Accuracy Score 54.83% vs 42.65% top-1 and higher recall, at slightly lower precision and higher FID [Stated, Table 2, §5.2.2, Fig. 7].",
+   "**Classifier-based rejection** is the quality knob: FID ≈ 30 → ≈ 10; no architectural ablations are reported [Stated, §5.3.1]."
+  ],
+  "bibtex": "@inproceedings{razavi2019generating,\n  title={Generating Diverse High-Fidelity Images with VQ-VAE-2},\n  author={Razavi, Ali and van den Oord, Aaron and Vinyals, Oriol},\n  booktitle={Advances in Neural Information Processing Systems},\n  year={2019}\n}"
+ },
+ "figures": [
+  {
+   "id": "fig-1",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 1120 540\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar1\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"26\" font-size=\"15\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">VQ-VAE-2: image → two discrete code maps → autoregressive priors → sampled codes → image</text>\n  <text x=\"20\" y=\"52\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">Stage 1 · hierarchical VQ-VAE (trained first, then frozen)</text>\n  <g data-claude-anchor=\"input\">\n    <rect x=\"20\" y=\"70\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"85\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Image [3.1]</text>\n    <text x=\"85\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">ImageNet 256²</text>\n    <text x=\"85\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"enc-bottom\">\n    <rect x=\"185\" y=\"70\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"260\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Bottom encoder [3.2]</text>\n    <text x=\"260\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">2 × conv s2 + res ×2</text>\n    <text x=\"260\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 128, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"enc-top\">\n    <rect x=\"370\" y=\"70\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"445\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Top encoder [3.3]</text>\n    <text x=\"445\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">conv s2 + res ×2, 1×1</text>\n    <text x=\"445\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 64, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"vq-top\">\n    <rect x=\"555\" y=\"70\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"630\" y=\"94\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Top VQ [3.4]</text>\n    <text x=\"630\" y=\"111\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 × 64 codebook, EMA</text>\n    <text x=\"630\" y=\"127\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">codes (B, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"dec-top\">\n    <rect x=\"555\" y=\"190\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"630\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Top → bottom [3.5]</text>\n    <text x=\"630\" y=\"231\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">res ×2 + convT s2</text>\n    <text x=\"630\" y=\"247\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 64, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"vq-bottom\">\n    <rect x=\"370\" y=\"190\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"445\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Bottom VQ [3.5]</text>\n    <text x=\"445\" y=\"231\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">concat + 1×1, EMA</text>\n    <text x=\"445\" y=\"247\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">codes (B, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"decoder\">\n    <rect x=\"770\" y=\"130\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"845\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Decoder [3.6]</text>\n    <text x=\"845\" y=\"171\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">res ×2 + 2 × convT s2</text>\n    <text x=\"845\" y=\"187\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 3, 256, 256)</text>\n  </g>\n  <g data-claude-anchor=\"loss\">\n    <rect x=\"955\" y=\"130\" width=\"145\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"1027\" y=\"154\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Loss [3.7]</text>\n    <text x=\"1027\" y=\"171\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">MSE + β·commit</text>\n    <text x=\"1027\" y=\"187\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(Eq. 2, EMA)</text>\n  </g>\n  <line x1=\"150\" y1=\"105\" x2=\"183\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"335\" y1=\"105\" x2=\"368\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"520\" y1=\"105\" x2=\"553\" y2=\"105\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"630\" y1=\"140\" x2=\"630\" y2=\"188\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"555\" y1=\"225\" x2=\"522\" y2=\"225\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <path d=\"M260,140 L260,225 L368,225\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <text x=\"266\" y=\"190\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">h_b (B,128,64,64)</text>\n  <path d=\"M705,105 L740,105 L740,150 L768,150\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <text x=\"708\" y=\"98\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">e_top</text>\n  <path d=\"M445,260 L445,290 L845,290 L845,202\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <text x=\"600\" y=\"284\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">e_bottom (B,64,64,64)</text>\n  <line x1=\"920\" y1=\"165\" x2=\"953\" y2=\"165\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <text x=\"20\" y=\"330\" font-size=\"12\" font-weight=\"bold\" fill=\"var(--cds-text-secondary)\">Stage 2 · autoregressive priors over the codes, then sampling</text>\n  <g data-claude-anchor=\"label\">\n    <rect x=\"20\" y=\"350\" width=\"130\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"85\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Class label [3.1]</text>\n    <text x=\"85\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1 of 1000</text>\n    <text x=\"85\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B,)</text>\n  </g>\n  <g data-claude-anchor=\"prior-top\">\n    <rect x=\"185\" y=\"350\" width=\"175\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"272\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Top prior [3.8]</text>\n    <text x=\"272\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">PixelCNN + causal attn</text>\n    <text x=\"272\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">logits (B, 512, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"prior-bottom\">\n    <rect x=\"395\" y=\"350\" width=\"175\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"482\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Bottom prior [3.9]</text>\n    <text x=\"482\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">PixelCNN + cond. stack</text>\n    <text x=\"482\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">logits (B, 512, 64, 64)</text>\n  </g>\n  <g data-claude-anchor=\"sampling\">\n    <rect x=\"605\" y=\"350\" width=\"165\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"687\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Ancestral sampling [3.10]</text>\n    <text x=\"687\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">1024 + 4096 steps</text>\n    <text x=\"687\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">then decoder once</text>\n  </g>\n  <g data-claude-anchor=\"rejection\">\n    <rect x=\"805\" y=\"350\" width=\"150\" height=\"70\" rx=\"8\" fill=\"var(--cds-chart-categorical-3)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-3)\"/>\n    <text x=\"880\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Rejection [3.11]</text>\n    <text x=\"880\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">classifier p(y | x̂)</text>\n    <text x=\"880\" y=\"407\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">keep the top fraction</text>\n  </g>\n  <g data-claude-anchor=\"output\">\n    <rect x=\"990\" y=\"350\" width=\"110\" height=\"70\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"1045\" y=\"374\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Samples</text>\n    <text x=\"1045\" y=\"391\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 3, 256, 256)</text>\n  </g>\n  <line x1=\"150\" y1=\"385\" x2=\"183\" y2=\"385\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"360\" y1=\"385\" x2=\"393\" y2=\"385\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <text x=\"362\" y=\"376\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">e_top</text>\n  <line x1=\"570\" y1=\"385\" x2=\"603\" y2=\"385\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"770\" y1=\"385\" x2=\"803\" y2=\"385\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <line x1=\"955\" y1=\"385\" x2=\"988\" y2=\"385\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar1)\"/>\n  <path d=\"M85,420 L85,440 L482,440 L482,422\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar1)\"/>\n  <text x=\"240\" y=\"454\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">class also conditions the bottom prior</text>\n  <path d=\"M400,260 L400,310 L272,310 L272,348\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar1)\"/>\n  <text x=\"140\" y=\"304\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">code maps of all training images (Alg. 2)</text>\n  <path d=\"M770,370 L790,370 L790,212 L815,212 L815,202\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar1)\"/>\n  <text x=\"795\" y=\"250\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">sampled codes → frozen decoder</text>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"480\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"42\" y=\"490\" fill=\"var(--cds-text-secondary)\">conv / residual</text>\n    <rect x=\"160\" y=\"480\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"182\" y=\"490\" fill=\"var(--cds-text-secondary)\">vector quantizer</text>\n    <rect x=\"310\" y=\"480\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"332\" y=\"490\" fill=\"var(--cds-text-secondary)\">autoregressive prior (attention)</text>\n    <rect x=\"530\" y=\"480\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"552\" y=\"490\" fill=\"var(--cds-text-secondary)\">loss / sampling</text>\n    <line x1=\"670\" y1=\"486\" x2=\"700\" y2=\"486\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"706\" y=\"490\" fill=\"var(--cds-text-secondary)\">data handed between stages</text>\n    <text x=\"20\" y=\"520\" fill=\"var(--cds-text-secondary)\">Shapes for the ImageNet-256 model; B = batch. Bracketed numbers are §3 subsections.</text>\n  </g>\n</svg>",
+   "caption": "Figure 1. End-to-end VQ-VAE-2 for ImageNet 256 × 256 (cf. paper Fig. 2a and 2b, Algorithms 1–2). Top: the hierarchical VQ-VAE encodes the image into a 32 × 32 top code map and a 64 × 64 bottom code map; the bottom quantizer sees both the bottom features and the decoded top codes, and the decoder reconstructs the image from both maps. Bottom: the top prior (class-conditional PixelCNN with causal self-attention) and the bottom prior (conditioned on class and top codes) are fitted to the code maps of the training set; at generation time codes are sampled level by level, decoded once by the frozen decoder, and optionally filtered by a classifier. Layer details of the encoders, decoder and priors are [Assumed]; see §3.",
+   "number": "1",
+   "anchors": {
+    "input": "s3-1",
+    "label": "s3-1",
+    "enc-bottom": "s3-2",
+    "enc-top": "s3-3",
+    "vq-top": "s3-4",
+    "dec-top": "s3-5",
+    "vq-bottom": "s3-5",
+    "decoder": "s3-6",
+    "loss": "s3-7",
+    "prior-top": "s3-8",
+    "prior-bottom": "s3-9",
+    "sampling": "s3-10",
+    "rejection": "s3-11",
+    "output": "s3-10"
+   },
+   "paper_ref": "cf. paper Fig. 2a–2b"
+  },
+  {
+   "id": "fig-2",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  X[\"image (B,3,256,256)\"] -->|\"conv4 s2 + ReLU\"| A[\"(B,64,128,128)\"]\n  A -->|\"conv4 s2 + ReLU\"| Bn[\"(B,128,64,64)\"]\n  Bn -->|\"conv3\"| C2[\"(B,128,64,64)\"]\n  C2 -->|\"2 residual blocks + ReLU\"| HB[\"h_b (B,128,64,64)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class A,Bn,C2,HB conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "image (B,3,256,256)",
+      "type": "other"
+     },
+     {
+      "id": "A",
+      "label": "(B,64,128,128)",
+      "type": "conv"
+     },
+     {
+      "id": "Bn",
+      "label": "(B,128,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "C2",
+      "label": "(B,128,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "HB",
+      "label": "h_b (B,128,64,64)",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "A",
+      "kind": "main",
+      "label": "conv4 s2 + ReLU"
+     },
+     {
+      "from": "A",
+      "to": "Bn",
+      "kind": "main",
+      "label": "conv4 s2 + ReLU"
+     },
+     {
+      "from": "Bn",
+      "to": "C2",
+      "kind": "main",
+      "label": "conv3"
+     },
+     {
+      "from": "C2",
+      "to": "HB",
+      "kind": "main",
+      "label": "2 residual blocks + ReLU"
+     }
+    ]
+   },
+   "caption": "Figure 2. Bottom encoder shape flow (cf. paper Fig. 2a, left; layer order from the Sonnet v1 example).",
+   "number": "2",
+   "paper_ref": "cf. paper Fig. 2a"
+  },
+  {
+   "id": "fig-3",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  HB[\"h_b (B,128,64,64)\"] -->|\"conv4 s2 + ReLU\"| A[\"(B,128,32,32)\"]\n  A -->|\"conv3 + 2 res blocks + ReLU\"| Bt[\"(B,128,32,32)\"]\n  Bt -->|\"1x1 conv\"| Z[\"z_t (B,64,32,32)\"]\n  Z --> Q[\"top VQ 3.4\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class A,Bt,Z conv\n  class Q norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "HB",
+      "label": "h_b (B,128,64,64)",
+      "type": "other"
+     },
+     {
+      "id": "A",
+      "label": "(B,128,32,32)",
+      "type": "conv"
+     },
+     {
+      "id": "Bt",
+      "label": "(B,128,32,32)",
+      "type": "conv"
+     },
+     {
+      "id": "Z",
+      "label": "z_t (B,64,32,32)",
+      "type": "conv"
+     },
+     {
+      "id": "Q",
+      "label": "top VQ 3.4",
+      "type": "norm"
+     }
+    ],
+    "edges": [
+     {
+      "from": "HB",
+      "to": "A",
+      "kind": "main",
+      "label": "conv4 s2 + ReLU"
+     },
+     {
+      "from": "A",
+      "to": "Bt",
+      "kind": "main",
+      "label": "conv3 + 2 res blocks + ReLU"
+     },
+     {
+      "from": "Bt",
+      "to": "Z",
+      "kind": "main",
+      "label": "1x1 conv"
+     },
+     {
+      "from": "Z",
+      "to": "Q",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 3. Top encoder shape flow (cf. paper Fig. 2a, \"Top Level\" encoder).",
+   "number": "3",
+   "paper_ref": "cf. paper Fig. 2a"
+  },
+  {
+   "id": "fig-4",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 900 300\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar4\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Vector quantizer with EMA codebook [3.4]</text>\n  <g data-claude-anchor=\"vq-in\">\n    <rect x=\"20\" y=\"50\" width=\"150\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"95\" y=\"74\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">z_t [3.3]</text>\n    <text x=\"95\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 64, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"vq-dist\">\n    <rect x=\"215\" y=\"50\" width=\"170\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"300\" y=\"74\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Distances [3.4]</text>\n    <text x=\"300\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B·1024, 512)</text>\n  </g>\n  <g data-claude-anchor=\"vq-argmin\">\n    <rect x=\"430\" y=\"50\" width=\"170\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"515\" y=\"74\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">argmin, Eq. 1 [3.4]</text>\n    <text x=\"515\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">indices (B, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"vq-st\">\n    <rect x=\"645\" y=\"50\" width=\"230\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-reference-tint)\" stroke=\"var(--cds-chart-axis)\"/>\n    <text x=\"760\" y=\"74\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">lookup + straight-through [3.4]</text>\n    <text x=\"760\" y=\"92\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">e_top (B, 64, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"vq-codebook\">\n    <rect x=\"330\" y=\"180\" width=\"200\" height=\"60\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"430\" y=\"204\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Codebook e (512 × 64)</text>\n    <text x=\"430\" y=\"222\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">buffers N, m; e = m / N</text>\n  </g>\n  <g data-claude-anchor=\"vq-ema\">\n    <rect x=\"610\" y=\"180\" width=\"200\" height=\"60\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"710\" y=\"204\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">EMA update (train) [3.4]</text>\n    <text x=\"710\" y=\"222\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">γ = 0.99, counts + sums</text>\n  </g>\n  <line x1=\"170\" y1=\"80\" x2=\"213\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar4)\"/>\n  <text x=\"172\" y=\"72\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">flatten</text>\n  <line x1=\"385\" y1=\"80\" x2=\"428\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar4)\"/>\n  <line x1=\"600\" y1=\"80\" x2=\"643\" y2=\"80\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar4)\"/>\n  <line x1=\"400\" y1=\"180\" x2=\"320\" y2=\"112\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar4)\"/>\n  <line x1=\"515\" y1=\"112\" x2=\"630\" y2=\"178\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar4)\"/>\n  <line x1=\"610\" y1=\"215\" x2=\"532\" y2=\"215\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar4)\"/>\n  <path d=\"M760,50 L760,36 L95,36 L95,48\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar4)\"/>\n  <text x=\"330\" y=\"32\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">gradient copied straight through (backward)</text>\n  <g data-claude-anchor=\"legend\">\n    <text x=\"20\" y=\"280\" fill=\"var(--cds-text-secondary)\">Solid: forward pass. Dashed: training-only updates (EMA) and the straight-through gradient path.</text>\n  </g>\n</svg>",
+   "caption": "Figure 4. Vector quantization and the EMA codebook update (cf. paper Eq. 1 and the EMA equations of §2.1). The same module, with a second codebook, quantizes the bottom level in 3.5.",
+   "number": "4",
+   "anchors": {
+    "vq-in": "s3-3",
+    "vq-dist": "s3-4",
+    "vq-argmin": "s3-4",
+    "vq-st": "s3-4",
+    "vq-codebook": "s3-4",
+    "vq-ema": "s3-4"
+   },
+   "paper_ref": "cf. paper Eq. 1, §2.1"
+  },
+  {
+   "id": "fig-5",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  ET[\"e_top (B,64,32,32)\"] -->|\"conv3 + 2 res + convT s2\"| U[\"(B,64,64,64)\"]\n  HB[\"h_b (B,128,64,64)\"] --> CC[\"concat (B,192,64,64)\"]\n  U --> CC\n  CC -->|\"1x1 conv\"| ZB[\"z_b (B,64,64,64)\"]\n  ZB -->|\"bottom VQ (Eq. 1)\"| EB[\"e_bottom (B,64,64,64), codes (B,64,64)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef norm fill:#f1f5f9,stroke:#64748b,color:#111\n  class U,ZB conv\n  class EB norm",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "ET",
+      "label": "e_top (B,64,32,32)",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "(B,64,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "HB",
+      "label": "h_b (B,128,64,64)",
+      "type": "other"
+     },
+     {
+      "id": "CC",
+      "label": "concat (B,192,64,64)",
+      "type": "concat"
+     },
+     {
+      "id": "ZB",
+      "label": "z_b (B,64,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "EB",
+      "label": "e_bottom (B,64,64,64), codes (B,64,64)",
+      "type": "norm"
+     }
+    ],
+    "edges": [
+     {
+      "from": "ET",
+      "to": "U",
+      "kind": "main",
+      "label": "conv3 + 2 res + convT s2"
+     },
+     {
+      "from": "HB",
+      "to": "CC",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "CC",
+      "kind": "main"
+     },
+     {
+      "from": "CC",
+      "to": "ZB",
+      "kind": "main",
+      "label": "1x1 conv"
+     },
+     {
+      "from": "ZB",
+      "to": "EB",
+      "kind": "main",
+      "label": "bottom VQ (Eq. 1)"
+     }
+    ]
+   },
+   "caption": "Figure 5. Bottom quantization conditioned on the top codes (cf. paper Fig. 2a, the arrow from the top level into the bottom level; Algorithm 1 line 3).",
+   "number": "5",
+   "paper_ref": "cf. paper Fig. 2a, Algorithm 1"
+  },
+  {
+   "id": "fig-6",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  ET[\"e_top (B,64,32,32)\"] -->|\"convT4 s2\"| U[\"(B,64,64,64)\"]\n  EB[\"e_bottom (B,64,64,64)\"] --> C[\"concat (B,128,64,64)\"]\n  U --> C\n  C -->|\"conv3 + 2 res + ReLU\"| R[\"(B,128,64,64)\"]\n  R -->|\"convT4 s2 + ReLU\"| U2[\"(B,64,128,128)\"]\n  U2 -->|\"convT4 s2\"| X[\"x_hat (B,3,256,256)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class U,R,U2,X conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "ET",
+      "label": "e_top (B,64,32,32)",
+      "type": "other"
+     },
+     {
+      "id": "U",
+      "label": "(B,64,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "EB",
+      "label": "e_bottom (B,64,64,64)",
+      "type": "other"
+     },
+     {
+      "id": "C",
+      "label": "concat (B,128,64,64)",
+      "type": "concat"
+     },
+     {
+      "id": "R",
+      "label": "(B,128,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "U2",
+      "label": "(B,64,128,128)",
+      "type": "conv"
+     },
+     {
+      "id": "X",
+      "label": "x_hat (B,3,256,256)",
+      "type": "conv"
+     }
+    ],
+    "edges": [
+     {
+      "from": "ET",
+      "to": "U",
+      "kind": "main",
+      "label": "convT4 s2"
+     },
+     {
+      "from": "EB",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "U",
+      "to": "C",
+      "kind": "main"
+     },
+     {
+      "from": "C",
+      "to": "R",
+      "kind": "main",
+      "label": "conv3 + 2 res + ReLU"
+     },
+     {
+      "from": "R",
+      "to": "U2",
+      "kind": "main",
+      "label": "convT4 s2 + ReLU"
+     },
+     {
+      "from": "U2",
+      "to": "X",
+      "kind": "main",
+      "label": "convT4 s2"
+     }
+    ]
+   },
+   "caption": "Figure 6. Decoder shape flow (cf. paper Fig. 2a, right).",
+   "number": "6",
+   "paper_ref": "cf. paper Fig. 2a"
+  },
+  {
+   "id": "fig-7",
+   "kind": "svg",
+   "svg": "<svg viewBox=\"0 0 920 330\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"sans-serif\" font-size=\"12\">\n  <defs>\n    <marker id=\"ar8\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n      <path d=\"M0,0 L10,5 L0,10 z\" fill=\"var(--cds-chart-axis)\"/>\n    </marker>\n  </defs>\n  <text x=\"20\" y=\"24\" font-size=\"14\" font-weight=\"bold\" fill=\"var(--cds-text-primary)\">Top prior over 32 × 32 codes [3.8]</text>\n  <g data-claude-anchor=\"tp-in\">\n    <rect x=\"20\" y=\"60\" width=\"130\" height=\"64\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"85\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Top codes [3.4]</text>\n    <text x=\"85\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">one-hot (B,512,32,32)</text>\n  </g>\n  <g data-claude-anchor=\"tp-conv\">\n    <rect x=\"185\" y=\"60\" width=\"130\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"250\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Causal conv A [3.8]</text>\n    <text x=\"250\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">5×5, → 512</text>\n  </g>\n  <g data-claude-anchor=\"tp-gated\">\n    <rect x=\"350\" y=\"60\" width=\"170\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"435\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">5 gated res layers [3.8]</text>\n    <text x=\"435\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">512 → 2048 → 2·512, a·σ(b)</text>\n  </g>\n  <g data-claude-anchor=\"tp-attn\">\n    <rect x=\"555\" y=\"60\" width=\"160\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"635\" y=\"84\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Causal MHSA [3.8]</text>\n    <text x=\"635\" y=\"102\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">8 heads, 1024 tokens</text>\n  </g>\n  <g data-claude-anchor=\"tp-out\">\n    <rect x=\"555\" y=\"190\" width=\"160\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"635\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Output stack [3.8]</text>\n    <text x=\"635\" y=\"232\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">20 × 1×1 res blocks</text>\n  </g>\n  <g data-claude-anchor=\"tp-logits\">\n    <rect x=\"750\" y=\"190\" width=\"150\" height=\"64\" rx=\"8\" fill=\"var(--cds-chart-categorical-2)\" fill-opacity=\"0.15\" stroke=\"var(--cds-chart-categorical-2)\"/>\n    <text x=\"825\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Logits + NLL [3.8]</text>\n    <text x=\"825\" y=\"232\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">(B, 512, 32, 32)</text>\n  </g>\n  <g data-claude-anchor=\"tp-class\">\n    <rect x=\"350\" y=\"190\" width=\"170\" height=\"64\" rx=\"8\" fill=\"var(--cds-text-secondary)\" fill-opacity=\"0.12\" stroke=\"var(--cds-text-secondary)\"/>\n    <text x=\"435\" y=\"214\" text-anchor=\"middle\" fill=\"var(--cds-text-primary)\" font-weight=\"bold\">Class y [3.1]</text>\n    <text x=\"435\" y=\"232\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\">embedding → 2·512 bias</text>\n  </g>\n  <rect x=\"340\" y=\"46\" width=\"385\" height=\"90\" rx=\"10\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"6 4\"/>\n  <text x=\"532\" y=\"152\" text-anchor=\"middle\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">× 4 (20 gated layers, attention after every fifth)</text>\n  <line x1=\"150\" y1=\"92\" x2=\"183\" y2=\"92\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar8)\"/>\n  <line x1=\"315\" y1=\"92\" x2=\"348\" y2=\"92\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar8)\"/>\n  <line x1=\"520\" y1=\"92\" x2=\"553\" y2=\"92\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar8)\"/>\n  <path d=\"M715,92 L740,92 L740,170 L635,170 L635,188\" fill=\"none\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar8)\"/>\n  <text x=\"745\" y=\"135\" fill=\"var(--cds-text-secondary)\" font-size=\"11\">(B,512,32,32)</text>\n  <line x1=\"715\" y1=\"222\" x2=\"748\" y2=\"222\" stroke=\"var(--cds-chart-axis)\" marker-end=\"url(#ar8)\"/>\n  <line x1=\"435\" y1=\"190\" x2=\"435\" y2=\"126\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\" marker-end=\"url(#ar8)\"/>\n  <g data-claude-anchor=\"legend\">\n    <rect x=\"20\" y=\"285\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-status-good)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-status-good)\"/>\n    <text x=\"42\" y=\"295\" fill=\"var(--cds-text-secondary)\">causal conv / residual</text>\n    <rect x=\"200\" y=\"285\" width=\"16\" height=\"12\" fill=\"var(--cds-chart-categorical-1)\" fill-opacity=\"0.3\" stroke=\"var(--cds-chart-categorical-1)\"/>\n    <text x=\"222\" y=\"295\" fill=\"var(--cds-text-secondary)\">causal self-attention</text>\n    <line x1=\"380\" y1=\"291\" x2=\"410\" y2=\"291\" stroke=\"var(--cds-chart-axis)\" stroke-dasharray=\"4 3\"/>\n    <text x=\"416\" y=\"295\" fill=\"var(--cds-text-secondary)\">conditioning (class bias in every gated layer)</text>\n  </g>\n</svg>",
+   "caption": "Figure 7. Top prior (cf. paper Fig. 2b, top-level PixelCNN; sizes from Table 3, block internals [Assumed]).",
+   "number": "7",
+   "anchors": {
+    "tp-in": "s3-4",
+    "tp-conv": "s3-8",
+    "tp-gated": "s3-8",
+    "tp-attn": "s3-8",
+    "tp-out": "s3-8",
+    "tp-logits": "s3-8",
+    "tp-class": "s3-1"
+   },
+   "paper_ref": "cf. paper Fig. 2b, Table 3"
+  },
+  {
+   "id": "fig-8",
+   "kind": "mermaid",
+   "mermaid": "flowchart LR\n  T[\"top codes (B,32,32)\"] -->|\"one-hot + conv3\"| C1[\"(B,512,32,32)\"]\n  C1 -->|\"20 res blocks + convT s2\"| C2[\"cond c (B,512,64,64)\"]\n  Bc[\"bottom codes (B,64,64)\"] -->|\"one-hot + causal conv A\"| H[\"(B,512,64,64)\"]\n  H --> G[\"20 gated layers, no attention\"]\n  C2 -->|\"1x1 per layer\"| G\n  Y[\"class y\"] -->|\"bias per layer\"| G\n  G -->|\"ELU + 1x1\"| L[\"logits (B,512,64,64)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  class C1,C2,H,G conv",
+   "graph": {
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "T",
+      "label": "top codes (B,32,32)",
+      "type": "other"
+     },
+     {
+      "id": "C1",
+      "label": "(B,512,32,32)",
+      "type": "conv"
+     },
+     {
+      "id": "C2",
+      "label": "cond c (B,512,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "Bc",
+      "label": "bottom codes (B,64,64)",
+      "type": "other"
+     },
+     {
+      "id": "H",
+      "label": "(B,512,64,64)",
+      "type": "conv"
+     },
+     {
+      "id": "G",
+      "label": "20 gated layers, no attention",
+      "type": "conv"
+     },
+     {
+      "id": "Y",
+      "label": "class y",
+      "type": "other"
+     },
+     {
+      "id": "L",
+      "label": "logits (B,512,64,64)",
+      "type": "other"
+     }
+    ],
+    "edges": [
+     {
+      "from": "T",
+      "to": "C1",
+      "kind": "main",
+      "label": "one-hot + conv3"
+     },
+     {
+      "from": "C1",
+      "to": "C2",
+      "kind": "main",
+      "label": "20 res blocks + convT s2"
+     },
+     {
+      "from": "Bc",
+      "to": "H",
+      "kind": "main",
+      "label": "one-hot + causal conv A"
+     },
+     {
+      "from": "H",
+      "to": "G",
+      "kind": "main"
+     },
+     {
+      "from": "C2",
+      "to": "G",
+      "kind": "main",
+      "label": "1x1 per layer"
+     },
+     {
+      "from": "Y",
+      "to": "G",
+      "kind": "main",
+      "label": "bias per layer"
+     },
+     {
+      "from": "G",
+      "to": "L",
+      "kind": "main",
+      "label": "ELU + 1x1"
+     }
+    ]
+   },
+   "caption": "Figure 8. Bottom prior with its conditioning stack (cf. paper Fig. 2b, bottom-level PixelCNN conditioned on the class and the top code).",
+   "number": "8",
+   "paper_ref": "cf. paper Fig. 2b"
+  },
+  {
+   "id": "fig-9",
+   "kind": "mermaid",
+   "mermaid": "flowchart TB\n  X[\"images (B,3,256,256)\"] --> ENC[\"encoders + quantizers 3.2-3.5\"]\n  ENC -->|\"codes (B,32,32), (B,64,64)\"| DEC[\"decoder 3.6\"]\n  DEC -->|\"train stage 1\"| L1[\"MSE + commitment 3.7\"]\n  ENC -->|\"code dataset (Alg. 2)\"| PT[\"top prior 3.8\"]\n  ENC -->|\"code dataset (Alg. 2)\"| PB[\"bottom prior 3.9\"]\n  Y[\"class y\"] --> PT\n  Y --> PB\n  PT -->|\"sampled e_top\"| PB\n  PB -->|\"sampled e_bottom\"| S[\"decode once 3.10\"]\n  PT -->|\"sampled e_top\"| S\n  S --> R[\"classifier rejection 3.11\"]\n  R --> OUT[\"samples (B',3,256,256)\"]\n  classDef conv fill:#dcfce7,stroke:#15803d,color:#111\n  classDef attn fill:#dbeafe,stroke:#1d4ed8,color:#111\n  class ENC,DEC,S conv\n  class PT,PB attn",
+   "graph": {
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "X",
+      "label": "images (B,3,256,256)",
+      "type": "other"
+     },
+     {
+      "id": "ENC",
+      "label": "encoders + quantizers 3.2-3.5",
+      "type": "conv"
+     },
+     {
+      "id": "DEC",
+      "label": "decoder 3.6",
+      "type": "conv"
+     },
+     {
+      "id": "L1",
+      "label": "MSE + commitment 3.7",
+      "type": "add"
+     },
+     {
+      "id": "PT",
+      "label": "top prior 3.8",
+      "type": "attention"
+     },
+     {
+      "id": "PB",
+      "label": "bottom prior 3.9",
+      "type": "attention"
+     },
+     {
+      "id": "Y",
+      "label": "class y",
+      "type": "other"
+     },
+     {
+      "id": "S",
+      "label": "decode once 3.10",
+      "type": "conv"
+     },
+     {
+      "id": "R",
+      "label": "classifier rejection 3.11",
+      "type": "other"
+     },
+     {
+      "id": "OUT",
+      "label": "samples (B',3,256,256)",
+      "type": "sample"
+     }
+    ],
+    "edges": [
+     {
+      "from": "X",
+      "to": "ENC",
+      "kind": "main"
+     },
+     {
+      "from": "ENC",
+      "to": "DEC",
+      "kind": "main",
+      "label": "codes (B,32,32), (B,64,64)"
+     },
+     {
+      "from": "DEC",
+      "to": "L1",
+      "kind": "main",
+      "label": "train stage 1"
+     },
+     {
+      "from": "ENC",
+      "to": "PT",
+      "kind": "main",
+      "label": "code dataset (Alg. 2)"
+     },
+     {
+      "from": "ENC",
+      "to": "PB",
+      "kind": "main",
+      "label": "code dataset (Alg. 2)"
+     },
+     {
+      "from": "Y",
+      "to": "PT",
+      "kind": "main"
+     },
+     {
+      "from": "Y",
+      "to": "PB",
+      "kind": "main"
+     },
+     {
+      "from": "PT",
+      "to": "PB",
+      "kind": "main",
+      "label": "sampled e_top"
+     },
+     {
+      "from": "PB",
+      "to": "S",
+      "kind": "main",
+      "label": "sampled e_bottom"
+     },
+     {
+      "from": "PT",
+      "to": "S",
+      "kind": "main",
+      "label": "sampled e_top"
+     },
+     {
+      "from": "S",
+      "to": "R",
+      "kind": "main"
+     },
+     {
+      "from": "R",
+      "to": "OUT",
+      "kind": "main"
+     }
+    ]
+   },
+   "caption": "Figure 9. Information flow between the VQ-VAE and the priors in training and generation (cf. paper Fig. 2, Algorithms 1–2).",
+   "number": "9",
+   "paper_ref": "cf. paper Fig. 2, Algorithms 1–2"
+  }
+ ],
+ "symbols": [
+  {
+   "id": "B",
+   "latex": "B",
+   "name": "images per batch",
+   "kind": "input",
+   "display": "128",
+   "prov_text": "[Stated, Table 5] VQ-VAE batch 128 (priors: 1024 / 512, Table 3)",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   },
+   "min": 1,
+   "max": 1024,
+   "step": 1
+  },
+  {
+   "id": "H",
+   "latex": "H",
+   "name": "image height",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, §3.1, Table 5]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Table 5"
+   },
+   "min": 64,
+   "max": 1024,
+   "step": 32
+  },
+  {
+   "id": "W",
+   "latex": "W",
+   "name": "image width",
+   "kind": "input",
+   "display": "256",
+   "prov_text": "[Stated, §3.1, Table 5]",
+   "value": 256,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Table 5"
+   },
+   "min": 64,
+   "max": 1024,
+   "step": 32
+  },
+  {
+   "id": "C",
+   "latex": "C",
+   "name": "image channels",
+   "kind": "const",
+   "display": "3",
+   "prov_text": "[Derived] RGB",
+   "value": 3,
+   "prov": {
+    "label": "derived"
+   }
+  },
+  {
+   "id": "f_b",
+   "latex": "f_{\\text{b}}",
+   "name": "down-sampling factor of the bottom encoder",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, §3.1] \"downsamples the image by a factor of 4\"",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "f_t",
+   "latex": "f_{\\text{t}}",
+   "name": "extra down-sampling factor of the top encoder",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, §3.1] \"by a factor of two\"",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   }
+  },
+  {
+   "id": "H_b",
+   "latex": "H_{\\text{b}}",
+   "name": "bottom code map height",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 256 / 4; [Stated, Fig. 2a, Table 5]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H/f_b"
+  },
+  {
+   "id": "W_b",
+   "latex": "W_{\\text{b}}",
+   "name": "bottom code map width",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 256 / 4",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W/f_b"
+  },
+  {
+   "id": "H_t",
+   "latex": "H_{\\text{t}}",
+   "name": "top code map height",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 64 / 2; [Stated, Fig. 2a, Table 5]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_b/f_t"
+  },
+  {
+   "id": "W_t",
+   "latex": "W_{\\text{t}}",
+   "name": "top code map width",
+   "kind": "derived",
+   "display": "32",
+   "prov_text": "[Derived] 64 / 2",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "W_b/f_t"
+  },
+  {
+   "id": "N_b",
+   "latex": "N_{\\text{b}}",
+   "name": "bottom codes per image",
+   "kind": "derived",
+   "display": "4096",
+   "prov_text": "[Derived] 64 × 64",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_b*W_b"
+  },
+  {
+   "id": "N_t",
+   "latex": "N_{\\text{t}}",
+   "name": "top codes per image",
+   "kind": "derived",
+   "display": "1024",
+   "prov_text": "[Derived] 32 × 32",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "H_t*W_t"
+  },
+  {
+   "id": "C_h",
+   "latex": "C_{\\text{h}}",
+   "name": "VQ-VAE hidden channels (\"hidden units\")",
+   "kind": "const",
+   "display": "128",
+   "prov_text": "[Stated, Table 5]",
+   "value": 128,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "id": "C_r",
+   "latex": "C_{\\text{r}}",
+   "name": "residual-block inner channels (\"residual units\")",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Stated, Table 5]",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "id": "n_r",
+   "latex": "n_{\\text{r}}",
+   "name": "residual layers per residual stack (\"layers\")",
+   "kind": "const",
+   "display": "2",
+   "prov_text": "[Stated, Table 5]; reading as residual layers per stack [Assumed, Sonnet v1 `vqvae_example.ipynb` cell 10 `num_residual_layers = 2`]",
+   "value": 2,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "id": "K",
+   "latex": "K",
+   "name": "codebook size per level",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, Table 5]",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "id": "D",
+   "latex": "D",
+   "name": "codebook vector dimension",
+   "kind": "const",
+   "display": "64",
+   "prov_text": "[Stated, Table 5]",
+   "value": 64,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "id": "d",
+   "latex": "d",
+   "name": "prior hidden channels (\"hidden units\")",
+   "kind": "const",
+   "display": "512",
+   "prov_text": "[Stated, Table 3] both priors",
+   "value": 512,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "d_rt",
+   "latex": "d_{\\text{rt}}",
+   "name": "top-prior residual units",
+   "kind": "const",
+   "display": "2048",
+   "prov_text": "[Stated, Table 3]; used as the gated block's inner width [Assumed; alternatives: width of the output stack]",
+   "value": 2048,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "d_rb",
+   "latex": "d_{\\text{rb}}",
+   "name": "bottom-prior residual units",
+   "kind": "const",
+   "display": "1024",
+   "prov_text": "[Stated, Table 3]; same reading",
+   "value": 1024,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "L_p",
+   "latex": "L_{\\text{p}}",
+   "name": "gated residual layers per prior",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Stated, Table 3]",
+   "value": 20,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "n_att",
+   "latex": "n_{\\text{att}}",
+   "name": "causal attention layers in the top prior",
+   "kind": "const",
+   "display": "4",
+   "prov_text": "[Stated, Table 3]; one every five layers [Stated, §3.2]",
+   "value": 4,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "n_h",
+   "latex": "n_{\\text{h}}",
+   "name": "attention heads",
+   "kind": "const",
+   "display": "8",
+   "prov_text": "[Stated, Table 3]",
+   "value": 8,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "d_h",
+   "latex": "d_{\\text{h}}",
+   "name": "width per attention head",
+   "kind": "derived",
+   "display": "64",
+   "prov_text": "[Derived] 512 / 8 [Assumed: heads split d]",
+   "prov": {
+    "label": "derived"
+   },
+   "expr": "d/n_h"
+  },
+  {
+   "id": "k",
+   "latex": "k",
+   "name": "prior convolution filter size",
+   "kind": "const",
+   "display": "5",
+   "prov_text": "[Stated, Table 3]",
+   "value": 5,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "n_out",
+   "latex": "n_{\\text{out}}",
+   "name": "top-prior output-stack layers (1 × 1 residual)",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Stated, Table 3, §3.2]",
+   "value": 20,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3, §3.2"
+   }
+  },
+  {
+   "id": "n_cond",
+   "latex": "n_{\\text{cond}}",
+   "name": "bottom-prior conditioning-stack residual blocks",
+   "kind": "const",
+   "display": "20",
+   "prov_text": "[Stated, Table 3]",
+   "value": 20,
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "id": "n_cls",
+   "latex": "n_{\\text{cls}}",
+   "name": "ImageNet classes",
+   "kind": "const",
+   "display": "1000",
+   "prov_text": "[Stated, §5.2.2] all 1000 classes",
+   "value": 1000,
+   "prov": {
+    "label": "stated",
+    "cite": "§5.2.2"
+   }
+  }
+ ],
+ "configs": [
+  {
+   "id": "main",
+   "name": "ImageNet 256 × 256, two levels (32² top + 64² bottom codes)",
+   "values": {}
+  }
+ ],
+ "default_config": "main",
+ "graph": {
+  "direction": "TB",
+  "nodes": [
+   {
+    "id": "img",
+    "label": "Image",
+    "type": "io",
+    "stage": "s3-1",
+    "sublabel": "256 × 256 RGB"
+   },
+   {
+    "id": "encb",
+    "label": "Bottom encoder",
+    "type": "conv",
+    "stage": "s3-2",
+    "sublabel": "2 × conv s2 + 2 res blocks (÷4)"
+   },
+   {
+    "id": "enct",
+    "label": "Top encoder",
+    "type": "conv",
+    "stage": "s3-3",
+    "sublabel": "conv s2 + 2 res blocks + 1×1 (÷2)"
+   },
+   {
+    "id": "vqt",
+    "label": "Top VQ (EMA)",
+    "type": "repr",
+    "stage": "s3-4",
+    "sublabel": "512 × 64 codebook, Eq. 1"
+   },
+   {
+    "id": "ptop",
+    "label": "Top prior p(e_top | y)",
+    "type": "attention",
+    "stage": "s3-8",
+    "sublabel": "class-cond. PixelCNN + causal MHSA"
+   },
+   {
+    "id": "pcond",
+    "label": "Conditioning stack",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "20 res blocks + convT s2"
+   },
+   {
+    "id": "pbot",
+    "label": "Bottom prior p(e_bot | e_top, y)",
+    "type": "conv",
+    "stage": "s3-9",
+    "sublabel": "20 gated layers, no attention"
+   },
+   {
+    "id": "dect",
+    "label": "Top → bottom decoder",
+    "type": "upsample",
+    "stage": "s3-5",
+    "sublabel": "res blocks + convT s2"
+   },
+   {
+    "id": "mix",
+    "label": "Concat + 1×1",
+    "type": "concat",
+    "stage": "s3-5",
+    "sublabel": "E_bottom(x, e_top)"
+   },
+   {
+    "id": "vqb",
+    "label": "Bottom VQ (EMA)",
+    "type": "repr",
+    "stage": "s3-5",
+    "sublabel": "512 × 64 codebook"
+   },
+   {
+    "id": "dec",
+    "label": "Decoder",
+    "type": "upsample",
+    "stage": "s3-6",
+    "sublabel": "convT top, concat, res, 2 × convT s2"
+   },
+   {
+    "id": "loss1",
+    "label": "MSE + β·commitment",
+    "type": "loss",
+    "stage": "s3-7",
+    "sublabel": "Eq. 2, EMA codebooks",
+    "phase": "train"
+   },
+   {
+    "id": "sampler",
+    "label": "Ancestral sampling",
+    "type": "sample",
+    "stage": "s3-10",
+    "sublabel": "1,024 + 4,096 draws",
+    "phase": "infer"
+   },
+   {
+    "id": "dec2",
+    "label": "Frozen decoder (same weights)",
+    "type": "upsample",
+    "stage": "s3-6",
+    "sublabel": "decode sampled codes once",
+    "phase": "infer"
+   },
+   {
+    "id": "reject",
+    "label": "Classifier rejection",
+    "type": "head",
+    "stage": "s3-11",
+    "sublabel": "keep high p(y | x)",
+    "phase": "infer"
+   },
+   {
+    "id": "out",
+    "label": "Generated images",
+    "type": "io",
+    "stage": "s3-10",
+    "sublabel": "decoded once",
+    "phase": "infer"
+   }
+  ],
+  "edges": [
+   {
+    "from": "img",
+    "to": "encb",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "encb",
+    "to": "enct",
+    "shape": [
+     "B",
+     "C_h",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "encb",
+    "to": "mix",
+    "kind": "skip",
+    "label": "h_b"
+   },
+   {
+    "from": "enct",
+    "to": "vqt",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ]
+   },
+   {
+    "from": "vqt",
+    "to": "dect",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ]
+   },
+   {
+    "from": "dect",
+    "to": "mix",
+    "shape": [
+     "B",
+     "D",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "mix",
+    "to": "vqb",
+    "shape": [
+     "B",
+     "D",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "vqt",
+    "to": "dec",
+    "kind": "skip",
+    "label": "e_top"
+   },
+   {
+    "from": "vqb",
+    "to": "dec",
+    "shape": [
+     "B",
+     "D",
+     "H_b",
+     "W_b"
+    ],
+    "label": "e_bottom"
+   },
+   {
+    "from": "dec",
+    "to": "loss1",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ],
+    "phase": "train"
+   },
+   {
+    "from": "vqt",
+    "to": "ptop",
+    "phase": "train",
+    "label": "top codes"
+   },
+   {
+    "from": "vqb",
+    "to": "pbot",
+    "phase": "train",
+    "label": "bottom codes"
+   },
+   {
+    "from": "ptop",
+    "to": "pcond",
+    "shape": [
+     "B",
+     "H_t",
+     "W_t"
+    ],
+    "label": "e_top"
+   },
+   {
+    "from": "pcond",
+    "to": "pbot",
+    "kind": "cross",
+    "shape": [
+     "B",
+     "d",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "ptop",
+    "to": "sampler",
+    "phase": "infer",
+    "label": "logits"
+   },
+   {
+    "from": "pbot",
+    "to": "sampler",
+    "phase": "infer",
+    "shape": [
+     "B",
+     "K",
+     "H_b",
+     "W_b"
+    ]
+   },
+   {
+    "from": "sampler",
+    "to": "dec2",
+    "phase": "infer",
+    "label": "sampled codes"
+   },
+   {
+    "from": "dec2",
+    "to": "reject",
+    "phase": "infer",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   {
+    "from": "reject",
+    "to": "out",
+    "phase": "infer",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   }
+  ],
+  "groups": [
+   {
+    "id": "vqvae",
+    "label": "Hierarchical VQ-VAE (stage 1, frozen for stage 2)",
+    "nodes": [
+     "encb",
+     "enct",
+     "vqt",
+     "dect",
+     "mix",
+     "vqb",
+     "dec"
+    ]
+   }
+  ]
+ },
+ "stages": [
+  {
+   "id": "s3-1",
+   "number": "3.1",
+   "title": "Input: image and class label",
+   "purpose": "The data the two stages consume: RGB images for the VQ-VAE, and for the priors the code maps of those images plus the class label [Stated, Algorithms 1–2, Fig. 2b].",
+   "input": {
+    "md": "Images `(B, C, H, W) = (128, 3, 256, 256)`; class labels `(B,)` in `[0, 1000)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "class labels",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Resize or crop to 256 × 256 and scale pixel values to a fixed range. The exact preprocessing is Not specified; the Sonnet example maps 8-bit values to `[−0.5, 0.5]` [Assumed, Sonnet v1 `vqvae_example.ipynb` cell 6].",
+   "output": {
+    "md": "The same tensors, normalized.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Images go to the bottom encoder (3.2). Labels go to the top prior (3.8) and the bottom prior (3.9).",
+   "plain": "Stage 1 is unsupervised: it only needs pictures, and it never looks at the label. The label matters only in stage 2, where the priors learn \"what code maps look like for a goldfinch\". For FFHQ there is no label at all and the model is unconditional. Each image has 256 × 256 × 3 = 196,608 numbers; the whole point of the method is that the expensive generative model will never have to predict these numbers one by one.",
+   "why": "Keeping labels out of stage 1 means the same compressor can serve conditional and unconditional priors, and it makes the codes a general image representation rather than a class-specific one. The paper gives no ablation for preprocessing.",
+   "example": "One 256 × 256 RGB image = 196,608 values; a batch of 128 is 25.2 M values, 100.7 MB in fp32 [Derived].",
+   "pitfalls": [
+    "The MSE values in Table 1 (0.0047 / 0.0050) depend on the pixel scale, which the paper does not state; compare reconstructions only at a fixed, documented scale.",
+    "Do not feed the label to the encoder or decoder; the paper's Algorithm 1 has no label input."
+   ],
+   "equations": [
+    {
+     "latex": "x \\in \\mathbb{R}^{B\\times 3\\times 256\\times 256},\\qquad y\\in\\{0,\\dots,999\\}^{B}",
+     "where": "`x` is the batch of images, `y` the class index of each image; only the priors use `y`."
+    }
+   ],
+   "code": "import torch\n\nx = torch.rand(128, 3, 256, 256) - 0.5          # [-0.5, 0.5] as in the Sonnet example (Assumed)\ny = torch.randint(0, 1000, (128,))\nassert x.shape == (128, 3, 256, 256) and y.shape == (128,)",
+   "prov": {
+    "label": "stated",
+    "cite": "Algorithms 1–2, Fig. 2b"
+   },
+   "nodes": [
+    "img"
+   ],
+   "links": {
+    "to": [
+     "s3-2",
+     "s3-8",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "RGB image",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "W"
+     ],
+     "op": "resize to 256²",
+     "type": "io"
+    },
+    {
+     "label": "normalize",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "W"
+     ],
+     "op": "[−0.5, 0.5] (Assumed)",
+     "type": "preprocess"
+    },
+    {
+     "label": "class label (priors only)",
+     "shape": [
+      "B"
+     ],
+     "type": "io"
+    }
+   ]
+  },
+  {
+   "id": "s3-2",
+   "number": "3.2",
+   "title": "Bottom encoder: 4× down-sampling to 64 × 64",
+   "purpose": "The first half of the encoder: transforms the image and reduces it by 4 in each direction, producing the features that will become the bottom code map and that also feed the top encoder [Stated, §3.1].",
+   "input": {
+    "md": "`x`: `(B, C, H, W) = (128, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Conv 4 × 4 stride 2 (3 → 64) + ReLU; conv 4 × 4 stride 2 (64 → 128) + ReLU; conv 3 × 3 (128 → 128); residual stack of 2 blocks, each ReLU → conv 3 × 3 (128 → 64) → ReLU → conv 1 × 1 (64 → 128) added to its input; final ReLU [Stated, §3.1, Table 5 for widths; layer order Assumed, Sonnet v1 `vqvae_example.ipynb` cell 8 `Encoder`, `residual_stack`].",
+   "output": {
+    "md": "`h_b`: `(B, C_h, H_b, W_b) = (128, 128, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_h",
+     "H_b",
+     "W_b"
+    ]
+   },
+   "connections": "From 3.1. Goes to the top encoder (3.3) and, through a skip, to the bottom quantization (3.5).",
+   "plain": "Two strided convolutions each halve the picture's height and width while widening the description of each location from 3 colour values to 128 learned features; each output cell summarizes a 4 × 4 patch of pixels plus its surroundings. The residual blocks then refine those features without changing their size: each block computes a small correction (through a narrower 64-channel layer) and adds it to its input, which keeps training stable. After this stage the image is a 64 × 64 grid of 128-number descriptors, 4,096 cells in total. In the paper's two-level design, this grid is the bottom level: it keeps local detail such as texture, which the top level will not have room for.",
+   "why": "This is the unchanged v1 VQ-VAE encoder: the paper deliberately keeps \"simple feed-forward encoder and decoder networks\", so that encoding and decoding stay fast, and argues that this is what makes the model attractive when \"encoding and/or decoding speed is critical\" [Stated, Abstract, §1, §6]. The alternative used by De Fauw et al. and Dieleman et al., autoregressive decoders in pixel space, is much slower and suffers hierarchy collapse [Stated, §4]. Down-sampling by 4 is the same rate v1 used for its single map. The paper gives no ablation of the encoder depth or widths. The cost of this stage is small: 0.45 M parameters (§4.4).",
+   "example": "`(128, 3, 256, 256)` → conv s2 → `(128, 64, 128, 128)` → conv s2 → `(128, 128, 64, 64)` → conv 3 × 3 → `(128, 128, 64, 64)` → 2 residual blocks (inner `(128, 64, 64, 64)`) → `(128, 128, 64, 64)`. Parameters 446,144 [Derived, §4.4]. Output activations 128 × 128 × 64 × 64 = 67.1 M floats, 268 MB fp32 per batch [Derived].",
+   "pitfalls": [
+    "Use padding 1 with the 4 × 4 stride-2 convolutions so that 256 → 128 → 64 exactly; Sonnet uses \"SAME\" padding, which gives the same sizes.",
+    "The final ReLU after the residual stack is part of Sonnet's `residual_stack`; leaving it out changes the input distribution of the next stage."
+   ],
+   "equations": [
+    {
+     "latex": "h_b = E_b(x) = \\mathrm{ReLU}\\Big(\\mathrm{Res}^{(2)}\\big(\\mathrm{Conv}_{3}(\\mathrm{ReLU}(\\mathrm{Conv}_{4,s2}(\\mathrm{ReLU}(\\mathrm{Conv}_{4,s2}(x)))))\\big)\\Big),\\quad \\mathrm{Res}(h)=h+\\mathrm{Conv}_{1}(\\mathrm{ReLU}(\\mathrm{Conv}_{3}(\\mathrm{ReLU}(h))))",
+     "where": "`Conv_{4,s2}` is a 4 × 4 convolution with stride 2 (halves height and width), `Conv_3` and `Conv_1` are 3 × 3 and 1 × 1 convolutions with stride 1, `Res^(2)` applies the residual block twice, and `h_b` is the bottom feature map. The paper itself only states \"transforms and downsamples the image by a factor of 4\"."
+    }
+   ],
+   "figures": [
+    "fig-2"
+   ],
+   "code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass ResStack(nn.Module):\n    def __init__(self, C=128, C_r=64, n=2):\n        super().__init__()\n        self.blocks = nn.ModuleList(nn.Sequential(nn.ReLU(), nn.Conv2d(C, C_r, 3, padding=1), nn.ReLU(),\n                                                  nn.Conv2d(C_r, C, 1)) for _ in range(n))\n    def forward(self, h):\n        for b in self.blocks:\n            h = h + b(h)\n        return F.relu(h)\n\nclass BottomEncoder(nn.Module):\n    def __init__(self, C_h=128, C_r=64, n_r=2):\n        super().__init__()\n        self.net = nn.Sequential(nn.Conv2d(3, C_h // 2, 4, 2, 1), nn.ReLU(), nn.Conv2d(C_h // 2, C_h, 4, 2, 1), nn.ReLU(),\n                                 nn.Conv2d(C_h, C_h, 3, padding=1), ResStack(C_h, C_r, n_r))\n    def forward(self, x):\n        B, _, H, W = x.shape\n        h = self.net(x)\n        assert h.shape == (B, 128, H // 4, W // 4)\n        return h",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "encb"
+   ],
+   "links": {
+    "from": [
+     "s3-1"
+    ],
+    "to": [
+     "s3-3",
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "H_b*W_b",
+    "width": "C_h",
+    "length_label": "cells"
+   },
+   "steps": [
+    {
+     "label": "conv 4×4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h/2",
+      "H/2",
+      "W/2"
+     ],
+     "op": "3 → 64",
+     "type": "conv"
+    },
+    {
+     "label": "conv 4×4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "H_b",
+      "W_b"
+     ],
+     "op": "64 → 128",
+     "type": "conv"
+    },
+    {
+     "label": "conv 3×3",
+     "shape": [
+      "B",
+      "C_h",
+      "H_b",
+      "W_b"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "res block inner",
+     "shape": [
+      "B",
+      "C_r",
+      "H_b",
+      "W_b"
+     ],
+     "op": "ReLU, conv3 128 → 64",
+     "type": "conv"
+    },
+    {
+     "label": "2 residual blocks + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "H_b",
+      "W_b"
+     ],
+     "op": "conv1 64 → 128, add",
+     "type": "add"
+    }
+   ]
+  },
+  {
+   "id": "s3-3",
+   "number": "3.3",
+   "title": "Top encoder: 2× further down-sampling to 32 × 32",
+   "purpose": "Turns the bottom features into the coarse top-level representation that should capture global information, \"shape and geometry of objects\" [Stated, §3.1].",
+   "input": {
+    "md": "`h_b`: `(B, C_h, H_b, W_b) = (128, 128, 64, 64)`.",
+    "shape": [
+     "B",
+     "C_h",
+     "H_b",
+     "W_b"
+    ]
+   },
+   "operations": "Conv 4 × 4 stride 2 (128 → 128) + ReLU; conv 3 × 3 (128 → 128); residual stack of 2 blocks + ReLU; 1 × 1 projection to the codebook dimension D = 64 [Stated, §3.1 \"another stack of residual blocks then further scales down the representations by a factor of two\"; layers Assumed, Sonnet v1 pattern; the 1 × 1 projection Assumed, `vqvae_example.ipynb` cell 10 `pre_vq_conv1`].",
+   "output": {
+    "md": "`z_t`: `(B, D, H_t, W_t) = (128, 64, 32, 32)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ]
+   },
+   "connections": "From 3.2. Goes to the top quantizer (3.4).",
+   "plain": "A further halving turns the 64 × 64 grid into a 32 × 32 grid, so each top cell now summarizes an 8 × 8 pixel patch and its wider context. The residual blocks mix information across neighbouring cells, and the 1 × 1 projection shrinks each cell's description to the 64 numbers the codebook uses. Because the top grid has a quarter of the bottom grid's cells, it cannot store fine texture; under the reconstruction loss it ends up storing what matters most for the whole image: layout, object shape and colour regions (paper Fig. 3 shows a top-only reconstruction that keeps the global structure but loses detail).",
+   "why": "VQ-VAE v1 had a single map at one scale. The paper's motivation for a second, coarser level is \"to model local information, such as texture, separately from global information such as shape and geometry of objects\", so that \"the prior model over each level can thus be tailored to capture the specific correlations that exist in that level\" [Stated, §3.1]. A 32 × 32 top map is small enough (1,024 positions) for a prior with full self-attention (3.8), while the 64 × 64 bottom map would not be [Stated, §3.2]. Taking the top encoder's input from the bottom features rather than from the image is [Assumed] from \"another stack of residual blocks then further scales down the representations\" [Stated, §3.1]. Evidence: only qualitative, Fig. 3 (FFHQ, three levels), where each added level adds visible detail; the paper has no numeric ablation of the number of levels.",
+   "example": "`(128, 128, 64, 64)` → conv s2 → `(128, 128, 32, 32)` → conv 3 × 3 → res × 2 → `(128, 128, 32, 32)` → 1 × 1 → `(128, 64, 32, 32)`. Parameters 582,336 [Derived, §4.4].",
+   "pitfalls": [
+    "The 1 × 1 projection must output exactly D channels; a mismatch with the codebook dimension fails only at the distance computation in 3.4.",
+    "Keep the top encoder's input the bottom features, not the quantized bottom codes: the bottom codes are computed later (3.5) and depend on the top codes."
+   ],
+   "equations": [
+    {
+     "latex": "z_t = W_{1\\times1}\\, \\mathrm{ReLU}\\Big(\\mathrm{Res}^{(2)}\\big(\\mathrm{Conv}_3(\\mathrm{ReLU}(\\mathrm{Conv}_{4,s2}(h_b)))\\big)\\Big) \\in \\mathbb{R}^{B\\times D\\times H_t\\times W_t}",
+     "where": "`z_t` is the continuous top latent, called `E_top(x)` in Algorithm 1; `W_{1×1}` projects 128 channels to D = 64 so that each cell can be compared with the 64-dimensional codebook vectors."
+    }
+   ],
+   "figures": [
+    "fig-3"
+   ],
+   "code": "class TopEncoder(nn.Module):\n    def __init__(self, C_h=128, C_r=64, n_r=2, D=64):\n        super().__init__()\n        self.net = nn.Sequential(nn.Conv2d(C_h, C_h, 4, 2, 1), nn.ReLU(), nn.Conv2d(C_h, C_h, 3, padding=1),\n                                 ResStack(C_h, C_r, n_r))\n        self.pre_q = nn.Conv2d(C_h, D, 1)\n    def forward(self, h_b):\n        B, C, Hb, Wb = h_b.shape\n        z = self.pre_q(self.net(h_b))\n        assert z.shape == (B, 64, Hb // 2, Wb // 2)\n        return z",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "enct"
+   ],
+   "links": {
+    "from": [
+     "s3-2"
+    ],
+    "to": [
+     "s3-4"
+    ]
+   },
+   "track": {
+    "length": "H_t*W_t",
+    "width": "D",
+    "length_label": "cells"
+   },
+   "steps": [
+    {
+     "label": "conv 4×4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "conv 3×3 + 2 res blocks + ReLU",
+     "shape": [
+      "B",
+      "C_h",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "1×1 projection",
+     "shape": [
+      "B",
+      "D",
+      "H_t",
+      "W_t"
+     ],
+     "op": "128 → 64",
+     "type": "conv"
+    }
+   ]
+  },
+  {
+   "id": "s3-4",
+   "number": "3.4",
+   "title": "Vector quantization with an EMA codebook (Eq. 1)",
+   "purpose": "Replaces every continuous latent vector by the nearest of K learned prototype vectors, producing a discrete code map; the prototypes are updated by exponential moving averages [Stated, §2.1, Eq. 1, EMA equations].",
+   "input": {
+    "md": "`z_t`: `(B, D, H_t, W_t) = (128, 64, 32, 32)`; codebook `e`: `(K, D) = (512, 64)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ]
+   },
+   "operations": "Flatten to `(B·H_t·W_t, D)`; squared distances to all K codes; argmin; look up the chosen code; straight-through gradient; during training update the codebook by EMA (Laplace-smoothed cluster sizes, ε = 1e−5 [Assumed, Sonnet v1 `vqvae.py:L230–233`]).",
+   "output": {
+    "md": "Quantized `e_top`: `(B, D, H_t, W_t) = (128, 64, 32, 32)` and indices `(B, H_t, W_t) = (128, 32, 32)` in `[0, 512)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ],
+    "extra": [
+     {
+      "name": "top code indices",
+      "shape": [
+       "B",
+       "H_t",
+       "W_t"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.3. `e_top` goes to the top-to-bottom path (3.5) and to the decoder (3.6); the indices form the top prior's training data (3.8). The same module type, with its own codebook, quantizes the bottom level in 3.5.",
+   "plain": "Think of the codebook as a palette of 512 \"visual words\", each a vector of 64 numbers. For every cell of the 32 × 32 grid, the quantizer finds the closest word and writes down its number. From then on, the cell is that word: the decoder only ever receives words from the palette, and the generative model in stage 2 only has to choose among 512 possibilities per cell instead of predicting real numbers. Choosing the closest word is a hard decision with no slope, so during training the gradient that arrives at the chosen word is simply passed back to the encoder as if quantization were not there. The palette itself is kept up to date by averaging: each word drifts towards the average of all encoder vectors that recently chose it, like k-means run continuously with a memory of about 1 / (1 − 0.99) = 100 batches.",
+   "why": "A discrete code is what lets stage 2 use a PixelCNN with a softmax over codes, the best-performing density model of the time, and it is what cuts the information the prior must model: 9 bits per cell instead of real-valued vectors [Stated, §1, §2.1]. The original VQ-VAE learned the codebook by gradient descent on a \"codebook loss\" `‖sg[E(x)] − e‖²`; v2 replaces that term with the EMA update proposed in the v1 paper's appendix [Stated, §2.1]. The Sonnet example notes that EMA \"typically converges faster, and makes the model less dependent on choice of the optimizer\" [Assumed, `vqvae_example.ipynb` cell 10 comment]. The paper gives no ablation of EMA vs the codebook loss. Trade-offs: the codebook is not a gradient-trained parameter (it lives in buffers), codes that no vector chooses stop moving (\"dead codes\"), and the quantization is lossy by design.",
+   "example": "128 × 32 × 32 = 131,072 vectors per batch; the distance matrix is 131,072 × 512 = 67.1 M entries (268 MB fp32) [Derived]. Each index needs log₂ 512 = 9 bits, so the top map of one image carries 1,024 × 9 = 9,216 bits [Derived]. Codebook 512 × 64 = 32,768 values per level, stored as buffers (plus 512 counts and a 512 × 64 running sum).",
+   "pitfalls": [
+    "Update the EMA only in training mode and only from the current batch's assignments; do not let gradients reach the codebook.",
+    "Without Laplace smoothing a code with `N_i = 0` divides by zero; Sonnet adds ε and renormalizes.",
+    "The commitment loss compares `E(x)` with the detached code; using the non-detached code would re-introduce the codebook loss that EMA replaces."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathrm{Quantize}(E(x)) = e_k,\\quad k=\\arg\\min_j \\lVert E(x)-e_j\\rVert_2 \\qquad\\text{(Eq. 1)}",
+     "eq_ref": "Eq. 1"
+    },
+    {
+     "latex": "N_i^{(t)} := N_i^{(t-1)}\\gamma + n_i^{(t)}(1-\\gamma),\\qquad m_i^{(t)} := m_i^{(t-1)}\\gamma + \\sum_j E(x)^{(t)}_{i,j}(1-\\gamma),\\qquad e_i^{(t)} := \\frac{m_i^{(t)}}{N_i^{(t)}}",
+     "where": "In Eq. 1, `E(x)` is one encoder output vector (one cell of `z_t`), `e_j` the j-th codebook vector and `k` the index of the closest one; the cell is then represented by `k` alone. In the EMA update, `n_i^(t)` is the number of vectors in the current mini-batch assigned to code i, `E(x)_{i,j}` the j-th of those vectors, `N_i` a running count, `m_i` a running sum, and `γ = 0.99` the decay [Stated, §2.1]; the new code vector is the running mean `m_i / N_i`. The straight-through estimator passes the decoder's gradient for `e_k` unchanged to `E(x)`."
+    }
+   ],
+   "figures": [
+    "fig-4"
+   ],
+   "code": "class VectorQuantizerEMA(nn.Module):\n    def __init__(self, K=512, D=64, beta=0.25, gamma=0.99, eps=1e-5):\n        super().__init__()\n        self.K, self.D, self.beta, self.gamma, self.eps = K, D, beta, gamma, eps\n        e = torch.randn(K, D)\n        self.register_buffer(\"codebook\", e); self.register_buffer(\"N\", torch.zeros(K)); self.register_buffer(\"m\", e.clone())\n    def forward(self, z):\n        B, D, h, w = z.shape\n        flat = z.permute(0, 2, 3, 1).reshape(-1, D)\n        dist = flat.pow(2).sum(1, keepdim=True) - 2 * flat @ self.codebook.t() + self.codebook.pow(2).sum(1)\n        idx = dist.argmin(1)\n        q = self.codebook[idx].view(B, h, w, D).permute(0, 3, 1, 2)\n        if self.training:\n            with torch.no_grad():\n                onehot = F.one_hot(idx, self.K).type(flat.dtype)\n                self.N.mul_(self.gamma).add_(onehot.sum(0), alpha=1 - self.gamma)\n                self.m.mul_(self.gamma).add_(onehot.t() @ flat, alpha=1 - self.gamma)\n                n = self.N.sum(); N_s = (self.N + self.eps) / (n + self.K * self.eps) * n\n                self.codebook.copy_(self.m / N_s.unsqueeze(1))\n        commit = self.beta * F.mse_loss(z, q.detach())\n        q = z + (q - z).detach()\n        assert q.shape == (B, D, h, w) and idx.numel() == B * h * w\n        return q, idx.view(B, h, w), commit",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, Eq. 1, EMA equations"
+   },
+   "nodes": [
+    "vqt"
+   ],
+   "links": {
+    "from": [
+     "s3-3"
+    ],
+    "to": [
+     "s3-5",
+     "s3-6",
+     "s3-8"
+    ]
+   },
+   "track": {
+    "length": "N_t",
+    "width": "D",
+    "length_label": "codes"
+   },
+   "steps": [
+    {
+     "label": "flatten",
+     "shape": [
+      "B*N_t",
+      "D"
+     ],
+     "type": "other"
+    },
+    {
+     "label": "squared distances",
+     "shape": [
+      "B*N_t",
+      "K"
+     ],
+     "op": "‖z − e_j‖²",
+     "type": "other"
+    },
+    {
+     "label": "argmin (Eq. 1)",
+     "shape": [
+      "B",
+      "H_t",
+      "W_t"
+     ],
+     "op": "indices",
+     "type": "repr"
+    },
+    {
+     "label": "lookup + straight-through",
+     "shape": [
+      "B",
+      "D",
+      "H_t",
+      "W_t"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "EMA codebook update (train)",
+     "shape": [
+      "K",
+      "D"
+     ],
+     "op": "γ = 0.99",
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-5",
+   "number": "3.5",
+   "title": "Top-conditioned bottom quantization: E_bottom(x, e_top)",
+   "purpose": "Produces the bottom code map from both the image features and the already-chosen top codes, so that the bottom level encodes what the top level is missing [Stated, §3.1, Algorithm 1 line 3].",
+   "input": {
+    "md": "`e_top`: `(B, D, H_t, W_t) = (128, 64, 32, 32)`; `h_b`: `(B, C_h, H_b, W_b) = (128, 128, 64, 64)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_t",
+     "W_t"
+    ],
+    "extra": [
+     {
+      "name": "bottom features h_b",
+      "shape": [
+       "B",
+       "C_h",
+       "H_b",
+       "W_b"
+      ]
+     }
+    ]
+   },
+   "operations": "Decode the top codes to the bottom resolution: conv 3 × 3 (64 → 128), residual stack of 2 blocks + ReLU, transposed conv 4 × 4 stride 2 (128 → 64). Concatenate with `h_b` along channels (128 + 64 = 192), 1 × 1 conv to D = 64, quantize with the bottom codebook (3.4, second instance) [Stated, Fig. 2a shows a decoder from the top level into the bottom level; layers Assumed, Sonnet v1 decoder pattern].",
+   "output": {
+    "md": "`e_bottom`: `(B, D, H_b, W_b) = (128, 64, 64, 64)` and indices `(B, H_b, W_b) = (128, 64, 64)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_b",
+     "W_b"
+    ],
+    "extra": [
+     {
+      "name": "bottom code indices",
+      "shape": [
+       "B",
+       "H_b",
+       "W_b"
+      ]
+     }
+    ]
+   },
+   "connections": "From 3.2 (skip) and 3.4. Goes to the decoder (3.6); the indices form the bottom prior's training data (3.9).",
+   "plain": "Before choosing the bottom codes, the encoder is shown a rough picture of what the top codes already say, upsampled to 64 × 64. It then looks at the actual image features next to that rough picture and decides what extra information each 64 × 64 cell must carry. A 1 × 1 convolution mixes the two sources per cell, and the bottom quantizer turns the result into 4,096 codes from its own 512-word palette. The effect is a division of labour: the top codes describe the global layout, and the bottom codes add texture and local detail on top of it.",
+   "why": "The paper's argument: \"if we did not condition the bottom latent on the top latent, then the top latent would need to encode every detail from the pixels\" [Stated, §3.1]. Letting each level depend separately on the pixels \"encourages encoding complementary information in each latent map\" [Stated, §3.1]. This differs from Dieleman et al. (2018), where lower levels only refine what the top level encoded; there, autoregressive decoders could ignore the codes (hierarchy collapse), whereas VQ-VAE-2 uses feed-forward decoders and MSE and \"does not suffer from\" that problem [Stated, §4]. The paper gives no ablation of this conditioning. The exact operator that combines `h_b` with the top information is Not specified in the paper; concatenation followed by a 1 × 1 convolution is [Assumed; alternatives: addition, conditioning only the decoder] (§6.3).",
+   "example": "`e_top (128, 64, 32, 32)` → conv 3 × 3 → `(128, 128, 32, 32)` → res × 2 → convT s2 → `(128, 64, 64, 64)`; concat with `h_b` → `(128, 192, 64, 64)` → 1 × 1 → `(128, 64, 64, 64)` → quantize → indices `(128, 64, 64)`. Parameters: top-to-bottom decoder 369,216, 1 × 1 mixer 12,352 [Derived, §4.4]. Each image's bottom map carries 4,096 × 9 = 36,864 bits [Derived].",
+   "pitfalls": [
+    "Quantize the top level first: the bottom encoder needs the quantized `e_top` (Algorithm 1 line 3), not `z_t`.",
+    "Gradients from the bottom reconstruction path flow through `Up(e_top)` back into the top encoder via the straight-through estimator; detaching `e_top` here would change what the top level learns."
+   ],
+   "equations": [
+    {
+     "latex": "z_b = W_{1\\times1}\\big[\\,h_b \\;\\Vert\\; \\mathrm{Up}(e_{top})\\,\\big],\\qquad e_{bottom}=\\mathrm{Quantize}(z_b)",
+     "where": "`Up(e_top)` is the small decoder that maps the top codes to a `(B, 64, 64, 64)` tensor, `‖` is channel concatenation, `W_{1×1}` a 1 × 1 convolution, and `e_bottom` the quantized bottom latent; together this is `E_bottom(x, e_top)` of Algorithm 1."
+    }
+   ],
+   "figures": [
+    "fig-5"
+   ],
+   "code": "class TopDecoderForBottom(nn.Module):\n    def __init__(self, C_h=128, C_r=64, n_r=2, D=64):\n        super().__init__()\n        self.net = nn.Sequential(nn.Conv2d(D, C_h, 3, padding=1), ResStack(C_h, C_r, n_r), nn.ConvTranspose2d(C_h, D, 4, 2, 1))\n    def forward(self, e_t):\n        B, D, h, w = e_t.shape\n        y = self.net(e_t)\n        assert y.shape == (B, D, 2 * h, 2 * w)\n        return y\n\n# z_b = pre_q_b(torch.cat([h_b, dec_t(e_top)], 1)); e_bottom, i_b, commit_b = vq_b(z_b)",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1, Algorithm 1 line 3"
+   },
+   "nodes": [
+    "dect",
+    "mix",
+    "vqb"
+   ],
+   "links": {
+    "from": [
+     "s3-2",
+     "s3-4"
+    ],
+    "to": [
+     "s3-6",
+     "s3-9"
+    ]
+   },
+   "track": {
+    "length": "N_b",
+    "width": "D",
+    "length_label": "codes"
+   },
+   "steps": [
+    {
+     "label": "conv 3×3 + 2 res blocks",
+     "shape": [
+      "B",
+      "C_h",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "convT 4×4 s2",
+     "shape": [
+      "B",
+      "D",
+      "H_b",
+      "W_b"
+     ],
+     "op": "128 → 64",
+     "type": "upsample"
+    },
+    {
+     "label": "concat with h_b",
+     "shape": [
+      "B",
+      "C_h+D",
+      "H_b",
+      "W_b"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "1×1 conv",
+     "shape": [
+      "B",
+      "D",
+      "H_b",
+      "W_b"
+     ],
+     "op": "192 → 64",
+     "type": "conv"
+    },
+    {
+     "label": "bottom VQ (Eq. 1, EMA)",
+     "shape": [
+      "B",
+      "H_b",
+      "W_b"
+     ],
+     "op": "indices",
+     "type": "repr"
+    }
+   ]
+  },
+  {
+   "id": "s3-6",
+   "number": "3.6",
+   "title": "Decoder: both code maps → 256 × 256 image",
+   "purpose": "The feed-forward decoder D that \"takes as input all levels of the quantized latent hierarchy\" and reconstructs the image [Stated, §3.1].",
+   "input": {
+    "md": "`e_top`: `(B, D, H_t, W_t) = (128, 64, 32, 32)`; `e_bottom`: `(B, D, H_b, W_b) = (128, 64, 64, 64)`.",
+    "shape": [
+     "B",
+     "D",
+     "H_b",
+     "W_b"
+    ],
+    "extra": [
+     {
+      "name": "e_top",
+      "shape": [
+       "B",
+       "D",
+       "H_t",
+       "W_t"
+      ]
+     }
+    ]
+   },
+   "operations": "Upsample `e_top` with a transposed conv 4 × 4 stride 2 (64 → 64); concatenate with `e_bottom` (128 channels); conv 3 × 3 (128 → 128); residual stack of 2 blocks + ReLU; transposed conv 4 × 4 stride 2 (128 → 64) + ReLU; transposed conv 4 × 4 stride 2 (64 → 3) [Stated, §3.1 \"a few residual blocks followed by a number of strided transposed convolutions\"; Table 5 upsampling filter 4; layer order Assumed, Sonnet v1 `vqvae_example.ipynb` cell 8 `Decoder`].",
+   "output": {
+    "md": "`x̂`: `(B, C, H, W) = (128, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From 3.4 and 3.5 in training (Algorithm 1 line 5), and from sampled codes in generation (3.10). Goes to the loss (3.7) or out as the generated image.",
+   "plain": "The decoder reverses the encoder. It first brings the coarse top map up to the bottom map's 64 × 64 size and stacks the two, so every cell has both the global and the local word. A few residual blocks blend them, and two transposed convolutions double the resolution twice, painting a 256 × 256 image. All of this is a single forward pass with no sampling, so turning codes into pixels takes milliseconds, the property the paper points to in Fig. 2b (\"Thanks to the feed-forward decoder, the mapping between latents to pixels is fast\").",
+   "why": "Earlier hierarchical models (De Fauw et al. 2019) decoded with autoregressive models in pixel space; VQ-VAE-2 uses autoregressive models \"exclusively as priors in the compressed latent space, which simplifies the model and greatly improves sampling speed\" [Stated, §4]. A feed-forward decoder trained with MSE also cannot ignore its latent codes, which is why the hierarchy does not collapse [Stated, §4]. The price is blur: MSE decoders produce slightly smooth images without high-frequency noise, which the paper identifies as the reason Inception-based metrics penalize the model (FID ≈ 10 even for reconstructions of real images) [Stated, §5.3, §5.3.1]. No ablation of decoder size in the paper.",
+   "example": "`e_top (128, 64, 32, 32)` → convT → `(128, 64, 64, 64)`; concat → `(128, 128, 64, 64)` → conv 3 × 3, res × 2 → `(128, 128, 64, 64)` → convT → `(128, 64, 128, 128)` → convT → `(128, 3, 256, 256)`. Parameters 511,619 [Derived, §4.4].",
+   "pitfalls": [
+    "Use `ConvTranspose2d(k=4, s=2, p=1)` so 64 → 128 → 256 exactly.",
+    "No output activation: the decoder predicts unbounded values compared by MSE; clamp only for display."
+   ],
+   "equations": [
+    {
+     "latex": "\\hat x = D(e_{top}, e_{bottom}) = \\mathrm{ConvT}_{4,s2}\\Big(\\mathrm{ReLU}\\big(\\mathrm{ConvT}_{4,s2}(\\mathrm{Res}^{(2)}(\\mathrm{Conv}_3[\\mathrm{ConvT}_{4,s2}(e_{top}) \\,\\Vert\\, e_{bottom}]))\\big)\\Big)",
+     "where": "`ConvT_{4,s2}` is a 4 × 4 transposed convolution with stride 2 (doubles height and width); `x̂` is the reconstruction."
+    }
+   ],
+   "figures": [
+    "fig-6"
+   ],
+   "code": "class Decoder(nn.Module):\n    def __init__(self, C_h=128, C_r=64, n_r=2, D=64):\n        super().__init__()\n        self.up_t = nn.ConvTranspose2d(D, D, 4, 2, 1)\n        self.net = nn.Sequential(nn.Conv2d(2 * D, C_h, 3, padding=1), ResStack(C_h, C_r, n_r),\n                                 nn.ConvTranspose2d(C_h, C_h // 2, 4, 2, 1), nn.ReLU(), nn.ConvTranspose2d(C_h // 2, 3, 4, 2, 1))\n    def forward(self, e_t, e_b):\n        B, D, hb, wb = e_b.shape\n        x = self.net(torch.cat([self.up_t(e_t), e_b], 1))\n        assert x.shape == (B, 3, 4 * hb, 4 * wb)\n        return x",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.1"
+   },
+   "nodes": [
+    "dec",
+    "dec2"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-5",
+     "s3-10"
+    ],
+    "to": [
+     "s3-7",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "convT e_top",
+     "shape": [
+      "B",
+      "D",
+      "H_b",
+      "W_b"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "concat with e_bottom",
+     "shape": [
+      "B",
+      "2*D",
+      "H_b",
+      "W_b"
+     ],
+     "type": "concat"
+    },
+    {
+     "label": "conv 3×3 + 2 res blocks",
+     "shape": [
+      "B",
+      "C_h",
+      "H_b",
+      "W_b"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "convT 4×4 s2 + ReLU",
+     "shape": [
+      "B",
+      "C_h/2",
+      "H/2",
+      "W/2"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "convT 4×4 s2",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "W"
+     ],
+     "op": "64 → 3",
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-7",
+   "number": "3.7",
+   "title": "Stage-1 objective (Eq. 2) and training",
+   "purpose": "The loss that trains encoders and decoder: reconstruction error plus commitment terms at both levels, with the codebooks updated by EMA instead of the codebook loss [Stated, §2.1, Eq. 2, Algorithm 1 line 6].",
+   "input": {
+    "md": "`x`, `x̂`: `(B, C, H, W) = (128, 3, 256, 256)`; `z_t`, `e_top`: `(B, D, H_t, W_t)`; `z_b`, `e_bottom`: `(B, D, H_b, W_b)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "operations": "Mean squared error between `x` and `x̂`; β-weighted squared distance between each encoder output and its detached code, for both levels; sum; back-propagate (straight-through at the quantizers); EMA codebook updates happen inside the quantizers.",
+   "output": {
+    "md": "A scalar loss per batch.",
+    "shape": [
+     "1"
+    ]
+   },
+   "connections": "From 3.6 (reconstruction) and 3.4 / 3.5 (commitment). After training, the VQ-VAE is frozen and used to encode the dataset for stage 2 (3.8–3.9) and to decode samples (3.10).",
+   "plain": "The main signal is simple: the reconstruction should look like the input, pixel by pixel. The commitment term is a leash on the encoder: it penalizes encoder outputs that wander far from the codebook word they picked, so the encoder does not keep jumping between words or growing its outputs without bound. The codebook words are not trained by this loss at all; they follow the encoder through the moving averages of 3.4. With β = 0.25, the encoder is pulled towards its words four times more weakly than it is pulled by reconstruction quality, a setting carried over from v1.",
+   "why": "Eq. 2 is the VQ-VAE v1 objective; the only change in v2 is that the middle term is replaced by EMA updates [Stated, §2.1]. Using plain MSE, rather than an adversarial or perceptual loss, keeps stage 1 a likelihood-style autoencoder whose reconstructions can be measured on held-out data (MSE 0.0047 train vs 0.0050 validation, Table 1, \"neither the prior network nor the VQ-VAE overfit\"). The cost, as noted in 3.6, is slight blur; later work (VQGAN) adds perceptual and adversarial losses at exactly this point. The paper has no ablation of β or of the loss.",
+   "example": "Per image: reconstruction over 196,608 values; commitment over 1,024 × 64 + 4,096 × 64 = 327,680 latent values [Derived]. Training ran 2,207,444 steps at batch 128 [Stated, Table 5], about 283 M image presentations [Derived].",
+   "pitfalls": [
+    "Sum (or average consistently) the commitment terms of both levels; Sonnet averages over all latent elements and multiplies by β [Assumed, `vqvae.py:L240`].",
+    "If the reconstruction term is divided by the data variance (as in the Sonnet example), β acts on a different scale; keep the two consistent.",
+    "Codebook entries can die; monitoring per-level perplexity (exp of the code-usage entropy) is cheap [Assumed, `vqvae.py:L245–246`]."
+   ],
+   "equations": [
+    {
+     "latex": "\\mathcal{L}(x, D(e)) = \\lVert x-D(e)\\rVert_2^2 + \\lVert \\mathrm{sg}[E(x)]-e\\rVert_2^2 + \\beta\\,\\lVert \\mathrm{sg}[e]-E(x)\\rVert_2^2 \\qquad\\text{(Eq. 2)}",
+     "eq_ref": "Eq. 2",
+     "where": "`E(x)` is an encoder output, `e` its quantized code, `D` the decoder, `sg[·]` stop-gradient (the argument is treated as a constant), and `β = 0.25` [Stated, Table 5]. The first term is reconstruction, the second the codebook loss (replaced by the EMA update in this paper [Stated, §2.1]), the third the commitment loss, applied here to both levels."
+    }
+   ],
+   "code": "def stage1_loss(model, x):\n    e_t, e_b, i_t, i_b, commit = model.encode(x)\n    x_hat = model.dec(e_t, e_b)\n    assert x_hat.shape == x.shape\n    return F.mse_loss(x_hat, x) + commit          # codebook term replaced by EMA updates inside the quantizers",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1, Eq. 2, Algorithm 1 line 6"
+   },
+   "nodes": [
+    "loss1"
+   ],
+   "phase": "train",
+   "links": {
+    "from": [
+     "s3-6",
+     "s3-4",
+     "s3-5"
+    ]
+   },
+   "track": {
+    "length": "1",
+    "width": "1",
+    "length_label": "scalar"
+   },
+   "steps": [
+    {
+     "label": "‖x − x̂‖²",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "β‖sg[e_top] − z_t‖²",
+     "shape": [
+      "1"
+     ],
+     "op": "β = 0.25",
+     "type": "loss"
+    },
+    {
+     "label": "β‖sg[e_bottom] − z_b‖²",
+     "shape": [
+      "1"
+     ],
+     "type": "loss"
+    },
+    {
+     "label": "EMA replaces codebook loss",
+     "shape": [
+      "K",
+      "D"
+     ],
+     "type": "other"
+    }
+   ]
+  },
+  {
+   "id": "s3-8",
+   "number": "3.8",
+   "title": "Top prior: class-conditional PixelCNN with causal self-attention",
+   "purpose": "Learns `p(e_top | y)`, the distribution of 32 × 32 top code maps for each class, as a product of per-position conditionals in raster order; it is the part responsible for \"structural global information\" [Stated, §2.2, §3.2, Fig. 2b].",
+   "input": {
+    "md": "Top indices `(B, H_t, W_t) = (B, 32, 32)` (prior batch 1024 [Stated, Table 3]) and class labels `(B,)`.",
+    "shape": [
+     "B",
+     "H_t",
+     "W_t"
+    ],
+    "extra": [
+     {
+      "name": "class labels",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "One-hot the indices to `(B, K, 32, 32)`; causal 5 × 5 input convolution (type A: the current position is excluded); 20 gated residual layers, each ELU → causal 5 × 5 conv (512 → 2048) → ELU → 1 × 1 conv (2048 → 1024) + class embedding → split into two halves `a, b` → `a · sigmoid(b)` → dropout 0.1 → residual add; after every fifth layer a causal multi-head self-attention layer (8 heads, attention-weight dropout 0.1); an output stack of 20 residual 1 × 1 conv blocks; ELU and a 1 × 1 conv to K = 512 logits per position [Stated, §3.2, Table 3 for counts and sizes; block internals Assumed, Gated PixelCNN / PixelSNAIL style].",
+   "output": {
+    "md": "Logits `(B, K, H_t, W_t) = (B, 512, 32, 32)`; training loss is the cross-entropy against the true indices.",
+    "shape": [
+     "B",
+     "K",
+     "H_t",
+     "W_t"
+    ]
+   },
+   "connections": "Trained on the top indices from 3.4 (Algorithm 2 line 8). At generation time it produces the top map for 3.10, which conditions the bottom prior (3.9) and the decoder (3.6).",
+   "plain": "The top prior is a \"next code predictor\". Reading the 32 × 32 map row by row like text, it looks at all codes written so far and at the class, and outputs a probability for each of the 512 possible next codes. The convolutional layers see a local neighbourhood above and to the left; each gated layer computes a candidate update and a gate between 0 and 1 that decides how much of it to keep, which lets the network model multiplicative interactions. Every fifth layer, self-attention lets each position look directly at every earlier position of the map, even those far away, which is what lets the model keep the two eyes of a face or the two ends of a fish consistent. A stack of 1 × 1 residual layers at the end gives extra per-position capacity to turn features into a sharp distribution over codes. Training is fully parallel (all positions at once, thanks to the masks); generation is sequential.",
+   "why": "VQ-VAE v1 used a plain PixelCNN prior, whose receptive field grows only slowly with depth. Here the top prior gets \"multi-headed self-attention layers as in [PixelSNAIL, Image Transformer] so it can benefit from a larger receptive field to capture correlations in spatial locations that are far apart in the image\" [Stated, §3.2]; attention is affordable because the map has only 1,024 positions. The 1 × 1 output stack \"further improves likelihood without slowing down training or increasing memory footprint too much\" [Stated, §3.2], and dropout after each residual block and on the attention logits regularizes it [Stated, §3.2]. The paper reports no numeric ablation of these choices; the evidence it gives is train vs validation NLL of 3.40 vs 3.41 (no overfitting, Table 1), and the qualitative long-range consistency of FFHQ samples (Fig. 6). The paper also argues that a better-fitted prior gives more realistic samples, since \"the lower the gap between the true entropy and the negative log-likelihood of the learned prior, the more realistic image samples one can expect\" [Stated, §3.2]. Trade-offs: this is the largest network of the system (about 353 M parameters in the assumed layout, §4.4) and was trained for 1.6 M steps at batch 1024 [Stated, Table 3]; sampling needs 1,024 sequential forward passes.",
+   "example": "Indices `(B, 32, 32)` → one-hot `(B, 512, 32, 32)` → input conv `(B, 512, 32, 32)` → 20 gated layers (inner `(B, 2048, 32, 32)`), attention after layers 5, 10, 15, 20 with attention matrices `(B, 8, 1024, 1024)` → output stack `(B, 512, 32, 32)` → logits `(B, 512, 32, 32)`. Each attention matrix is 8 × 1,024 × 1,024 = 8.4 M entries per image, 33.6 MB fp32 [Derived].",
+   "pitfalls": [
+    "The input convolution must exclude the current position (type A); all later layers may include it. A single wrong mask leaks the answer and gives a training loss that is far too low.",
+    "Plain 2D masked convolutions have a blind spot above-right of the current pixel; use vertical + horizontal stacks or PixelSNAIL's shifted convolutions (the skeleton uses two shifted convolutions).",
+    "The attention mask must be causal in raster order and match the convolution's ordering; positions are flattened row-major.",
+    "`skeleton.py` includes a causality test: changing one code must leave all earlier logits unchanged."
+   ],
+   "equations": [
+    {
+     "latex": "p_\\theta(e_{top}\\mid y) = \\prod_{i=1}^{N_t} p_\\theta\\big(e_{top,i}\\mid e_{top,<i},\\, y\\big),\\qquad\nh \\leftarrow h + \\mathrm{Drop}\\big(a\\odot\\sigma(b)\\big),\\ [a;b] = W_1\\,\\mathrm{ELU}(\\mathrm{CausalConv}_5(\\mathrm{ELU}(h))) + V y"
+    },
+    {
+     "latex": "\\mathrm{Attn}(h)_i = \\sum_{j\\le i} \\mathrm{softmax}_j\\!\\Big(\\tfrac{q_i^\\top k_j}{\\sqrt{d_h}}\\Big) v_j",
+     "where": "The first equation is the chain rule of probability used by all PixelCNNs [Stated, §2.2]: `e_{top,i}` is the code at raster position i, `e_{top,<i}` all codes before it, and `N_t = 1,024`. In the gated layer, `h` is the 512-channel hidden state, `CausalConv_5` a 5 × 5 convolution masked so position i only sees earlier positions, `W_1` a 1 × 1 convolution producing 2 × 512 channels, `V y` a learned per-class bias, `σ` the sigmoid and `⊙` element-wise product. In the attention, `q_i`, `k_j`, `v_j` are 1 × 1-conv projections of `h` split into 8 heads of width `d_h = 64`, and the sum runs only over positions `j ≤ i`."
+    }
+   ],
+   "figures": [
+    "fig-7"
+   ],
+   "code": "class GatedResBlock(nn.Module):\n    def __init__(self, d=512, d_r=2048, k=5, n_cls=1000, d_cond=0, p=0.1):\n        super().__init__()\n        self.conv = CausalConv(d, d_r, k); self.out = nn.Conv2d(d_r, 2 * d, 1); self.cls = nn.Embedding(n_cls, 2 * d)\n        self.cond = nn.Conv2d(d_cond, 2 * d, 1, bias=False) if d_cond else None\n        self.drop = nn.Dropout(p)\n    def forward(self, x, y, cond=None):\n        B, d, H, W = x.shape\n        g = self.out(F.elu(self.conv(F.elu(x)))) + self.cls(y)[:, :, None, None]\n        if self.cond is not None:\n            g = g + self.cond(cond)\n        a, b = g.chunk(2, 1)\n        out = x + self.drop(a * torch.sigmoid(b))\n        assert out.shape == (B, d, H, W)\n        return out\n\nclass TopPrior(nn.Module):\n    def __init__(self, K=512, d=512, d_r=2048, L=20, attn_every=5, n_heads=8, k=5, n_out=20, n_cls=1000, p=0.1):\n        super().__init__()\n        self.K, self.attn_every = K, attn_every\n        self.inp = CausalConv(K, d, k, first=True)\n        self.blocks = nn.ModuleList(GatedResBlock(d, d_r, k, n_cls, 0, p) for _ in range(L))\n        self.attn = nn.ModuleList(CausalSelfAttention(d, n_heads, p) for _ in range(L // attn_every))\n        self.out_stack = nn.Sequential(*[OutputResBlock(d) for _ in range(n_out)])\n        self.logits = nn.Conv2d(d, K, 1)\n    def forward(self, i_t, y):\n        B, H, W = i_t.shape\n        x = self.inp(F.one_hot(i_t, self.K).permute(0, 3, 1, 2).float())\n        for l, blk in enumerate(self.blocks):\n            x = blk(x, y)\n            if (l + 1) % self.attn_every == 0:\n                x = self.attn[(l + 1) // self.attn_every - 1](x)\n        logits = self.logits(F.elu(self.out_stack(x)))\n        assert logits.shape == (B, self.K, H, W)\n        return logits",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.2, §3.2, Fig. 2b"
+   },
+   "nodes": [
+    "ptop"
+   ],
+   "links": {
+    "from": [
+     "s3-4",
+     "s3-1"
+    ],
+    "to": [
+     "s3-9",
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_t",
+    "width": "d",
+    "length_label": "codes"
+   },
+   "attention": {
+    "heads": "n_h",
+    "queries": "N_t",
+    "keys": "N_t",
+    "toy_tokens": 8,
+    "masked": true,
+    "note": "Causal self-attention over the 1,024 top codes in raster order (position i sees j ≤ i), 8 heads of width 64, after every fifth gated layer."
+   },
+   "steps": [
+    {
+     "label": "one-hot codes",
+     "shape": [
+      "B",
+      "K",
+      "H_t",
+      "W_t"
+     ],
+     "type": "embed"
+    },
+    {
+     "label": "causal conv 5×5 (type A)",
+     "shape": [
+      "B",
+      "d",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "gated layer inner",
+     "shape": [
+      "B",
+      "d_rt",
+      "H_t",
+      "W_t"
+     ],
+     "op": "ELU, causal conv 5×5",
+     "type": "conv"
+    },
+    {
+     "label": "gates a · σ(b) + class bias",
+     "shape": [
+      "B",
+      "d",
+      "H_t",
+      "W_t"
+     ],
+     "op": "1×1 → 2·512, dropout 0.1",
+     "type": "add"
+    },
+    {
+     "label": "causal MHSA every 5 layers",
+     "shape": [
+      "B",
+      "n_h",
+      "N_t",
+      "N_t"
+     ],
+     "op": "4 layers",
+     "type": "attention"
+    },
+    {
+     "label": "20 × 1×1 output stack",
+     "shape": [
+      "B",
+      "d",
+      "H_t",
+      "W_t"
+     ],
+     "type": "mlp"
+    },
+    {
+     "label": "logits",
+     "shape": [
+      "B",
+      "K",
+      "H_t",
+      "W_t"
+     ],
+     "op": "cross-entropy (train)",
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-9",
+   "number": "3.9",
+   "title": "Bottom prior: conditional PixelCNN with a deep conditioning stack",
+   "purpose": "Learns `p(e_bottom | e_top, y)` over the 64 × 64 bottom code map, conditioned on the whole top map and the class [Stated, §3.2, Fig. 2b, Algorithm 2 line 9].",
+   "input": {
+    "md": "Bottom indices `(B, H_b, W_b) = (B, 64, 64)` (prior batch 512 [Stated, Table 3]), top indices `(B, 32, 32)`, class labels `(B,)`.",
+    "shape": [
+     "B",
+     "H_b",
+     "W_b"
+    ],
+    "extra": [
+     {
+      "name": "top codes",
+      "shape": [
+       "B",
+       "H_t",
+       "W_t"
+      ]
+     },
+     {
+      "name": "class labels",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Conditioning stack: one-hot top codes → conv 3 × 3 (512 → 512) → 20 non-causal residual blocks (ELU, conv 3 × 3, ELU, conv 1 × 1) → ELU → transposed conv 4 × 4 stride 2 to `(B, 512, 64, 64)`. Main stack: one-hot bottom codes → causal 5 × 5 input conv (type A) → 20 gated residual layers (512 → 1024 → 2 · 512), each also adding a 1 × 1 projection of the conditioning map and the class bias to its gates; no attention; ELU and a 1 × 1 conv to 512 logits [Stated, §3.2, Table 3 for counts; block internals Assumed].",
+   "output": {
+    "md": "Logits `(B, K, H_b, W_b) = (B, 512, 64, 64)`; cross-entropy loss against the true bottom indices.",
+    "shape": [
+     "B",
+     "K",
+     "H_b",
+     "W_b"
+    ]
+   },
+   "connections": "Trained on pairs of top and bottom indices from 3.4–3.5 (Algorithm 2 line 9). At generation time it receives the sampled top map (3.10) and produces the bottom map for the decoder (3.6).",
+   "plain": "The bottom prior writes the detailed 64 × 64 code map one code at a time, but it is never writing blind: the full top map, already sampled, tells it the global layout of the image. A separate conditioning network reads the top map (looking freely in every direction, since nothing in it is hidden), turns it into a 64 × 64 grid of guidance features, and feeds that guidance into every layer of the bottom prior. Because the global picture is given, each bottom code mostly depends on its neighbours and on the guidance directly below it, so the bottom prior only needs local convolutions and no attention.",
+   "why": "At 64 × 64 = 4,096 positions, full self-attention as in the top prior \"would not be practical due to memory constraints\" [Stated, §3.2]: one 8-head attention matrix would have 8 × 4,096² = 134 M entries per image, 16 times the top prior's [Derived]. The paper argues that the bottom codes encode local features, \"which do not require large receptive fields as they are conditioned on the top-level prior\", and reports that \"using large conditioning stacks (coming from the top prior) yields good performance\" and \"a deep residual conditioning stack significantly helps at this level\" [Stated, §3.2]; no numbers are given for that comparison. Training the two priors separately lets each use all accelerator memory [Stated, §3.2]. Evidence: train and validation NLL both 3.45 (Table 1). Trade-off: the bottom prior is cheaper per position, but has four times as many positions to sample (4,096 sequential steps) and was trained for 754,000 steps at batch 512 [Stated, Table 3].",
+   "example": "Conditioning: top one-hot `(B, 512, 32, 32)` → 20 residual blocks at `(B, 512, 32, 32)` → convT → `(B, 512, 64, 64)`. Main: bottom one-hot `(B, 512, 64, 64)` → input conv → 20 gated layers (inner `(B, 1024, 64, 64)`) → logits `(B, 512, 64, 64)`. Parameters: conditioning stack 59.0 M, main stack 191.7 M (assumed layout, §4.4).",
+   "pitfalls": [
+    "The conditioning stack must not be causal; the top map is fully observed. Only the bottom codes need masking.",
+    "Align the upsampled conditioning map with the bottom grid: bottom cell (i, j) corresponds to top cell (⌊i/2⌋, ⌊j/2⌋).",
+    "During training feed the true top codes (teacher forcing); during generation feed the sampled ones."
+   ],
+   "equations": [
+    {
+     "latex": "p_\\theta(e_{bottom}\\mid e_{top}, y) = \\prod_{i=1}^{N_b} p_\\theta\\big(e_{bottom,i}\\mid e_{bottom,<i},\\, e_{top},\\, y\\big),\\qquad\n[a;b] = W_1\\,\\mathrm{ELU}(\\mathrm{CausalConv}_5(\\mathrm{ELU}(h))) + U\\,c + V y",
+     "where": "`N_b = 4,096` positions; `c = \\mathrm{Cond}(e_{top})` is the conditioning stack's `(B, 512, 64, 64)` output, which may look at the entire top map because the top map is fully known when the bottom map is sampled; `U` is a 1 × 1 convolution, other symbols as in 3.8."
+    }
+   ],
+   "figures": [
+    "fig-8"
+   ],
+   "code": "class BottomPrior(nn.Module):\n    def __init__(self, K=512, d=512, d_r=1024, L=20, k=5, n_cond=20, n_cls=1000, p=0.1):\n        super().__init__()\n        self.K = K\n        self.cond = CondStack(K, d, n_cond)\n        self.inp = CausalConv(K, d, k, first=True)\n        self.blocks = nn.ModuleList(GatedResBlock(d, d_r, k, n_cls, d, p) for _ in range(L))\n        self.logits = nn.Conv2d(d, K, 1)\n    def forward(self, i_b, i_t, y):\n        B, H, W = i_b.shape\n        c = self.cond(i_t)\n        x = self.inp(F.one_hot(i_b, self.K).permute(0, 3, 1, 2).float())\n        for blk in self.blocks:\n            x = blk(x, y, c)\n        logits = self.logits(F.elu(x))\n        assert logits.shape == (B, self.K, H, W)\n        return logits",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Fig. 2b, Algorithm 2 line 9"
+   },
+   "nodes": [
+    "pcond",
+    "pbot"
+   ],
+   "links": {
+    "from": [
+     "s3-5",
+     "s3-8",
+     "s3-1"
+    ],
+    "to": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "N_b",
+    "width": "d",
+    "length_label": "codes"
+   },
+   "steps": [
+    {
+     "label": "one-hot top codes + conv 3×3",
+     "shape": [
+      "B",
+      "d",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "20 res blocks (non-causal)",
+     "shape": [
+      "B",
+      "d",
+      "H_t",
+      "W_t"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "convT s2 → condition c",
+     "shape": [
+      "B",
+      "d",
+      "H_b",
+      "W_b"
+     ],
+     "type": "upsample"
+    },
+    {
+     "label": "one-hot bottom codes + causal conv A",
+     "shape": [
+      "B",
+      "d",
+      "H_b",
+      "W_b"
+     ],
+     "type": "conv"
+    },
+    {
+     "label": "20 gated layers (+ U c + V y)",
+     "shape": [
+      "B",
+      "d_rb",
+      "H_b",
+      "W_b"
+     ],
+     "op": "inner width",
+     "type": "conv"
+    },
+    {
+     "label": "logits",
+     "shape": [
+      "B",
+      "K",
+      "H_b",
+      "W_b"
+     ],
+     "op": "cross-entropy (train)",
+     "type": "head"
+    }
+   ]
+  },
+  {
+   "id": "s3-10",
+   "number": "3.10",
+   "title": "Ancestral sampling and decoding",
+   "purpose": "Generates an image: sample the top map from the top prior, then the bottom map from the bottom prior given the top map, then decode both with the feed-forward decoder [Stated, Algorithm 2 lines 10–14, Fig. 2b].",
+   "input": {
+    "md": "Class labels `(B,)` (or nothing for FFHQ); trained priors and frozen decoder.",
+    "shape": [
+     "B"
+    ]
+   },
+   "operations": "For i = 1 … 1,024 in raster order: run the top prior, take the softmax at position i, draw a code. For i = 1 … 4,096: the same with the bottom prior, conditioned on the sampled top map. Look up both codebooks and decode. (Caching activations between steps is an optimization the paper does not discuss.)",
+   "output": {
+    "md": "Images `(B, C, H, W) = (B, 3, 256, 256)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "Uses 3.8, 3.9 and the decoder 3.6 (with the codebooks of 3.4–3.5). Its samples go to the rejection step (3.11).",
+   "plain": "Generation is the training process run backwards. First the top prior invents a coarse plan, 1,024 codes one after another; then the bottom prior fills in 4,096 detail codes, always consistent with the plan; finally the decoder paints pixels in one pass. Only the code sampling is sequential; the pixels are never sampled one by one.",
+   "why": "Sampling an autoregressive model directly on 256 × 256 × 3 pixels would take 196,608 sequential steps per image; on the codes it takes 5,120, which is the source of the \"order of magnitude\" speed-up the paper claims (\"30x faster\") [Stated, Abstract, §1; Derived 196,608 / 5,120 = 38.4]. Sampling top-down, coarse to fine, means the expensive global decisions are made once on the small map. Limitation the paper admits: errors in ancestral sampling \"can accumulate over long sequences and result in samples with reduced quality\", which motivates 3.11 [Stated, §3.3]. Fig. 7a also shows a \"VQ-VAE (temperature)\" curve, suggesting that sampling temperature was varied in some experiments; the text does not describe it (§6.3). No timing is reported.",
+   "example": "Without caching, one image needs 1,024 top-prior passes over a 32 × 32 map and 4,096 bottom-prior passes over a 64 × 64 map, then one decoder pass [Derived]. Bits drawn per image: 5,120 × 9 = 46,080, against 196,608 × 8 = 1,572,864 bits for raw 8-bit pixels, a factor of about 34 [Derived].",
+   "pitfalls": [
+    "Use `model.eval()` so dropout is off while sampling.",
+    "Sample, do not take the argmax: greedy decoding of autoregressive models collapses to repetitive textures."
+   ],
+   "equations": [
+    {
+     "latex": "e_{top}\\sim p_{top}(\\cdot\\mid y),\\qquad e_{bottom}\\sim p_{bottom}(\\cdot\\mid e_{top}, y),\\qquad x = D(e_{top}, e_{bottom})",
+     "where": "Each `∼` is ancestral sampling: one categorical draw per position, each conditioned on the draws before it."
+    }
+   ],
+   "code": "@torch.no_grad()\ndef sample(vq, top, bot, y, Ht=32, Wt=32):\n    B = y.shape[0]\n    i_t = torch.zeros(B, Ht, Wt, dtype=torch.long)\n    for r in range(Ht):\n        for c in range(Wt):\n            i_t[:, r, c] = torch.multinomial(top(i_t, y)[:, :, r, c].softmax(1), 1)[:, 0]\n    i_b = torch.zeros(B, 2 * Ht, 2 * Wt, dtype=torch.long)\n    for r in range(2 * Ht):\n        for c in range(2 * Wt):\n            i_b[:, r, c] = torch.multinomial(bot(i_b, i_t, y)[:, :, r, c].softmax(1), 1)[:, 0]\n    x = vq.decode_codes(i_t, i_b)\n    assert x.shape == (B, 3, 8 * Ht, 8 * Wt)\n    return x",
+   "prov": {
+    "label": "stated",
+    "cite": "Algorithm 2 lines 10–14, Fig. 2b"
+   },
+   "nodes": [
+    "sampler",
+    "out"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-8",
+     "s3-9"
+    ],
+    "to": [
+     "s3-6",
+     "s3-11"
+    ]
+   },
+   "track": {
+    "length": "N_t+N_b",
+    "width": "1",
+    "length_label": "sequential draws"
+   },
+   "steps": [
+    {
+     "label": "sample top codes",
+     "shape": [
+      "B",
+      "H_t",
+      "W_t"
+     ],
+     "op": "1,024 draws",
+     "type": "sample"
+    },
+    {
+     "label": "sample bottom codes",
+     "shape": [
+      "B",
+      "H_b",
+      "W_b"
+     ],
+     "op": "4,096 draws",
+     "type": "sample"
+    },
+    {
+     "label": "codebook lookup",
+     "shape": [
+      "B",
+      "D",
+      "H_b",
+      "W_b"
+     ],
+     "type": "repr"
+    },
+    {
+     "label": "decode once",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "W"
+     ],
+     "type": "upsample"
+    }
+   ]
+  },
+  {
+   "id": "s3-11",
+   "number": "3.11",
+   "title": "Classifier-based rejection sampling (§3.3)",
+   "purpose": "An optional filter that trades diversity for quality: a pre-trained ImageNet classifier scores each sample by the probability it assigns to the intended class, and samples below a threshold are discarded [Stated, §3.3].",
+   "input": {
+    "md": "Generated images `(B, 3, 256, 256)` and their intended labels `(B,)`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ],
+    "extra": [
+     {
+      "name": "intended labels",
+      "shape": [
+       "B"
+      ]
+     }
+    ]
+   },
+   "operations": "Run the classifier, read `p(y | x)` for the intended class, keep the samples with the highest scores (the fraction kept is the rejection rate's complement). Classifier architecture and thresholds are Not specified.",
+   "output": {
+    "md": "A subset of the samples, `(B′, 3, 256, 256)` with `B′ ≤ B`.",
+    "shape": [
+     "B",
+     "C",
+     "H",
+     "W"
+    ]
+   },
+   "connections": "From 3.10; produces the final samples used for FID / IS and precision–recall evaluation.",
+   "plain": "Because the model was trained to cover every mode of ImageNet, some samples are unusual or slightly broken. The intuition is that \"the closer our samples are to the true data manifold, the more likely they are classified to the correct class labels by a pre-trained classifier\" [Stated, §3.3]. So the system generates more than it needs and keeps the ones the classifier finds most convincing. Rejecting more gives cleaner but less varied samples.",
+   "why": "GANs have their own knobs for this trade-off, BigGAN's truncation trick and discriminator rejection sampling (Azadi et al. 2019) [Stated, §3.3, §4]; a likelihood model needs an equivalent to be compared fairly at matched quality. Evidence: for VQ-VAE-2 it improves both IS and FID, \"with the FID going from roughly ∼30 to ∼10\", and when applied to BigGAN-deep it \"works better than the truncation method\" [Stated, §5.3.1, Fig. 7a]. Costs: every rejected sample is wasted compute on an already slow sampler, and evaluation then depends on an external ImageNet classifier, which also shares inductive biases with the Inception network used for IS and FID.",
+   "example": "At a rejection rate of 0.9, producing 50,000 kept samples requires 500,000 generated samples [Derived, illustrative rate]; the rates used in the paper are not listed.",
+   "pitfalls": [
+    "Rejection changes the sampling distribution; report the rate next to every metric, as the paper does by plotting full curves.",
+    "Use a classifier that was not trained on the evaluation split if CAS-style evaluations follow."
+   ],
+   "equations": [
+    {
+     "latex": "s(x) = p_{\\mathrm{clf}}(y \\mid x),\\qquad \\text{keep } x \\text{ if } s(x)\\ \\text{is in the top } (1-r) \\text{ fraction}",
+     "where": "`p_clf` is the pre-trained classifier, `y` the class the sample was generated for, and `r` the rejection rate; the paper sweeps several rates to trace the curves of Fig. 7."
+    }
+   ],
+   "code": "@torch.no_grad()\ndef reject(x, y, classifier, keep=0.5):\n    p = classifier(x).softmax(1).gather(1, y[:, None])[:, 0]     # p(correct class | x)\n    k = max(1, int(keep * x.shape[0]))\n    idx = p.topk(k).indices\n    out = x[idx]\n    assert out.shape == (k, *x.shape[1:])\n    return out, y[idx]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3"
+   },
+   "nodes": [
+    "reject"
+   ],
+   "phase": "infer",
+   "links": {
+    "from": [
+     "s3-10"
+    ]
+   },
+   "track": {
+    "length": "H*W",
+    "width": "C",
+    "length_label": "pixels"
+   },
+   "steps": [
+    {
+     "label": "classifier p(y | x)",
+     "shape": [
+      "B"
+     ],
+     "type": "head"
+    },
+    {
+     "label": "keep top (1 − r) fraction",
+     "shape": [
+      "B",
+      "C",
+      "H",
+      "W"
+     ],
+     "op": "B′ ≤ B",
+     "type": "other"
+    }
+   ]
+  }
+ ],
+ "hyperparams": [
+  {
+   "name": "dataset",
+   "value": "ImageNet 256 × 256, class-conditional; FFHQ 1024 × 1024 (70,000 portraits), unconditional",
+   "group": "Data",
+   "prov_text": "[Stated, §5, §5.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§5, §5.1"
+   }
+  },
+  {
+   "name": "encoder conv filter / upsampling conv filter",
+   "value": "3 / 4",
+   "group": "VQ-VAE",
+   "prov_text": "[Stated, Table 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "name": "down-sampling convs",
+   "value": "conv 4 × 4 stride 2 (twice in the bottom encoder, once in the top)",
+   "group": "VQ-VAE",
+   "prov_text": "[Assumed, Sonnet v1 `vqvae_example.ipynb` cell 8 `enc_1`, `enc_2`]; Table 5's \"3\" is read as the non-strided convs",
+   "prov": {
+    "label": "assumed",
+    "cite": "Sonnet v1 `vqvae_example.ipynb` cell 8 `enc_1`, `enc_2`"
+   }
+  },
+  {
+   "name": "residual block",
+   "value": "ReLU, conv 3 × 3 (C_h → C_r), ReLU, conv 1 × 1 (C_r → C_h), add; final ReLU after the stack",
+   "group": "VQ-VAE",
+   "prov_text": "[Assumed, Sonnet v1 `vqvae_example.ipynb` cell 8 `residual_stack`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "Sonnet v1 `vqvae_example.ipynb` cell 8 `residual_stack`"
+   }
+  },
+  {
+   "name": "commitment β",
+   "value": "0.25",
+   "group": "VQ-VAE",
+   "prov_text": "[Stated, Table 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "name": "codebook update",
+   "value": "EMA, decay γ = 0.99, replaces the codebook loss",
+   "group": "VQ-VAE",
+   "prov_text": "[Stated, §2.1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§2.1"
+   }
+  },
+  {
+   "name": "EMA smoothing ε",
+   "value": "1e−5 (Laplace smoothing of cluster sizes)",
+   "group": "VQ-VAE",
+   "prov_text": "[Assumed, Sonnet v1 `vqvae.py:L158–159, L230–233`]",
+   "prov": {
+    "label": "assumed",
+    "cite": "Sonnet v1 `vqvae.py:L158–159, L230–233`"
+   }
+  },
+  {
+   "name": "reconstruction loss",
+   "value": "mean squared error in pixels",
+   "group": "VQ-VAE",
+   "prov_text": "[Stated, Eq. 2, §4]; Sonnet example divides by the data variance [Assumed, `vqvae_example.ipynb` cell 10]",
+   "prov": {
+    "label": "stated",
+    "cite": "Eq. 2, §4"
+   }
+  },
+  {
+   "name": "training steps (ImageNet / FFHQ)",
+   "value": "2,207,444 / 304,741",
+   "group": "VQ-VAE",
+   "prov_text": "[Stated, Table 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "name": "optimizer, learning rate",
+   "value": "Not specified (Sonnet example: Adam, 3e−4)",
+   "group": "VQ-VAE",
+   "prov_text": "[Assumed, Sonnet v1 `vqvae_example.ipynb` cell 10]",
+   "prov": {
+    "label": "assumed",
+    "cite": "Sonnet v1 `vqvae_example.ipynb` cell 10"
+   }
+  },
+  {
+   "name": "input, batch, layers, attention",
+   "value": "32 × 32, 1024, 20 layers, 4 attention layers × 8 heads",
+   "group": "Top prior",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "dropout, output stack, steps",
+   "value": "0.1, 20 layers, 1,600,000",
+   "group": "Top prior",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "input, batch, layers, attention",
+   "value": "64 × 64, 512, 20 layers, none",
+   "group": "Bottom prior",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "dropout, conditioning stack, steps",
+   "value": "0.1, 20 residual blocks, 754,000",
+   "group": "Bottom prior",
+   "prov_text": "[Stated, Table 3]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 3"
+   }
+  },
+  {
+   "name": "dropout placement",
+   "value": "after each residual block and on the attention logits",
+   "group": "Priors",
+   "prov_text": "[Stated, §3.2]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2"
+   }
+  },
+  {
+   "name": "conditioning",
+   "value": "top: class label; bottom: class label + top codes",
+   "group": "Priors",
+   "prov_text": "[Stated, Fig. 2b]",
+   "prov": {
+    "label": "stated",
+    "cite": "Fig. 2b"
+   }
+  },
+  {
+   "name": "loss",
+   "value": "negative log-likelihood (cross-entropy over K codes per position)",
+   "group": "Priors",
+   "prov_text": "[Stated, §3.2, Table 1]",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.2, Table 1"
+   }
+  },
+  {
+   "name": "optimizer, learning rate",
+   "value": "Not specified",
+   "group": "Priors",
+   "prov_text": "—"
+  },
+  {
+   "name": "rejection",
+   "value": "pre-trained ImageNet classifier, keep samples with high p(correct class); several rejection rates",
+   "group": "Sampling",
+   "prov_text": "[Stated, §3.3, §5.2.2]; classifier architecture Not specified",
+   "prov": {
+    "label": "stated",
+    "cite": "§3.3, §5.2.2"
+   }
+  },
+  {
+   "name": "levels",
+   "value": "3: 32 × 32, 64 × 64, 128 × 128",
+   "group": "FFHQ",
+   "prov_text": "[Stated, Table 5]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 5"
+   }
+  },
+  {
+   "name": "priors top / mid / bottom",
+   "value": "batch 1024 / 512 / 256; layers 20 / 20 / 10; attention layers 4 / 1 / 0; dropout 0.5 / 0.3 / 0.25; conditioning stacks – / 8 / 8; steps 237,000 / 57,400 / 270,000",
+   "group": "FFHQ",
+   "prov_text": "[Stated, Table 4]",
+   "prov": {
+    "label": "stated",
+    "cite": "Table 4"
+   }
+  }
+ ],
+ "config_note": "Tensors are channels first, `(B, C, H, W)`, as in PyTorch. Code maps of indices are `(B, h, w)` integers in `[0, K)`. The main configuration is the two-level ImageNet 256 × 256 model (Tables 3 and 5); the three-level FFHQ 1024 × 1024 model is listed in §2.2. The paper refers to the released Sonnet VQ-VAE implementation (`vqvae.py`, `vqvae_example.ipynb`, footnotes 2–3); values found only there are [Assumed, Sonnet v1] with the file at commit `cd5b5fa` of deepmind/sonnet branch v1.",
+ "stages_intro": "The walkthrough follows Algorithm 1 (stage 1, 3.1–3.7), Algorithm 2 (stage 2, 3.8–3.9) and the sampling loop of Algorithm 2 with the rejection step of §3.3 (3.10–3.11). Shapes use the ImageNet model with B = 128 for stage 1.",
+ "interactions": {
+  "intro": "The two stages meet only through code maps. The VQ-VAE defines a discrete space (two maps, 512 words each) and is frozen; each prior learns the distribution of one level of that space; generation runs the priors top-down and uses the VQ-VAE decoder as a fast renderer. The class label never touches the VQ-VAE: all conditioning is in the priors.",
+  "roles": [
+   {
+    "component": "Bottom encoder (3.2)",
+    "text": "4× down-sampling to 64 × 64 features; feeds both levels."
+   },
+   {
+    "component": "Top encoder (3.3)",
+    "text": "another 2× down-sampling and projection to the 64-d code space; captures global structure."
+   },
+   {
+    "component": "Vector quantizers with EMA codebooks (3.4, 3.5)",
+    "text": "discrete bottlenecks, 512 words per level."
+   },
+   {
+    "component": "Top-to-bottom path (3.5)",
+    "text": "lets the bottom level encode only what the top level is missing."
+   },
+   {
+    "component": "Decoder (3.6)",
+    "text": "feed-forward renderer from both code maps; used for training and for generation."
+   },
+   {
+    "component": "Stage-1 loss (3.7)",
+    "text": "MSE + commitment; codebooks follow EMA."
+   },
+   {
+    "component": "Top prior (3.8)",
+    "text": "class-conditional PixelCNN with causal attention over 1,024 codes; global coherence."
+   },
+   {
+    "component": "Bottom prior (3.9)",
+    "text": "PixelCNN over 4,096 codes conditioned on top codes and class; local detail."
+   },
+   {
+    "component": "Sampling (3.10) and rejection (3.11)",
+    "text": "turn the priors into images, with a quality–diversity knob."
+   }
+  ],
+  "flows": [
+   {
+    "id": "s-4-2-training-flow-step-by-step",
+    "title": "Training flow, step by step",
+    "steps": [
+     {
+      "md": "Train the VQ-VAE (Algorithm 1): for each batch of 128 images, h_b = E_b(x); e_top = Quantize(E_t(h_b)); e_bottom = Quantize(W[h_b ‖ Up(e_top)]); x̂ = D(e_top, e_bottom); minimize ‖x − x̂‖² + β Σ_levels ‖sg[e] − E(x)‖²; update codebooks by EMA with γ = 0.99. 2,207,444 steps [Stated, Table 5]."
+     },
+     {
+      "md": "Freeze it and encode the whole training set into index maps T_top `(32 × 32)` and T_bottom `(64 × 64)` (Algorithm 2 lines 1–7)."
+     },
+     {
+      "md": "Train the top prior on T_top with labels: minimize −Σ_i log p(e_top,i | e_top,<i, y); batch 1024, 1.6 M steps [Stated, Table 3]."
+     },
+     {
+      "md": "Train the bottom prior on (T_bottom, T_top) with labels: minimize −Σ_i log p(e_bottom,i | e_bottom,<i, e_top, y); batch 512, 754,000 steps [Stated, Table 3]. Steps 3 and 4 are independent and can run in parallel [Stated, §3.2]."
+     }
+    ]
+   },
+   {
+    "id": "s-4-3-inference-flow-step-by-step",
+    "title": "Inference flow, step by step",
+    "steps": [
+     {
+      "md": "Choose a class y (ImageNet) or none (FFHQ)."
+     },
+     {
+      "md": "Sample e_top ∼ p_top(· | y), 1,024 sequential steps."
+     },
+     {
+      "md": "Sample e_bottom ∼ p_bottom(· | e_top, y), 4,096 sequential steps."
+     },
+     {
+      "md": "Decode x = D(e_top, e_bottom) once."
+     },
+     {
+      "md": "Optionally keep x only if a pre-trained classifier gives p(y | x) above the chosen threshold (3.11)."
+     }
+    ]
+   }
+  ],
+  "figures": [
+   "fig-9"
+  ]
+ },
+ "params": [
+  {
+   "name": "Bottom encoder",
+   "value": 446144,
+   "how": "3·64·16 + 64 + 64·128·16 + 128 + 128²·9 + 128 + 2·(128·64·9 + 64 + 64·128 + 128)",
+   "expr": "C*(C_h/2)*16 + C_h/2 + (C_h/2)*C_h*16 + C_h + C_h^2*9 + C_h + n_r*(C_h*C_r*9 + C_r + C_r*C_h + C_h)",
+   "nodes": [
+    "encb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "3·64·16 + 64 + 64·128·16 + 128 + 128²·9 + 128 + 2·(128·64·9 + 64 + 64·128 + 128)"
+   }
+  },
+  {
+   "name": "Top encoder (with 1 × 1 projection)",
+   "value": 582336,
+   "how": "128²·16 + 128 + 128²·9 + 128 + 164,224 (res stack) + 128·64 + 64",
+   "expr": "C_h^2*16 + C_h + C_h^2*9 + C_h + n_r*(C_h*C_r*9 + C_r + C_r*C_h + C_h) + C_h*D + D",
+   "nodes": [
+    "enct"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "128²·16 + 128 + 128²·9 + 128 + 164,224 (res stack) + 128·64 + 64"
+   }
+  },
+  {
+   "name": "Top-to-bottom decoder",
+   "value": 369216,
+   "how": "64·128·9 + 128 + 164,224 + 128·64·16 + 64",
+   "expr": "D*C_h*9 + C_h + n_r*(C_h*C_r*9 + C_r + C_r*C_h + C_h) + C_h*D*16 + D",
+   "nodes": [
+    "dect"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "64·128·9 + 128 + 164,224 + 128·64·16 + 64"
+   }
+  },
+  {
+   "name": "Bottom 1 × 1 mixer",
+   "value": 12352,
+   "how": "(128 + 64)·64 + 64",
+   "expr": "(C_h + D)*D + D",
+   "nodes": [
+    "mix"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "(128 + 64)·64 + 64"
+   }
+  },
+  {
+   "name": "Decoder",
+   "value": 511619,
+   "how": "64·64·16 + 64 + 128·128·9 + 128 + 164,224 + 128·64·16 + 64 + 64·3·16 + 3",
+   "expr": "D*D*16 + D + 2*D*C_h*9 + C_h + n_r*(C_h*C_r*9 + C_r + C_r*C_h + C_h) + C_h*(C_h/2)*16 + C_h/2 + (C_h/2)*C*16 + C",
+   "nodes": [
+    "dec"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "64·64·16 + 64 + 128·128·9 + 128 + 164,224 + 128·64·16 + 64 + 64·3·16 + 3"
+   }
+  },
+  {
+   "name": "Codebooks (2 levels, EMA buffers)",
+   "value": 65536,
+   "how": "2 × 512 × 64",
+   "expr": "2*K*D",
+   "nodes": [
+    "vqt",
+    "vqb"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "2 × 512 × 64"
+   }
+  },
+  {
+   "name": "Top prior input conv",
+   "value": 3146240,
+   "how": "512·512·12 + 512 (type A)",
+   "expr": "K*d*(((k-1)/2)*k + (k-1)/2) + d",
+   "nodes": [
+    "ptop"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·512·12 + 512 (type A)"
+   }
+  },
+  {
+   "name": "Top prior gated layers (20)",
+   "value": 335114240,
+   "how": "20 × (512·2048·13 + 2048 + 2048·1024 + 1024 + 1000·1024)",
+   "expr": "L_p*(d*d_rt*((((k-1)/2)*k + (k-1)/2) + 1) + d_rt + d_rt*2*d + 2*d + n_cls*2*d)",
+   "nodes": [
+    "ptop"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "20 × (512·2048·13 + 2048 + 2048·1024 + 1024 + 1000·1024)"
+   }
+  },
+  {
+   "name": "Top prior attention (4)",
+   "value": 4202496,
+   "how": "4 × (4·512² + 4·512)",
+   "expr": "n_att*(4*d^2 + 4*d)",
+   "nodes": [
+    "ptop"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "4 × (4·512² + 4·512)"
+   }
+  },
+  {
+   "name": "Top prior output stack (20)",
+   "value": 10506240,
+   "how": "20 × 2·(512² + 512)",
+   "expr": "n_out*2*(d^2 + d)",
+   "nodes": [
+    "ptop"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "20 × 2·(512² + 512)"
+   }
+  },
+  {
+   "name": "Top prior logits",
+   "value": 262656,
+   "how": "512·512 + 512",
+   "expr": "d*K + K",
+   "nodes": [
+    "ptop"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·512 + 512"
+   }
+  },
+  {
+   "name": "Bottom prior conditioning stack",
+   "value": 59003904,
+   "how": "512·512·9 + 512 + 20 × (10·512² + 2·512) + 512²·16 + 512",
+   "expr": "K*d*9 + d + n_cond*(10*d^2 + 2*d) + d^2*16 + d",
+   "nodes": [
+    "pcond"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·512·9 + 512 + 20 × (10·512² + 2·512) + 512²·16 + 512"
+   }
+  },
+  {
+   "name": "Bottom prior input conv",
+   "value": 3146240,
+   "how": "512·512·12 + 512 (type A)",
+   "expr": "K*d*(((k-1)/2)*k + (k-1)/2) + d",
+   "nodes": [
+    "pbot"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·512·12 + 512 (type A)"
+   }
+  },
+  {
+   "name": "Bottom prior gated layers (20)",
+   "value": 188293120,
+   "how": "20 × (512·1024·13 + 1024 + 1024·1024 + 1024 + 1000·1024 + 512·1024)",
+   "expr": "L_p*(d*d_rb*((((k-1)/2)*k + (k-1)/2) + 1) + d_rb + d_rb*2*d + 2*d + n_cls*2*d + d*2*d)",
+   "nodes": [
+    "pbot"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "20 × (512·1024·13 + 1024 + 1024·1024 + 1024 + 1000·1024 + 512·1024)"
+   }
+  },
+  {
+   "name": "Bottom prior logits",
+   "value": 262656,
+   "how": "512·512 + 512",
+   "expr": "d*K + K",
+   "nodes": [
+    "pbot"
+   ],
+   "prov": {
+    "label": "derived",
+    "formula": "512·512 + 512"
+   }
+  }
+ ],
+ "params_note": "The paper reports no parameter count, and there is no official code. All counts below are [Derived] from the layer sizes of Tables 3 and 5 and the assumed layouts of §3 (Sonnet v1 blocks for the VQ-VAE, Gated PixelCNN / PixelSNAIL-style blocks for the priors), and equal the per-module counts of `work/vq-vae-2/skeleton.py`. The VQ-VAE counts are close to what the stated widths imply; the prior counts depend strongly on the assumed block internals (for example, the reading of \"residual units\" as the gated block's inner width) and should be taken as an order of magnitude. Codebooks are EMA buffers, not gradient-trained parameters, and are listed separately. Notation: `k_v = ⌊k/2⌋·k` taps of the vertical part of a causal conv; type B adds `⌊k/2⌋ + 1` horizontal taps (13 in total for k = 5), type A adds `⌊k/2⌋` (12 in total).\n\nTotal = VQ-VAE 1,921,667 + codebooks 65,536 + top prior 353,231,872 + bottom prior 250,705,920 = 605,924,995 values, of which 605,859,459 are gradient-trained [Derived]. The stage-1 autoencoder is tiny (1.9 M parameters), less than 0.4% of the system: almost all capacity is in the priors, which is the paper's design point of keeping the encoder and decoder \"simple and light-weight\" and scaling the priors [Stated, §6]. Per top-prior gated layer, the causal 5 × 5 convolution is 81% of the weights (512 · 2,048 · 13 = 13.6 M of 16.8 M) [Derived].",
+ "summary": {
+  "rows": [
+   {
+    "number": "3.1",
+    "module": "Input image and label",
+    "input": "images, labels",
+    "ops": "resize to 256², normalize",
+    "output": "`(128, 3, 256, 256)`, `(128,)`",
+    "prov": "[Stated, §5, Table 5]; normalization [Assumed]",
+    "stage": "s3-1"
+   },
+   {
+    "number": "3.2",
+    "module": "Bottom encoder",
+    "input": "`(128, 3, 256, 256)`",
+    "ops": "2 × conv 4 s2 + ReLU, conv 3, 2 residual blocks, ReLU",
+    "output": "`(128, 128, 64, 64)`",
+    "prov": "÷4 [Stated, §3.1]; layers [Assumed, Sonnet v1]",
+    "stage": "s3-2"
+   },
+   {
+    "number": "3.3",
+    "module": "Top encoder",
+    "input": "`(128, 128, 64, 64)`",
+    "ops": "conv 4 s2, conv 3, 2 residual blocks, 1 × 1 → 64",
+    "output": "`(128, 64, 32, 32)`",
+    "prov": "÷2 [Stated, §3.1]; layers [Assumed]",
+    "stage": "s3-3"
+   },
+   {
+    "number": "3.4",
+    "module": "Top vector quantizer",
+    "input": "`(128, 64, 32, 32)`",
+    "ops": "nearest of 512 codes (Eq. 1), straight-through, EMA γ = 0.99",
+    "output": "`(128, 64, 32, 32)`, codes `(128, 32, 32)`",
+    "prov": "[Stated, Eq. 1, §2.1, Table 5]",
+    "stage": "s3-4"
+   },
+   {
+    "number": "3.5",
+    "module": "Top-conditioned bottom quantization",
+    "input": "`(128, 64, 32, 32)`, `(128, 128, 64, 64)`",
+    "ops": "top → convT to 64², concat, 1 × 1, bottom VQ",
+    "output": "`(128, 64, 64, 64)`, codes `(128, 64, 64)`",
+    "prov": "[Stated, §3.1, Alg. 1]; operator [Assumed]",
+    "stage": "s3-5"
+   },
+   {
+    "number": "3.6",
+    "module": "Decoder",
+    "input": "`(128, 64, 32, 32)`, `(128, 64, 64, 64)`",
+    "ops": "convT top, concat, conv 3, 2 residual blocks, 2 × convT 4 s2",
+    "output": "`(128, 3, 256, 256)`",
+    "prov": "[Stated, §3.1, Table 5]; layers [Assumed]",
+    "stage": "s3-6"
+   },
+   {
+    "number": "3.7",
+    "module": "Stage-1 loss",
+    "input": "`(128, 3, 256, 256)` × 2, latents",
+    "ops": "MSE + 0.25 · commitment (both levels), EMA codebooks",
+    "output": "scalar",
+    "prov": "[Stated, Eq. 2, §2.1, Table 5]",
+    "stage": "s3-7"
+   },
+   {
+    "number": "3.8",
+    "module": "Top prior",
+    "input": "codes `(B, 32, 32)`, `(B,)`",
+    "ops": "causal conv, 20 gated layers (2048), 4 × causal MHSA (8 heads), 20 × 1 × 1 output stack",
+    "output": "logits `(B, 512, 32, 32)`",
+    "prov": "sizes [Stated, Table 3]; blocks [Assumed]",
+    "stage": "s3-8"
+   },
+   {
+    "number": "3.9",
+    "module": "Bottom prior",
+    "input": "codes `(B, 64, 64)`, `(B, 32, 32)`, `(B,)`",
+    "ops": "conditioning stack (20 blocks, upsample), causal conv, 20 gated layers (1024), no attention",
+    "output": "logits `(B, 512, 64, 64)`",
+    "prov": "sizes [Stated, Table 3]; blocks [Assumed]",
+    "stage": "s3-9"
+   },
+   {
+    "number": "3.10",
+    "module": "Ancestral sampling + decoding",
+    "input": "`(B,)`",
+    "ops": "1,024 + 4,096 sequential draws, decode once",
+    "output": "`(B, 3, 256, 256)`",
+    "prov": "[Stated, Alg. 2]",
+    "stage": "s3-10"
+   },
+   {
+    "number": "3.11",
+    "module": "Classifier-based rejection",
+    "input": "`(B, 3, 256, 256)`",
+    "ops": "keep samples with high p(y | x)",
+    "output": "`(B′, 3, 256, 256)`",
+    "prov": "[Stated, §3.3]; classifier Not specified",
+    "stage": "s3-11"
+   }
+  ],
+  "intro": "Shapes for the ImageNet 256 × 256 model; stage 1 with B = 128, priors with batch B."
+ },
+ "impl": {
+  "intro": "There is no official VQ-VAE-2 code; DeepMind released only the VQ-VAE v1 modules in Sonnet, which the paper says it used (\"We use the released VQ-VAE implementation in the Sonnet library\", footnotes 2–3) [Stated, §2.1]. The skeleton below follows the paper's tables, the Sonnet v1 blocks (deepmind/sonnet, branch v1, commit `cd5b5fa`) for encoder, decoder and quantizer, and an assumed Gated PixelCNN / PixelSNAIL-style design for the priors. It runs on CPU with a batch of 2 at full resolution, checks every shape, and checks causality of the prior.",
+  "full_code": "import torch, torch.nn as nn, torch.nn.functional as F\n\nclass ResStack(nn.Module):                       # Sonnet residual_stack\n    def __init__(self, C=128, C_r=64, n=2):\n        super().__init__()\n        self.blocks = nn.ModuleList(nn.Sequential(nn.ReLU(), nn.Conv2d(C, C_r, 3, padding=1), nn.ReLU(),\n                                                  nn.Conv2d(C_r, C, 1)) for _ in range(n))\n    def forward(self, h):\n        for b in self.blocks:\n            h = h + b(h)\n        return F.relu(h)\n\nclass VectorQuantizerEMA(nn.Module):             # [3.4]\n    def __init__(self, K=512, D=64, beta=0.25, gamma=0.99, eps=1e-5):\n        super().__init__()\n        self.K, self.D, self.beta, self.gamma, self.eps = K, D, beta, gamma, eps\n        e = torch.randn(K, D)\n        self.register_buffer(\"codebook\", e); self.register_buffer(\"N\", torch.zeros(K)); self.register_buffer(\"m\", e.clone())\n    def forward(self, z):\n        B, D, h, w = z.shape\n        flat = z.permute(0, 2, 3, 1).reshape(-1, D)\n        dist = flat.pow(2).sum(1, keepdim=True) - 2 * flat @ self.codebook.t() + self.codebook.pow(2).sum(1)\n        idx = dist.argmin(1)\n        q = self.codebook[idx].view(B, h, w, D).permute(0, 3, 1, 2)\n        if self.training:\n            with torch.no_grad():\n                onehot = F.one_hot(idx, self.K).type(flat.dtype)\n                self.N.mul_(self.gamma).add_(onehot.sum(0), alpha=1 - self.gamma)\n                self.m.mul_(self.gamma).add_(onehot.t() @ flat, alpha=1 - self.gamma)\n                n = self.N.sum(); N_s = (self.N + self.eps) / (n + self.K * self.eps) * n\n                self.codebook.copy_(self.m / N_s.unsqueeze(1))\n        commit = self.beta * F.mse_loss(z, q.detach())\n        q = z + (q - z).detach()\n        return q, idx.view(B, h, w), commit\n\nclass VQVAE2(nn.Module):                         # stage 1, Algorithm 1\n    def __init__(self, C_h=128, C_r=64, n_r=2, K=512, D=64):\n        super().__init__()\n        self.enc_b = nn.Sequential(nn.Conv2d(3, C_h // 2, 4, 2, 1), nn.ReLU(), nn.Conv2d(C_h // 2, C_h, 4, 2, 1), nn.ReLU(),\n                                   nn.Conv2d(C_h, C_h, 3, padding=1), ResStack(C_h, C_r, n_r))            # [3.2]\n        self.enc_t = nn.Sequential(nn.Conv2d(C_h, C_h, 4, 2, 1), nn.ReLU(), nn.Conv2d(C_h, C_h, 3, padding=1),\n                                   ResStack(C_h, C_r, n_r), nn.Conv2d(C_h, D, 1))                         # [3.3]\n        self.vq_t, self.vq_b = VectorQuantizerEMA(K, D), VectorQuantizerEMA(K, D)                         # [3.4], [3.5]\n        self.dec_t = nn.Sequential(nn.Conv2d(D, C_h, 3, padding=1), ResStack(C_h, C_r, n_r),\n                                   nn.ConvTranspose2d(C_h, D, 4, 2, 1))                                   # [3.5]\n        self.pre_q_b = nn.Conv2d(C_h + D, D, 1)\n        self.up_t = nn.ConvTranspose2d(D, D, 4, 2, 1)                                                     # [3.6]\n        self.dec = nn.Sequential(nn.Conv2d(2 * D, C_h, 3, padding=1), ResStack(C_h, C_r, n_r),\n                                 nn.ConvTranspose2d(C_h, C_h // 2, 4, 2, 1), nn.ReLU(), nn.ConvTranspose2d(C_h // 2, 3, 4, 2, 1))\n\n    def encode(self, x):\n        B, _, H, W = x.shape\n        h_b = self.enc_b(x);                                    assert h_b.shape == (B, 128, H // 4, W // 4)\n        e_t, i_t, c_t = self.vq_t(self.enc_t(h_b));             assert e_t.shape == (B, 64, H // 8, W // 8)\n        z_b = self.pre_q_b(torch.cat([h_b, self.dec_t(e_t)], 1))\n        e_b, i_b, c_b = self.vq_b(z_b);                         assert e_b.shape == (B, 64, H // 4, W // 4)\n        return e_t, e_b, i_t, i_b, c_t + c_b\n\n    def decode(self, e_t, e_b):\n        return self.dec(torch.cat([self.up_t(e_t), e_b], 1))\n\n    def forward(self, x):\n        e_t, e_b, i_t, i_b, commit = self.encode(x)\n        x_hat = self.decode(e_t, e_b)\n        assert x_hat.shape == x.shape and i_t.shape[1:] == (x.shape[2] // 8, x.shape[3] // 8)\n        return x_hat, F.mse_loss(x_hat, x) + commit, i_t, i_b                                            # [3.7]\n\nclass CausalConv(nn.Module):                     # raster-causal k x k conv (vertical + horizontal parts)\n    def __init__(self, c_in, c_out, k=5, first=False):\n        super().__init__()\n        self.k2, self.first = k // 2, first\n        self.v = nn.Conv2d(c_in, c_out, (self.k2, k))\n        self.h = nn.Conv2d(c_in, c_out, (1, self.k2 + (0 if first else 1)), bias=False)\n    def forward(self, x):\n        B, C, H, W = x.shape\n        v = self.v(F.pad(x, (self.k2, self.k2, self.k2, 0)))[:, :, :H, :]\n        hk = self.h.kernel_size[1]\n        h = self.h(F.pad(x, (hk, 0, 0, 0)))[:, :, :, :W] if self.first else self.h(F.pad(x, (hk - 1, 0, 0, 0)))\n        assert v.shape == h.shape == (B, self.v.out_channels, H, W)\n        return v + h\n\nclass GatedResBlock(nn.Module):\n    def __init__(self, d=512, d_r=2048, k=5, n_cls=1000, d_cond=0, p=0.1):\n        super().__init__()\n        self.conv = CausalConv(d, d_r, k); self.out = nn.Conv2d(d_r, 2 * d, 1); self.cls = nn.Embedding(n_cls, 2 * d)\n        self.cond = nn.Conv2d(d_cond, 2 * d, 1, bias=False) if d_cond else None\n        self.drop = nn.Dropout(p)\n    def forward(self, x, y, cond=None):\n        g = self.out(F.elu(self.conv(F.elu(x)))) + self.cls(y)[:, :, None, None]\n        if self.cond is not None:\n            g = g + self.cond(cond)\n        a, b = g.chunk(2, 1)\n        return x + self.drop(a * torch.sigmoid(b))\n\nclass CausalSelfAttention(nn.Module):\n    def __init__(self, d=512, n_heads=8, p=0.1):\n        super().__init__()\n        self.h, self.qkv, self.proj, self.drop = n_heads, nn.Conv2d(d, 3 * d, 1), nn.Conv2d(d, d, 1), nn.Dropout(p)\n    def forward(self, x):\n        B, d, H, W = x.shape\n        N, dh = H * W, d // self.h\n        q, k, v = self.qkv(x).view(B, 3, self.h, dh, N).unbind(1)\n        att = torch.einsum(\"bhdi,bhdj->bhij\", q, k) / dh ** 0.5\n        mask = torch.ones(N, N, dtype=torch.bool, device=x.device).tril()\n        att = self.drop(att.masked_fill(~mask, float(\"-inf\")).softmax(-1))\n        assert att.shape == (B, self.h, N, N)\n        return x + self.proj(torch.einsum(\"bhij,bhdj->bhdi\", att, v).reshape(B, d, H, W))\n\nclass TopPrior(nn.Module):                       # [3.8]\n    def __init__(self, K=512, d=512, d_r=2048, L=20, every=5, heads=8, k=5, n_out=20, n_cls=1000, p=0.1):\n        super().__init__()\n        self.K, self.every = K, every\n        self.inp = CausalConv(K, d, k, first=True)\n        self.blocks = nn.ModuleList(GatedResBlock(d, d_r, k, n_cls, 0, p) for _ in range(L))\n        self.attn = nn.ModuleList(CausalSelfAttention(d, heads, p) for _ in range(L // every))\n        self.out_stack = nn.Sequential(*[nn.Sequential(nn.ELU(), nn.Conv2d(d, d, 1), nn.ELU(), nn.Conv2d(d, d, 1))\n                                         for _ in range(n_out)])\n        self.logits = nn.Conv2d(d, K, 1)\n    def forward(self, i_t, y):\n        B, H, W = i_t.shape\n        x = self.inp(F.one_hot(i_t, self.K).permute(0, 3, 1, 2).float())\n        for l, blk in enumerate(self.blocks):\n            x = blk(x, y)\n            if (l + 1) % self.every == 0:\n                x = self.attn[(l + 1) // self.every - 1](x)\n        for blk in self.out_stack:\n            x = x + blk(x)\n        logits = self.logits(F.elu(x))\n        assert logits.shape == (B, self.K, H, W)\n        return logits\n\nclass BottomPrior(nn.Module):                    # [3.9]\n    def __init__(self, K=512, d=512, d_r=1024, L=20, k=5, n_cond=20, n_cls=1000, p=0.1):\n        super().__init__()\n        self.K = K\n        self.c_in = nn.Conv2d(K, d, 3, padding=1)\n        self.c_blocks = nn.ModuleList(nn.Sequential(nn.ELU(), nn.Conv2d(d, d, 3, padding=1), nn.ELU(), nn.Conv2d(d, d, 1))\n                                      for _ in range(n_cond))\n        self.c_up = nn.ConvTranspose2d(d, d, 4, 2, 1)\n        self.inp = CausalConv(K, d, k, first=True)\n        self.blocks = nn.ModuleList(GatedResBlock(d, d_r, k, n_cls, d, p) for _ in range(L))\n        self.logits = nn.Conv2d(d, K, 1)\n    def forward(self, i_b, i_t, y):\n        B, H, W = i_b.shape\n        c = self.c_in(F.one_hot(i_t, self.K).permute(0, 3, 1, 2).float())\n        for blk in self.c_blocks:\n            c = c + blk(c)\n        c = self.c_up(F.elu(c));                                assert c.shape[2:] == (H, W)\n        x = self.inp(F.one_hot(i_b, self.K).permute(0, 3, 1, 2).float())\n        for blk in self.blocks:\n            x = blk(x, y, c)\n        logits = self.logits(F.elu(x))\n        assert logits.shape == (B, self.K, H, W)\n        return logits\n\nif __name__ == \"__main__\":\n    vq, top, bot = VQVAE2(), TopPrior().eval(), BottomPrior().eval()\n    x, y = torch.randn(2, 3, 256, 256), torch.tensor([1, 7])\n    x_hat, loss, i_t, i_b = vq(x)\n    assert i_t.shape == (2, 32, 32) and i_b.shape == (2, 64, 64)\n    with torch.no_grad():\n        assert top(i_t, y).shape == (2, 512, 32, 32) and bot(i_b, i_t, y).shape == (2, 512, 64, 64)\n    print(sum(p.numel() for p in vq.parameters()), sum(p.numel() for p in top.parameters()),\n          sum(p.numel() for p in bot.parameters()))   # 1,921,667  353,231,872  250,705,920",
+  "notes": [
+   "No normalization layers in the VQ-VAE (Sonnet blocks use none) [Assumed, Sonnet v1 `vqvae_example.ipynb` cell 8]; activations ReLU. Priors: ELU and sigmoid gates, no normalization [Assumed, PixelSNAIL style].",
+   "Codebook: Sonnet initializes the EMA codebook from a standard normal and the EMA sum `m` with the same values; counts start at 0 [Assumed, `vqvae.py:L167–178`]. Convolutions use framework defaults; the paper states no initialization.",
+   "Positional information: none explicit. Convolutions with zero padding and the causal structure give the priors position cues; PixelSNAIL concatenates positional \"background\" channels, which the paper does not mention [Assumed; alternatives: learned 2D position embeddings in the top prior].",
+   "Dropout: 0.1 after each residual block and on attention weights for ImageNet (Table 3); 0.5 / 0.3 / 0.25 for the FFHQ top / middle / bottom priors (Table 4)."
+  ],
+  "ambiguities": [
+   {
+    "title": "No official code",
+    "md": "No official code. Every layer-level detail of the VQ-VAE-2 encoders, decoder and priors is outside the paper. Consequence: parameter counts in §4.4 are for this page's layout, not the authors'. Assumption: Sonnet v1 blocks for stage 1, Gated PixelCNN / PixelSNAIL-style blocks for the priors. Test: compare reconstructions MSE (≈ 0.0047, Table 1) and prior NLL (3.40 / 3.45) when re-trained. A widely used third-party PyTorch reimplementation (rosinality/vq-vae-2-pytorch) makes similar choices for stage 1 but is not authoritative."
+   },
+   {
+    "title": "How the top level conditions the bottom encoder",
+    "md": "How the top level conditions the bottom encoder. Algorithm 1 writes `E_bottom(x, e_top)` and Fig. 2a draws a decoder from the top level into the bottom level, but the combination operator is not stated. Assumption: decode `e_top` to 64 × 64 and concatenate with the bottom features, then a 1 × 1 convolution. Alternatives: addition, or a separate encoder from pixels. Test: reconstruction MSE and the information split shown in Fig. 3."
+   },
+   {
+    "title": "Meaning of Table 5's \"Layers 2\", \"Residual units 64\" and \"Encoder conv filter size 3\"",
+    "md": "Meaning of Table 5's \"Layers 2\", \"Residual units 64\" and \"Encoder conv filter size 3\". Read as 2 residual layers per stack with 64 inner channels (as in the Sonnet example) and 3 × 3 for the non-strided convolutions, with 4 × 4 stride-2 down-sampling convolutions taken from Sonnet. Test: parameter count of a released checkpoint (none exists)."
+   },
+   {
+    "title": "Meaning of Table 3's \"Residual units\" (2048 / 1024) vs \"Hidden units\" (512)",
+    "md": "Meaning of Table 3's \"Residual units\" (2048 / 1024) vs \"Hidden units\" (512). Read as the gated block's inner width; the alternative (width of the 1 × 1 output stack or of the conditioning stack) would change the prior parameter counts by a large factor. Not resolvable from the paper."
+   },
+   {
+    "title": "Causal convolution type",
+    "md": "Causal convolution type. \"Residual gated convolution layers of PixelCNN\" with filter size 5 [Stated, §3.2, Table 3]; whether masked convs with vertical/horizontal stacks (Gated PixelCNN) or PixelSNAIL's shifted convolutions are used is Not specified. The skeleton uses one stream with two shifted convolutions (no blind spot) and passes a causality test."
+   },
+   {
+    "title": "Positional encoding in the attention layers and how the class label enters the priors are Not specified",
+    "md": "Positional encoding in the attention layers and how the class label enters the priors are Not specified. Assumed: no explicit position code; class as a learned per-layer bias on the gates (conditional Gated PixelCNN)."
+   },
+   {
+    "title": "Units of NLL in Table 1 (3.40, 3.45)",
+    "md": "Units of NLL in Table 1 (3.40, 3.45): nats or bits per code is Not specified; log 512 = 6.24 nats = 9 bits is the uniform baseline."
+   },
+   {
+    "title": "Fig",
+    "md": "Fig. 7a legend has both \"VQ-VAE (temperature)\" and \"VQ-VAE\" curves; the text describes only classifier-based rejection. Whether and how sampling temperature was changed is Not specified."
+   },
+   {
+    "title": "Pixel range, data augmentation, optimizer and learning rates for both stages are Not specified (the Sonnet example uses `[−0.5, 0.5]` inputs, Adam with 3e−4, an",
+    "md": "Pixel range, data augmentation, optimizer and learning rates for both stages are Not specified (the Sonnet example uses `[−0.5, 0.5]` inputs, Adam with 3e−4, and MSE divided by the data variance)."
+   },
+   {
+    "title": "Classifier used for rejection sampling and the rejection rates behind each point of Fig",
+    "md": "Classifier used for rejection sampling and the rejection rates behind each point of Fig. 7 are Not specified."
+   }
+  ],
+  "checklist": [
+   "Run `skeleton.py`: a `(2, 3, 256, 256)` batch gives codes `(2, 32, 32)` and `(2, 64, 64)`, reconstructions `(2, 3, 256, 256)`, prior logits `(2, 512, 32, 32)` and `(2, 512, 64, 64)` (done on CPU, all asserts pass).",
+   "Causality test of the prior: changing one code leaves all earlier logits unchanged and changes some later ones (done).",
+   "Parameter counts equal §4.4: VQ-VAE 1,921,667, top prior 353,231,872, bottom prior 250,705,920 (done; no count in the paper to compare against).",
+   "Compression: 1,024 + 4,096 codes for 196,608 values (38.4×); 3,072× / 768× / 192× for the FFHQ levels relative to a 1024² RGB image when counting values: 1024² · 3 / 32² = 3,072 (Fig. 3 caption).",
+   "Re-trained stage 1 reaches MSE ≈ 0.0047 / 0.0050 train / validation on ImageNet at the paper's pixel scale (Table 1).",
+   "Priors reach NLL ≈ 3.40 / 3.41 (top) and 3.45 / 3.45 (bottom) (Table 1).",
+   "With classifier rejection, FID improves from ≈ 30 to ≈ 10 (§5.3.1); CAS top-1 ≈ 54.8% (Table 2)."
+  ]
+ },
+ "overview_figure": "fig-1"
+}
